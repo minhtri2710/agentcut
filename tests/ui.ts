@@ -401,10 +401,10 @@ check("an upload whose name is a path or hidden is bad_value, a non-media file b
 process.env.AGENTCUT_UPLOAD_MAX_MB = String(1000 / 2 ** 20); // 1000 bytes
 const capUps = [await upload("small.jpg", Buffer.alloc(1000)), await upload("big.jpg", Buffer.alloc(1001)), await upload("stream.jpg", Buffer.alloc(4000), { chunked: true })];
 const capBad: { status: number; j: any }[] = [];
-for (const v of ["lots", " "]) { process.env.AGENTCUT_UPLOAD_MAX_MB = v; capBad.push(await upload("odd.jpg", Buffer.alloc(10))); } // " " is no number, never "no limit"
+for (const v of ["lots", " ", "Infinity"]) { process.env.AGENTCUT_UPLOAD_MAX_MB = v; capBad.push(await upload("odd.jpg", Buffer.alloc(10))); } // " " is no number and Infinity no limit: only 0 means none
 delete process.env.AGENTCUT_UPLOAD_MAX_MB;
-check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or chunked) it is 413 too_large and nothing is written; a limit that is not a number (or only spaces) is bad_value",
-  JSON.stringify(capUps.map((r) => [r.status, r.j.error?.code ?? "ok"]).concat(capBad.map((r) => [r.status, r.j.error?.code]))) === '[[200,"ok"],[413,"too_large"],[413,"too_large"],[422,"bad_value"],[422,"bad_value"]]'
+check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or chunked) it is 413 too_large and nothing is written; a limit that is not a finite number (only spaces, Infinity) is bad_value",
+  JSON.stringify(capUps.map((r) => [r.status, r.j.error?.code ?? "ok"]).concat(capBad.map((r) => [r.status, r.j.error?.code]))) === '[[200,"ok"],[413,"too_large"],[413,"too_large"],[422,"bad_value"],[422,"bad_value"],[422,"bad_value"]]'
   && ["big.jpg", "stream.jpg", "odd.jpg"].every((f) => !existsSync(join(dir, "media", f))) && scratchLeft().length === 0, capUps.concat(capBad).map((r) => [r.status, r.j.error]));
 const opsOctet = await new Promise<number>((ok) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });

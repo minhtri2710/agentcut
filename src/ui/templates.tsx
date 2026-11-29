@@ -7,7 +7,7 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Hammer, Plus } from "lucide-react";
-import { stamped } from "./api.ts";
+import { appliedText, stamped } from "./api.ts";
 import { t } from "./i18n.ts";
 import { ico, Num, numOf } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
@@ -85,7 +85,7 @@ export function TemplateDialog() {
     e.preventDefault();
     if (!name || !tp) return;
     stamped("/api/ops", { ops: [{ op: "apply_template", name, ...argsOf(vals, tp.args) }], label: "template " + name }).then((r) => {
-      show("ok", t("applied", r.revision) + (r.errors ? t("errorsRemain", r.errors) : ""));
+      show("ok", appliedText(r));
       close();
     }, (x: ApiError) => { fail(x); setErr(errText(x)); }); // the modal hides the status line: the error shows in the form too
   };

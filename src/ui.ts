@@ -32,7 +32,7 @@ const MIME: Record<string, string> = {
 export const UPLOAD_MAX_MB = () => {
   const v = process.env.AGENTCUT_UPLOAD_MAX_MB, n = v === undefined ? 4096 : Number(v);
   // Number("") and Number(" ") are 0, which would silently mean no limit
-  if (v?.trim() === "" || !(n >= 0)) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
+  if (v?.trim() === "" || !Number.isFinite(n) || n < 0) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
   return n;
 };
 const STATUS: Record<string, number> = { too_large: 413, conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };

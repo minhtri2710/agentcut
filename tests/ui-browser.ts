@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
+import { t } from "../src/ui/i18n.ts";
 
 const CHROME = resolveChrome();
 if (!CHROME || !existsSync(CHROME)) {
@@ -20,6 +21,14 @@ if (!CHROME || !existsSync(CHROME)) {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// fills a project's undo stack to its cap with copies of its newest entry, named as newer ones; returns them, for the caller to delete.
+// The next write deletes the stack's real oldest entry, which deleting the fillers does not bring back.
+const fillUndo = (dir: string) => {
+  const undoDir = join(dir, ".agentcut", "history", "undo"), top = readdirSync(undoDir).sort().at(-1)!, fillers: string[] = [];
+  for (let i = readdirSync(undoDir).length; i < MAX_HISTORY; i++) { const f = join(undoDir, `${String(9000 + i).padStart(19, "0")}.json`); copyFileSync(join(undoDir, top), f); fillers.push(f); }
+  return fillers;
+};
+const droppedMsg = (rev: number) => JSON.stringify(t("applied", rev) + t("historyDropped", 1)); // the page's message for a write that deleted 1 entry
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-uib-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -28,6 +37,7 @@ mkdirSync(join(tmp, "cache", "models", "u2netp"), { recursive: true }); writeFil
 const api = await import("./author-api.ts");
 // the page's own writes carry the revision it shows; the fixtures the rows set up from outside are not about concurrency: a write reads the project's revision (info) and applies at it
 const { startUi } = await import("../src/ui.ts");
+const { MAX_HISTORY } = await import("../src/project.ts"); // after AGENTCUT_CACHE: project.ts loads fonts.ts, which reads it
 const dir = join(tmp, "proj"), media = join(tmp, "media");
 mkdirSync(media);
 ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", join(media, "a.mp4"));
@@ -382,12 +392,11 @@ try {
   check("a marker added from the Apply-ops box lands in project.json", await untilFile((tl) => (tl.markers ?? []).length === 1 && tl.markers[0].t === 2 && tl.markers[0].label === "beat"), load().markers);
   check("  and the ruler shows it at its time", await until("marker shown", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 1 && parseFloat(document.querySelector("#ruler .marker").style.left) === 2 * ${zoomPps}`),
     await js(`[document.querySelectorAll("#ruler .marker").length, ${shownRev}]`));
-  { // the undo stack at its cap: the page's next edit deletes the oldest entry, and its message says so (the fillers, copies of the newest entry, go again after)
-    const undoDir = join(dir, ".agentcut", "history", "undo"), top = readdirSync(undoDir).sort().at(-1)!, fillers: string[] = [];
-    for (let i = readdirSync(undoDir).length; i < 100; i++) { const f = join(undoDir, `${String(9000 + i).padStart(19, "0")}.json`); copyFileSync(join(undoDir, top), f); fillers.push(f); }
+  { // the undo stack at its cap: the page's next edit deletes the oldest entry, and its message says so
+    const fillers = fillUndo(dir);
     const revCap = load().revision;
     await opsBox(JSON.stringify([{ op: "add_marker", t: 2.2, label: "cap-notice" }]));
-    check("an edit from the page that pushes the history past its cap says in the message box that the oldest entry was deleted", await until("history notice", `${atRev(revCap + 1)} && $("msg").textContent.indexOf("the 1 oldest history entries were deleted") > 0`),
+    check("an edit from the page that pushes the history past its cap says in the message box that the oldest entry was deleted", await until("history notice", `${atRev(revCap + 1)} && $("msg").textContent === ${droppedMsg(revCap + 1)}`),
       await js(`$("msg").textContent`));
     for (const f of fillers) rmSync(f, { force: true });
     await applyLatest(dir, [{ op: "clear_markers", match: "cap-notice" }]); // the rows below count the markers
@@ -1155,10 +1164,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       && load().revision === revQ, await js(`$("terr") && $("terr").textContent`));
     await js(`__set($("tpl").querySelector('[name="text"]'), "Stay hungry")`);
     const endQ = ends(resolved(load())); // before Build: the end of main the section follows
+    const tplFillers = fillUndo(dir); // Build at a full undo stack: its message says the oldest entry went
     await click("#tgo");
     const quoted = (tl: any) => tl.tracks.flatMap((t: any) => t.clips).filter((c: any) => c.text === "\u201cStay hungry\u201d");
     check("  with it filled in, Build adds the template's clips in one step and closes the dialog", await untilFile((tl) => tl.revision === revQ + 1 && quoted(tl).length === 1)
       && await until("closed", `!$("tpl").open`), quoted(load()));
+    check("  and at a full undo stack its message says the oldest history entry was deleted", await until("template notice", `$("msg").textContent === ${droppedMsg(revQ + 1)}`), await js(`$("msg").textContent`));
+    for (const f of tplFillers) rmSync(f, { force: true });
     check("  on a timeline with clips the quote is a section after main's end: its text starts 0.4 s into it", Math.abs(quoted(load())[0].start - (endQ + 0.4)) < 1e-6, { start: quoted(load())[0].start, endQ });
     await until("quote seen", atRev(load().revision));
     await click("#undo");
