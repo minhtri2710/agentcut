@@ -113,9 +113,9 @@ const press = async (key: string, code: string, vk: number, text?: string, modif
   await page("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers });
 };
 const SPACE = () => press(" ", "Space", 32, " "), ENTER = () => press("Enter", "Enter", 13, "\r");
-/** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 /** a synthetic keydown on the focused element (never trusted, so the browser runs no Back/Forward for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
 const modArrows = () => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: "ArrowRight", bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
+/** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;

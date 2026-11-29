@@ -27,7 +27,7 @@ export function initKeyboard() {
     const g = e.target as HTMLElement;
     if (document.querySelector("dialog[open]") || g.tagName === "TEXTAREA" || g.tagName === "INPUT") return; // an open dialog owns the keys
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); hist(e.shiftKey ? "redo" : "undo"); return; }
-    if (e.metaKey || e.ctrlKey || e.altKey) return; // any other key with Cmd/Ctrl/Alt stays the browser's (Back, Forward, word and line moves), on a clip too; Shift is the page's
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // any other key with Cmd/Ctrl/Alt stays the browser's (Back, Forward), on a clip too; Shift is the page's
     if (g.classList && g.classList.contains("clip") && (e.key === "Enter" || e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === " ") && kbFocus(g)) return clipKey(e, g);
     // a control reached with the keyboard keeps its own keys; one clicked with the mouse does not, so Space still plays. A slider's arrows are its own either way.
     if (g.getAttribute("role") === "slider") return;
