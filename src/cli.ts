@@ -76,9 +76,19 @@ function kv(pairs: string[]) {
   return out;
 }
 
+/** A positional the command needs, as `form` shows it (op NAME key=value...): missing is usage. A NAME or ID holding "=" is a key=value field in its
+ *  place, also usage: it is never run or looked up as a name. A FILE may hold "=" (eqOk). */
+const pairLike = (v: string) => v.includes("=");
+function need(v: string | undefined, what: string, form: string, eqOk = false): string {
+  const cmd = form.slice(0, form.indexOf(what)).trim();
+  if (v === undefined || v === "") throw new EditError(`${cmd} needs ${what}: agentcut ${form}`, "usage", `e.g. agentcut ${form}`);
+  if (!eqOk && pairLike(v)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage",
+    what === "ID" ? "an id that holds = goes as a field instead: agentcut op update_clip id=... set.KEY=VALUE, agentcut op remove_clip id=..." : `e.g. agentcut ${form}`);
+  return v;
+}
+
 /** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
-function named(op: string | undefined, fields: Record<string, any>) {
-  if (!op) throw new EditError("op needs NAME: agentcut op NAME key=value...", "usage", "the op's name goes on the command line, e.g. agentcut op add_marker t=2");
+function named(op: string, fields: Record<string, any>) {
   if ("op" in fields && fields.op !== op) throw new EditError(`the command line names op ${op}, so its fields cannot name op ${JSON.stringify(fields.op)}`, "usage", "run each op as its own call (agentcut op NAME ...), or leave op out of the fields");
   return { ...fields, op };
 }
@@ -172,7 +182,7 @@ export async function main(argv = process.argv.slice(2)) {
   const { flags: f, pos, missing } = parseArgs(argv);
   pretty = !!f.pretty || !!process.stdout.isTTY;
   const cmd = pos.shift();
-  call.cmd = cmd === "op" ? (pos[0] ?? "op") : cmd ?? "";
+  call.cmd = cmd === "op" && pos[0] && !pairLike(pos[0]) ? pos[0] : cmd ?? ""; // an op call is logged under its NAME, never under a field given in its place
   if (f.version || cmd === "version") { console.log(VERSION); return; }
   if (!cmd || f.help || cmd === "help") { console.log(HELP); return; }
   if (cmd === "guide" || cmd === "docs") { const { GUIDE } = await import("./docs.ts"); console.log(GUIDE.trim()); return; }
@@ -201,10 +211,10 @@ export async function main(argv = process.argv.slice(2)) {
         if (f.text) { console.log(res.summary); return; }
         break;
       case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
-      case "op": { const name = pos.shift(); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value..."); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
-      case "set": res = await api.apply(P, [{ op: "update_clip", id: pos.shift(), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
-      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: pos[0], ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
+      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value..."), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
+      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple]"), ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
@@ -237,22 +247,22 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       case "history": res = api.history(P); break;
-      case "probe": res = (await api.probe(pos[0])); break;
+      case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", true))); break;
       case "beats": {
         const author = f.markers ? who() : undefined, revision = f.markers ? based() : undefined; // before the analysis: a refused author or a missing revision costs nothing
-        res = await api.analyze.beats(pos[0], signal);
+        res = await api.analyze.beats(need(pos[0], "FILE", "beats FILE [--markers]", true), signal);
         if (f.markers) { await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision }); res.markers_added = res.beats.length; }
         if (!f.full && res.beats.length > 64) { res.beats = res.beats.slice(0, 64); res.beats_truncated = true; }
         break;
       }
-      case "scenes": res = await api.analyze.scenes(pos[0], num(f.threshold, "--threshold"), signal); break;
-      case "silence": res = await api.analyze.silence(pos[0], num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
-      case "loudness": res = await api.analyze.loudness(pos[0], signal); break;
-      case "transcribe": res = await api.analyze.transcribe(pos[0], f.language, f.model, f.start, f.end, signal); break;
+      case "scenes": res = await api.analyze.scenes(need(pos[0], "FILE", "scenes FILE", true), num(f.threshold, "--threshold"), signal); break;
+      case "silence": res = await api.analyze.silence(need(pos[0], "FILE", "silence FILE", true), num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
+      case "loudness": res = await api.analyze.loudness(need(pos[0], "FILE", "loudness FILE", true), signal); break;
+      case "transcribe": res = await api.analyze.transcribe(need(pos[0], "FILE", "transcribe FILE", true), f.language, f.model, f.start, f.end, signal); break;
       case "subject": { // cached in the project: -p / $AGENTCUT_PROJECT must name one (else no_project); with neither, the nearest project.json, else the user cache
         let root: string | undefined;
         try { root = api.openProject(P).root; } catch (e: any) { if (e.code !== "no_project" || P || process.env.AGENTCUT_PROJECT) throw e; }
-        res = await api.analyze.subject(pos[0], num(f.fps, "--fps"), f["allow-download"], root); break;
+        res = await api.analyze.subject(need(pos[0], "FILE", "subject FILE", true), num(f.fps, "--fps"), f["allow-download"], root); break;
       }
       case "prepare": {
         if (f.status) { res = api.prepareStatus(P); break; }
@@ -279,7 +289,7 @@ export async function main(argv = process.argv.slice(2)) {
         else if (sub === "summary" || sub === "report") {
           if (f.md !== undefined || sub === "report") { const r = api.feedback.report(typeof f.md === "string" ? f.md : undefined, num(f.days, "--days")); if (r.markdown && !f.pretty) { console.log(r.markdown); return; } res = r; }
           else res = api.feedback.summary(num(f.days, "--days"), num(f.limit, "--limit"));
-        } else if (sub === "resolve") res = api.feedback.resolve(pos[0], f.status, f.note);
+        } else if (sub === "resolve") res = api.feedback.resolve(need(pos[0], "ID", "feedback resolve ID [--status wontfix]"), f.status, f.note);
         else return emit({ ok: false, error: { code: "usage", message: `unknown feedback command '${sub}'`, hint: "feedback add|list|summary|resolve" } }, 2);
         break;
       }

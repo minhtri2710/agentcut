@@ -212,6 +212,11 @@ console.log("history authors");
   check("the op named on the command line is the op: an op field in --json or op=... naming another, or no NAME, is usage, nothing saved, and the call is logged under that name; an op field repeating NAME is fine",
     otherOp.error?.code === "usage" && otherAdd.error?.code === "usage" && noName.error?.code === "usage" && /needs NAME/.test(noName.error.message) && unsaved && logged.cmd === "add_marker" && logged.code === "usage" && sameOp.ok === true,
     [otherOp, otherAdd, noName, logged, sameOp]);
+  const revP = rev(), at = (args: string[]) => cli([...args, "--author", "zed", "--revision", String(revP)], { ...HC, ok: false });
+  const pairName = at(["op", "t=2"]), pairLog = lastCall(), pairId = at(["set", "t=2"]), noId = [at(["set"]), at(["rm"])], noPath = cli(["probe"], { ...HC, ok: false });
+  check("a NAME or ID the command needs is never guessed: missing, or a key=value field in its place, is usage (op t=2, set t=2, set/rm with no ID, probe with no FILE), nothing saved, and op t=2 is logged as op with no guessed name",
+    [pairName, pairId, ...noId, noPath].every((r) => r.error?.code === "usage") && rev() === revP && pairLog.cmd === "op" && pairLog.code === "usage" && !pairLog.misses,
+    [pairName, pairLog, pairId, ...noId, noPath]);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
   check("guard: --flag=value still joins its value", eq.ok === true && top().author === "zed", top());
   const neg = cli(["op", "add_marker", "t=9", "--revision", "-1"], { ...HC, ok: false });
