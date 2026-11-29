@@ -217,8 +217,14 @@ console.log("history authors");
   const pairId = at(["set", "t=2"]), noId = [at(["set"]), at(["rm"])], noNote = cli(["feedback", "resolve"], { ...HC, ok: false });
   const noPath = [cli(["probe"], { ...HC, ok: false }), cli(["transcribe"], { ...HC, ok: false }), cli(["beats", "--markers"], { ...HC, ok: false })]; // beats: the FILE before the author and revision
   check("a NAME or ID the command needs is never guessed: missing, or a key=value field or JSON in its place, is usage (op t=2, op '{...}', set t=2, set/rm and feedback resolve with no ID, probe/transcribe/beats with no FILE), nothing saved; op t=2 and op '{...}' are logged as op with no guessed name; the feedback hint names notes, not clip ops",
-    [pairName, jsonName, pairId, ...noId, noNote, ...noPath].every((r) => r.error?.code === "usage") && rev() === revP && [pairLog, jsonLog].every((l) => l.cmd === "op" && l.code === "usage" && !l.misses) && !/update_clip/.test(noNote.error?.hint),
+    [pairName, jsonName, pairId, ...noId, noNote, ...noPath].every((r) => r.error?.code === "usage") && rev() === revP && [pairLog, jsonLog].every((l) => l.cmd === "op" && l.code === "usage" && !l.misses) && /feedback list/.test(noNote.error?.hint),
     [pairName, pairLog, jsonName, jsonLog, pairId, ...noId, noNote, ...noPath]);
+  // a clip id is free text: one that starts with [ is still an ID; one holding = (or one that is JSON) reaches its clip by the route the hint gives
+  const odd = cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", type: "text", text: "x", duration: 1, id: "[b-roll]" }, { op: "add_clip", track: "text", type: "text", text: "y", at: 1, duration: 1, id: "a=b" }]), "--author", "zed"], HC);
+  const rmBracket = cliLatest(["rm", "[b-roll]", "--author", "zed"], HC), rmPair = cli(["rm", "a=b", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
+  const route = cliLatest(["op", "remove_clip", "--json", JSON.stringify({ id: "a=b" }), "--author", "zed"], HC);
+  check("rm takes a clip id that starts with [ as its ID; an id holding = is usage, and the --json route its hint names removes that clip",
+    odd.ok && rmBracket.ok && rmPair.error?.code === "usage" && /--json/.test(rmPair.error.hint) && route.ok, [odd, rmBracket, rmPair, route]);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
   check("guard: --flag=value still joins its value", eq.ok === true && top().author === "zed", top());
   const neg = cli(["op", "add_marker", "t=9", "--revision", "-1"], { ...HC, ok: false });

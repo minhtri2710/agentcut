@@ -76,16 +76,18 @@ function kv(pairs: string[]) {
   return out;
 }
 
-/** A positional the command needs, as `form` shows it (op NAME key=value...): missing is usage. A NAME or ID that is a key=value field or JSON (notName) is
- *  usage too: it is never run or looked up as a name. A FILE (file) may hold anything. `hint`: what to do instead, for the command's own kind of id. */
-const notName = (v: string) => v.includes("=") || /^\s*[[{]/.test(v);
+/** A positional the command needs, as `form` shows it (op NAME key=value...): missing is usage. A NAME or ID that is a key=value field (notName), or a
+ *  NAME that is JSON (op names are known words; a clip id is free text and may start with [), is usage too: never run or looked up as a name.
+ *  A FILE (file) may hold anything. `hint`: what to do instead, for the command's own kind of name. */
+const notName = (v: string, what: string) => v.includes("=") || (what === "NAME" && /^\s*[[{]/.test(v));
 function need(v: string | undefined, what: string, form: string, o: { file?: boolean; hint?: string } = {}): string {
   const cmd = form.slice(0, form.indexOf(what)).trim(), hint = o.hint ?? `e.g. agentcut ${form}`;
   if (v === undefined || v === "") throw new EditError(`${cmd} needs ${what}: agentcut ${form}`, "usage", hint);
-  if (!o.file && notName(v)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
+  if (!o.file && notName(v, what)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
   return v;
 }
-const CLIP_ID = "a clip id that holds = goes as a field instead: agentcut op update_clip id=... set.KEY=VALUE, agentcut op remove_clip id=...";
+/** set/rm: the form, and the route for an id the positional cannot carry (one holding =; one that is itself JSON, which a key=value would parse) */
+const clipHint = (form: string) => `e.g. agentcut ${form}; an id holding = goes in --json: agentcut op ${form.startsWith("set") ? "update_clip --json '{\"id\":\"a=b\",\"set\":{...}}'" : "remove_clip --json '{\"id\":\"a=b\"}'"}`;
 
 /** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
 function named(op: string, fields: Record<string, any>) {
@@ -182,7 +184,7 @@ export async function main(argv = process.argv.slice(2)) {
   const { flags: f, pos, missing } = parseArgs(argv);
   pretty = !!f.pretty || !!process.stdout.isTTY;
   const cmd = pos.shift();
-  call.cmd = cmd === "op" && pos[0] && !notName(pos[0]) ? pos[0] : cmd ?? ""; // an op call is logged under its NAME, never under a field given in its place
+  call.cmd = cmd === "op" && pos[0] && !notName(pos[0], "NAME") ? pos[0] : cmd ?? ""; // an op call is logged under its NAME, never under a field given in its place
   if (f.version || cmd === "version") { console.log(VERSION); return; }
   if (!cmd || f.help || cmd === "help") { console.log(HELP); return; }
   if (cmd === "guide" || cmd === "docs") { const { GUIDE } = await import("./docs.ts"); console.log(GUIDE.trim()); return; }
@@ -211,10 +213,10 @@ export async function main(argv = process.argv.slice(2)) {
         if (f.text) { console.log(res.summary); return; }
         break;
       case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
-      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value..."); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
-      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: CLIP_ID }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
-      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple]", { hint: CLIP_ID }), ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
+      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...") }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
+      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple]", { hint: clipHint("rm ID [--ripple]") }), ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
