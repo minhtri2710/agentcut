@@ -380,13 +380,13 @@ const split = await new Promise<string>((ok) => {
 check("POST body keeps multi-byte text whole across chunks", split.includes("nope_ệ") && !split.includes("\uFFFD"), split.slice(0, 300));
 
 // a file dropped on the page: its bytes go to media/ under its own name, never over another file, and only as octet-stream
-const upload = (name: string, body: Buffer, o: { type?: string; origin?: string } = {}) => new Promise<{ status: number; j: any }>((ok, fail) => {
+const upload = (name: string, body: Buffer, o: { type?: string; origin?: string; chunked?: boolean } = {}) => new Promise<{ status: number; j: any }>((ok, fail) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/upload?name=" + encodeURIComponent(name), method: "POST",
     headers: { host: `127.0.0.1:${ui.port}`, "content-type": o.type ?? "application/octet-stream", ...(o.origin ? { origin: o.origin } : {}) } }, (res) => {
     const ch: Buffer[] = []; res.on("data", (c) => ch.push(c)); res.on("end", () => ok({ status: res.statusCode!, j: JSON.parse(Buffer.concat(ch).toString()) }));
   });
   rq.on("error", fail);
-  rq.end(body);
+  if (o.chunked) { rq.write(body.subarray(0, body.length >> 1)); rq.end(body.subarray(body.length >> 1)); } else rq.end(body); // two writes: no content-length, the body is chunked
 });
 const jpg = readFileSync(join(media, "p.jpg"));
 const up1 = await upload("drop.jpg", jpg), up2 = await upload("drop.jpg", jpg);
@@ -397,6 +397,15 @@ const badUps = await Promise.all([upload("../x.jpg", jpg), upload(".hidden.jpg",
 check("an upload whose name is a path or hidden is bad_value, a non-media file bad_type, JSON 415, another origin 403; nothing is written",
   JSON.stringify(badUps.map((r) => [r.status, r.j.error?.code])) === '[[422,"bad_value"],[422,"bad_value"],[422,"bad_type"],[415,"bad_request"],[403,"forbidden"]]'
   && ["x.jpg", ".hidden.jpg", "notes.txt", "drop-2.jpg"].every((f) => !existsSync(join(dir, "media", f))) && !existsSync(join(tmp, "x.jpg")) && scratchLeft().length === 0, badUps.map((r) => [r.status, r.j.error]));
+// the upload limit (MB, read per request): a body past it is refused whether it says its length up front or streams without one; nothing lands in media/
+process.env.AGENTCUT_UPLOAD_MAX_MB = String(1000 / 2 ** 20); // 1000 bytes
+const capUps = [await upload("small.jpg", Buffer.alloc(1000)), await upload("big.jpg", Buffer.alloc(1001)), await upload("stream.jpg", Buffer.alloc(4000), { chunked: true })];
+process.env.AGENTCUT_UPLOAD_MAX_MB = "lots";
+const capBad = await upload("odd.jpg", Buffer.alloc(10));
+delete process.env.AGENTCUT_UPLOAD_MAX_MB;
+check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or chunked) it is 413 too_large and nothing is written; a limit that is not a number is bad_value",
+  JSON.stringify(capUps.map((r) => [r.status, r.j.error?.code ?? "ok"]).concat([[capBad.status, capBad.j.error?.code]])) === '[[200,"ok"],[413,"too_large"],[413,"too_large"],[422,"bad_value"]]'
+  && ["big.jpg", "stream.jpg", "odd.jpg"].every((f) => !existsSync(join(dir, "media", f))) && scratchLeft().length === 0, capUps.concat(capBad).map((r) => [r.status, r.j.error]));
 const opsOctet = await new Promise<number>((ok) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });
   rq.end("{}");

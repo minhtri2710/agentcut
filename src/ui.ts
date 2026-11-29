@@ -27,7 +27,14 @@ const MIME: Record<string, string> = {
   ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
   ".fcpxml": "application/xml", ".otio": "application/json",
 };
-const STATUS: Record<string, number> = { conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
+/** The largest file /api/upload takes, in MB: AGENTCUT_UPLOAD_MAX_MB, default 4096 (a long 4K phone or camera clip), 0 = no limit. A drop past it is
+ *  refused, so one wrong file cannot fill the disk the project is on; a file of any size can still be imported by its path. */
+export const UPLOAD_MAX_MB = () => {
+  const v = process.env.AGENTCUT_UPLOAD_MAX_MB, n = v === undefined ? 4096 : Number(v);
+  if (v === "" || !(n >= 0)) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
+  return n;
+};
+const STATUS: Record<string, number> = { too_large: 413, conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
 const PEAK_RATE = 50;
 const EXPORT_FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3", ".m4a", ".flac", ".png", ".webp"];
 const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only outputs are served
@@ -207,10 +214,15 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (!name || name !== basename(name) || name.startsWith(".") || name.length > 200) throw new EditError("upload name must be a plain file name", "bad_value", "e.g. ?name=clip.mp4");
     const ext = extname(name).toLowerCase();
     if (!UPLOAD_EXT.has(ext)) throw new EditError(`${name}: not a media file import_media takes`, "bad_type", `accepted: ${[...UPLOAD_EXT].join(" ")}`);
+    const maxMb = UPLOAD_MAX_MB(), max = maxMb * 2 ** 20;
+    const tooLarge = () => new EditError(`${name} is larger than the upload limit of ${maxMb} MB`, "too_large", "import it by its path instead (import_media path=... copy=true), or raise AGENTCUT_UPLOAD_MAX_MB (0 = no limit)");
+    if (max && Number(req.headers["content-length"]) > max) throw tooLarge(); // refused before a byte is written
+    let got = 0;
+    const capped = async function* (body: AsyncIterable<Buffer>) { for await (const c of body) { got += c.length; if (max && got > max) throw tooLarge(); yield c; } }; // a body with no length (chunked) stops at the limit
     // written in a scratch dir that cache.ts sweepStale removes after a crash, then linked into media/: a half-written file is never there
     const scratch = mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `upload-${process.pid}-`)), part = join(scratch, "part");
     try {
-      await pipeline(req, createWriteStream(part, { flags: "wx" }));
+      await pipeline(req, capped, createWriteStream(part, { flags: "wx" }));
       const dir = ensureDir(root, join(root, "media")), stem = name.slice(0, -ext.length);
       for (let i = 0; ; i++) {
         const dest = join(dir, i ? `${stem}-${i}${ext}` : name);
