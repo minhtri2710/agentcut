@@ -213,10 +213,12 @@ console.log("history authors");
     otherOp.error?.code === "usage" && otherAdd.error?.code === "usage" && noName.error?.code === "usage" && /needs NAME/.test(noName.error.message) && unsaved && logged.cmd === "add_marker" && logged.code === "usage" && sameOp.ok === true,
     [otherOp, otherAdd, noName, logged, sameOp]);
   const revP = rev(), at = (args: string[]) => cli([...args, "--author", "zed", "--revision", String(revP)], { ...HC, ok: false });
-  const pairName = at(["op", "t=2"]), pairLog = lastCall(), pairId = at(["set", "t=2"]), noId = [at(["set"]), at(["rm"])], noPath = cli(["probe"], { ...HC, ok: false });
-  check("a NAME or ID the command needs is never guessed: missing, or a key=value field in its place, is usage (op t=2, set t=2, set/rm with no ID, probe with no FILE), nothing saved, and op t=2 is logged as op with no guessed name",
-    [pairName, pairId, ...noId, noPath].every((r) => r.error?.code === "usage") && rev() === revP && pairLog.cmd === "op" && pairLog.code === "usage" && !pairLog.misses,
-    [pairName, pairLog, pairId, ...noId, noPath]);
+  const pairName = at(["op", "t=2"]), pairLog = lastCall(), jsonName = at(["op", JSON.stringify({ op: "add_marker", t: 7 })]), jsonLog = lastCall();
+  const pairId = at(["set", "t=2"]), noId = [at(["set"]), at(["rm"])], noNote = cli(["feedback", "resolve"], { ...HC, ok: false });
+  const noPath = [cli(["probe"], { ...HC, ok: false }), cli(["transcribe"], { ...HC, ok: false }), cli(["beats", "--markers"], { ...HC, ok: false })]; // beats: the FILE before the author and revision
+  check("a NAME or ID the command needs is never guessed: missing, or a key=value field or JSON in its place, is usage (op t=2, op '{...}', set t=2, set/rm and feedback resolve with no ID, probe/transcribe/beats with no FILE), nothing saved; op t=2 and op '{...}' are logged as op with no guessed name; the feedback hint names notes, not clip ops",
+    [pairName, jsonName, pairId, ...noId, noNote, ...noPath].every((r) => r.error?.code === "usage") && rev() === revP && [pairLog, jsonLog].every((l) => l.cmd === "op" && l.code === "usage" && !l.misses) && !/update_clip/.test(noNote.error?.hint),
+    [pairName, pairLog, jsonName, jsonLog, pairId, ...noId, noNote, ...noPath]);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
   check("guard: --flag=value still joins its value", eq.ok === true && top().author === "zed", top());
   const neg = cli(["op", "add_marker", "t=9", "--revision", "-1"], { ...HC, ok: false });
