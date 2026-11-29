@@ -1,6 +1,6 @@
 import { api } from "./api.ts";
 import { t } from "./i18n.ts";
-import { fail, show } from "./messages.ts";
+import { droppedNote, fail, show } from "./messages.ts";
 import { $, changed, st } from "./state.ts";
 import type { Dict, Job } from "./types.ts";
 import { requestFrame } from "./viewer.tsx";
@@ -41,7 +41,7 @@ function onJob(j: Job) {
     st.prepJob = null; st.prep = null;
     // a missing model is downloaded only after a click in the dialog (st.consent): Cancel and Escape show the failure instead, and nothing retries by itself
     if (j.status === "failed" || j.status === "cancelled") { if (j.error!.code === "model_not_cached" && j.error!.models) st.consent = j.error!; else fail(j.error!); }
-    else { st.needPrepare = false; show("ok", t("prepared")); requestFrame(); }
+    else { st.needPrepare = false; show("ok", t("prepared") + droppedNote(j.result)); requestFrame(); }
     changed();
   } else if (j.id === st.playJob) {
     if (j.status === "running") st.play = { pct: Math.round(j.progress * 100) };

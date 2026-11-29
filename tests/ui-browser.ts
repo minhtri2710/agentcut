@@ -6,7 +6,7 @@
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
@@ -382,6 +382,17 @@ try {
   check("a marker added from the Apply-ops box lands in project.json", await untilFile((tl) => (tl.markers ?? []).length === 1 && tl.markers[0].t === 2 && tl.markers[0].label === "beat"), load().markers);
   check("  and the ruler shows it at its time", await until("marker shown", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 1 && parseFloat(document.querySelector("#ruler .marker").style.left) === 2 * ${zoomPps}`),
     await js(`[document.querySelectorAll("#ruler .marker").length, ${shownRev}]`));
+  { // the undo stack at its cap: the page's next edit deletes the oldest entry, and its message says so (the fillers, copies of the newest entry, go again after)
+    const undoDir = join(dir, ".agentcut", "history", "undo"), top = readdirSync(undoDir).sort().at(-1)!, fillers: string[] = [];
+    for (let i = readdirSync(undoDir).length; i < 100; i++) { const f = join(undoDir, `${String(9000 + i).padStart(19, "0")}.json`); copyFileSync(join(undoDir, top), f); fillers.push(f); }
+    const revCap = load().revision;
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 2.2, label: "cap-notice" }]));
+    check("an edit from the page that pushes the history past its cap says in the message box that the oldest entry was deleted", await until("history notice", `${atRev(revCap + 1)} && $("msg").textContent.indexOf("the 1 oldest history entries were deleted") > 0`),
+      await js(`$("msg").textContent`));
+    for (const f of fillers) rmSync(f, { force: true });
+    await applyLatest(dir, [{ op: "clear_markers", match: "cap-notice" }]); // the rows below count the markers
+    await until("cap marker gone", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 1`);
+  }
   const revOk = load().revision;
   await opsBox(JSON.stringify([
     { op: "add_clip", track: "g", type: "color", color: "blue", id: "gv", at: 0, duration: 0.4 },

@@ -11,7 +11,7 @@ import {
 import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
-const MAX_HISTORY = 100;
+export const MAX_HISTORY = 100;
 const LOCK_WAIT_MS = 10_000;
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 

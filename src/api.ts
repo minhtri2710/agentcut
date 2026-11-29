@@ -18,7 +18,7 @@ import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
-import { checkAuthor, findProject, Project, refuseSource, requireRevision, summarize } from "./project.ts";
+import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import type { Renderer } from "./render.ts";
 import { writeFile } from "./safe-write.ts";
 
@@ -216,8 +216,8 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   try { return await applyRounds(p, list, o); } finally { AN.release(p); }
 }
 
-/** A write that pushed its history stack past the cap (100 entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
-export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest 100 entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
+/** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
+export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
 async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
   for (;;) {
