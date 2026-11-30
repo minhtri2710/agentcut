@@ -34,7 +34,13 @@ const mcpOf = (tree: string) => {
   };
   return [m.command, ...m.args.map(abs)];
 };
-const cliCmd = bin ? [bin] : [resolve(root, "scripts/ac")];
+// scripts/ac of a source tree. It is an sh script, which Windows cannot start: there the command is the bun line it execs, so its flags are the ones checked
+const acOf = (tree: string) => {
+  if (process.platform !== "win32") return [join(tree, "scripts/ac")];
+  const line = readFileSync(join(tree, "scripts/ac"), "utf8").split("\n").find((l) => l.startsWith("exec "))!;
+  return line.slice(5).trim().split(/\s+/).filter((w) => w !== '"$@"').map((w) => w.replaceAll('"', "").replace("$d", join(tree, "scripts")));
+};
+const cliCmd = bin ? [bin] : acOf(root);
 const mcpLaunch = bin ? [bin, "mcp"] : mcpOf(root);
 const cli = (args: string[], cwd: string) => {
   const r = spawnSync(cliCmd[0], [...cliCmd.slice(1), ...args], { cwd, env: env(), encoding: "utf8" });
@@ -192,7 +198,7 @@ else {
     const limit = setTimeout(() => p.kill(), 30000);
     p.on("exit", () => { clearInterval(poll); clearTimeout(limit); done(); });
   });
-  for (const [name, cmd] of [["scripts/ac", [join(copy, "scripts/ac"), "fonts"]], [".mcp.json command", mcpOf(copy)]] as const) {
+  for (const [name, cmd] of [["scripts/ac", [...acOf(copy), "fonts"]], [".mcp.json command", mcpOf(copy)]] as const) {
     hits.length = 0;
     await launch([...cmd]);
     check(`${name}: no registry request (${hits.join(" ") || "none"})`, hits.length === 0, hits);
