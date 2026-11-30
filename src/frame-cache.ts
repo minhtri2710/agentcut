@@ -11,8 +11,8 @@ export interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
-  /** the frame's time, read only once the timeline is known valid (an invalid timeline is reported as such, not as a bad time) */
-  time: () => number;
+  /** the frame's time on a timeline, read only once it is known valid (an invalid timeline is reported as such, not as a bad time) */
+  time: (tl: M.Timeline) => number;
   guides: boolean;
   format: "png" | "jpeg";
   drawable: (p: Project, tl: M.Timeline) => M.Timeline;
@@ -89,7 +89,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     p.requireValid(tl);
     if (candidate) candidate.validFp = validFp;
   }
-  const tt = o.time();
+  const tt = o.time(tl);
   const { Renderer, encodeStill } = await renderMod();
   const dt = drawable(p, tl);
   const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
@@ -113,17 +113,18 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   if (entry.timer) clearTimeout(entry.timer);
   entry.timer = undefined;
   const cur = entry;
-  const work: Promise<Buffer> = cur.queue.then(async (): Promise<Buffer> => {
+  const work: Promise<FrameResult> = cur.queue.then(async (): Promise<FrameResult> => {
     if (cur.timer) clearTimeout(cur.timer);
     cur.timer = undefined;
     if (cur.failed) {
       if (retries > 0) throw new Error("cached frame Renderer failed before the queued request could render");
-      return (await renderCachedFrame(o, retries + 1)).data;
+      // the Renderer this request queued on failed: start over from the project as it is now, and answer with that timeline's time and revision
+      return renderCachedFrame({ ...o, tl: p.load() }, retries + 1);
     }
     try {
       const data = encodeStill(await cur.r.frame(tt, guides), format);
       for (const L of cur.r.layers) if (tt < L.start - 1 || tt > L.end + 1) L.close();
-      return data;
+      return { t: tt, revision: tl.revision, data };
     } catch (e) {
       if (!cur.failed) {
         cur.failed = true;
@@ -133,9 +134,9 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     }
   });
   cur.queue = work.then(() => undefined, () => undefined);
-  const data = await work;
+  const res = await work;
   if (frameCache.get(key) === cur) frameCacheIdleClose(key, cur);
-  return { t: tt, revision: tl.revision, data };
+  return res;
 }
 
 export async function closeFrameCache(root?: string): Promise<void> {
