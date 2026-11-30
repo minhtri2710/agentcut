@@ -7,8 +7,9 @@ permissions:
   contents: read
 
 jobs:
-  jobs-mutation:
+  uv-probe:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -16,5 +17,8 @@ jobs:
           bun-version: "1.4.5"
       - run: choco install ffmpeg -y
       - run: bun install --frozen-lockfile
-      - name: jobs.ts with the two mutations (the never-detached row and the uv row must fail)
+      - name: probe the split uv fake under three helper-spawn variants
+        run: bun --no-install diag/uvsplit.ts
+      - name: jobs.ts unmutated (fix-child-reaper + diag stack)
+        if: always()
         run: bun --no-install tests/jobs.ts
