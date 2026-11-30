@@ -194,7 +194,7 @@ console.log("still image (.png / .webp)");
       await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: so(f), at: 0, duration: 1 }]);
       const e: any = await api.frame(dir, 0.5, { out: join(dir, "previews", "x.png"), scale: 1 }).catch((x) => x);
       check(`${name}: FFmpeg ${v.join(".")} cannot decode it back: decode_failed naming that FFmpeg, the hint names 9.0 or newer and 7.1 or older`,
-        e?.code === "decode_failed" && e.message.includes(v.join(".")) && /9\.0/.test(e.hint ?? "") && /7\.1/.test(e.hint ?? ""), e && { code: e.code, message: e.message, hint: e.hint });
+        e?.code === "decode_failed" && e.message.includes(v.join(".")) && /9\.0 or newer/.test(e.hint ?? "") && /7\.1 or older/.test(e.hint ?? ""), e && { code: e.code, message: e.message, hint: e.hint });
       continue;
     }
     check(`${name}: transparent corner, opaque centre`, existsSync(so(f)) && corner(so(f))[3] === 0 && red(centre(so(f))), existsSync(so(f)) && { c: corner(so(f)), m: centre(so(f)) });
@@ -223,7 +223,7 @@ console.log("still image (.png / .webp)");
     };
     const on8 = decodeWith("8.0.1"), on9 = decodeWith("9.0.2");
     check("a lossy WebP FFmpeg 8.0.x cannot decode: decode_failed naming the FFmpeg found, the hint names 9.0 or newer and 7.1 or older",
-      on8.code === "decode_failed" && on8.message?.includes("8.0.1") && /9\.0/.test(on8.hint ?? "") && /7\.1/.test(on8.hint ?? ""), on8);
+      on8.code === "decode_failed" && on8.message?.includes("8.0.1") && /9\.0 or newer/.test(on8.hint ?? "") && /7\.1 or older/.test(on8.hint ?? ""), on8);
     check("  under another FFmpeg the same failure is the plain decode error", on9.code === "decode_failed" && !on9.message?.includes("9.0.2") && !/7\.1/.test(on9.hint ?? ""), on9);
     const lut = decodeWith("8.0.1", "[Parsed_lut3d_0 @ 0x1] 3D LUT is empty", false); // the file alone decodes
     check("  under FFmpeg 8.0.x a failure outside the webp decoder (a filter) is the plain decode error with ffmpeg's message",
