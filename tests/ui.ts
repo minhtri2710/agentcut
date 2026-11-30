@@ -1017,6 +1017,7 @@ import { createInterface } from "node:readline";
 const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
 const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
 const waits = new Map(); let next = 100;
+log({ cwd: process.cwd() });
 const ask = (method, params) => new Promise((ok) => { const id = ++next; waits.set(id, ok); send({ id, method, params }); });
 const modes = (cur) => ({ currentModeId: cur, availableModes: [{ id: "accept-edits", name: "Code" }, { id: "smart", name: "Smart" }, { id: "ask", name: "Ask" }] });
 const update = (u) => send({ method: "session/update", params: { sessionId: "d1", update: u } });
@@ -1048,23 +1049,23 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         await jget("/api/chat/reset", { method: "POST", body: {} });
         await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
         const done1 = await idle(), l1 = logged(), first1 = since(na);
-        const sent = (method: string) => l1.find((x) => x.method === method)?.params, answer = (id: number) => l1.find((x) => x.answer === id);
+        const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
         const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
-        check("ACP: initialize offers the agent no file system and no terminal; the session runs in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
+        check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
           done1 && JSON.stringify(sent("initialize")?.clientCapabilities) === '{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}'
           && sent("session/new")?.mcpServers?.length === 1 && srv.name === "agentcut" && env.AGENTCUT_PROJECT === dir && env.AGENTCUT_LOCK_PROJECT === "1"
-          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
+          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && started === realpathSync(join(dir, ".agentcut", "chat", "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
         check("  an agentcut tool's permission is allowed once; another rule is rejected whatever its title says; a file read request is refused with -32601",
           answer(101)?.result?.outcome?.optionId === "yes" && answer(102)?.result?.outcome?.optionId === "no" && answer(103)?.error?.code === -32601 && !answer(103)?.result, [answer(101), answer(102), answer(103)]);
         check("  its streamed text, tool call (once, named from its tool_call's _meta, server prefix dropped) and result reach the page, then done with the session",
           JSON.stringify(first1.map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && first1[2].text === "Hello from devin" && first1[3].name === "project_info"
-          && first1[4].ok === true && first1[5].session === "d1" && !first1[5].error, first1);
+          && first1[4].ok === true && first1[4].text === "rev 3" && first1[5].session === "d1" && !first1[5].error, first1);
         writeFileSync(acpLog, "");
         const nb = events.length;
         await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
         const done2 = await idle(), l2 = logged(), second = since(nb);
-        check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message",
-          done2 && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
+        check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
+          done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
           && l2.find((x) => x.method === "session/prompt")?.params?.prompt?.[0]?.text === "and again" && !second.some((e) => e.kind === "text" && /OLD REPLAY/.test(e.text)), { l2, second });
         writeFileSync(acpLog, ""); writeFileSync(noMode, "");
         await jget("/api/chat/reset", { method: "POST", body: {} });
