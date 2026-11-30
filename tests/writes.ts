@@ -659,11 +659,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
   const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x");
   mkdirSync(scratch, { recursive: true });
-  let thrown: unknown;
+  let thrown: unknown, said = "";
+  const write = process.stderr.write;
+  process.stderr.write = ((s: string) => { said += s; return true; }) as typeof process.stderr.write;
   chmodSync(held, 0o555);
-  try { await S.removeTemp(scratch); } catch (e) { thrown = e; } finally { chmodSync(held, 0o700); }
-  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error) and leaves it for the sweep",
-    thrown === undefined && existsSync(scratch), String(thrown));
+  try { await S.removeTemp(scratch); } catch (e) { thrown = e; } finally { chmodSync(held, 0o700); process.stderr.write = write; }
+  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it for the sweep and names it on stderr",
+    thrown === undefined && existsSync(scratch) && said.includes(scratch), { thrown: String(thrown), said });
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });

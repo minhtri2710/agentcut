@@ -123,11 +123,18 @@ export function partSibling(file: string, base?: string): string {
 
 /** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
  *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
- *  that is retried for about 1.5 s. What is still left is swept later by the dead pid in its name (cache.ts sweepStale, encode.ts sweepParts). */
+ *  that is retried for about 1.5 s. One it gives up on is named on stderr (stdout carries the CLI's JSON and the MCP protocol), and is
+ *  swept later by the dead pid in its name (cache.ts sweepStale, encode.ts sweepParts). */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
     try { rmSync(path, { recursive: true, force: true }); return; }
-    catch (e: any) { if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) return; await new Promise((r) => setTimeout(r, wait)); }
+    catch (e: any) {
+      if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        process.stderr.write(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); it is removed by a later cache prune\n`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
   }
 }
 
