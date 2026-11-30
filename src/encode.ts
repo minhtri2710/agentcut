@@ -7,12 +7,11 @@ import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg } from "./media.ts";
-import { run, stopOnAbort } from "./proc.ts";
+import { run, selfCommand, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
@@ -191,13 +190,8 @@ export function workerFailure(line: string, k: number) {
 
 /** How to start a worker: compiled Bun binary re-invokes itself; otherwise run segment-worker with the same runtime. */
 function workerCommand(): string[] {
-  const here = fileURLToPath(import.meta.url);
-  if (here.includes("$bunfs") || here.includes("~BUN")) return [process.execPath, "__segment"];
-  const ext = extname(here);
-  // under bun the worker, like the launchers, reads neither .env nor bunfig.toml from the working dir and installs nothing;
-  // the empty config ships with the package (package.json "files"), a missing file fails the launch
-  const flags = process.versions.bun ? ["--no-install", "--no-env-file", `--config=${join(dirname(here), "..", "scripts", "bunfig.empty.toml")}`] : [];
-  return [process.execPath, ...flags, join(dirname(here), `segment-worker${ext}`)];
+  const c = selfCommand("segment-worker", ["__segment"], import.meta.url);
+  return [c.command, ...c.args];
 }
 
 export function defaultWorkers(frames: number, fps: number) {

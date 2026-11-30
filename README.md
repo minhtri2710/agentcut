@@ -124,20 +124,20 @@ Trên CLI, các lệnh đó (và `prepare`) còn cần `--author NAME` hoặc bi
 | Chuyển động (11) | ken_burns, ken_burns_out, zoom_slow, pan 4 hướng, pulse, float, sway, shake |
 | Phụ đề | 6 mẫu (tiktok, bold_pop, pill, clean, reveal, neon), 4 kiểu (karaoke, word, reveal, line); nguồn: word timing, SRT/VTT, whisper (bám theo các clip đã cắt); xuất `.srt`/`.vtt` hoặc track phụ đề mềm trong video |
 | Hiệu ứng (16) | glitch, RGB split, flash, film grain, zoom blur, vignette, VHS, letterbox, strobe, blur, b&w, invert, hue, brightness, contrast, saturate; áp cho từng clip hoặc cả video, có cửa sổ thời gian |
-| Màu | 10 look (cinematic, warm, cool, vintage, bw, vivid, fade, teal_orange, moody, pastel), exposure, contrast, saturation, vibrance, temperature/tint, lift/gamma/gain, curves, HSL theo dải màu; filter: eq, LUT .cube, chromakey, chống rung, khử nhiễu, sharpen, lật; nguồn HDR (PQ/HLG) và BT.2020 được chuyển về BT.709; file xuất gắn tag BT.709 |
+| Màu | **16 look** (10 look cơ bản: cinematic, warm, cool, vintage, bw, vivid, fade, teal_orange, moody, pastel + 6 film stock: kodak_gold, portra, velvia, cinestill, bleach_bypass, kodachrome), exposure, contrast, saturation, vibrance, temperature/tint, lift/gamma/gain, curves, HSL theo dải màu; filter: eq, LUT .cube, chromakey, chống rung, khử nhiễu, sharpen, lật; nguồn HDR (PQ/HLG) và BT.2020 được chuyển về BT.709; file xuất gắn tag BT.709 |
 | Bố cục | **fit "blur"** (video ngang trong khung dọc, nền mờ), cover/contain/fill/none, focus để reframe, **mask** (rect, tròn, elip, tim, sao, linear, mirror; feather, invert), viền theo mask, đổ bóng, bo góc, 10 blend mode, keyframe đầy đủ (x, y, scale, rotation, opacity, blur, volume, speed, focus) |
 | Đồ hoạ | 8 shape (rect, circle, ellipse, star, heart, arrow, triangle, line), nền màu hoặc gradient, **Lottie** |
-| Âm thanh | trộn nhiều track, ducking theo role (nhạc -20 dB dưới giọng), fade, automation volume, speed giữ cao độ, đảo ngược, denoise, EQ (preset hoặc band), compressor, pan, pitch, normalize, `enhance_voice` một lệnh, track làm bus, chuẩn loudness 2-pass về -14 LUFS |
+| Âm thanh | trộn nhiều track, ducking theo role (nhạc -20 dB dưới giọng), fade, automation volume, speed giữ cao độ, đảo ngược, denoise, EQ (preset hoặc band), compressor, pan, pitch, normalize, `enhance_voice` một lệnh, **tách giọng/nhạc AI** (`separate_audio`, Spleeter 2-stems), track làm bus, chuẩn loudness 2-pass về -14 LUFS |
 | Giọng đọc | `add_voiceover` (TTS từng câu, kèm phụ đề khớp thời gian thật), 3 provider: giọng hệ thống, piper, HTTP tương thích OpenAI |
-| AI vision (tuỳ chọn) | **xoá phông** (`remove_background`, 5 model matte), **auto reframe** theo khuôn mặt (YuNet) hoặc vùng nổi bật, **track_to** (chữ/overlay bám theo vật thể) |
-| Tự động | 5 template, `snap_to_beats`, `remove_silence`, `add_voiceover`, `add_sequence`, `until_end` |
+| AI vision (tuỳ chọn) | **xoá phông** (`remove_background`, **6 model matte** gồm `rvm_mobilenetv3` ổn định theo khung hình), **auto reframe** theo khuôn mặt (YuNet) hoặc vùng nổi bật, **track_to** (chữ/overlay bám theo vật thể) |
+| Tự động | 5 template, `snap_to_beats`, `remove_silence`, `remove_range`, `add_voiceover`, `add_sequence`, `until_end`, `end_at` |
 | Phân tích | beat/tempo/bar (FFT viết bằng TS), cắt cảnh, khoảng lặng, loudness, transcript, chủ thể (`analyze_subject`) |
-| Tự kiểm tra | contact sheet, preview frame (guides), **scopes** (waveform, vectorscope, histogram + số đo), **review** (lint biên tập có mốc thời gian), **audio_check** (ảnh waveform + mix + spectrogram, clipping, true peak, khoảng lặng, nhạc chưa duck), **motion_strip** (10 frame liên tiếp mỗi transition) |
-| Xuất file | mp4 H.264 / **HEVC**, mov ProRes 422 / **ProRes 4444 có alpha**, webm VP9 (có alpha), mkv, gif, **chỉ audio** (wav/mp3/m4a/aac/flac), **một frame** png/webp (giữ alpha) · render một đoạn (`--start/--end`) |
+| Tự kiểm tra | contact sheet, preview frame (guides), **scopes** (waveform, vectorscope, histogram + số đo), **review** (lint biên tập có mốc thời gian, gồm chữ che khuôn mặt `text_over_face`), **audio_check** (ảnh waveform + mix + spectrogram, clipping, true peak, khoảng lặng, nhạc chưa duck), **motion_strip** (10 frame liên tiếp mỗi transition) |
+| Xuất file | mp4 H.264 / **HEVC**, mov ProRes 422 / **ProRes 4444 có alpha**, webm VP9 (có alpha), mkv, gif, **chỉ audio** (wav/mp3/m4a/aac/flac), **một frame** png/webp (giữ alpha) · render một đoạn (`--start/--end`) · tự động kiểm tra `qa` sau render |
 | Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác) |
-| Làm việc cùng người | `agentcut ui`: web UI local (timeline, viewer, inspector, keyframe, compound, prepare, render); sửa trên UI và của agent cùng vào một `project.json`, có kiểm tra revision |
+| Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ) |
 
-Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (41 op).
+Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (43 op).
 
 ## AI vision (tuỳ chọn)
 

@@ -93,6 +93,20 @@ console.log("a project directory that is a link: refused, the target is unchange
     const c = await code(() => api.create(d, { preset: "reels" }));
     check(".agentcut as a link: init -> unsafe_path, nothing else is created, the target is unchanged", c === "unsafe_path" && readdirSync(d).join() === ".agentcut" && snap(t) === before, { c, entries: readdirSync(d), now: snap(t) });
   }
+  if (process.platform !== "win32") {
+    const { runChat } = await import("../src/chat.ts");
+    const bin = join(tmp, "fake-pi-bin"); mkdirSync(bin);
+    writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const p = await project("dir-chat-link"), t = outside("target"), before = snap(t);
+    mkdirSync(join(p, ".agentcut"), { recursive: true });
+    symlinkSync(t, join(p, ".agentcut", "chat"));
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath}`;
+    try {
+      const c = await code(() => runChat("pi", p, "hi", undefined, () => {}, new AbortController().signal));
+      check(".agentcut/chat as a link: runChat pi -> unsafe_path, the target is unchanged", c === "unsafe_path" && snap(t) === before, { c, now: snap(t) });
+    } finally { process.env.PATH = prevPath; }
+  }
 }
 
 // ------------------------------------------------------------------ the final name of an output as a link

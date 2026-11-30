@@ -1,0 +1,170 @@
+// Timeline layout resolution: magnetic tracks, connected clips (attach_to), computed lengths (match_duration, until_end, end_at),
+// free-track draw order, and played-cut mapping for transcription.
+import { blendsFrom, blendStart, playsFrom } from "./pair.ts";
+import { EditError, normAnim, parseTime } from "./parse.ts";
+import { allClips, type Clip, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track, VISUAL_TYPES } from "./schema.ts";
+
+export const clipStart = (c: Clip) => parseTime(c.start ?? 0);
+export const clipDur = (c: Clip) => parseTime(c.duration ?? 0);
+export const clipEnd = (c: Clip) => clipStart(c) + clipDur(c);
+export const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
+
+/** How the clips of a resolved timeline play the sound of one asset: `cut` lists [in, out, start, speed] (ms), ordered by start; `unmapped` names non-linear clips. */
+export function playedCut(tl: Timeline, asset: string): { cut: number[][]; unmapped: string[] } {
+  const cut: number[][] = [], unmapped: string[] = [], ms = (x: number) => +x.toFixed(3);
+  for (const [, , , c] of iterClips(tl)) {
+    if (c.enabled === false) continue;
+    if (c.type === "compound") { if ([...allClips(c.tracks ?? [])].some((x) => (x.type === "video" || x.type === "audio") && x.asset === asset)) unmapped.push(c.id); continue; }
+    if ((c.type !== "video" && c.type !== "audio") || c.asset !== asset || linkedAudio(tl, c).length) continue;
+    if (c.reverse || c.freeze || c.loop || c.keyframes?.speed) { unmapped.push(c.id); continue; }
+    const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
+    cut.push([ms(cin), ms(cin + clipDur(c) * speed), ms(clipStart(c)), speed]);
+  }
+  cut.sort((a, b) => a[2] - b[2] || a[0] - b[0]);
+  const merged: number[][] = [];
+  for (const r of cut) {
+    const l = merged[merged.length - 1];
+    if (l && l[3] === r[3] && Math.abs(r[0] - l[1]) < 1.5e-3 && Math.abs(r[2] - (l[2] + (l[1] - l[0]) / l[3])) < 1.5e-3) l[1] = r[1]; else merged.push([...r]);
+  }
+  return { cut: merged, unmapped };
+}
+
+/** Words in source seconds as the segments of `cut` play them. */
+export function wordsOnTimeline<W extends { start: number; end: number }>(words: W[], cut: number[][]): W[] {
+  const ms = (x: number) => +x.toFixed(3);
+  return cut.flatMap(([cin, out, start, speed]) => words.filter((w) => { const m = (w.start + w.end) / 2; return m >= cin && m < out; })
+    .map((w) => ({ ...w, start: ms(start + (Math.max(w.start, cin) - cin) / speed), end: ms(start + (Math.min(w.end, out) - cin) / speed) }))).sort((a, b) => a.start - b.start);
+}
+
+/** Whether a stored cut (any JSON) equals the one played now, within a millisecond. */
+export const sameCut = (stored: unknown, now: number[][]) =>
+  Array.isArray(stored) && stored.length === now.length && stored.every((r, i) => Array.isArray(r) && r.length === 4 && r.every((x, j) => Math.abs(x - now[i][j]) < 1.5e-3));
+
+export function resolve(tl: Timeline): Timeline {
+  for (const [, , , c] of iterClips(tl)) if (c.type === "compound" && Array.isArray(c.tracks)) resolve(subTimeline(tl, c));
+  layout(tl);
+  const { len, pos } = movesWithUntilEnd(tl);
+  const top = new Map(tl.tracks.flatMap((tr) => tr.clips).map((c) => [c.id, c]));
+  const followsEndAt = (c: Clip) => { for (let x = top.get(lengthTarget(c)!), seen = new Set<Clip>(); x && !seen.has(x); x = top.get(lengthTarget(x)!)) { if (x.end_at !== undefined) return true; seen.add(x); } return false; };
+  let end = 0, any = false;
+  for (const [, , , c] of iterClips(tl)) {
+    if (c.until_end) any = true;
+    else if (c.enabled === false || pos.has(c)) continue;
+    else if (c.end_at !== undefined) { const t = top.get(c.end_at); end = Math.max(end, clipStart(c) + 0.1, t && t !== c && !pos.has(t) ? clipStart(t) : 0); }
+    else end = Math.max(end, len.has(c) || followsEndAt(c) ? clipStart(c) + 0.1 : clipEnd(c));
+  }
+  if (any) {
+    resolveMagnetic(tl, end);
+    resolveAttached(tl);
+    for (const tr of tl.tracks) if (!tr.magnetic) for (const c of tr.clips) if (c.until_end) c.duration = round6(Math.max(0.1, end - clipStart(c)));
+    resolveLengths(tl);
+  }
+  let endAt = false;
+  for (const tr of tl.tracks) if (!tr.magnetic) for (const c of tr.clips) {
+    const t = c.end_at === undefined ? undefined : top.get(c.end_at);
+    if (t && t !== c) { c.duration = round6(Math.max(0.1, clipStart(t) - clipStart(c))); endAt = true; }
+  }
+  if (endAt) resolveLengths(tl);
+  return tl;
+}
+
+function layout(tl: Timeline) {
+  resolveLengths(tl);
+  resolveMagnetic(tl);
+  resolveAttached(tl);
+}
+
+function settleChains(tl: Timeline, dependsOn: (c: Clip) => string | undefined, settle: (c: Clip, t: Clip) => void) {
+  const byId = new Map<string, Clip>(), done = new Set<Clip>();
+  for (const [, , , c] of iterClips(tl)) byId.set(c.id, c);
+  const visit = (c: Clip) => {
+    if (done.has(c)) return;
+    done.add(c);
+    const id = dependsOn(c), t = id === undefined ? undefined : byId.get(id);
+    if (!t || t === c) return;
+    visit(t);
+    settle(c, t);
+  };
+  for (const [, , , c] of iterClips(tl)) visit(c);
+}
+
+function movesWithUntilEnd(tl: Timeline): { len: Set<Clip>; pos: Set<Clip> } {
+  const byId = new Map<string, Clip>(), len = new Set<Clip>(), pos = new Set<Clip>();
+  for (const [, , , c] of iterClips(tl)) { byId.set(c.id, c); if (c.until_end) len.add(c); }
+  for (let grew = true; grew;) {
+    grew = false;
+    const add = (set: Set<Clip>, c: Clip) => { if (!set.has(c)) { set.add(c); grew = true; } };
+    for (const tr of tl.tracks) tr.clips.forEach((c, i) => {
+      const prev = tr.clips[i - 1], target = byId.get(lengthTarget(c)!), at = byId.get(c.attach_to!);
+      if (target && len.has(target)) add(len, c);
+      if (at && pos.has(at)) add(pos, c);
+      if (tr.magnetic && prev && (len.has(prev) || pos.has(prev))) add(pos, c);
+    });
+  }
+  return { len, pos };
+}
+
+export const lengthTarget = (c: Clip) => (typeof c.match_duration === "string" ? c.match_duration : c.match_duration === true ? c.attach_to : undefined);
+
+function resolveLengths(tl: Timeline) {
+  settleChains(tl, lengthTarget, (c, t) => {
+    const off = typeof c.match_duration === "string" ? 0 : parseTime(c.offset ?? 0);
+    c.duration = round6(Math.max(0.1, clipDur(t) - off - parseTime(c.end_offset ?? 0)));
+  });
+}
+
+export const computedDuration = (c: Clip) => typeof c.match_duration === "string" || (c.match_duration === true && !!c.attach_to);
+export const hasSourceTime = (c: Clip) => "in" in fieldsFor(c.type);
+
+export function ownDuration(c: Clip) {
+  if (typeof c.match_duration === "string") throw new EditError(`'${c.id}' has a computed duration`, "computed_duration", `its length follows '${c.match_duration}': change end_offset, or update_clip id=${c.id} match_duration=null first`);
+  if (c.match_duration === true && c.attach_to) throw new EditError(`'${c.id}' has a computed duration`, "computed_duration", `its length follows its attach_to target '${c.attach_to}': change offset or end_offset, or update_clip id=${c.id} match_duration=null first`);
+  delete c.until_end; delete c.end_at;
+}
+
+export function unfollow(clips: Iterable<Clip>, gone: (id: string) => boolean): string[] {
+  const out: string[] = [];
+  for (const c of clips) {
+    if (typeof c.match_duration === "string" && gone(c.match_duration)) { delete c.match_duration; delete c.end_offset; out.push(c.id); }
+    if (typeof c.end_at === "string" && gone(c.end_at)) { delete c.end_at; out.push(c.id); }
+  }
+  return out;
+}
+
+export const PAIR = { start: (c: Clip) => clipStart(c), end: (c: Clip) => clipEnd(c), drawn: (c: Clip) => c.enabled !== false && c.type !== "gap" && VISUAL_TYPES.has(c.type) };
+export { blendsFrom, blendStart, playsFrom };
+
+export function reposition(tr: Track, c: Clip) {
+  if (tr.magnetic) return;
+  const i = tr.clips.indexOf(c), s = clipStart(c), prev = tr.clips[i - 1], next = tr.clips[i + 1];
+  if ((!prev || clipStart(prev) <= s) && (!next || s <= clipStart(next))) return;
+  tr.clips.splice(i, 1);
+  const j = tr.clips.findIndex((x, at) => clipStart(x) > s || (clipStart(x) === s && at >= i));
+  tr.clips.splice(j < 0 ? tr.clips.length : j, 0, c);
+}
+
+function resolveAttached(tl: Timeline) {
+  settleChains(tl, (c) => c.attach_to, (c, t) => { c.start = round6(Math.max(0, clipStart(t) + parseTime(c.offset ?? 0))); });
+}
+
+function resolveMagnetic(tl: Timeline, end?: number) {
+  for (const tr of tl.tracks) {
+    if (!tr.magnetic) continue;
+    let t = 0;
+    tr.clips.forEach((c, i) => {
+      const spec = i > 0 ? normAnim(c.transition, 0.5) : null;
+      const over = spec ? Math.min(spec.duration, clipDur(tr.clips[i - 1])) : 0;
+      const start = Math.max(0, t - Math.min(over, c.until_end ? Infinity : clipDur(c)));
+      c.start = round6(start);
+      if (end !== undefined && c.until_end) c.duration = round6(Math.max(0.1, end - c.start, over));
+      t = start + clipDur(c);
+    });
+  }
+}
+
+export function totalDuration(tl: Timeline): number {
+  if (tl.settings?.duration) return parseTime(tl.settings.duration);
+  let end = 0;
+  for (const [, , , c] of iterClips(tl)) if (c.enabled !== false) end = Math.max(end, clipEnd(c));
+  return round6(end);
+}

@@ -122,17 +122,19 @@ export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = 
 export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cache") : join(userCache(), "vision"));
 
 const hashes = new Map<string, string>();
-/** sha256 of the file content (memoized per path + size + mtime). */
+const HASH_CACHE_MAX = 512;
+/** sha256 of the file content (memoized per path + size + mtime, LRU-bounded). */
 export function fileHash(path: string): string {
   const st = statSync(path, { throwIfNoEntry: false });
   if (!st) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
   const memo = `${path}|${st.size}|${st.mtimeMs}`;
   let h = hashes.get(memo);
-  if (!h) {
-    const hs = createHash("sha256"), buf = Buffer.alloc(1 << 20), fd = openSync(path, "r");
-    try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) hs.update(buf.subarray(0, n)); } finally { closeSync(fd); }
-    hashes.set(memo, (h = hs.digest("hex")));
-  }
+  if (h) { hashes.delete(memo); hashes.set(memo, h); return h; }
+  const hs = createHash("sha256"), buf = Buffer.alloc(1 << 20), fd = openSync(path, "r");
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) hs.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  h = hs.digest("hex");
+  if (hashes.size >= HASH_CACHE_MAX) hashes.delete(hashes.keys().next().value!);
+  hashes.set(memo, h);
   return h;
 }
 
