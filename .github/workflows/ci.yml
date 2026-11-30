@@ -30,3 +30,24 @@ jobs:
       - name: jobs.ts unmutated (fix-child-reaper + diag stack)
         if: always()
         run: bun --no-install tests/jobs.ts
+
+  shim-scoop:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - name: install Scoop and its ffmpeg, Scoop's shims first on PATH
+        shell: pwsh
+        run: |
+          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          $shims = Join-Path $env:USERPROFILE "scoop\shims"
+          & (Join-Path $shims "scoop.ps1") install ffmpeg
+          Get-ChildItem $shims | Where-Object Name -like "ffmpeg*" | ForEach-Object { $_.FullName }
+          Get-Content (Join-Path $shims "ffmpeg.shim")
+          $shims | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: probe the Scoop ffmpeg shim killed mid-encode
+        run: bun --no-install diag/shim.ts
