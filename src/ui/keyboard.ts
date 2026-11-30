@@ -9,7 +9,8 @@ import { seek } from "./viewer.tsx";
 let mouseFocus = false; // which came last: a mouse press (true) or Tab (false)
 const kbFocus = (n: Element) => !mouseFocus && n.matches(":focus-visible");
 
-/** a key with Cmd/Ctrl/Alt is the browser's (Back, Forward, word and line deletes): every key handler of the page leaves it alone, Undo/Redo aside; Shift is the page's */
+/** a key with Cmd/Ctrl/Alt is the browser's (Back, Forward, word and line deletes): the page's key handlers (the document's, the rail's, the transcript's) leave it alone;
+ *  the page's own modified shortcuts are named where they are handled (Cmd/Ctrl+Z here, Cmd/Ctrl+Enter in the chat box). Shift is the page's. */
 export const browserKey = (e: { metaKey: boolean; ctrlKey: boolean; altKey: boolean }) => e.metaKey || e.ctrlKey || e.altKey;
 
 /** Left / Right walk the clips in time order, Enter or Space selects the focused one (a click does the same) */

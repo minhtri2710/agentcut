@@ -894,6 +894,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await press("ArrowDown", "ArrowDown", 40);
     const second = await js(`document.querySelectorAll("#rail [role=tab]")[1].id`);
     check("the tool rail is a vertical tab list: Down opens the next tool and moves focus to it", await until("rail down", `document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), await js(`document.activeElement.id`));
+    const railMod = await modKey("ArrowDown");
+    check("  Down with Cmd, Ctrl or Alt stays the browser's: not cancelled, the same tool stays open and focused", railMod.every(([, cancelled]) => !cancelled)
+      && await js(`document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), { railMod, at: await js(`document.activeElement.id`) });
     await press("End", "End", 35);
     check("  End the last", await until("rail end", `document.activeElement === document.querySelector("#rail [role=tab]:last-child")`), await js(`document.activeElement.id`));
     check("  the page is still drawn after the rail moved (no exception unmounted it)", await until("still drawn", `!!$("zfit")`), consoleErrors.slice(-5));
@@ -1197,7 +1200,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       const revCut = load().revision;
       await js(`document.querySelectorAll("#words .word")[2].focus()`);
       const modDel = [...await modKey("Backspace"), ...await modKey("Delete")];
-      await sleep(300); // a cut would be one /api/ops away
+      await sleep(300); // a cut posts /api/transcript, then /api/ops: the revision half may miss a slow one, defaultPrevented pins it
       check("  Backspace or Delete with Cmd, Ctrl or Alt on picked words stays the browser's: not cancelled, nothing cut", modDel.every(([, cancelled]) => !cancelled) && load().revision === revCut, { modDel, rev: load().revision, revCut });
       await click("#txcut");
       const parts = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.filter((c: any) => c.asset === talkAsset);
