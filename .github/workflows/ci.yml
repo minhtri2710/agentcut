@@ -17,7 +17,12 @@ jobs:
           bun-version: "1.4.5"
       - run: choco install ffmpeg -y
       - run: bun install --frozen-lockfile
+      - run: python -m pip install uv
+      - name: probe the real uv (uv run python, server killed outright)
+        if: always()
+        run: bun --no-install diag/uvreal.ts
       - name: probe the split uv fake under three helper-spawn variants
+        if: always()
         run: bun --no-install diag/uvsplit.ts
       - name: jobs.ts unmutated (fix-child-reaper + diag stack)
         if: always()
