@@ -1001,6 +1001,32 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
+{ // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
+  // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
+  const script = join(tmp, "list-unwritable.ts");
+  writeFileSync(script, `import { closeSync, fstatSync, openSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const a = spawnChild("sleep", ["30"], { stdio: "ignore" });
+const dir = join(process.env.AGENTCUT_CACHE, "children"), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
+let fd = -1;
+for (let i = 3; i < 1024 && fd < 0; i++) try { if (fstatSync(i).ino === ino) fd = i; } catch { /* not open */ }
+closeSync(fd);
+for (let n = openSync("/dev/null", "r"); n !== fd; n = openSync("/dev/null", "r")) if (n > fd) throw new Error("the list's fd was taken");
+let code = "started";
+try { spawnChild("sleep", ["31.25"], { stdio: "ignore" }); } catch (e) { code = e.code; }
+a.kill("SIGKILL");
+await new Promise((r) => a.once("exit", r));
+console.log(JSON.stringify({ code }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 10_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  const gone = await until(() => !spawnSync("pgrep", ["-f", "sleep 31.25"]).stdout.length, 3000);
+  spawnSync("pkill", ["-9", "-f", "sleep 31.25"]);
+  check("a list write that fails: the child being started is killed and refused (reaper_lost), the exit handler's failure is noted on stderr, and the process exits 0 by itself",
+    r.status === 0 && j?.code === "reaper_lost" && gone && r.stderr.trim().length > 0, { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-400), gone });
+}
+
 { // the list file of each parent and its reaper: the reaper deletes it when its parent has ended; one left by a parent killed together with its
   // reaper is deleted by the next process that starts a reaper, and never one whose parent or reaper is still running
   const kids = join(tmp, "cache", "children"), one = join(tmp, "one-child.ts");
