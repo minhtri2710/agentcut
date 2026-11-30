@@ -1,12 +1,12 @@
 // Font resolution on top of Skia's system font manager (@napi-rs/canvas GlobalFonts).
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { C, canvasLoaded, queueFontDir } from "./canvas.ts";
 import { EditError, suggest } from "./model.ts";
 import { own } from "./own.ts";
-import { writeFile } from "./safe-write.ts";
+import { ensureDir, writeFile } from "./safe-write.ts";
 
 const WEIGHTS: Record<string, number> = {
   thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, normal: 400, book: 400, roman: 400,
@@ -35,8 +35,15 @@ function families(): Map<string, string> {
     familyMap = new Map();
     for (const f of C().GlobalFonts.families as any[]) familyMap.set(f.family.toLowerCase(), f.family);
     familyMapFromSkia = true;
-    // 0700, not the umask default: the vision helper refuses a group-writable cache dir
-    try { mkdirSync(dirname(CACHE), { recursive: true, mode: 0o700 }); writeFile(CACHE, JSON.stringify({ sig: sig(), families: [...familyMap.values()] }), dirname(CACHE)); } catch { /* cache is optional */ }
+    // 0700, not the umask default: the vision helper refuses a group-writable cache dir; never follow a symlinked cache dir
+    try {
+      const dir = dirname(CACHE);
+      const st = lstatSync(dir, { throwIfNoEntry: false });
+      if (!st) mkdirSync(dir, { recursive: true, mode: 0o700 });
+      else if (!st.isDirectory()) throw new Error("cache dir is not a plain directory");
+      ensureDir(dir, dir);
+      writeFile(CACHE, JSON.stringify({ sig: sig(), families: [...familyMap.values()] }), dir);
+    } catch { /* cache is optional */ }
     return familyMap;
   }
   try {

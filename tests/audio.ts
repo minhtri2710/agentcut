@@ -16,6 +16,7 @@ const { buildAudio, kfExpr, measureCache } = await import("../src/audio.ts");
 const { hasCodec } = await import("../src/media.ts");
 const { run } = await import("../src/proc.ts");
 const { noiseFloor, denoiseFilters, eqFilters, compressorFilter } = await import("../src/audiofx.ts");
+const { EditError } = await import("../src/model.ts");
 
 const t0 = performance.now();
 /** RMS dB of [a, b) of a file through an optional extra filter (channel: mono mix, or 0/1). */
@@ -587,7 +588,19 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     await abortRun("espeak-ng's voice listing", "--voices", (signal) => asPlatform("linux", () => speak("vi")(signal)), { name: "espeak-ng", other: 1 });
     await abortRun("powershell", "-NoProfile", (signal) => asPlatform("win32", () => speak()(signal)), { name: "powershell" });
     await abortRun("piper", "--output_file", (signal) => withEnv({ AGENTCUT_PIPER_MODEL: src }, () => speak("piper")(signal)), { name: "piper" });
-    await abortRun("curl", "--max-time", (signal) => withEnv({ AGENTCUT_TTS_URL: "http://127.0.0.1:9/v1" }, () => speak("openai:alloy")(signal)), { name: "curl" }); // the stand-in answers in place of curl: the URL is never dialled
+    { // HTTP TTS abort: a hanging loopback server; aborting the signal rejects with the abort reason promptly
+      const { createServer } = await import("node:http");
+      const hang = createServer((_req, _res) => { /* never answers */ });
+      await new Promise<void>((r) => hang.listen(0, "127.0.0.1", r));
+      const port = (hang.address() as any).port, ctl = new AbortController(), reason = new EditError("stopped", "aborted");
+      const t1 = Date.now();
+      setTimeout(() => ctl.abort(reason), 150);
+      let err: any;
+      try { await withEnv({ AGENTCUT_TTS_URL: `http://127.0.0.1:${port}/v1` }, () => speak("openai:alloy")(ctl.signal)); }
+      catch (e) { err = e; }
+      finally { hang.closeAllConnections?.(); hang.close(); }
+      check("aborting HTTP TTS stops the request and rejects with the abort reason", err === reason && Date.now() - t1 < 3000, { err, ms: Date.now() - t1 });
+    }
     await abortRun("whisper-cli", "-oj", (signal) => api.analyze.transcribe(src, "vi", src, undefined, undefined, signal), { name: "whisper-cli" });
     await abortRun("whisper", "--word_timestamps", (signal) => withEnv({ AGENTCUT_WHISPER_MODEL: undefined }, () => api.analyze.transcribe(src, "vi", undefined, undefined, undefined, signal)), { name: "whisper" });
     // output past the cap stops a child that ignores SIGTERM: the call settles with status null and the child is gone

@@ -3,12 +3,22 @@ import { type Canvas, createCanvas, type SKRSContext2D } from "@napi-rs/canvas";
 import { type Dict, parseTime } from "./model.ts";
 
 const pool = new Map<string, Canvas[]>();
-/** Reusable scratch canvases keyed by size (avoids allocating 8 MB per frame). */
+let poolBytes = 0;
+const SCRATCH_BUDGET = 64 * 1024 * 1024;
+/** Reusable scratch canvases keyed by size (avoids allocating 8 MB per frame), LRU-bounded so long-running servers do not grow without bound. */
 export function scratch(w: number, h: number, slot = 0): Canvas {
   const key = `${w}x${h}`;
   let arr = pool.get(key);
-  if (!arr) pool.set(key, (arr = []));
-  while (arr.length <= slot) arr.push(createCanvas(w, h));
+  if (arr) { pool.delete(key); pool.set(key, arr); }
+  else pool.set(key, (arr = []));
+  while (arr.length <= slot) { arr.push(createCanvas(w, h)); poolBytes += w * h * 4; }
+  while (poolBytes > SCRATCH_BUDGET && pool.size > 1) {
+    const oldest = pool.keys().next().value!;
+    if (oldest === key) break;
+    const evicted = pool.get(oldest)!;
+    pool.delete(oldest);
+    for (const cv of evicted) poolBytes -= cv.width * cv.height * 4;
+  }
   const c = arr[slot];
   const ctx = c.getContext("2d");
   ctx.setTransform(1, 0, 0, 1, 0, 0);

@@ -1,5 +1,6 @@
-// Colour grading: clip `color` field -> FFmpeg decode-time filters. Imports only own.ts: model.ts uses it for validation.
+// Colour grading + colour-space / HDR-to-BT.709 conversion chains. Imports only own.ts and parse.ts.
 import { own } from "./own.ts";
+import { type Dict, EditError } from "./parse.ts";
 
 export type Grade = Record<string, any>;
 type Rgb = [number, number, number];
@@ -114,4 +115,59 @@ export function gradeChain(color: Grade | undefined): string[] {
   }
   if (g.vibrance) out.push(`vibrance=intensity=${f4(g.vibrance)}`);
   return out;
+}
+
+// ------------------------------------------------------------------ colour spaces & HDR -> BT.709 conversion
+/** The matrix names an asset's color_space may hold: the names ffprobe prints for a picture's matrix that this pipeline can convert to RGB.
+ *  'unknown' and 'reserved' say the file names no matrix. Nothing else reaches an ffmpeg argument. */
+export const COLOR_SPACES = ["gbr", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc"];
+export const NO_MATRIX = ["unknown", "reserved"];
+const SDR_CURVES = ["bt709", "smpte170m", "bt2020-10", "bt2020-12", "unknown"];
+export const CONVERSIONS = ["pq", "pq+2020", "hlg", "hlg+2020", "sdr+2020"];
+
+/** Conversion key to BT.709 for a picture with these primaries and transfer (undefined: none): PQ, HLG, and BT.2020 primaries with an SDR curve. */
+export function conversionFor(primaries: string, transfer: string): string | undefined {
+  const hdr = transfer === "smpte2084" ? "pq" : transfer === "arib-std-b67" ? "hlg" : undefined;
+  if (hdr) return primaries === "bt2020" || primaries === "unknown" ? `${hdr}+2020` : hdr;
+  return primaries === "bt2020" && SDR_CURVES.includes(transfer) ? "sdr+2020" : undefined;
+}
+
+/** FFmpeg filter chain converting PQ, HLG, or BT.2020 SDR to BT.709 in 16-bit planar RGB (shared by FrameSource and the vision helper). */
+export function conversionChain(key: string): string[] {
+  const [curve, wide] = key.split("+"), e = "(val/maxval)", lut = (x: string) => `lutrgb=r='${x}':g='${x}':b='${x}'`, luma = "rr=0.2627:rg=0.678:rb=0.0593:gr=0.2627:gg=0.678:gb=0.0593:br=0.2627:bg=0.678:bb=0.0593";
+  const f = ["format=gbrp16le"];
+  if (curve === "pq") { const p = `pow(${e},0.012683313515625)`; f.push(lut(`pow(max(${p}-0.8359375,0)/(18.8515625-18.6875*${p}),6.277394636015326)*10*maxval`)); }
+  else if (curve === "hlg") f.push(lut(`if(lte(${e},0.5),${e}*${e}/3,(exp((${e}-0.55991073)/0.17883277)+0.28466892)/12)*maxval`), `split[a][b];[b]colorchannelmixer=${luma},${lut("pow(val/maxval,0.2)*maxval")}[g];[a][g]blend=all_mode=multiply`);
+  else f.push(lut(`pow(${e},2.4)*maxval`));
+  if (wide) f.push("colorchannelmixer=rr=1.660491:rg=-0.587641:rb=-0.072850:gr=-0.124550:gg=1.132900:gb=-0.008349:br=-0.018151:bg=-0.100579:bb=1.118730");
+  f.push(lut(`pow(min(${e}/${curve === "sdr" ? 1 : 0.203},1),0.4166666667)*maxval`));
+  return f;
+}
+
+const UNCONVERTED_TRANSFERS = ["linear", "log100", "log316", "smpte428", "vlog"];
+const UNCONVERTED_PRIMARIES = ["smpte431", "smpte432", "vgamut"];
+const namedMatrix = (colorSpace: string, convert: string | undefined) => (NO_MATRIX.includes(colorSpace) && convert?.endsWith("+2020") ? "bt2020nc" : colorSpace);
+
+/** Warning for a video asset whose colours remain unconverted to BT.709 (undefined: converted or standard SDR). */
+export function colourIssue(id: string, a: Dict | undefined): { field: string; message: string; hint: string } | undefined {
+  if (a?.kind !== "video") return undefined;
+  const { color_space: matrix, color_primaries: primaries, color_transfer: transfer } = a, hint = "convert the file to SDR BT.709 first (tone-map it with a video tool), then relink_asset to the copy";
+  const left = "AgentCut does not convert these colours to BT.709, and the export is tagged BT.709, so they can look wrong";
+  if (UNCONVERTED_TRANSFERS.includes(transfer)) return { field: "color_transfer", message: `'${id}' is tagged ${primaries}/${transfer}: ${left}`, hint };
+  if (UNCONVERTED_PRIMARIES.includes(primaries)) return { field: "color_primaries", message: `'${id}' is tagged ${primaries}/${transfer}: its primaries are not converted to BT.709, and the export is tagged BT.709, so its colours can look wrong`, hint };
+  const matrixName = NO_MATRIX.includes(matrix) ? "unnamed" : matrix;
+  if ((transfer === "smpte2084" || transfer === "arib-std-b67") && namedMatrix(matrix, conversionFor(primaries, transfer)) !== "bt2020nc")
+    return { field: "color_space", message: `'${id}' is ${transfer} with the ${matrixName} matrix: its curve is converted but read through that matrix, so the colours can look wrong`, hint };
+  if ((primaries === "bt2020" || (matrix === "bt2020nc" && primaries === "unknown")) && !conversionFor(primaries, transfer))
+    return { field: primaries === "bt2020" ? "color_transfer" : "color_primaries", message: `'${id}' is tagged ${primaries}/${transfer} with the ${matrixName} matrix: AgentCut has no conversion of that to BT.709, and the export is tagged BT.709, so its colours can look wrong`, hint };
+  return undefined;
+}
+
+/** The matrix a YUV video picture is read with (undefined: decoder default BT.601; non-YUV pixel formats bypass matrix tagging). */
+export function matrixFor(colorSpace: string, w: number, h: number, convert: string | undefined, pixFmt?: string): string | undefined {
+  if (pixFmt !== undefined && !/^(?:yuv|nv\d|p[024]\d\d|yuyv|uyvy|yvyu|uyyvyy|ayuv|y21[02]|xv3[06]|vuya|vuyx)/.test(pixFmt)) return undefined;
+  const name = namedMatrix(colorSpace, convert);
+  if (COLOR_SPACES.includes(name)) return name;
+  if (!NO_MATRIX.includes(colorSpace)) throw new EditError(`color_space ${JSON.stringify(colorSpace)} is not a matrix name`, "bad_media", `use one of: ${[...NO_MATRIX, ...COLOR_SPACES].join(", ")}`);
+  return Math.min(w, h) >= 720 || Math.max(w, h) >= 1280 ? "bt709" : undefined;
 }

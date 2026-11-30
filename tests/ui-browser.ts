@@ -1391,6 +1391,8 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
         got.size?.[0] === 1280 && got.px?.length === patches.length && off.every((x: number) => x <= TOL), { got, want, TOL });
     }
   }
+  check("no page exceptions", consoleErrors.length === 0, consoleErrors);
+  await shot("final");
   console.log("containment");
   // 192.0.2.1 is a documentation address: the contained browser must be refused at the network layer, before anything leaves the host
   await page("Network.enable");
@@ -1399,12 +1401,14 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await sleep(100);
     return { ...r, errorText: netError.get(url) };
   };
-  const reachable = await probe(ui.url), outside = await probe("http://192.0.2.1/");
+  const reachable = await probe(ui.url);
+  // Navigate off the CSP-hardened UI page so the outbound probe reaches Chrome's network layer and proves sandbox-exec blocks outbound sockets
+  await page("Page.navigate", { url: "data:text/html,<!doctype html>" });
+  await sleep(150);
+  const outside = await probe("http://192.0.2.1/");
   check("the browser reaches the suite's own loopback page, and the check does not call that refused", reachable.outcome === "ok" && !refusedAtOnce(reachable), reachable);
   check("a fetch to an address outside the host is refused at once by the network layer", refusedAtOnce(outside), outside);
   console.log(`    the browser reported ${outside.errorText} after ${Math.round(outside.ms)} ms`); // recorded, so a lane log shows which error the refusal is
-  check("no page exceptions", consoleErrors.length === 0, consoleErrors);
-  await shot("final");
 } finally {
   ws?.close();
   chrome.kill();

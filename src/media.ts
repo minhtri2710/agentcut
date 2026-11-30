@@ -105,6 +105,7 @@ const BITRATE_GUESS = "Estimating duration from bitrate";
 /** The level tag `-v +level+warning` puts on each message ffprobe logs (after the `[ctx @ addr] ` part, when there is one); a line with none continues the message before it. */
 const LOG_TAG = /\[(warning|error|fatal|panic)\] /;
 const probeCache = new Map<string, { mtime: number; size: number; info: any }>();
+const PROBE_CACHE_MAX = 512;
 /** vp8/vp9 in webm carry alpha as a side plane that pix_fmt does not show; the muxer flags it with an alpha_mode tag (key case varies). */
 const hasAlphaTag = (tags: Record<string, unknown> | undefined) => Object.entries(tags ?? {}).some(([k, x]) => k.toLowerCase() === "alpha_mode" && String(x) === "1");
 /** The longest stretch between two keyframes of the first video stream, counting the one after the last keyframe (packets only, nothing is decoded). `whole` stands for a stream with no stretch to measure. */
@@ -178,7 +179,7 @@ export async function probe(path: string): Promise<any> {
   if (!existsSync(path)) throw new EditError(`file not found: ${path}`, "not_found");
   const st = statSync(path), mtime = st.mtimeMs, size = st.size;
   const hit = probeCache.get(path);
-  if (hit && hit.mtime === mtime && hit.size === size) return { ...hit.info };
+  if (hit && hit.mtime === mtime && hit.size === size) { probeCache.delete(path); probeCache.set(path, hit); return { ...hit.info }; }
   const ext = extname(path).toLowerCase();
   let info: any;
   if (ext === ".json" || ext === ".lottie") {
@@ -259,6 +260,7 @@ export async function probe(path: string): Promise<any> {
       Object.assign(info, { kind: "audio", duration: sec(dur), sample_rate: a ? +a.sample_rate : null, channels: a?.channels ?? null });
     } else throw new EditError(`no audio or video stream in ${path}`, "bad_media");
   }
+  if (probeCache.size >= PROBE_CACHE_MAX) probeCache.delete(probeCache.keys().next().value!);
   probeCache.set(path, { mtime, size, info });
   return { ...info };
 }

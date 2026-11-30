@@ -1,13 +1,25 @@
 // Child processes that a signal can stop. A leaf module (node: imports only), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess } from "node:child_process";
+import { dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** How to launch a sibling AgentCut entry point (e.g. mcp, segment-worker): the compiled binary re-invokes itself with `compiledArgs`;
+ *  otherwise runs `<moduleName><ext>` beside `importUrl`, under Bun with the launchers' isolation flags. */
+export function selfCommand(moduleName: string, compiledArgs: string[], importUrl: string): { command: string; args: string[] } {
+  const here = fileURLToPath(importUrl);
+  if (here.includes("$bunfs") || here.includes("~BUN")) return { command: process.execPath, args: [...compiledArgs] };
+  const flags = process.versions.bun ? ["--no-install", "--no-env-file", `--config=${join(dirname(here), "..", "scripts", "bunfig.empty.toml")}`] : [];
+  return { command: process.execPath, args: [...flags, join(dirname(here), `${moduleName}${extname(here)}`)] };
+}
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`
  *  if it is still running. Only the direct child is signalled (no process-group kill): what uv forwards to python is unverified,
  *  which is why the helper also watches its stdin. */
-function terminate(ch: ChildProcess, graceMs = 1500) {
+export function terminate(ch: ChildProcess, graceMs = 1500) {
   try { ch.stdin?.end(); } catch { /* already closed */ }
   ch.kill();
   const t = setTimeout(() => ch.kill("SIGKILL"), graceMs);
+  t.unref?.();
   ch.once("close", () => clearTimeout(t));
 }
 

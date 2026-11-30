@@ -1,9 +1,10 @@
 # AgentCut repo (TypeScript)
 
 Agent-first video editor. Read [AGENTS.md](AGENTS.md) to *use* it; this file is for *developing* it.
+Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a commit of its own.
 
 - Setup: `bun install`. Run from source: `scripts/ac …` (CLI), the `.mcp.json` command (MCP; copy its flags to launch it by hand): they pass `--no-install --no-env-file --config=scripts/bunfig.empty.toml`, so a bunfig.toml and .env in the working dir are not read and nothing is auto-installed (tests/launchers.ts).
-- Check: `npx tsc --noEmit -p .` and `npx tsc --noEmit -p src/ui` (the page: DOM lib, no node types; `bun run typecheck` runs both), then `bun run test` (smoke, mcp, edit-ops, compound, codecs, frames, export, ui, audio, color-tts, verify, writes, vision, review, jobs, ui-browser, realmedia, launchers; they need a per-user TMPDIR, since the vision helper refuses a cache under a shared temp dir); ui-browser needs macOS and /usr/bin/sandbox-exec and fails without them. Export roundtrip
+- Check: `bun run check` (runs `typecheck`, `ui --check`, `AGENTS.md` sync + size cap, zero circular imports, `safe-write.ts` & Node-portability checks), then `bun run test` (or `bun --no-install scripts/test.ts --parallel`; suites: smoke, mcp, edit-ops, compound, codecs, frames, export, ui, audio, color-tts, verify, writes, vision, review, jobs, ui-browser, realmedia, launchers; they need a per-user TMPDIR, since the vision helper refuses a cache under a shared temp dir); ui-browser needs macOS and /usr/bin/sandbox-exec and fails without them. Export roundtrip
   checks run when `AGENTCUT_OTIO_PY` (python with opentimelineio and otio-fcpx-xml-adapter, e.g. a uv venv) / `AGENTCUT_FCPXML_DTD` (FCPXMLv1_10.dtd,
   shipped inside Final Cut Pro) are set; the realmedia transcription round-trip when a whisper engine is found (whisper-cli, whisper-cpp or main with `AGENTCUT_WHISPER_MODEL`:
   ggml-base.bin is what its 80% threshold was measured on; or the `whisper` command of openai-whisper, with its own default model); the real vision rows with `AGENTCUT_TEST_VISION=1` (downloads packages and models), plus `AGENTCUT_TEST_VISION_FACE=<image
@@ -15,7 +16,7 @@ Agent-first video editor. Read [AGENTS.md](AGENTS.md) to *use* it; this file is 
   mark notes done with `agentcut feedback resolve <id>`. Tests use an isolated AGENTCUT_HOME - keep it that way.
 - `api.ts` is shared by `cli.ts` and `mcp.ts`: add features there once.
 - New op: `op(...)` in `ops.ts` (doc + args are surfaced to agents automatically); add clip fields to the tables in
-  `model.ts` (validation + schema come from them); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
+  `schema.ts` / `model.ts` (validation + schema come from them); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
   ops that copy/split clips must keep detached audio (`linkedAudio`) and nested compound ids (`renameNested`) consistent.
 - Contracts: CLI prints exactly one JSON object; errors are `EditError(message, code, hint)`; batches stay atomic and
   never save a timeline with new validation errors; renders are deterministic (effects are seeded by time).
