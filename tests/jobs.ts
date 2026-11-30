@@ -358,8 +358,8 @@ const kids = (pid: number): number[] => spawnSync("pgrep", ["-P", String(pid)], 
 const tree = (pid: number): number[] => kids(pid).flatMap((k) => [k, ...tree(k)]);
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
-function mcpProc(env: Record<string, string>) {
-  const child = spawn(process.execPath, [resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
+  const child = spawn(process.execPath, [...bunArgs, resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
   let buf = "", id = 0, exit: { code: number | null; signal: string | null; at: number } | null = null;
   const waiting = new Map<number, (m: any) => void>();
   child.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.trim()) { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id); } } });
@@ -512,21 +512,24 @@ enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frame
 chmodSync(slowUv, 0o755);
 const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
+// the MCP render picks its worker count from the CPUs (defaultWorkers): this server is shown 4, so the 12 s clip renders with 2 workers on any host
+// (the macOS CI runner has 3 CPUs, which picks 1). A preload sets it on the module object, which the named import in src/encode.ts reads.
+const fourCpus = join(tmp, "four-cpus.ts");
+writeFileSync(fourCpus, `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node:os").availableParallelism = () => 4;\n`);
 let caseNo = 0;
-/** start `kind` (prepare: a slow matte; render: a multi-worker render; render1: a one-worker render, a 5 s clip in 4K, under the 6 s a second worker needs), wait until it is visibly working, stop the server by `how`, report what is left */
-async function stopDuring(kind: "prepare" | "render" | "render1", how: "term" | "eof", mode = "silent") {
+/** start `kind` (prepare: a slow matte; render: a multi-worker render), wait until it is visibly working, stop the server by `how`, report what is left */
+async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent") {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
-  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog });
+  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog }, kind === "render" ? ["--preload", fourCpus] : []);
   await srv.init();
-  const madeStop = await srv.call("create_project", { path: proj, preset: kind === "render1" ? "4k" : "720p" });
+  const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
     ? [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), duration: 2 }, { op: "remove_background", id: "vid1" }]
-    : [{ op: "add_clip", track: "main", src: m12, duration: kind === "render1" ? 5 : 12 }] });
-  const job = await srv.call(kind === "prepare" ? "prepare" : "render", kind === "prepare" ? { wait_seconds: 0 } : { output: out, wait_seconds: 0 });
+    : [{ op: "add_clip", track: "main", src: m12, duration: 12 }] });
+  const job = await srv.call(kind, kind === "prepare" ? { wait_seconds: 0 } : { output: out, wait_seconds: 0 });
   const working = kind === "prepare"
     ? await until(() => existsSync(uvLog) && partsIn(cacheD).length, 30_000)
-    : kind === "render1" ? await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1, 60_000)
     : await until(() => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg"))) && tree(srv.pid).length >= 3, 60_000);
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
@@ -547,12 +550,7 @@ for (const [kind, how, mode, name] of [
   ["render", "term", "silent", "R2: SIGTERM during a multi-worker render"],
   ["prepare", "eof", "silent", "R6: stdin EOF during a slow prepare"],
   ["render", "eof", "silent", "R6: stdin EOF during a multi-worker render"],
-  ["render1", "term", "silent", "R2: SIGTERM during a one-worker render"],
-  ["render1", "eof", "silent", "R6: stdin EOF during a one-worker render"],
 ] as const) {
-  // the MCP render picks its own worker count: a host with under 4 CPUs (the macOS CI runner has 3) renders the 12 s clip with one worker, no segments;
-  // the one-worker rows below run on every host, and the Linux CI runner (4 CPUs) runs these
-  if (kind === "render" && (await import("../src/encode.ts")).defaultWorkers(12 * 30, 30) < 2) { console.log(`  - skipped: ${name} (this host renders it with one worker; the one-worker rows cover it here)`); continue; }
   const r = await stopDuring(kind, how, mode);
   const want = how === "term" ? 143 : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
