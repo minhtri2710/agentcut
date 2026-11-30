@@ -45,23 +45,43 @@ export function speechBody(text: string, voice?: string, rate?: number, env: Env
   };
 }
 
-/** POST via curl. The key goes through curl's stdin config, never argv or logs. Returns the audio path. */
+/** POST via built-in fetch. The key travels only in the Authorization header, never argv or logs. Returns the audio path. */
 export async function httpSpeech(text: string, dir: string, voice?: string, rate?: number, env: Env = process.env, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const url = speechUrl(env);
   if (!url) throw new EditError("HTTP TTS is not configured", "missing_dependency", "set AGENTCUT_TTS_URL (OpenAI-compatible base, e.g. http://localhost:8880/v1) and/or AGENTCUT_TTS_KEY; optional AGENTCUT_TTS_MODEL, AGENTCUT_TTS_VOICE");
-  if (!has("curl")) throw new EditError("HTTP TTS needs curl", "missing_dependency", "install curl");
-  const body = join(dir, "req.json"), out = join(dir, "tts-http.wav");
-  createFile(body, JSON.stringify(speechBody(text, voice, rate, env)));
   const key = env.AGENTCUT_TTS_KEY;
-  const cfg = key ? `header = "Authorization: Bearer ${key.replace(/[\\"]/g, "\\$&")}"\n` : "";
-  const r = await run("curl", ["-sS", "-K", "-", "-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", `@${body}`,
-    "-o", out, "-w", "%{http_code}", "--max-time", "300"], { input: Buffer.from(cfg), signal });
-  const code = Number(r.stdout);
-  if (r.status !== 0 || code < 200 || code >= 300) {
-    const detail = existsSync(out) ? readFileSync(out, "utf8").slice(0, 300) : r.stderr.slice(0, 300);
-    throw new EditError(`HTTP TTS failed (${code || "no response"} from ${url}): ${detail}`, "tts_failed", "check AGENTCUT_TTS_URL / AGENTCUT_TTS_KEY / model / voice");
+  if (key && /[\r\n\0]/.test(key)) throw new EditError("AGENTCUT_TTS_KEY must not contain newline or NUL characters", "tts_failed", "set AGENTCUT_TTS_KEY to a single-line API key");
+  const out = join(dir, "tts-http.wav");
+  const ctl = new AbortController(), stop = () => ctl.abort(signal?.reason);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, 300_000);
+  timer.unref?.();
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(speechBody(text, voice, rate, env)),
+      signal: ctl.signal,
+    });
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 300);
+      throw new EditError(`HTTP TTS failed (${res.status} from ${url}): ${detail}`, "tts_failed", "check AGENTCUT_TTS_URL / AGENTCUT_TTS_KEY / model / voice");
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    signal?.throwIfAborted();
+    createFile(out, bytes);
+    return out;
+  } catch (e: any) {
+    if (signal?.aborted) throw signal.reason;
+    if (e instanceof EditError) throw e;
+    const detail = timedOut ? "request timed out after 300 s" : String(e?.message ?? e).slice(0, 300);
+    throw new EditError(`HTTP TTS failed (no response from ${url}): ${detail}`, "tts_failed", "check AGENTCUT_TTS_URL / AGENTCUT_TTS_KEY / model / voice");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
-  return out;
 }
 
 /** piper reads text on stdin and writes a WAV. voice = a model .onnx path, else AGENTCUT_PIPER_MODEL. */

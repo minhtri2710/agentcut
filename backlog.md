@@ -12,7 +12,7 @@
   - Loop decode fix (PR #33, a file with sound reads each pass as its own stream) measured 2026-11-25 on a 20 s loop of a 2 s 1080p mp4 with AAC: draft render 3.4-3.6 s new vs 3.2-3.9 s old, final 5.9-6.6 s new vs 6.6-8.9 s old: no measurable cost.
 
   ## Decisions so far
-  - UI stack: Preact (vlab-uistack).
+  - UI stack: React 19 + Astryx (migrated from Preact in PR #35).
   - UI scope: base + media/library + inspector/export + transcript/review/history + dashboard, EN/VI switch (vlab-uiscope).
   - Chat panel: local agent CLI over agentcut MCP, no API keys (vlab-chat).
 
@@ -30,8 +30,8 @@
 - [x] chat-clis - UI chat: more local agent CLIs (kind: ship) (done 2026-11-27)
   Slice. The chat panel can drive the agent CLIs installed here besides claude: pi, omp. Each run keeps today's guarantees: the agentcut MCP server for the open project is the only tool set (no shell, no file edits), nothing in the user's own CLI config is changed, no model keys in agentcut, stop kills the run, replies and tool calls stream.
   Acceptance: per CLI, a real run on this machine makes an MCP call and streams its reply, or the CLI is left out with the reason it cannot meet the guarantees; the panel lets the human pick among the available ones.
-  Built: src/chat.ts launches claude (stream-json), pi and omp (--mode json, MCP config written under .agentcut/chat/<cli>, their own tools off); the panel shows a CLI picker when more than one is installed. Real runs here (project_info call, then a resumed second turn): claude 9.6 s / 3.7 s, pi 19.0 s / 5.9 s, omp 7.1 s / 5.4 s.
-  Left out 2026-11-27 by the owner's decision: devin and agy (never verified in a real run here: devin hit its account quota, agy's sign-in expired), with the ACP client they needed. Known gap, accepted: pi starts the user's global MCP servers too, but only codemode and mcp__agentcut* tools are callable.
+  Built: src/chat.ts launches claude (stream-json), pi and omp (--mode json, MCP config written under .agentcut/chat/<cli> via safe-write, their own tools off), and devin (ACP over stdio: session/new carries the locked agentcut MCP server, smart mode, permission requests granted only for agentcut tools via `_meta["cognition.ai/permissionRule"]`); the panel shows a CLI picker when more than one is installed. Real runs here (project_info call, then a resumed second turn): claude 9.6 s / 3.7 s, pi 19.0 s / 5.9 s, omp 7.1 s / 5.4 s, devin 21.6 s / 8.3 s.
+  Left out by the owner's decision: agy (sign-in expired and read_file needs no permission). Known gap, accepted: pi starts the user's global MCP servers too, but only codemode and mcp__agentcut* tools are callable.
 - [x] vlab-rvm - remove_background: RVM temporal matte (kind: ship) (done 2026-11-25)
   Slice. remove_background gains a temporally stable video matte model: Robust Video Matting mobilenetv3 (15 MB ONNX, weights GPL-3.0, downloaded on consent, never bundled), recurrent state carried across frames, through the runtime chosen in "Inference runtime".
   Acceptance: flicker metric (mean abs alpha change between frames on a static subject) lower than u2net_human_seg on a fixture; cached and deterministic; capabilities.matte_models lists it with licence.

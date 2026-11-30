@@ -86,8 +86,13 @@ function need(v: string | undefined, what: string, form: string, o: { file?: boo
   if (!o.file && notName(v, what)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
   return v;
 }
-/** set/rm: the form, and the route for an id the positional cannot carry (one holding =; one that is itself JSON, which a key=value would parse) */
-const clipHint = (form: string) => `e.g. agentcut ${form}; an id holding = goes in --json: agentcut op ${form.startsWith("set") ? "update_clip --json '{\"id\":\"a=b\",\"set\":{...}}'" : "remove_clip --json '{\"id\":\"a=b\"}'"}`;
+/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` with its fields as JSON, the command's switches among them.
+ *  The id is a placeholder that is not JSON until it is replaced (any string is a valid clip id), so the route run unedited is bad_json and changes nothing. */
+const ID_SLOT = "<the clip id as a JSON string>";
+const clipHint = (form: string, op: string, fields: Record<string, unknown>) => {
+  const rest = JSON.stringify(fields).slice(1); // "}" or the fields after the id
+  return `e.g. agentcut ${form}; an id holding = goes in the op's --json, with ${ID_SLOT} replaced by it, e.g. "a=b": agentcut op ${op} --json '{"id":${ID_SLOT}${rest === "}" ? "" : ","}${rest}'`;
+};
 
 /** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
 function named(op: string, fields: Record<string, any>) {
@@ -138,7 +143,8 @@ const isJsonOps = (s: string) => { try { const v = JSON.parse(s); return v !== n
 async function readOps(file: string | undefined, inline: string | undefined) {
   let data: any;
   if (inline) data = JSON.parse(inline);
-  else if (!file || file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); data = JSON.parse(Buffer.concat(b).toString("utf8")); }
+  else if (!file) throw new EditError("apply needs its ops: agentcut apply FILE|- [--ops JSON]", "usage", "pass a JSON file, '-' to read them from stdin, or --ops '[...]'"); // never a silent wait on a terminal
+  else if (file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); data = JSON.parse(Buffer.concat(b).toString("utf8")); }
   else {
     if (!existsSync(file) && isJsonOps(file)) throw new EditError("apply takes a file path, not JSON: the ops given in its place were not read", "usage", "pass them with --ops '[...]', as a JSON file, or on stdin with '-'");
     if (!existsSync(file)) throw new EditError(`ops file not found: ${file}`, "not_found", "pass a JSON file, '-' for stdin, or --ops '[...]'");
@@ -187,7 +193,13 @@ export async function main(argv = process.argv.slice(2)) {
   call.cmd = cmd === "op" && pos[0] && !notName(pos[0], "NAME") ? pos[0] : cmd ?? ""; // an op call is logged under its NAME, never under a field given in its place
   if (f.version || cmd === "version") { console.log(VERSION); return; }
   if (!cmd || f.help || cmd === "help") { console.log(HELP); return; }
-  if (cmd === "guide" || cmd === "docs") { const { GUIDE } = await import("./docs.ts"); console.log(GUIDE.trim()); return; }
+  if (cmd === "guide" || cmd === "docs") {
+    const { GUIDE_TOPIC_NAMES, guideText } = await import("./docs.ts");
+    const body = guideText(pos[0]);
+    if (body === null) return emit({ ok: false, error: { code: "usage", message: `unknown guide topic '${pos[0]}'`, hint: `topics: ${GUIDE_TOPIC_NAMES.join(", ")}, all` } }, 2);
+    console.log(body);
+    return;
+  }
   if (cmd === "mcp") { const { startMcp } = await import("./mcp.ts"); await startMcp(); return; }
   const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
@@ -215,8 +227,11 @@ export async function main(argv = process.argv.slice(2)) {
       case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
       case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
-      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...") }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
-      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple]", { hint: clipHint("rm ID [--ripple]") }), ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
+      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
+      case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap
+        const sw = { ripple: !!f.ripple, keep_attached: !!f["keep-attached"] };
+        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
+      }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;

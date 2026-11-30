@@ -6,7 +6,6 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "strict": true,
-    "noImplicitAny": false,
     "skipLibCheck": true,
     "types": ["node", "bun"],
     "lib": ["ES2023"]

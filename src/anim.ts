@@ -1,5 +1,6 @@
 // Easing, keyframes and animation presets (enter/exit, transitions, motion).
-import { type Clip, normAnim, parseTime } from "./model.ts";
+import type { Clip } from "./schema.ts";
+import { normAnim, parseTime } from "./parse.ts";
 import { own } from "./own.ts";
 import { ease } from "./ease.ts";
 import { kfPoint } from "./time-parse.ts";

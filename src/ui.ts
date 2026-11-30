@@ -1,9 +1,8 @@
 // `agentcut ui`: local web UI (127.0.0.1 only) to watch and steer a project. Every edit goes through api.apply with the
 // revision the page saw, so a stale page gets a "conflict" instead of overwriting an agent's work. Changes made by other
 // processes (CLI/MCP) are picked up by polling project.json and pushed to the page over Server-Sent Events.
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, createReadStream, createWriteStream, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -13,12 +12,14 @@ import * as api from "./api.ts";
 import { capPreviews } from "./cache.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { CHAT_CLIS, type ChatCli, chatEngine, runChat } from "./chat.ts";
-import { endJob } from "./jobs.ts";
+import { JobRunner, type JobRecord } from "./jobs.ts";
 import { libraryStill } from "./library.ts";
 import { AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
+import { own } from "./own.ts";
+import { run } from "./proc.ts";
 import { Project, UI_AUTHOR } from "./project.ts";
-import { ensureDir, writeFile } from "./safe-write.ts";
+import { copyFile, ensureDir, linkRefusal, notWritable, writeFile } from "./safe-write.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
 const MIME: Record<string, string> = {
@@ -41,16 +42,31 @@ const EXPORT_FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3",
 const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only outputs are served
 /** what a file dropped on the page may be: the media import_media takes */
 const UPLOAD_EXT = new Set([...IMAGE_EXT, ...AUDIO_EXT, ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".gif", ".json"]);
+const THUMB_CONCURRENCY = 4;
+const THUMB_TIMEOUT_MS = 30_000;
+const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/** Simple async semaphore so bursts of thumbnail/preview requests do not spawn unbounded ffmpeg processes. */
+function makeLimiter(max: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((ok) => queue.push(ok));
+    active++;
+    try { return await fn(); }
+    finally { active--; queue.shift()?.(); }
+  };
+}
+const limitThumb = makeLimiter(THUMB_CONCURRENCY);
 
 export async function startUi(project: string | undefined, o: { port?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
   const root = p.root;
   const clients = new Set<ServerResponse>();
-  const jobs = new Map<string, Dict>();
-  const playing = new Map<string, Dict>(); // play output path -> running job
-  let preparing: Dict | null = null; // the running prepare job: a second request joins it
-  const running = new Map<string, { ctl: AbortController; settled: Promise<unknown> }>(); // job id -> its abort and its end, while it runs
+  const runner = new JobRunner();
+  const playing = new Map<string, JobRecord>(); // play output path -> running job
+  let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   const thumbs = new Map<string, Promise<Buffer>>();
   const waves = new Map<string, Promise<number[]>>();
   const cacheDir = join(root, "previews", "ui");
@@ -59,7 +75,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   let assets: Record<string, Asset> | undefined;
 
   const state = async (): Promise<Dict> => ({ ...(await api.info(root, "json")), history: p.history() });
-  const send = (res: ServerResponse, event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const send = (res: ServerResponse, event: string, data: unknown) => { if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
   const broadcast = (event: string, data: unknown) => { for (const c of clients) send(c, event, data); };
   const fileUrl = (abs: string) => "/files/" + relative(root, abs).split(sep).map(encodeURIComponent).join("/");
 
@@ -87,7 +103,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (res.destroyed) return;
       clients.add(res);
       send(res, "state", s);
-      ping = setInterval(() => res.write(": ping\n\n"), 20_000);
+      ping = setInterval(() => { if (!res.writableEnded && !res.destroyed) res.write(": ping\n\n"); }, 20_000);
+      ping.unref?.();
       return;
     }
     if (req.method === "GET" && path === "/api/frame") {
@@ -121,8 +138,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (req.method === "GET" && path.startsWith("/media/")) return sendFile(req, res, asset(path.slice("/media/".length)).abs);
     if (req.method === "GET" && path.startsWith("/files/")) return sendFile(req, res, servedFile(path.slice("/files/".length)));
     if (req.method === "GET" && path.startsWith("/api/jobs/")) {
-      const j = jobs.get(path.slice("/api/jobs/".length));
-      return j ? json(res, 200, { ok: true, ...j }) : json(res, 404, { ok: false, error: { code: "not_found", message: "no such job" } });
+      const m = runner.get(path.slice("/api/jobs/".length));
+      return m ? json(res, 200, { ok: true, ...m.record }) : json(res, 404, { ok: false, error: { code: "not_found", message: "no such job" } });
     }
 
     if (req.method === "POST") {
@@ -145,12 +162,16 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       }
       const cancel = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
       if (cancel) { // a play job shared by several requests is one job: cancelling it stops it for all of them
-        const j = jobs.get(cancel[1]), r = running.get(cancel[1]);
-        if (!j) throw new EditError("no such job", "not_found");
-        if (r) { r.ctl.abort(new EditError("the job was cancelled", "aborted")); await r.settled; }
-        return json(res, 200, { ok: j.status !== "failed", ...j }); // the same rule as MCP cancel_job: only a job that ended failed is not ok
+        const m = runner.cancel(cancel[1], "the job was cancelled");
+        if (!m) throw new EditError("no such job", "not_found");
+        await m.promise;
+        return json(res, 200, { ok: m.record.status !== "failed", ...m.record }); // the same rule as MCP cancel_job: only a job that ended failed is not ok
       }
-      if (path === "/api/placed") return json(res, 200, { ok: true, ...(await api.placedAt(root, String(body.id), Number(body.t))) });
+      if (path === "/api/placed") {
+        const t = Number(body.t);
+        if (!Number.isFinite(t) || t < 0) throw new EditError("t must be a finite non-negative number", "bad_request");
+        return json(res, 200, { ok: true, ...(await api.placedAt(root, String(body.id), t)) });
+      }
       if (path === "/api/render") return json(res, 200, { ok: true, ...render(body) });
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(body.allow_download === true) });
     }
@@ -159,8 +180,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
 
   /** play=true: draft of [start,end) into previews/ui/ (cached per revision+range) for the viewer; else a normal render into renders/. */
   function render(body: Dict) {
-    const id = Math.random().toString(36).slice(2, 10);
-    const job: Dict = { id, kind: body.play ? "play" : "export", status: "running", progress: 0, started: Date.now() };
+    const kind = body.play ? "play" : "export";
     let start = Number(body.start ?? 0), end = body.end === undefined ? undefined : Number(body.end);
     let out: string | undefined;
     if (body.play) {
@@ -176,38 +196,44 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (!EXPORT_FORMATS.includes(body.format)) throw new EditError(`unknown export format ${JSON.stringify(body.format)}`, "bad_value", `one of ${EXPORT_FORMATS.join(" ")}`);
       out = p.defaultOutput(body.format, body.draft ? "draft" : "");
     }
-    const finish = (r: Dict) => { Object.assign(job, { status: "done", progress: 1, result: r, url: fileUrl(r.output ?? out), sheet_url: r.contact_sheet ? fileUrl(r.contact_sheet) : undefined });  broadcast("job", job); };
-    if (body.play && existsSync(out!)) { const now = new Date(); utimesSync(out!, now, now); finish({ output: out }); endJob(jobs, id, job); return job; }
+    if (body.play && existsSync(out!)) {
+      const now = new Date(); utimesSync(out!, now, now);
+      const job = runner.recordDone(kind, { result: { output: out }, url: fileUrl(out!) });
+      broadcast("job", job);
+      return job;
+    }
     const live = body.play ? playing.get(out!) : undefined;
-    if (live && !running.get(live.id)?.ctl.signal.aborted) return live; // same range already rendering: share that job, unless it is being cancelled
+    if (live && !runner.get(live.id)?.ctl.signal.aborted) return live; // same range already rendering: share that job, unless it is being cancelled
     // api.render writes to a .part-<pid>- file and renames to `out` only when complete, so the cache check above never serves a half-written file
-    jobs.set(id, job); // every call that can throw is above; from here to the promise chain nothing throws, so a job in `jobs` always reaches its end
-    if (body.play) playing.set(out!, job);
     let last = 0;
-    const ctl = new AbortController();
-    running.set(id, { ctl, settled: api.render(root, {
-      out, start, end, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal: ctl.signal,
-      ...(body.play ? {} : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
-      progress: (d, n) => { job.progress = +(d / n).toFixed(3); const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", job); } },
-    }).then(finish)
-      .catch((e) => { if (!body.play && out) p.releaseOutput(out); Object.assign(job, { status: endedAs(ctl, e), error: errJson(e) }); broadcast("job", job); }) // an export that wrote nothing gives back the name it reserved
-      .finally(() => { if (out && playing.get(out) === job) playing.delete(out); running.delete(id); endJob(jobs, id, job); }) });
-    return job;
+    const managed = runner.start({
+      kind,
+      run: (progress, signal) => api.render(root, {
+        out, start, end, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal,
+        ...(body.play ? {} : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
+        progress,
+      }),
+      onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
+      onDone: (j, r: any) => { j.url = fileUrl(r.output ?? out); j.sheet_url = r.contact_sheet ? fileUrl(r.contact_sheet) : undefined; broadcast("job", j); },
+      onError: (j) => { if (!body.play && out) p.releaseOutput(out); broadcast("job", j); }, // an export that wrote nothing gives back the name it reserved
+      onFinally: (j) => { if (out && playing.get(out) === j) playing.delete(out); },
+    });
+    if (body.play) playing.set(out!, managed.record);
+    return managed.record;
   }
 
   /** compute mattes / vision analyses and apply the pending vision requests (the slow step not_prepared asks for) */
   function prepare(allowDownload: boolean) {
     if (preparing) return preparing;
-    const job: Dict = { id: Math.random().toString(36).slice(2, 10), kind: "prepare", status: "running", progress: 0, started: Date.now() };
-    jobs.set(job.id, job);
-    preparing = job;
     let last = 0;
-    const ctl = new AbortController();
-    running.set(job.id, { ctl, settled: Promise.resolve().then(() => api.prepare(root, { allowDownload, author: UI_AUTHOR, signal: ctl.signal, progress: (d, n, download) => { job.progress = n ? +(d / n).toFixed(3) : 0; const changed = download?.model !== job.download?.model; /* appears, disappears or names another model: the page must hear it now */ if (download) job.download = download; else delete job.download; const now = Date.now(); if (changed || now - last > 200) { last = now; broadcast("job", job); } } }))
-      .then((r: Dict) => Object.assign(job, { status: "done", progress: 1, result: r }))
-      .catch((e) => Object.assign(job, { status: endedAs(ctl, e), error: errJson(e) }))
-      .finally(() => { delete job.download; preparing = null; running.delete(job.id); endJob(jobs, job.id, job); broadcast("job", job); }) });
-    return job;
+    const managed = runner.start({
+      kind: "prepare",
+      run: (progress, signal) => api.prepare(root, { allowDownload, author: UI_AUTHOR, signal, progress }),
+      onProgress: (j, changed) => { const now = Date.now(); if (changed || now - last > 200) { last = now; broadcast("job", j); } },
+      onFinally: (j) => { preparing = null; broadcast("job", j); },
+    });
+    preparing = managed.record;
+    return managed.record;
   }
 
   /** a file dropped on the page, into <project>/media/ under its own name (name-1, name-2... when taken; never overwrites). Returns its path for import_media. */
@@ -227,7 +253,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const dir = ensureDir(root, join(root, "media")), stem = name.slice(0, -ext.length);
       for (let i = 0; ; i++) {
         const dest = join(dir, i ? `${stem}-${i}${ext}` : name);
-        try { linkSync(part, dest); return dest; } catch (e: any) { if (e.code !== "EEXIST") throw e; }
+        try { linkSync(part, dest); return dest; }
+        catch (e: any) { if (e.code !== "EEXIST") throw notWritable(e, dir) ?? linkRefusal(e) ?? e; }
       }
     } finally { rmSync(scratch, { recursive: true, force: true }); }
   }
@@ -272,7 +299,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       assets = loaded.assets;
       assetsKey = key;
     }
-    const a = assets![id];
+    const a = own(assets!, id);
     if (!a?.path) throw new EditError(`no asset '${id}' in this project`, "not_found");
     return { ...a, abs: p.abs(a.path) };
   }
@@ -297,7 +324,14 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       catch (e: any) { broadcast("error", errJson(e)); }
     });
   });
-  server.on("close", () => { unwatchFile(p.file); chat.ctl?.abort(); void api.closeFrameCache(root); });
+  server.on("close", () => {
+    unwatchFile(p.file);
+    chat.ctl?.abort();
+    runner.abortAll();
+    for (const c of clients) c.end();
+    clients.clear();
+    void api.closeFrameCache(root);
+  });
   const port = (server.address() as any).port;
   return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server };
 }
@@ -310,7 +344,7 @@ function guard(req: IncomingMessage, res: ServerResponse, server: ReturnType<typ
   catch { throw new EditError("the request target is not a valid URL path", "bad_request"); }
   const port = (server.address() as any).port;
   if (!new Set([`127.0.0.1:${port}`, `localhost:${port}`]).has(req.headers.host ?? "")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "bad host" } });
-  if (path.split("/").includes("..") || path.includes("\0")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "path traversal rejected" } });
+  if (path.split(/[/\\]/).includes("..") || path.includes("\0")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "path traversal rejected" } });
   // another site's page may not make this one compute or read anything (an <img> or fetch to the loopback port); opening the page from a link is fine
   if (req.headers["sec-fetch-site"] === "cross-site" && !(path === "/" && req.headers["sec-fetch-mode"] === "navigate")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "cross-site request" } });
   if (req.method === "POST") {
@@ -342,11 +376,13 @@ export async function startDashboard(dir: string, o: { port?: number } = {}) {
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new EditError(`${dir} is not a folder`, "not_found", "pass a project folder, or a folder of projects");
   const root = realpathSync(dir);
   const editors = new Map<string, Promise<Awaited<ReturnType<typeof startUi>>>>();
-  /** a project folder of this dashboard by its name: one path segment, an existing project unless `fresh` (then free) */
+  /** a project folder of this dashboard by its name: one path segment, an existing real project directory unless `fresh` (then free) */
   const folder = (name: unknown, fresh = false) => {
     if (typeof name !== "string" || !/^[^/\\\0]+$/.test(name) || name.startsWith(".")) throw new EditError(`'${String(name)}' is not a project folder name`, "bad_value", "one folder name, not starting with a dot");
-    const d = join(root, name), has = existsSync(join(d, "project.json"));
-    if (fresh ? existsSync(d) : !has) throw new EditError(fresh ? `${name} already exists` : `no project ${name}`, fresh ? "exists" : "not_found");
+    const d = join(root, name), st = lstatSync(d, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) throw new EditError(`${name} is a symlink`, "unsafe_path", "AgentCut never opens or duplicates symlinked project folders");
+    const has = !!st?.isDirectory() && existsSync(join(d, "project.json"));
+    if (fresh ? !!st : !has) throw new EditError(fresh ? `${name} already exists` : `no project ${name}`, fresh ? "exists" : "not_found");
     return d;
   };
   const projects = () => readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".") && existsSync(join(root, e.name, "project.json"))).map((e) => {
@@ -374,10 +410,16 @@ export async function startDashboard(dir: string, o: { port?: number } = {}) {
     if (path === "/api/create") { const d = folder(body.name, true); api.create(d, { preset: body.preset }); return json(res, 200, { ok: true, name: body.name }); }
     if (path === "/api/duplicate") {
       const from = folder(body.name), to = folder(body.as, true);
-      api.create(to, { empty: true }); // the folders and history of a project; then its timeline and every file beside it (media under it may sit anywhere, linked by a relative path)
-      const own = new Set(["project.json", ".agentcut", "previews", "renders"].map((n) => join(from, n)));
-      cpSync(from, to, { recursive: true, filter: (f) => !own.has(f) });
-      writeFile(join(to, "project.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(from, "project.json"), "utf8")), name: body.as }, null, 2), to);
+      const srcTl = new Project(from).load(); // validate source project.json BEFORE creating the destination folder
+      const ownNames = new Set(["project.json", ".agentcut", "previews", "renders"]);
+      api.create(to, { empty: true }); // the folders and history of a project; then its timeline and every plain file beside it
+      try {
+        copyProjectTree(from, to, to, ownNames);
+        writeFile(join(to, "project.json"), JSON.stringify({ ...srcTl, name: body.as }, null, 2), to);
+      } catch (e) {
+        rmSync(to, { recursive: true, force: true });
+        throw e;
+      }
       return json(res, 200, { ok: true, name: body.as });
     }
     if (path === "/api/open") {
@@ -410,7 +452,7 @@ const gzipped = new Map<string, Buffer>();
 function page(req: IncomingMessage, res: ServerResponse, path: string, html: string) {
   const name = path.slice("/assets/".length), text = path === "/" ? html : Object.hasOwn(ASSETS, name) ? ASSETS[name] : undefined;
   if (text === undefined) return json(res, 404, { ok: false, error: { code: "not_found", message: `no asset ${name}` } });
-  const head: Record<string, string> = path === "/" ? { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+  const head: Record<string, string> = path === "/" ? { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP }
     : { "content-type": ASSET_TYPE[extname(name)] ?? "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" };
   head.vary = "accept-encoding";
   if (!acceptsGzip(String(req.headers["accept-encoding"] ?? ""))) { res.writeHead(200, head); return res.end(text); }
@@ -432,8 +474,16 @@ function json(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-/** the status of a job that ended in an error: cancelled when its own abort caused it */
-const endedAs = (ctl: AbortController, e: any) => (ctl.signal.aborted && e instanceof EditError && e.code === "aborted" ? "cancelled" : "failed");
+/** Copy real directories and regular files from `src` to `dst`, refusing symlinks (never follows links outside the source project). */
+function copyProjectTree(src: string, dst: string, base: string, skipRoot?: Set<string>) {
+  for (const e of readdirSync(src, { withFileTypes: true })) {
+    if (skipRoot?.has(e.name)) continue;
+    const from = join(src, e.name), to = join(dst, e.name);
+    if (e.isSymbolicLink()) throw new EditError(`cannot duplicate symlink '${e.name}'`, "unsafe_path", "replace symlinks inside the project with regular files or directories before duplicating");
+    if (e.isDirectory()) { ensureDir(base, to); copyProjectTree(from, to, base); }
+    else if (e.isFile()) copyFile(from, to, base);
+  }
+}
 
 function errJson(e: any) {
   if (e instanceof EditError) return e.toJSON();
@@ -447,10 +497,11 @@ async function readJson(req: IncomingMessage): Promise<Dict> {
   throw new EditError("request body must be a JSON object", "bad_json");
 }
 
-/** Streams a file with HTTP Range support (needed for <video> seeking). */
+/** Streams a file with HTTP Range support (needed for <video> seeking). Served under sandbox CSP so XML/HTML files cannot run script in this origin. */
 function sendFile(req: IncomingMessage, res: ServerResponse, abs: string) {
   if (!isAbsolute(abs) || !isFile(abs)) return json(res, 404, { ok: false, error: { code: "not_found", message: "file not found" } });
-  const size = statSync(abs).size, type = MIME[extname(abs).toLowerCase()] ?? "application/octet-stream";
+  res.setHeader("content-security-policy", "sandbox; frame-ancestors 'none'");
+  const size = statSync(abs).size, type = own(MIME, extname(abs).toLowerCase()) ?? "application/octet-stream";
   const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ""));
   if (m && size) {
     const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
@@ -472,12 +523,16 @@ function pipe(rs: ReturnType<typeof createReadStream>, res: ServerResponse) {
 }
 
 function thumbnail(abs: string, t: number, facts?: VideoFacts, fps?: number | null): Promise<Buffer> {
-  return new Promise((ok, fail) => {
+  return limitThumb(async () => {
     const ss = seekArgs(t, facts, fps);
-    const ff = spawn("ffmpeg", ["-v", "error", ...ss.input, ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", "scale=160:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"]);
-    const chunks: Buffer[] = [];
-    ff.stdout.on("data", (c) => chunks.push(c));
-    ff.on("error", fail);
-    ff.on("close", (code) => (code === 0 && chunks.length ? ok(Buffer.concat(chunks)) : fail(new Error(`thumbnail failed for ${abs}`))));
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(new Error(`thumbnail timed out for ${abs}`)), THUMB_TIMEOUT_MS);
+    timer.unref?.();
+    try {
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ss.input, ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", "scale=160:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"],
+        { binary: true, maxBuffer: 4 << 20, signal: ctl.signal });
+      if (r.status === 0 && r.stdout.length) return r.stdout;
+      throw new Error(`thumbnail failed for ${abs}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ""}`);
+    } finally { clearTimeout(timer); }
   });
 }

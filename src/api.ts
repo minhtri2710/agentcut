@@ -1,11 +1,11 @@
 // High-level API shared by the CLI and the MCP server. Every function returns JSON-able objects.
-import { statSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import * as AFX from "./audiofx.ts";
 import { loadCanvas } from "./canvas.ts";
 import * as FB from "./feedback.ts";
 import { fontsKnown, listFonts, needsProbe } from "./fonts.ts";
+import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, renderCachedFrame } from "./frame-cache.ts";
 import { LOOKS } from "./color.ts";
 import { needFfmpeg, preRoll, probe as probeMedia } from "./media.ts";
 import { own } from "./own.ts";
@@ -19,69 +19,12 @@ import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
-import type { Renderer } from "./render.ts";
 import { writeFile } from "./safe-write.ts";
+
+export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
 
 const renderMod = async () => { await loadCanvas(); return import("./render.ts"); };
 const TEXTY = /"(text|words|srt|preset|apply_template|add_captions|add_voiceover|font)"/;
-type FrameCacheEntry = {
-  fp: string;
-  validFp: string;
-  r: Renderer;
-  queue: Promise<unknown>;
-  timer?: ReturnType<typeof setTimeout>;
-  root: string;
-  failed: boolean;
-};
-const frameCache = new Map<string, FrameCacheEntry>();
-const closingFrames = new Map<FrameCacheEntry, Promise<void>>();
-const frameCacheIdle = 30_000;
-
-function frameAssetStats(value: unknown) {
-  const paths = new Set<string>();
-  const walk = (x: unknown) => {
-    if (typeof x === "string") { if (isAbsolute(x)) paths.add(x); }
-    else if (Array.isArray(x)) x.forEach(walk);
-    else if (x && typeof x === "object") Object.values(x).forEach(walk);
-  };
-  walk(value);
-  return [...paths].sort().map((path) => {
-    try {
-      const st = statSync(path, { throwIfNoEntry: false });
-      return `${path}|${st ? `${st.mtimeMs}|${st.size}` : "missing"}`;
-    } catch (e) {
-      return `${path}|error:${(e as NodeJS.ErrnoException).code ?? "?"}`;
-    }
-  }).join("\n");
-}
-
-function closeFrameEntry(entry: FrameCacheEntry) {
-  let closing = closingFrames.get(entry);
-  if (!closing) {
-    closing = entry.queue.then(() => entry.r.close());
-    closingFrames.set(entry, closing);
-    void closing.then(() => closingFrames.delete(entry), () => closingFrames.delete(entry));
-  }
-  return closing;
-}
-
-function retireFrameEntry(key: string, entry: FrameCacheEntry) {
-  if (frameCache.get(key) === entry) frameCache.delete(key);
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = undefined;
-  void closeFrameEntry(entry);
-}
-
-function frameCacheTouch(key: string, entry: FrameCacheEntry) {
-  frameCache.delete(key);
-  frameCache.set(key, entry);
-}
-
-function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = setTimeout(() => retireFrameEntry(key, entry), frameCacheIdle);
-  entry.timer.unref();
-}
 
 export const openProject = (p?: string) => new Project(findProject(p));
 /** The font checks of validate need Skia in two cases, and only then is it loaded (the edit path otherwise never draws): a text or captions clip holds a
@@ -97,16 +40,9 @@ const loadForText = async (tl: M.Timeline) => {
 /** A layer that hides everything under it while it lasts: a full-canvas, fully opaque picture placed plainly (nothing that moves, shrinks, fades or blends it). */
 function hidesBelow(tl: M.Timeline, c: M.Clip) {
   if (c.enabled === false || Number(c.opacity ?? 1) < 1 || (c.blend ?? "normal") !== "normal"
-    || ["size", "x", "y", "position", "scale", "scale_x", "scale_y", "rotation", "motion", "enter", "exit", "mask", "keyframes", "radius", "transition", "remove_background"].some((k) => c[k] != null)) return false;
-  if (c.type === "color") return c.gradient ? (c.gradient.colors || []).every((x: unknown) => M.parseColor(x)[3] === 255) : M.parseColor(c.color ?? "black")[3] === 255;
-  if (c.type !== "video" && c.type !== "image") return false;
-  const keyed = (c.filters || []).some((f: any) => (typeof f === "string" ? f : f?.type) === "chromakey");
-  return !tl.assets[c.asset]?.alpha && !keyed && ["cover", "fill", "blur"].includes(c.fit ?? "cover");
+    || ["size", "x", "y", "position", "scale", "scale_x", "scale_y", "rotation", "motion", "enter", "exit", "mask", "keyframes", "radius", "transition"].some((k) => c[k] != null)) return false;
+  return M.isOpaqueClip(tl, c);
 }
-/** Clip-relative windows in which an effect lets the layer below show: strobe drops the layer's opacity and blur fades its edges (effects.ts, same window rule); the others draw over an opaque layer. */
-const seeThrough = (c: M.Clip): [number, number][] => (c.effects || []).map((f: any) => typeof f === "string" ? { type: f } : f)
-  .filter((f: any) => f?.type === "strobe" || f?.type === "blur")
-  .map((f: any) => { const s = f.start !== undefined ? M.parseTime(f.start) : 0; return [s, f.duration !== undefined ? s + M.parseTime(f.duration) : Infinity]; });
 const minus = (spans: [number, number][], cuts: [number, number][]) =>
   cuts.reduce((acc, [a, b]) => acc.flatMap(([x, y]): [number, number][] => [[x, Math.min(y, a)], [Math.max(x, b), y]]).filter(([x, y]) => y - x > 1e-6), spans);
 /** The spans in which each enabled video clip plays and can be seen (compounds included, in timeline time), for the render's frozen_picture check: a layer above that hides it takes its span out. */
@@ -118,7 +54,7 @@ function seenVideo(tl: M.Timeline) {
       const cover = (k: M.Clip): [number, number][] => {
         if (!hidesBelow(tl, k)) return [];
         const s = M.clipStart(k);
-        return minus([[s, M.clipEnd(k)]], seeThrough(k).map(([a, b]) => [s + a, s + b])).map(([a, b]) => [at(a), at(b)]);
+        return minus([[s, M.clipEnd(k)]], M.seeThroughWindows(k).map(([a, b]) => [s + a, s + b])).map(([a, b]) => [at(a), at(b)]);
       };
       const upper = [...above, ...shown.slice(i + 1).flatMap((u) => u.clips.flatMap(cover))];
       tr.clips.forEach((c, ci) => {
@@ -293,93 +229,22 @@ function frameTime(tl: M.Timeline, t: number | string, name: string) {
 }
 
 /** One rendered frame as encoded bytes (no file written). */
-export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean } = {}) {
-  return frameImageImpl(project, t, o, 0);
-}
-
-async function frameImageImpl(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean }, retries: number) {
+export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean } = {}): Promise<FrameResult> {
   const p = openProject(project);
   const tl = p.load();
   if (o.reuse) {
     let scale: number;
     try { scale = scaleOf(o.scale, 0.5); }
-    catch { return frameImageImpl(project, t, { ...o, reuse: false }, retries); }
-    const rawAssetStats = frameAssetStats(p.absolutized(tl));
-    const validFp = `${JSON.stringify(tl)}\n${rawAssetStats}`;
-    const key = `${p.root}|${scale}`;
-    const candidate = frameCache.get(key);
-    if (!candidate || candidate.validFp !== validFp) {
-      p.requireValid(tl);
-      if (candidate) candidate.validFp = validFp;
-    }
-    const tt = frameTime(tl, t, "t");
-    const { Renderer, encodeStill } = await renderMod();
-    const dt = drawable(p, tl);
-    const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
-    let entry = frameCache.get(key);
-    if (entry && entry.fp !== fp) {
-      retireFrameEntry(key, entry);
-      entry = undefined;
-    }
-    if (!entry) {
-      const r = new Renderer(dt, p.root, scale);
-      entry = { fp, validFp, r, queue: Promise.resolve(), root: p.root, failed: false };
-      if (frameCache.size >= 2) {
-        const oldest = frameCache.keys().next().value!;
-        retireFrameEntry(oldest, frameCache.get(oldest)!);
-      }
-      frameCache.set(key, entry);
-    } else {
-      entry.validFp = validFp;
-      frameCacheTouch(key, entry);
-    }
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = undefined;
-    const work = entry.queue.then(async () => {
-      if (entry!.timer) clearTimeout(entry!.timer);
-      entry!.timer = undefined;
-      if (entry!.failed) {
-        if (retries > 0) throw new Error("cached frame Renderer failed before the queued request could render");
-        return (await frameImageImpl(project, t, o, retries + 1)).data;
-      }
-      try {
-        const data = encodeStill(await entry!.r.frame(tt, !!o.guides), o.format ?? "jpeg");
-        for (const L of entry!.r.layers) if (tt < L.start - 1 || tt > L.end + 1) L.close();
-        return data;
-      } catch (e) {
-        if (!entry!.failed) {
-          entry!.failed = true;
-          retireFrameEntry(key, entry!);
-        }
-        throw e;
-      }
+    catch { return frameImage(project, t, { ...o, reuse: false }); }
+    return renderCachedFrame({
+      p, tl, scale, tt: frameTime(tl, t, "t"), guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
     });
-    entry.queue = work.then(() => undefined, () => undefined);
-    const data = await work;
-    if (frameCache.get(key) === entry) frameCacheIdleClose(key, entry);
-    return { t: tt, revision: tl.revision, data };
   }
   p.requireValid(tl);
   const tt = frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
   return { t: tt, revision: tl.revision, data: await renderFrame(drawable(p, tl), p.root, tt, scaleOf(o.scale, 0.5), !!o.guides, o.format ?? "jpeg") };
 }
-
-export async function closeFrameCache(root?: string) {
-  const closing = [...closingFrames].filter(([entry]) => root === undefined || entry.root === root).map(([, promise]) => promise);
-  for (const [key, entry] of frameCache) {
-    if (root !== undefined && entry.root !== root) continue;
-    frameCache.delete(key);
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = undefined;
-    closing.push(closeFrameEntry(entry));
-  }
-  await Promise.all(closing);
-}
-
-export const frameCacheSize = (root?: string) => [...frameCache.values()].filter((entry) => root === undefined || entry.root === root).length;
-export const frameCacheVideoLayers = (root?: string) => [...frameCache.values()].filter((entry) => root === undefined || entry.root === root)
-  .flatMap(({ r }) => r.layers.filter((L) => L.type === "video").map((L) => ({ start: L.start, end: L.end, open: !!L.src })));
 
 export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean } = {}) {
   const tt = M.parseTime(t);

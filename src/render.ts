@@ -10,7 +10,7 @@ import { coverOffset, FrameSource, MATTE_FACTS } from "./media.ts";
 import { playsFrom } from "./pair.ts";
 import { edgesOf, safeZones } from "./safe.ts";
 import {
-  type Clip, css, type Dict, EditError, normAnim, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
+  type Clip, css, type Dict, EditError, isOpaqueClip, normAnim, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
   TEXTY, type Track, type VideoFacts, VISUAL_TYPES,
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, maxWidthPx, pageSpans, renderText, splitWords, textMargin, TextStyle, widestWord } from "./text.ts";
@@ -67,8 +67,7 @@ export class Layer {
       if (c.motion) mx *= 1.15;
       this.q = Math.min(1.5, Math.max(1, mx > 1.06 ? mx : 1)); // oversample only for real zoom-ins
       const fit = c.fit ?? "cover";
-      const keyed = (c.filters || []).some((f: any) => (typeof f === "string" ? f : f?.type) === "chromakey");
-      this.opaque = this.type !== "lottie" && !this.asset?.alpha && !keyed && !c._matte && ["cover", "fill", "blur"].includes(fit);
+      this.opaque = isOpaqueClip(r.tl, c);
       if (c.keyframes?.speed) this.ramp = c.keyframes.speed;
       this.pan = fit === "cover" && this.type !== "lottie" && !!(c.keyframes?.focus_x || c.keyframes?.focus_y);
     }
@@ -78,7 +77,7 @@ export class Layer {
       this.spans = pageSpans(this.words, this.pages);
     }
     if (this.type === "compound") this.box = [r.W, r.H];
-    if (this.type === "color") this.opaque = !c.size && (c.gradient ? (c.gradient.colors || []).every((x: any) => parseColor(x)[3] === 255) : parseColor(c.color ?? "black")[3] === 255);
+    if (this.type === "color") this.opaque = isOpaqueClip(r.tl, c);
   }
 
   /** source seconds since the in-point at clip-local time tl */

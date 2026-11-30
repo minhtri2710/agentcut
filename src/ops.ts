@@ -20,7 +20,7 @@ import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
 
-const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot" };
+const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
 export const OPS: Record<string, { fn: OpFn; doc: string; args: Dict }> = {};
 /** The argument names an op declares: a key "a|b" declares both; "..." makes the op open (any key, which the op checks itself). */
@@ -112,7 +112,7 @@ op("relink_asset", "Point an asset at another file (it moved, or was replaced) a
     const flag = (c: Clip, reason: string) => why.set(c.id, [...(why.get(c.id) ?? []), reason]);
     for (const c of clips) {
       if (mine.has(c.id) && (c.focus || c.keyframes?.focus_x || c.keyframes?.focus_y)) flag(c, "focus may come from the old picture (auto_reframe)");
-      if (mine.has(c.attach_to) && (c.keyframes?.x || c.keyframes?.y)) flag(c, "x/y keyframes may follow the old picture (track_to)");
+      if (c.attach_to && mine.has(c.attach_to) && (c.keyframes?.x || c.keyframes?.y)) flag(c, "x/y keyframes may follow the old picture (track_to)");
     }
     const recheck = [...why].map(([id, r]) => ({ id, reason: r.join("; ") }));
     const { path, ...rest } = info;
@@ -141,7 +141,7 @@ op("set_settings", "Change canvas/output settings. effects: whole-frame effects 
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win
-    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"]) if (k in a) st[k] = a[k];
+    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"] as const) if (k in a) st[k] = a[k];
     if (a.name) tl.name = a.name;
     return { settings: st };
   });
@@ -149,23 +149,25 @@ op("set_settings", "Change canvas/output settings. effects: whole-frame effects 
 /** What a track op may carry: its declared names and every track field except the clips (those are added with add_clip). */
 const trackKeys = (name: string) => [...new Set([...argNames(name), ...Object.keys(TRACK_FIELDS).filter((k) => k !== "clips")])];
 
+function addTrack(tl: Timeline, a: Dict): { track: string; index: number } {
+  refuseUnknown(Object.keys(a), trackKeys("add_track"), "add_track"); // the args are copied key by key, so a "_" key is not saved
+  const id = a.id || newId(tl, "track");
+  if (tl.tracks.some((t) => t.id === id)) throw new EditError(`track '${id}' already exists`, "exists");
+  const tr: Track = { id, kind: a.kind ?? "video", clips: [] };
+  for (const k of ["magnetic", "role", "duck", "volume", "muted", "hidden", "name", ...AUDIO_FX_KEYS]) if (k in a) tr[k] = a[k];
+  let idx: number;
+  if (a.above) idx = tl.tracks.indexOf(findTrack(tl, a.above)) + 1;
+  else if (a.below) idx = tl.tracks.indexOf(findTrack(tl, a.below));
+  else if (a.index !== undefined) idx = +a.index;
+  else if (tr.kind === "audio") idx = tl.tracks.length;
+  else idx = Math.max(0, ...tl.tracks.map((t, i) => ((t.kind ?? "video") !== "audio" ? i + 1 : 0)));
+  tl.tracks.splice(idx, 0, tr);
+  return { track: id, index: idx };
+}
+
 op("add_track", "Add a track. Later tracks draw on top.",
   { id: "track id", kind: "video|audio", magnetic: "bool", role: "voice|music|sfx|titles|dialogue", duck: "dB", index: "position", above: "track id", below: "track id", "...": "any other track field (volume, muted, hidden, name, audio processing)" },
-  (p, tl, a) => {
-    refuseUnknown(Object.keys(a), trackKeys("add_track"), "add_track"); // the args are copied key by key, so a "_" key is not saved
-    const id = a.id || newId(tl, "track");
-    if (tl.tracks.some((t) => t.id === id)) throw new EditError(`track '${id}' already exists`, "exists");
-    const tr: Track = { id, kind: a.kind ?? "video", clips: [] };
-    for (const k of ["magnetic", "role", "duck", "volume", "muted", "hidden", "name", ...AUDIO_FX_KEYS]) if (k in a) tr[k] = a[k];
-    let idx: number;
-    if (a.above) idx = tl.tracks.indexOf(findTrack(tl, a.above)) + 1;
-    else if (a.below) idx = tl.tracks.indexOf(findTrack(tl, a.below));
-    else if (a.index !== undefined) idx = +a.index;
-    else if (tr.kind === "audio") idx = tl.tracks.length;
-    else idx = Math.max(0, ...tl.tracks.map((t, i) => ((t.kind ?? "video") !== "audio" ? i + 1 : 0)));
-    tl.tracks.splice(idx, 0, tr);
-    return { track: id, index: idx };
-  });
+  (_p, tl, a) => addTrack(tl, a));
 
 /** The fields an update op writes: `set`, or the other arguments (shorthand). Both at once is refused, so one never silently wins. */
 function patchOf(a: Dict, name: string): Dict {
@@ -283,7 +285,7 @@ function place(tl: Timeline, tr: Track, c: Clip, a: Dict) {
 }
 
 function ensureTrack(tl: Timeline, id: string, type: string): Track {
-  if (!tl.tracks.some((t) => t.id === id)) OPS.add_track.fn(null as any, tl, { id, kind: type === "audio" ? "audio" : "video", ...(id === "music" ? { role: "music", duck: -20 } : id === "voice" ? { role: "voice" } : {}) });
+  if (!tl.tracks.some((t) => t.id === id)) addTrack(tl, { id, kind: type === "audio" ? "audio" : "video", ...(id === "music" ? { role: "music", duck: -20 } : id === "voice" ? { role: "voice" } : {}) });
   return findTrack(tl, id);
 }
 
@@ -484,7 +486,7 @@ op("move_clip", "Move a clip in time and/or to another track. An attached clip m
   const old = clipStart(c);
   tr.clips.splice(ci, 1);
   const b: Dict = {};
-  for (const k of ["index", "after", "before"]) if (k in a) b[k] = a[k];
+  for (const k of ["index", "after", "before"] as const) if (k in a) b[k] = a[k];
   if (!dest.magnetic) b.at = a.shift !== undefined ? Math.max(0, old + parseTime(a.shift)) : a.at ?? old;
   if (dest.magnetic && b.index === 0) delete c.transition;
   place(tl, dest, c, b);
