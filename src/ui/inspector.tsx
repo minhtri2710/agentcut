@@ -11,22 +11,14 @@ import { t } from "./i18n.ts";
 import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
-import { $, changed, findClip, S, st, trackOf, V } from "./state.ts";
+import { $, changed, findClip, openPath, S, select, st, trackOf, V } from "./state.ts";
 import { dur, start } from "./time.ts";
 import { Out } from "./export.tsx";
 import { ClipForm } from "./form.tsx";
 import { PROP_TABS, PropTab } from "./props.tsx";
-import { openPath } from "./timeline.tsx";
 import type { Clip } from "./types.ts";
 
 // #insp and #ops are not drawn from st: what the user types there stays until they apply it or pick another clip.
-
-export function select(id: string | null) {
-  st.sel = id;
-  const c = id ? findClip(id) : null;
-  $<HTMLTextAreaElement>("insp").value = st.inspBase = c ? JSON.stringify(c, null, 2) : "";
-  changed();
-}
 
 // ------------------------------------------------------------ compound clips (nested edits: expand, edit, regroup)
 function groupIds(): string[] { return st.picked.length ? st.picked.slice() : st.sel && findClip(st.sel) && !V().nested ? [st.sel] : []; }

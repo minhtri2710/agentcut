@@ -62,3 +62,16 @@ export function refreshView() {
   const r = viewOf(S().timeline.tracks, st.path);
   st.path = r.path; st.V = r.view;
 }
+
+/** select a clip (or none): the inspector box shows it */
+export function select(id: string | null) {
+  st.sel = id;
+  const c = id ? findClip(id) : null;
+  $<HTMLTextAreaElement>("insp").value = st.inspBase = c ? JSON.stringify(c, null, 2) : "";
+  changed();
+}
+
+/** open a compound clip by its id path (empty: the top level); the selection is cleared */
+export function openPath(p: string[]) {
+  st.path = p; st.sel = null; st.picked = []; refreshView(); select(null);
+}
