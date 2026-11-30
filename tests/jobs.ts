@@ -512,16 +512,16 @@ enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frame
 chmodSync(slowUv, 0o755);
 const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
-// the MCP render picks its worker count from the CPUs (defaultWorkers): this server is shown 4, so the 12 s clip renders with 2 workers on any host
-// (the macOS CI runner has 3 CPUs, which picks 1). A preload sets it on the module object, which the named import in src/encode.ts reads.
-const fourCpus = join(tmp, "four-cpus.ts");
-writeFileSync(fourCpus, `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node:os").availableParallelism = () => 4;\n`);
+// the MCP render picks its worker count from the CPUs (defaultWorkers): a server shown 4 renders the 12 s clip with 2 workers on any host, one shown
+// 2 with one (the macOS CI runner has 3 CPUs, which picks 1). A preload sets it on the module object, which the named import in src/encode.ts reads.
+const cpusPreload = (n: number) => { const f = join(tmp, `cpus-${n}.ts`); writeFileSync(f, `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node:os").availableParallelism = () => ${n};\n`); return f; };
+const preloads = { 1: cpusPreload(2), 2: cpusPreload(4) };
 let caseNo = 0;
-/** start `kind` (prepare: a slow matte; render: a multi-worker render), wait until it is visibly working, stop the server by `how`, report what is left */
-async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent") {
+/** start `kind` (prepare: a slow matte; render: a render with `workers` workers), wait until it is visibly working, stop the server by `how`, report what is left */
+async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent", workers: 1 | 2 = 2) {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
-  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog }, kind === "render" ? ["--preload", fourCpus] : []);
+  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog }, kind === "render" ? ["--preload", preloads[workers]] : []);
   await srv.init();
   const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
@@ -530,7 +530,8 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
   const job = await srv.call(kind, kind === "prepare" ? { wait_seconds: 0 } : { output: out, wait_seconds: 0 });
   const working = kind === "prepare"
     ? await until(() => existsSync(uvLog) && partsIn(cacheD).length, 30_000)
-    : await until(() => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg"))) && tree(srv.pid).length >= 3, 60_000);
+    : workers === 2 ? await until(() => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg"))) && tree(srv.pid).length >= 3, 60_000)
+    : await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1, 60_000); // one worker: the server encodes into the part file itself
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
@@ -545,13 +546,14 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
 }
 const clean = (r: Awaited<ReturnType<typeof stopDuring>>) => !r.parts.length && !r.tmpLeft.length && !r.outLeft.length && !r.osTmpLeft.length;
 const sec = (r: { exitMs: number }) => `${(r.exitMs / 1000).toFixed(2)}s`;
-for (const [kind, how, mode, name] of [
-  ["prepare", "term", "silent", "R2: SIGTERM during a slow prepare"],
-  ["render", "term", "silent", "R2: SIGTERM during a multi-worker render"],
-  ["prepare", "eof", "silent", "R6: stdin EOF during a slow prepare"],
-  ["render", "eof", "silent", "R6: stdin EOF during a multi-worker render"],
+for (const [kind, how, workers, name] of [
+  ["prepare", "term", 2, "R2: SIGTERM during a slow prepare"],
+  ["render", "term", 2, "R2: SIGTERM during a multi-worker render"],
+  ["prepare", "eof", 2, "R6: stdin EOF during a slow prepare"],
+  ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
+  ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
-  const r = await stopDuring(kind, how, mode);
+  const r = await stopDuring(kind, how, "silent", workers);
   const want = how === "term" ? 143 : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
     r.working && r.exited && r.exitMs < 3000 && r.code === want && r.gone && clean(r), r);
