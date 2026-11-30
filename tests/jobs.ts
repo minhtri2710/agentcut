@@ -496,9 +496,11 @@ console.log("shutdown while a job runs");
 const slowUv = fakePath(join(tmp, "slow-uv")), uvLog = join(tmp, "slow-uv.log");
 // behaves like vision-py.ts matte(): decoder ffmpeg -> this process -> encoder ffmpeg -> job.out, ~25 s, no progress lines.
 // FAKE_UV_MODE: silent = exits on SIGTERM or stdin EOF; stubborn = ignores SIGTERM, exits on stdin EOF; deaf = ignores both (needs SIGKILL)
-// FAKE_UV_SPLIT: like uv itself, this process only starts the helper (itself again) with its own stdio and waits for it; the helper and its ffmpeg are
-// started as python and its children are on Windows, outside the job object of the process that started them (detached there), and on stdin EOF
-// the helper kills its ffmpeg and leaves, as vision-py.ts does
+// FAKE_UV_SPLIT: like uv itself, this process only starts the helper (itself again) with its own stdio and waits for it. Measured with the real uv on
+// Windows (diag PR #80, run 46489607063): uv dies with the server's job object, python is in no job of uv's, and the server's death reaches python
+// as its stdin's end through uv. So the helper is started outside uv's job (detached there) and, on stdin EOF, kills its ffmpeg and leaves, as
+// vision-py.ts does. Its ffmpeg are plain children: detached, Chocolatey's ffmpeg shim gave the real ffmpeg a console of its own and no output.
+// Unlike python's, they are in the helper's own job object; the case covered (a helper that leaves on its stdin's end) does not depend on that.
 writeFake(slowUv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -507,11 +509,11 @@ if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
   const h = spawn(process.execPath, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, FAKE_UV_HELPER: "1" }, ...outside });
   h.on("exit", (code) => process.exit(code ?? 1));
 } else {
-const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1)), own = process.env.FAKE_UV_HELPER ? outside : {};
+const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
 if (mode === "stubborn" || mode === "deaf") process.on("SIGTERM", () => appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n")); // the server sent it: its stop has begun
 if (mode !== "deaf") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
-const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"], ...own });
-const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"], ...own });
+const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
+const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
@@ -568,7 +570,8 @@ for (const [kind, mode] of [["prepare", "deaf"], ["render", "silent"]] as const)
   check(`R7: SIGKILL during a ${kind}${kind === "prepare" ? ` (helper '${mode}')` : ""}: every process it started (${r.procs.length}) is dead within 3 s`, r.working && r.procs.length >= 3 && r.exited && r.gone, r);
 }
 { // a helper that is not the server's own child, as python under uv: on Windows it and its ffmpeg are in no job object of the server's, and leave on
-  // their stdin's end (on POSIX the reaper kills uv's group, which holds them)
+  // their stdin's end (on POSIX the reaper kills uv's group, which holds them). A helper that ignores its stdin's end outlives a server killed outright
+  // on Windows, as python does under the real uv (measured, run 46489607063): listed with CoS among the rows that cannot run on Windows
   const r = await stopDuring("prepare", "kill", "silent", { FAKE_UV_SPLIT: "1" });
   check(`R7: SIGKILL during a prepare whose helper runs under uv: uv, the helper and its ffmpeg (${r.procs.length} processes) are dead within 3 s`, r.working && r.procs.length >= 4 && r.exited && r.gone, r);
 }
