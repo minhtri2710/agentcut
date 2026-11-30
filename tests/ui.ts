@@ -183,6 +183,7 @@ check("a frame time at the duration is refused as bad_value", late.status >= 400
 check("every response carries nosniff and a framing restriction", [page, st0, fr].every((r) => r.headers["x-content-type-options"] === "nosniff" && r.headers["x-frame-options"] === "DENY" && String(r.headers["content-security-policy"]).includes("frame-ancestors 'none'")), [page, st0, fr].map((r) => r.headers));
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
+await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   renameSync(srcAbs, keep);
@@ -211,11 +212,13 @@ check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] 
   check("a thumbnail follows the file: replaced in place -> a new picture, header no-cache", second.status === 200 && !second.body.equals(first.body) && second.headers["cache-control"] === "no-cache" && first.headers["cache-control"] === "no-cache", [first.status, second.status, first.headers["cache-control"], second.headers["cache-control"]]);
 }
 { // a replacement whose mtime was set back to the old value is still a new picture: the key also holds the size
-  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep", was = statSync(srcAbs);
-  const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
+  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
+  const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
+  utimesSync(srcAbs, sec, sec);
+  const was = statSync(srcAbs), first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
   renameSync(srcAbs, keep);
   ff("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-pix_fmt", "yuv420p", srcAbs);
-  utimesSync(srcAbs, was.atimeMs / 1000, was.mtimeMs / 1000);
+  utimesSync(srcAbs, sec, sec);
   const sameMtime = statSync(srcAbs).mtimeMs === was.mtimeMs && statSync(srcAbs).size !== was.size;
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
   rmSync(srcAbs); renameSync(keep, srcAbs);
