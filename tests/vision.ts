@@ -1426,11 +1426,12 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
       fetched.length = 0;
       serve(good);
       const ok = await inCache(P, () => go(jobs.matte(), true)), file = join(P, "models", "u2netp", "u2netp.onnx"), modeOf = () => (existsSync(file) ? lstat(file).mode & 0o777 : null);
-      const umask = Number.parseInt(spawnSync("sh", ["-c", "umask"], { encoding: "utf8" }).stdout.trim(), 8);
-      check("a good u2netp download is written once, as the only file, at mode 0644", fetched.join() === U.url && existsSync(file) && readFileSync(file).equals(good)
-        && readdirSync(join(P, "models", "u2netp")).join() === "u2netp.onnx" && modeOf() === (0o644 & ~umask), { fetched, mode: modeOf(), umask });
+      // Windows has no POSIX modes: Node reports a file that is not read-only as 0666 there
+      const want = process.platform === "win32" ? 0o666 : 0o644 & ~Number.parseInt(spawnSync("sh", ["-c", "umask"], { encoding: "utf8" }).stdout.trim(), 8);
+      check("a good u2netp download is written once, as the only file, at mode 0644 (0666 on Windows)", fetched.join() === U.url && existsSync(file) && readFileSync(file).equals(good)
+        && readdirSync(join(P, "models", "u2netp")).join() === "u2netp.onnx" && modeOf() === want, { fetched, mode: modeOf(), want });
       check("the helper is pointed at the verified file: U2NET_HOME is the cache whose models/u2netp/u2netp.onnx holds the checked bytes when the helper starts",
-        ok.runs === 1 && ok.run.home === P && ok.run.model?.sha === sha(good) && ok.run.model.mode === (0o644 & ~umask), ok.run);
+        ok.runs === 1 && ok.run.home === P && ok.run.model?.sha === sha(good) && ok.run.model.mode === want, ok.run);
       fetched.length = 0;
       await inCache(P, () => go(jobs.matte(), true));
       check("a cached u2netp is not fetched again", fetched.length === 0, fetched);
