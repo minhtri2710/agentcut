@@ -209,12 +209,13 @@ console.log("still image (.png / .webp)");
   if (process.platform !== "win32") { // the stand-in ffmpeg is a shell script
     // FFmpeg 8.0.x cannot decode a lossy WebP with transparency: the error names the FFmpeg found and the versions that work. Told by
     // the version and by the file failing on its own, so another build, or a failure elsewhere in the decode, gets the plain error. A stand-in ffmpeg
-    // reports the version and fails the decode; FAKE_FILE_FAILS fails the file's own decode (-f null) too.
+    // reports the version and fails the decode, and answers the file's own decode (-f null) itself, never with the FFmpeg installed (an 8.0.x one fails it):
+    // it fails with FAKE_FILE_FAILS set and succeeds without.
     const real = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), bin = join(tmp, "ffmpeg8-bin"), D8 = join(tmp, "still-ff8");
     api.create(D8, { width: W, height: H, fps: 24 });
     await applyLatest(D8, [{ op: "add_clip", track: "overlay", src: so("lo.webp"), at: 0, duration: 1 }]);
     mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*) echo "ffmpeg version $FAKE_FFMPEG_VERSION Copyright"; exit 0;; *"-f null"*) [ -n "$FAKE_FILE_FAILS" ] && { echo "$FAKE_FFMPEG_ERR" >&2; exit 1; };; *lo.webp*) echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*) echo "ffmpeg version $FAKE_FFMPEG_VERSION Copyright"; exit 0;; *"-f null"*) [ -n "$FAKE_FILE_FAILS" ] || exit 0; echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; *lo.webp*) echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
     const decodeWith = (version: string, err = "[dec:webp @ 0x1] Decoding error: Invalid data found when processing input", fileFails = true) => {
       const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "../src/api.ts"))}); try { await api.frame(${JSON.stringify(D8)}, 0.5, { out: ${JSON.stringify(join(tmp, `ff8-${version}.png`))}, scale: 1 }); console.log("{}"); } catch (e) { console.log(JSON.stringify({ code: e.code, message: e.message, hint: e.hint })); }`;
       const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_FFMPEG_VERSION: version, FAKE_FFMPEG_ERR: err, FAKE_FILE_FAILS: fileFails ? "1" : "" } });
