@@ -309,7 +309,7 @@ ${passThrough(real)}`);
   fakeBin(bin, "whisper-cli", "process.exit(0);");
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); while (performance.now() - t < ms && !cond()) await sleep(25); return !!cond(); };
+  const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
   const waitPid = async () => { await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 0, 10_000); return existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) || 0 : 0; };
   // the stand-in sleeps 60 s, so a child gone within 5 s shows the server stopped it
   const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !alive(pid), 5000)); if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); return ok; };
