@@ -837,16 +837,21 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("a file dropped on the Media tab is copied into the project's media/ and imported", await untilFile((tl) => Object.keys(tl.assets).length === before + 1 && Object.values(tl.assets).some((a: any) => /media[\\/]dropped\.jpg$/.test(a.path)))
       && existsSync(join(dir, "media", "dropped.jpg")), { paths: Object.values(load().assets).map((a: any) => a.path), msg: await js(`$("msg").textContent`) });
     await until("dropped listed", `${atRev(load().revision)} && document.querySelectorAll("#mlist .asset").length === ${before + 1}`);
-    { // a drop whose first file is past the upload limit: nothing lands, and the message names the file that was never sent
-      process.env.AGENTCUT_UPLOAD_MAX_MB = String(1000 / 2 ** 20); // 1000 bytes; the server is in this process and reads it per upload
+    { // a drop of three files whose second is past the upload limit: the first lands and is imported, the message names the one never sent
+      const jpgPath = String(load().assets[jpgId].path), jpgSize = readFileSync(resolve(dir, jpgPath)).length;
+      process.env.AGENTCUT_UPLOAD_MAX_MB = String((jpgSize + 100) / 2 ** 20); // just past the jpg; the server is in this process and reads it per upload
       const revDrop = load().revision;
-      await js(`(function(){
-        var dt = new DataTransfer(); dt.items.add(new File([new Uint8Array(2000)], "big.jpg", { type: "image/jpeg" })); dt.items.add(new File([new Uint8Array(10)], "after.jpg", { type: "image/jpeg" }));
-        $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
-      })()`);
-      check("  a drop stopped by a file past the upload limit names the files it did not send, and nothing is imported", await until("not uploaded", `$("msg").className === "err" && $("msg").textContent.indexOf("big.jpg") >= 0 && $("msg").textContent.endsWith(${JSON.stringify(t("notUploaded", "after.jpg"))})`)
-        && load().revision === revDrop && !existsSync(join(dir, "media", "big.jpg")) && !existsSync(join(dir, "media", "after.jpg")), await js(`$("msg").textContent`));
-      delete process.env.AGENTCUT_UPLOAD_MAX_MB;
+      try {
+        await js(`(async function(){
+          var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();
+          dt.items.add(new File([b], "first.jpg", { type: "image/jpeg" })); dt.items.add(new File([new Uint8Array(${jpgSize} + 1000)], "big.jpg", { type: "image/jpeg" })); dt.items.add(new File([new Uint8Array(10)], "after.jpg", { type: "image/jpeg" }));
+          $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+        })()`);
+        check("  a drop stopped by a file past the upload limit keeps what it imported before it, and names the files it did not send", await until("not uploaded", `$("msg").className === "err" && $("msg").textContent.indexOf("big.jpg") >= 0 && $("msg").textContent.endsWith(${JSON.stringify(t("notUploaded", "after.jpg"))})`)
+          && load().revision === revDrop + 1 && Object.values(load().assets).some((a: any) => /media[\\/]first\.jpg$/.test(a.path)) && !existsSync(join(dir, "media", "big.jpg")) && !existsSync(join(dir, "media", "after.jpg")),
+          { msg: await js(`$("msg").textContent`), rev: load().revision, revDrop });
+      } finally { delete process.env.AGENTCUT_UPLOAD_MAX_MB; }
+      await until("first listed", atRev(load().revision));
     }
     await js(`(function(){
       var item = [].filter.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset === ${JSON.stringify(jpgId)}; })[0], dt = new DataTransfer();
