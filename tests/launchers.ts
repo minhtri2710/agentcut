@@ -210,6 +210,30 @@ else {
   registry.close();
 }
 
+console.log("test runner deadline");
+{ // a suite that hangs is cut at its deadline: it fails by name with the deadline, it and every process under it are killed, and the next suite still runs
+  const d = join(tmp, "runner"), pids = join(d, "pids"), hang = join(d, "hang.ts"), ok = join(d, "ok.ts");
+  mkdirSync(d, { recursive: true });
+  writeFileSync(hang, `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+writeFileSync(${JSON.stringify(pids)}, process.pid + " " + c.pid);
+setInterval(() => {}, 1000);
+`);
+  writeFileSync(ok, `console.log("ok suite ran");\n`);
+  const t0 = performance.now();
+  const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang, ok], { encoding: "utf8", timeout: 30_000 });
+  const secs = (performance.now() - t0) / 1000;
+  const listed = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let left = listed.filter(alive);
+  for (let i = 0; i < 60 && left.length; i++) { await new Promise((res) => setTimeout(res, 50)); left = listed.filter(alive); }
+  for (const p of left) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
+    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
+    { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"}  (${tmp})`);
 if (!failures()) rmSync(tmp, { recursive: true, force: true });
 process.exit(failures() ? 1 : 0);
