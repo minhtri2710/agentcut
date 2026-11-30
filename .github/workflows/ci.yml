@@ -24,6 +24,9 @@ jobs:
       - name: probe the split uv fake under three helper-spawn variants
         if: always()
         run: bun --no-install diag/uvsplit.ts
+      - name: probe the ffmpeg shim killed mid-encode
+        if: always()
+        run: bun --no-install diag/shim.ts
       - name: jobs.ts unmutated (fix-child-reaper + diag stack)
         if: always()
         run: bun --no-install tests/jobs.ts
