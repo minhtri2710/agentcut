@@ -2,7 +2,6 @@
 // parallel worker processes (one Skia compositor per core pair) and joined losslessly.
 // Output options: codec (h264 | hevc | prores | prores_4444 | vp9 | auto by extension), alpha (transparent video in
 // .mov ProRes 4444 / .webm VP9), and audio-only exports (.wav .mp3 .m4a .aac .flac) that skip video entirely.
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -11,7 +10,7 @@ import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg } from "./media.ts";
-import { run, selfCommand, stopOnAbort } from "./proc.ts";
+import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
@@ -155,7 +154,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   const args = ["-v", "error", "-y", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${r.W}x${r.H}`, "-r", String(fps), ...inp("pipe:0")];
   if (audio) args.push(...inp(audio.wav), "-map", "0:v", "-map", "1:a");
   args.push(...v, ...(audio ? audio.a : ["-an"]), "-t", (n / fps).toFixed(6), out);
-  const enc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+  const enc = spawnChild("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
   let err = "";
   enc.stderr!.on("data", (d) => { if (err.length < 4000) err += d; });
   const exited = once(enc, "exit");
@@ -300,7 +299,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       await Promise.allSettled([guarded(mix(stop.signal)), ...jobs.map((job, k) => guarded((async () => {
         const jf = join(tmp, `job${k}.json`);
         createFile(jf, JSON.stringify(job));
-        const p = spawn(cmd[0], [...cmd.slice(1), jf], { stdio: ["ignore", "pipe", "pipe"] });
+        const p = spawnChild(cmd[0], [...cmd.slice(1), jf], { stdio: ["ignore", "pipe", "pipe"] });
         stopOnAbort(p, stop.signal);
         let err = "", buf = "", failure: EditError | undefined;
         p.stderr!.on("data", (d) => { if (err.length < 4000) err += d; });

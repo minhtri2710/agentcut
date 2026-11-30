@@ -186,6 +186,7 @@ function num(v: any, name: string): number | undefined {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  if (argv[0] === "__reaper") { const { runReaper } = await import("./reaper.ts"); runReaper(argv[1]); return; }
   if (argv[0] === "__segment") { const { runSegmentMain } = await import("./segment-worker.ts"); await runSegmentMain(argv[1]); return; }
   const { flags: f, pos, missing } = parseArgs(argv);
   pretty = !!f.pretty || !!process.stdout.isTTY;
