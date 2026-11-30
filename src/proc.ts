@@ -22,6 +22,9 @@ export function selfCommand(moduleName: string, compiledArgs: string[], importUr
   return { command: process.execPath, args: [...flags, join(dirname(here), `${moduleName}${extname(here)}`)] };
 }
 
+// read once: the OS this process runs on does not change, while a test may present another platform to the code it runs (tts engine rows do)
+const onWindows = process.platform === "win32";
+
 interface Reaper { ch: ChildProcess; fd: number; live: number; lost: boolean }
 let reaper: Reaper | undefined;
 const lostError = () => new EditError("this AgentCut process's reaper (which stops its child processes if it is killed) has exited, so it starts no more of them",
@@ -56,7 +59,7 @@ export const reaperPid = () => reaper?.ch.pid;
  *  (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and `detached` are ignored. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
   const { group, ...o } = opts;
-  if (process.platform === "win32") return spawn(cmd, args, { windowsHide: true, ...o }); // MUTATION: the caller's detached reaches Windows // in this process's job object
+  if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o }); // MUTATION: the caller's detached reaches Windows
   const r = guard();
   const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   const pid = ch.pid;
