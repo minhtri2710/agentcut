@@ -184,10 +184,17 @@ console.log("still image (.png / .webp)");
     const { r } = await shot(f, o);
     const i = existsSync(so(f)) ? (await api.probe(so(f))) : null;
     check(`${name}: written, kind image, alpha, canvas size`, i?.kind === "image" && i.alpha === true && i.width === W && i.height === H && r.alpha === true && r.width === W && r.height === H, { r, i });
-    if (chunk === "ALPH" && (() => { const v = parseFfmpegVersion(ffmpegVersion()); return v?.[0] === 8 && v[1] === 0; })()) {
-      // told by the version, not by the error: remove this skip once CI's FFmpeg is no longer 8.0.x (ubuntu-latest's apt ffmpeg in 2026-11)
-      console.log(`  - skipped: ${name}: decoding it back (FFmpeg ${ffmpegVersion().split(" ")[2]} cannot decode a lossy WebP with transparency; 7.1 and 9.0 can)`);
+    const v = parseFfmpegVersion(ffmpegVersion());
+    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0) {
+      // this FFmpeg cannot decode the file back (8.0.x fails on lossy WebP with transparency; 7.1 and 9.0 can): reading it is the named error instead
+      // (ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11)
       check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk, existsSync(so(f)) && chunks(so(f)));
+      const dir = join(tmp, `still-in-${f}`);
+      api.create(dir, { width: W, height: H, fps: 24 });
+      await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: so(f), at: 0, duration: 1 }]);
+      const e: any = await api.frame(dir, 0.5, { out: join(dir, "previews", "x.png"), scale: 1 }).catch((x) => x);
+      check(`${name}: FFmpeg ${v.join(".")} cannot decode it back: decode_failed naming that FFmpeg, the hint names 9.0 or newer and 7.1 or older`,
+        e?.code === "decode_failed" && e.message.includes(v.join(".")) && /9\.0/.test(e.hint ?? "") && /7\.1/.test(e.hint ?? ""), e && { code: e.code, message: e.message, hint: e.hint });
       continue;
     }
     check(`${name}: transparent corner, opaque centre`, existsSync(so(f)) && corner(so(f))[3] === 0 && red(centre(so(f))), existsSync(so(f)) && { c: corner(so(f)), m: centre(so(f)) });
