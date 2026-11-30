@@ -96,7 +96,7 @@ console.log("filters");
     finally { Object.defineProperty(process, "platform", platform); }
   }
   check("lut at a path with filtergraph-special characters is applied", Math.abs(b0[0] - b0[1]) < 8 && b1[0] > 200 && b1[1] < 40 && b1[2] < 40, { b0, b1 });
-  {
+  if (!win) { // Windows drops a trailing space from a file name, so there is no such file to name
     // a file name that ends in a space: ffmpeg must be handed that exact name (the name is not a recognised LUT type, which is what the message shows)
     const sp = join(dir, "trail.cube ");
     writeFileSync(sp, all("1 0 0"));

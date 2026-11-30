@@ -184,14 +184,16 @@ check("every response carries nosniff and a framing restriction", [page, st0, fr
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
 await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
+/** renameSync or rmSync, retried on Windows while the file a just-ended ffmpeg read or wrote is still busy (released a moment after the process exits) */
+const settled = async (f: () => void) => { for (let i = 0; ; i++) { try { return f(); } catch (e: any) { if (i > 40 || !["EBUSY", "EPERM"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); } } };
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   let thumb: Awaited<ReturnType<typeof raw>>;
   try {
     ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=64x64:r=10:d=1", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1", "-map", "0:v", "-map", "1:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-disposition:v:0", "0", "-disposition:v:1", "default", srcAbs);
     thumb = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  } finally { rmSync(srcAbs, { force: true }); renameSync(keep, srcAbs); }
+  } finally { await settled(() => rmSync(srcAbs, { force: true })); await settled(() => renameSync(keep, srcAbs)); }
   const rgb = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: thumb.body }).stdout;
   check("a thumbnail reads the first video stream, not the default stream", thumb.status === 200 && rgb.length === 3 && rgb[0] < 30 && rgb[1] > 200 && rgb[2] < 30, [...rgb]);
 }
@@ -205,10 +207,10 @@ await api.closeFrameCache(dir); // its cached decoders hold the media open, and 
 { // the file behind an asset changes (replaced in place): the next thumbnail is the new picture, and none is cached by the browser
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", srcAbs);
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: replaced in place -> a new picture, header no-cache", second.status === 200 && !second.body.equals(first.body) && second.headers["cache-control"] === "no-cache" && first.headers["cache-control"] === "no-cache", [first.status, second.status, first.headers["cache-control"], second.headers["cache-control"]]);
 }
 { // a replacement whose mtime was set back to the old value is still a new picture: the key also holds the size
@@ -216,12 +218,12 @@ await api.closeFrameCache(dir); // its cached decoders hold the media open, and 
   const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
   utimesSync(srcAbs, sec, sec);
   const was = statSync(srcAbs), first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-pix_fmt", "yuv420p", srcAbs);
   utimesSync(srcAbs, sec, sec);
   const sameMtime = statSync(srcAbs).mtimeMs === was.mtimeMs && statSync(srcAbs).size !== was.size;
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: a replacement of another size with the old mtime -> a new picture", sameMtime && second.status === 200 && !second.body.equals(first.body), [sameMtime, first.status, second.status]);
 }
 { // a thumbnail is the picture at its time where an input seek there does not land: near the picture's start of an flv (h264, sound) or an avi (mpeg4, B-frames), and in an mpegts with a keyframe each second (its seek can land after the target)
