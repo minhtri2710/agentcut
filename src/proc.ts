@@ -56,7 +56,7 @@ export const reaperPid = () => reaper?.ch.pid;
  *  (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and `detached` are ignored. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
   const { group, ...o } = opts;
-  if (process.platform === "win32") return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
+  if (process.platform === "win32") return spawn(cmd, args, { windowsHide: true, ...o }); // MUTATION: the caller's detached reaches Windows // in this process's job object
   const r = guard();
   const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   const pid = ch.pid;

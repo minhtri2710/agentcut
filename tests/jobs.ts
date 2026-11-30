@@ -569,7 +569,7 @@ for (const [kind, mode] of [["prepare", "deaf"], ["render", "silent"]] as const)
 }
 { // a helper that is not the server's own child, as python under uv: on Windows it and its ffmpeg are in no job object of the server's, and leave on
   // their stdin's end (on POSIX the reaper kills uv's group, which holds them)
-  const r = await stopDuring("prepare", "kill", "silent", { FAKE_UV_SPLIT: "1" });
+  const r = await stopDuring("prepare", "kill", "deaf", { FAKE_UV_SPLIT: "1" }); // MUTATION: the helper ignores its stdin's end
   check(`R7: SIGKILL during a prepare whose helper runs under uv: uv, the helper and its ffmpeg (${r.procs.length} processes) are dead within 3 s`, r.working && r.procs.length >= 4 && r.exited && r.gone, r);
 }
 { // a child asked to lead its own process group, or even to be detached, still ends when its process is killed outright: on POSIX the reaper kills
