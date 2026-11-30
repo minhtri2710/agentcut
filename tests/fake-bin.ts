@@ -32,7 +32,7 @@ export const fakePath = (base: string) => base + EXE;
 /** Make `exe` (from fakePath) a stand-in that runs the JavaScript module `js`; writing again replaces the logic, the executable stays. */
 export function writeFake(exe: string, js: string): string {
   mkdirSync(dirname(exe), { recursive: true });
-  writeFileSync(join(dirname(exe), `${basename(exe, EXE || undefined)}.mjs`), js);
+  writeFileSync(join(dirname(exe), `${basename(exe).replace(/\.exe$/i, "")}.mjs`), js); // the name the host looks for
   if (!existsSync(exe)) try { linkSync(hostExe(), exe); } catch { copyFileSync(hostExe(), exe); }
   return exe;
 }

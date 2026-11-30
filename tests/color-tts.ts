@@ -1,9 +1,10 @@
 // Colour grading (color field -> FFmpeg), scopes, and TTS provider selection / HTTP request building (local server, no network).
 // Run: bun tests/color-tts.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-colortts-"));
@@ -176,22 +177,24 @@ check("piper without a model is a missing_dependency", await rejectsCode(() => A
     check("espeak voice names like en-us and en+f3 pass the voice check", (await Promise.all(["en-us", "en+f3", "vi", "mb-en1"].map(bv))).every((r) => r?.code !== "bad_voice"));
   } finally { Object.defineProperty(process, "platform", platform); }
 }
+// presented as linux, whose lookup takes a program name without .exe: Windows starts only .exe files, so these rows run elsewhere
 if (process.platform !== "win32") {
   // an espeak-ng stand-in (first on PATH, presented as linux): it lists two voices and fails for a voice it does not list
   const eDir = join(tmp, "fake-espeak");
   mkdirSync(eDir);
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-ar", "22050", join(eDir, "ok.wav"));
-  writeFileSync(join(eDir, "espeak-ng"), `#!/bin/sh
-d=$(dirname "$0")
-out=; voice=
-while [ $# -gt 0 ]; do case "$1" in --voices) printf 'Pty Language       Age/Gender VoiceName          File                 Other Languages\\n 5  en-us          --/M      English_(America)  gmw/en-US            (en 3)\\n 5  vi             --/M      Vietnamese         aav/vi\\n 5  zh-cmn         --/M      Chinese_(Mandarin) sit/cmn              (zh-cmn 5)(zh 5)\\n'; exit 0;; --voices=mb) printf 'Pty Language       Age/Gender VoiceName          File                 Other Languages\\n 5  en             M         english-mb-en1     mb/mb-en1            (en 2)\\n'; exit 0;; -w) out=$2;; -v) voice=$2;; esac; shift; done
-[ -f "$d/broken" ] && { echo "synthesis broke" >&2; exit 1; }
-case "$voice" in ""|en-us|en-us+f3|vi) cp "$d/ok.wav" "$out";; *) echo "Failed to read voice $voice" >&2; exit 1;; esac
-`);
-  chmodSync(join(eDir, "espeak-ng"), 0o755);
+  const head = "Pty Language       Age/Gender VoiceName          File                 Other Languages\n";
+  const espeak = `${ARGS}const d = (await import("node:path")).dirname(process.execPath);
+if (args.includes("--voices")) { process.stdout.write(${JSON.stringify(head + " 5  en-us          --/M      English_(America)  gmw/en-US            (en 3)\n 5  vi             --/M      Vietnamese         aav/vi\n 5  zh-cmn         --/M      Chinese_(Mandarin) sit/cmn              (zh-cmn 5)(zh 5)\n")}); process.exit(0); }
+if (args.includes("--voices=mb")) { process.stdout.write(${JSON.stringify(head + " 5  en             M         english-mb-en1     mb/mb-en1            (en 2)\n")}); process.exit(0); }
+if (fs.existsSync(d + "/broken")) { process.stderr.write("synthesis broke\\n"); process.exit(1); }
+const voice = after("-v") ?? "";
+if (["", "en-us", "en-us+f3", "vi"].includes(voice)) fs.copyFileSync(d + "/ok.wav", after("-w"));
+else { process.stderr.write("Failed to read voice " + voice + "\\n"); process.exit(1); }`;
+  fakeBin(eDir, "espeak-ng", espeak);
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!, pathWas = process.env.PATH;
   Object.defineProperty(process, "platform", { value: "linux" });
-  process.env.PATH = `${eDir}:${pathWas}`;
+  process.env.PATH = `${eDir}${delimiter}${pathWas}`;
   try {
     const speak = async (v: string) => { try { await AN.tts("x", join(tmp, "e.wav"), v); return null; } catch (e: any) { return e; } };
     const bad = await speak("zz-nope");
@@ -202,36 +205,31 @@ case "$voice" in ""|en-us|en-us+f3|vi) cp "$d/ok.wav" "$out";; *) echo "Failed t
     check("espeak: a failing synthesis with a voice only the mbrola listing shows is a tts_failed, not a bad_voice", mb?.code === "tts_failed", mb && { code: mb.code, msg: mb.message });
     check("espeak: an installed voice, with or without a variant, synthesizes", (await speak("vi")) === null && (await speak("en-us+f3")) === null);
     const plain = join(tmp, "fake-espeak-plain");
-    mkdirSync(plain);
-    copyFileSync(join(eDir, "espeak-ng"), join(plain, "espeak"));
-    chmodSync(join(plain, "espeak"), 0o755);
+    fakeBin(plain, "espeak", espeak);
     copyFileSync(join(eDir, "ok.wav"), join(plain, "ok.wav"));
-    process.env.PATH = [plain, ...pathWas!.split(":").filter((d) => !existsSync(join(d, "espeak-ng")))].join(":"); // a real espeak-ng would be preferred over the stand-in espeak
+    process.env.PATH = [plain, ...pathWas!.split(delimiter).filter((d) => !existsSync(join(d, "espeak-ng")))].join(delimiter); // a real espeak-ng would be preferred over the stand-in espeak
     const badPlain = await speak("zz-nope");
     check("espeak: the hint names the binary that ran (espeak, not espeak-ng)", badPlain?.code === "bad_voice" && /espeak --voices/.test(badPlain.hint ?? "") && !/espeak-ng/.test(badPlain.hint ?? ""), badPlain && { code: badPlain.code, hint: badPlain.hint });
-    process.env.PATH = `${eDir}:${pathWas}`;
+    process.env.PATH = `${eDir}${delimiter}${pathWas}`;
     writeFileSync(join(eDir, "broken"), "");
     const broke = await speak("vi");
     check("espeak: a failure with an installed voice stays tts_failed", broke?.code === "tts_failed", broke && { code: broke.code, msg: broke.message });
   } finally { Object.defineProperty(process, "platform", platform); process.env.PATH = pathWas; }
 }
-if (process.platform !== "win32") {
+{
   // the SAPI branch: the platform is presented as win32 and a fake `powershell` (in the test tmp, first on PATH) stands in for the real one.
   // The voice and the output path must reach it as the two named variables, never as script text.
   const fakeDir = join(tmp, "fake-ps");
   mkdirSync(fakeDir);
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-ar", "22050", join(fakeDir, "ok.wav"));
-  const fake = join(fakeDir, "powershell");
-  writeFileSync(fake, `#!/bin/sh
-d=$(dirname "$0")
-cat > /dev/null
-printf '%s\\0' "$@" > "$d/argv"
-printf '%s' "$AGENTCUT_SAPI_VOICE" > "$d/voice"
-printf '%s' "$AGENTCUT_SAPI_OUT" > "$d/out"
-if [ -f "$d/unknown" ]; then printf 'Alpha Voice\\nBeta Voice\\n'; exit 3; fi
-[ -n "$AGENTCUT_SAPI_OUT" ] && cp "$d/ok.wav" "$AGENTCUT_SAPI_OUT"
-`);
-  chmodSync(fake, 0o755);
+  const at = (f: string) => JSON.stringify(join(fakeDir, f));
+  const logic = `${ARGS}fs.readFileSync(0);
+fs.writeFileSync(${at("argv")}, args.map((a) => a + "\\0").join(""));
+fs.writeFileSync(${at("voice")}, process.env.AGENTCUT_SAPI_VOICE ?? "");
+fs.writeFileSync(${at("out")}, process.env.AGENTCUT_SAPI_OUT ?? "");
+if (fs.existsSync(${at("unknown")})) { process.stdout.write("Alpha Voice\\nBeta Voice\\n"); process.exit(3); }
+if (process.env.AGENTCUT_SAPI_OUT) fs.copyFileSync(${at("ok.wav")}, process.env.AGENTCUT_SAPI_OUT);`;
+  if (process.platform !== "win32") fakeBin(fakeDir, "powershell", logic); // a name without .exe, which win32 does not start
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const pathWas = process.env.PATH;
   const sapi = async (voice?: string, rate?: number) => {
@@ -239,7 +237,7 @@ if [ -f "$d/unknown" ]; then printf 'Alpha Voice\\nBeta Voice\\n'; exit 3; fi
     rmSync(out, { force: true });
     for (const f of ["argv", "voice", "out"]) rmSync(join(fakeDir, f), { force: true });
     Object.defineProperty(process, "platform", { value: "win32" });
-    process.env.PATH = `${fakeDir}:${pathWas}`;
+    process.env.PATH = `${fakeDir}${delimiter}${pathWas}`;
     try { await AN.tts("hello", out, voice, rate); return { out, err: null as any }; }
     catch (err: any) { return { out, err }; }
     finally { Object.defineProperty(process, "platform", platform); process.env.PATH = pathWas; }
@@ -253,8 +251,7 @@ if [ -f "$d/unknown" ]; then printf 'Alpha Voice\\nBeta Voice\\n'; exit 3; fi
       let listed = AN.ttsVoices();
       check("sapi: without powershell, the system provider and voices are unavailable",
         listed.providers.find((p) => p.name === "system")?.available === false && !listed.voices.some((v) => v.provider === "system"));
-      copyFileSync(fake, join(fakeDir, "powershell.exe"));
-      chmodSync(join(fakeDir, "powershell.exe"), 0o755);
+      writeFake(join(fakeDir, "powershell.exe"), logic);
       listed = AN.ttsVoices();
       check("sapi: with powershell, the system provider and default voice are available",
         listed.providers.find((p) => p.name === "system")?.available === true && listed.voices.some((v) => v.provider === "system" && v.name === "default"));
@@ -370,11 +367,13 @@ try {
   check("http error surfaces status, never the key", msg.startsWith("tts_failed") && msg.includes("401") && !msg.includes("SECRET"), msg);
 
   // piper: fake binary on PATH records argv/stdin and writes a wav
-  const bin = join(tmp, "bin"); mkdirSync(bin);
-  writeFileSync(join(bin, "piper"), `#!/bin/sh\necho "$1" >> "${tmp}/piper.calls"\necho "$@" > "${tmp}/piper.args"\ncat > "${tmp}/piper.stdin"\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && cp "${tmp}/reply.wav" "$2"; shift; done\n`);
-  chmodSync(join(bin, "piper"), 0o755);
+  const bin = join(tmp, "bin"), at = (f: string) => JSON.stringify(join(tmp, f));
+  fakeBin(bin, "piper", `${ARGS}fs.appendFileSync(${at("piper.calls")}, (args[0] ?? "") + "\\n");
+fs.writeFileSync(${at("piper.args")}, args.join(" ") + "\\n");
+fs.writeFileSync(${at("piper.stdin")}, fs.readFileSync(0));
+if (after("--output_file")) fs.copyFileSync(${at("reply.wav")}, after("--output_file"));`);
   writeFileSync(join(tmp, "vi.onnx"), ""); writeFileSync(join(tmp, "vi.onnx.json"), JSON.stringify({ language: { code: "vi_VN" } }));
-  Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, AGENTCUT_PIPER_MODEL: join(tmp, "vi.onnx"), AGENTCUT_TTS_PROVIDER: "piper" });
+  Object.assign(process.env, { PATH: `${bin}${delimiter}${process.env.PATH}`, AGENTCUT_PIPER_MODEL: join(tmp, "vi.onnx"), AGENTCUT_TTS_PROVIDER: "piper" });
   const pr = await AN.tts("Chào bạn", join(tmp, "piper.wav"), undefined, 350);
   const args = readFileSync(join(tmp, "piper.args"), "utf8");
   check("piper via env default: model, length_scale, text on stdin", pr.provider === "piper" && args.includes(`--model ${join(tmp, "vi.onnx")}`) && args.includes("--length_scale 0.500") && readFileSync(join(tmp, "piper.stdin"), "utf8") === "Chào bạn", args);
@@ -384,30 +383,29 @@ try {
   check("provider detection (voices) starts no piper", JSON.stringify(piperCalls()) === JSON.stringify(["--model"]) && api.voices().providers.find((p: any) => p.name === "piper")?.available === true, piperCalls());
 
   { // per-sentence synthesis: a fake piper that records each call and speaks 0.5 s per word without any pause (a sentence with a comma has a clause pause and a silent tail)
-    const binS = join(tmp, "bin-sentences"); mkdirSync(binS);
-    writeFileSync(join(binS, "piper"), `#!/bin/sh
-until mkdir "${tmp}/ps.lock" 2>/dev/null; do sleep 0.01; done
-n=$(cat "${tmp}/ps.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${tmp}/ps.n"
-rmdir "${tmp}/ps.lock"
-cat > "${tmp}/ps.in.$n"
-printf '%s' "$ORT_DISABLE_TELEMETRY" > "${tmp}/ps.ort.$n"
-[ "$(cat "${tmp}/ps.fail" 2>/dev/null)" = "$n" ] && { echo "boom" >&2; exit 1; }
-while [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && o="$2"; shift; done
-w=$(wc -w < "${tmp}/ps.in.$n" | tr -d ' ')
-[ "$w" -gt 0 ] || { echo "no words" >&2; exit 1; } # sine with duration 0 never ends
-if grep -q , "${tmp}/ps.in.$n"; then
-  # a clause sentence: 1.2 s, a 0.5 s pause, 0.6 s, then a 0.5 s silent tail
-  S="-f lavfi -t 0.5 -i anullsrc=r=22050:cl=mono"
-  ffmpeg -v error -y -f lavfi -t 1.2 -i "sine=frequency=400:sample_rate=22050" $S -f lavfi -t 0.6 -i "sine=frequency=400:sample_rate=22050" $S -filter_complex "[0][1][2][3]concat=n=4:v=0:a=1" "$o"
-else
-  ffmpeg -v error -y -f lavfi -i "sine=frequency=400:duration=$(awk "BEGIN{print $w*0.5}")" -ar 22050 "$o"
-fi
-`);
-    chmodSync(join(binS, "piper"), 0o755);
+    const binS = join(tmp, "bin-sentences"), T = JSON.stringify(tmp + "/");
+    // the call number comes from ps.n under a lock taken by an exclusive create (parts run in parallel)
+    fakeBin(binS, "piper", `${ARGS}const t = ${T}, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let lock;
+for (;;) { try { lock = fs.openSync(t + "ps.lock", "wx"); break; } catch { await wait(10); } }
+let n;
+try { n = (fs.existsSync(t + "ps.n") ? Number(fs.readFileSync(t + "ps.n", "utf8")) : 0) + 1; fs.writeFileSync(t + "ps.n", n + "\\n"); }
+finally { fs.closeSync(lock); fs.rmSync(t + "ps.lock"); }
+const input = fs.readFileSync(0, "utf8");
+fs.writeFileSync(t + "ps.in." + n, input);
+fs.writeFileSync(t + "ps.ort." + n, process.env.ORT_DISABLE_TELEMETRY ?? "");
+if (fs.existsSync(t + "ps.fail") && fs.readFileSync(t + "ps.fail", "utf8").trim() === String(n)) { process.stderr.write("boom\\n"); process.exit(1); }
+const o = after("--output_file"), w = input.split(/\\s+/).filter(Boolean).length;
+if (!w) { process.stderr.write("no words\\n"); process.exit(1); } // sine with duration 0 never ends
+// a clause sentence: 1.2 s, a 0.5 s pause, 0.6 s, then a 0.5 s silent tail
+const S = ["-f", "lavfi", "-t", "0.5", "-i", "anullsrc=r=22050:cl=mono"], tone = (d) => ["-f", "lavfi", "-t", d, "-i", "sine=frequency=400:sample_rate=22050"];
+const a = input.includes(",") ? [...tone("1.2"), ...S, ...tone("0.6"), ...S, "-filter_complex", "[0][1][2][3]concat=n=4:v=0:a=1", o]
+  : ["-f", "lavfi", "-i", "sine=frequency=400:duration=" + w * 0.5, "-ar", "22050", o];
+process.exit((await import("node:child_process")).spawnSync("ffmpeg", ["-v", "error", "-y", ...a], { stdio: "inherit" }).status ?? 1);`);
     const pathWas = process.env.PATH;
     const calls = () => Number(readFileSync(join(tmp, "ps.n"), "utf8").trim());
     const input = (i: number) => readFileSync(join(tmp, `ps.in.${i}`), "utf8");
-    process.env.PATH = `${binS}:${pathWas}`;
+    process.env.PATH = `${binS}${delimiter}${pathWas}`;
     try {
       writeFileSync(join(tmp, "ps.n"), "0");
       const text = "Một hai ba. Bốn năm? Sáu bảy tám chín!";
@@ -443,14 +441,13 @@ fi
         check("silent tail: the sentence's last word ends before its tail (3.8 s, span ends 4.3 s)", w("bảy.") && Math.abs(w("bảy.").end - 3.8) < 0.05 && Math.abs(w("Chín").start - 4.3) < 0.05, cw);
       }
       { // the join step fails (an ffmpeg wrapper refuses the concat demuxer): tts_failed "join", no output
-        const real = spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim();
-        const binJ = join(tmp, "bin-join"); mkdirSync(binJ);
-        writeFileSync(join(binJ, "ffmpeg"), `#!/bin/sh\ncase " $* " in *" concat "*) echo "refused" >&2; exit 1;; esac\nexec "${real}" "$@"\n`);
-        chmodSync(join(binJ, "ffmpeg"), 0o755);
+        const binJ = join(tmp, "bin-join");
+        fakeBin(binJ, "ffmpeg", `if (process.argv.slice(2).includes("concat")) { process.stderr.write("refused\\n"); process.exit(1); }
+${passThrough(realBin("ffmpeg"))}`);
         const joined = join(tmp, "ps-join.wav");
-        process.env.PATH = `${binJ}:${process.env.PATH}`;
+        process.env.PATH = `${binJ}${delimiter}${process.env.PATH}`;
         let err: any;
-        try { await AN.tts("Một hai. Ba bốn.", joined); } catch (e: any) { err = e; } finally { process.env.PATH = `${binS}:${pathWas}`; }
+        try { await AN.tts("Một hai. Ba bốn.", joined); } catch (e: any) { err = e; } finally { process.env.PATH = `${binS}${delimiter}${pathWas}`; }
         check("a failing join is tts_failed 'tts join failed' and leaves no output", err?.code === "tts_failed" && err.message.startsWith("tts join failed") && !existsSync(joined) && readdirSync(tmp).every((f) => !f.startsWith("ps-join")), err && { code: err.code, msg: err.message });
       }
 
@@ -482,8 +479,10 @@ fi
   const tok = (text: string, from: number, to: number) => ({ text, offsets: { from, to } });
   writeFileSync(join(tmp, "whisper.json"), JSON.stringify({ result: { language: "vi" }, transcription: [tok("“", 100, 200), tok(" Xin", 200, 500), tok(" chào", 500, 900), tok(" các", 900, 1100), tok(" bạn", 1100, 1400), tok(",", 1400, 1450),
     tok(" hôm", 1800, 2100), tok(" nay", 2100, 2400), tok("...", 2400, 2500), tok(" nhé", 3000, 3300), tok("!", 3300, 3350)] }));
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\necho "$1" >> "${tmp}/whisper.calls"\nprintf '%s\\n' "$@" > "${tmp}/whisper.args"\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && cp "${tmp}/whisper.json" "$2.json"; [ "$1" = "-f" ] && cp "$2" "${tmp}/whisper.wav"; shift; done\n`);
-  chmodSync(join(bin, "whisper-cli"), 0o755);
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.appendFileSync(${at("whisper.calls")}, (args[0] ?? "") + "\\n");
+fs.writeFileSync(${at("whisper.args")}, args.map((a) => a + "\\n").join(""));
+if (after("-of")) fs.copyFileSync(${at("whisper.json")}, after("-of") + ".json");
+if (after("-f")) fs.copyFileSync(after("-f"), ${at("whisper.wav")});`);
   writeFileSync(join(tmp, "fake.bin"), ""); // the model file: the engine is a stand-in, but the path is checked
   ff("-f", "lavfi", "-i", "sine=frequency=500:duration=4", join(tmp, "said.wav")); // long enough for the stand-in's words (to 3.35 s): word times stay within the media
   const tr = await AN.transcribe(join(tmp, "said.wav"), "vi", join(tmp, "fake.bin"));
@@ -582,10 +581,11 @@ fi
     // python whisper takes the same rules: it names its output after the wav it is given (a stand-in that does the same), and its text is rebuilt from the kept words
     {
       const binPy = join(tmp, "bin-py-range"), pathNow = process.env.PATH!, modelNow = process.env.AGENTCUT_WHISPER_MODEL;
-      mkdirSync(binPy);
-      const standIn = (json: string) => writeFileSync(join(binPy, "whisper"), `#!/bin/sh\ncp "$1" "${tmp}/py.wav"\nwav="$1"\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_dir" ] && od="$2"; shift; done\nn=$(basename "$wav" .wav)\nprintf '%s' '${json}' > "$od/$n.json"\n`, { mode: 0o755 });
+      // named after the wav it is given (its first argument), in --output_dir
+      const standIn = (json: string) => fakeBin(binPy, "whisper", `${ARGS}fs.copyFileSync(args[0], ${at("py.wav")});
+fs.writeFileSync((await import("node:path")).join(after("--output_dir"), (await import("node:path")).basename(args[0], ".wav") + ".json"), ${JSON.stringify(json)});`);
       standIn('{"language":"vi","text":" a b c d","segments":[{"words":[{"word":" a","start":0.1,"end":0.3},{"word":" b","start":1,"end":1},{"word":" c","start":2.8,"end":3.3},{"word":" d","start":3.3,"end":3.6}]}]}');
-      process.env.PATH = `${binPy}:${pathNow}`; delete process.env.AGENTCUT_WHISPER_MODEL;
+      process.env.PATH = `${binPy}${delimiter}${pathNow}`; delete process.env.AGENTCUT_WHISPER_MODEL;
       try {
         const py = await AN.transcribe(src, "vi", undefined, [2, 5]);
         check("python whisper: words are clamped to the range, a word past the end is dropped from words and from text", JSON.stringify(py.words.map((w: any) => [w.text, w.start, w.end])) === JSON.stringify([["a", 2.1, 2.3], ["b", 3, 3], ["c", 4.8, 5]]) && py.text === "a b c" && py.skipped_leading === 0, { w: py.words, t: py.text });
@@ -762,12 +762,12 @@ fi
       // two voiceovers in one batch, in the same millisecond: each gets its own file and keeps its own speech (a stand-in piper speaks 0.5 s per word)
       {
         const binV = join(tmp, "bin-vo"), pathNow = process.env.PATH; // sentences are synthesized in parallel: each call reads its own input file
-        mkdirSync(binV);
-        writeFileSync(join(binV, "piper"), `#!/bin/sh\ni=$(mktemp "${tmp}/vo.in.XXXXXX")\ncat > "$i"\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && o="$2"; shift; done\nw=$(wc -w < "$i" | tr -d ' ')\n[ "$w" -gt 0 ] || { echo "no words" >&2; exit 1; }\nexec ffmpeg -v error -y -f lavfi -i "sine=frequency=400:duration=$(awk "BEGIN{print $w*0.5}")" -ar 22050 "$o"\n`);
-        chmodSync(join(binV, "piper"), 0o755);
+        fakeBin(binV, "piper", `${ARGS}const w = fs.readFileSync(0, "utf8").split(/\\s+/).filter(Boolean).length;
+if (!w) { process.stderr.write("no words\\n"); process.exit(1); }
+process.exit((await import("node:child_process")).spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=400:duration=" + w * 0.5, "-ar", "22050", after("--output_file")], { stdio: "inherit" }).status ?? 1);`);
         const V2 = join(tmp, "two-vo");
         api.create(V2, { preset: "720p" });
-        process.env.PATH = `${binV}:${pathNow}`;
+        process.env.PATH = `${binV}${delimiter}${pathNow}`;
         Date.now = () => 1_700_000_000_000;
         try { await applyLatest(V2, [{ op: "add_voiceover", text: "Một hai.", voice: "piper" }, { op: "add_voiceover", text: "Ba bốn năm sáu.", voice: "piper" }]); }
         finally { Date.now = realNow; process.env.PATH = pathNow; }
@@ -777,7 +777,7 @@ fi
           && Math.abs(dur(clips[0]) - 1) < 0.1 && Math.abs(dur(clips[1]) - 2) < 0.1, { files, assets: clips.map((c: any) => c.asset), durs: clips.map(dur) });
 
         // a later op that analyses the voiceover's file: the file keeps its name from round to round, so the batch settles in 3 rounds and equals the two ops applied one after the other
-        process.env.PATH = `${binV}:${pathNow}`;
+        process.env.PATH = `${binV}${delimiter}${pathNow}`;
         const ac = new AbortController(), stop = setTimeout(() => ac.abort(), 20_000); // bound: an endless re-run ends here
         const V3 = join(tmp, "vo-then-silence"), V4 = join(tmp, "vo-then-silence-2"), speak = { op: "add_voiceover", text: "Một hai. Ba bốn.", voice: "piper" }, cut = { op: "remove_silence", id: "aud1" };
         api.create(V3, { preset: "720p", name: "vo" }); api.create(V4, { preset: "720p", name: "vo" });
@@ -797,16 +797,15 @@ fi
       // snap_to_beats on an audio file is an analysis too: 2 rounds and one save; the same file named twice in a batch is decoded once, and a later call reuses the decoded beats (a stand-in ffmpeg counts the beat decodes)
       {
         const binB = join(tmp, "bin-beats"), log = join(tmp, "beats.decodes"), clicks = join(tmp, "clicks.wav"), pathNow = process.env.PATH!;
-        const realFfmpeg = pathNow.split(":").map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
-        mkdirSync(binB);
-        writeFileSync(join(binB, "ffmpeg"), `#!/bin/sh\ncase "$*" in *"-f f32le"*) echo x >> '${log}';; esac\nexec '${realFfmpeg}' "$@"\n`, { mode: 0o755 });
+        fakeBin(binB, "ffmpeg", `if (process.argv.slice(2).join(" ").includes("-f f32le")) (await import("node:fs")).appendFileSync(${JSON.stringify(log)}, "x\\n");
+${passThrough(realBin("ffmpeg"))}`);
         ff("-f", "lavfi", "-i", "sine=f=1000:d=14,volume='lt(mod(t,0.5),0.05)':eval=frame", "-ar", "22050", clicks);
         const decodes = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0);
         const B = join(tmp, "beats-rounds"), cuts = [{ op: "add_clip", track: "main", src: join(m, "grey.mp4"), duration: 2 }, { op: "add_clip", track: "main", src: join(m, "grey.mp4"), duration: 2 }];
         api.create(B, { preset: "720p" });
         const bRev = (await applyLatest(B, cuts)).revision;
         const undoB = api.history(B).undo.length;
-        process.env.PATH = `${binB}:${pathNow}`;
+        process.env.PATH = `${binB}${delimiter}${pathNow}`;
         let b1: any, used = -1, n1 = -1, n2 = -1;
         try {
           rounds = 0;
@@ -822,7 +821,7 @@ fi
         ff("-f", "lavfi", "-i", "sine=f=1000:d=12,volume='lt(mod(t,0.5),0.05)':eval=frame", "-ar", "22050", other);
         const place = (from: string, at: Date) => { copyFileSync(from, swap); utimesSync(swap, at, at); };
         const snap = () => applyLatest(B, [{ op: "snap_to_beats", track: "main", beats: swap }]);
-        process.env.PATH = `${binB}:${pathNow}`;
+        process.env.PATH = `${binB}${delimiter}${pathNow}`;
         const seen: number[] = [];
         try {
           const n0 = decodes();
@@ -853,15 +852,27 @@ fi
   {
     const E = join(tmp, "asr-err"), tools = join(E, "tools"), ffLog = join(E, "ffmpeg.calls"), asrLog = join(E, "asr.calls"), ffFail = join(E, "ffmpeg.fail"), ffBlock = join(E, "ffmpeg.block");
     mkdirSync(tools, { recursive: true });
-    const realOf = (n: string) => (process.env.PATH ?? "").split(":").map((d) => join(d, n)).find((f) => existsSync(f))!;
-    for (const n of ["ffmpeg", "ffprobe"]) symlinkSync(realOf(n), join(tools, n));
-    const stubFf = join(E, "ff"); mkdirSync(stubFf);
-    writeFileSync(join(stubFf, "ffmpeg"), `#!/bin/sh\n[ "$1" = "-version" ] && exec '${realOf("ffmpeg")}' "$@"\necho "$*" >> '${ffLog}'\nif [ -e '${ffFail}' ]; then case "$*" in *16000*) echo "boom: cannot open the input" >&2; exit 1;; esac; fi\nif [ -e '${ffBlock}' ]; then case "$*" in *16000*) '${realOf("ffmpeg")}' "$@" || exit 1; for a; do last="$a"; done; mkdir "$(dirname "$last")/a.wav"; exit 0;; esac; fi\nexec '${realOf("ffmpeg")}' "$@"\n`, { mode: 0o755 });
-    const engine = (dir: string, name: string, body: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, name), `#!/bin/sh\necho "${name}" >> '${asrLog}'\n${body}`, { mode: 0o755 }); return dir; };
+    const realFf = realBin("ffmpeg");
+    for (const n of ["ffmpeg", "ffprobe"]) fakeBin(tools, n, passThrough(realBin(n)));
+    const stubFf = join(E, "ff"), q = JSON.stringify;
+    // records each call but -version; with ffFail an extraction (16000 Hz) fails, with ffBlock it runs and then a folder takes the place of a.wav beside its output
+    fakeBin(stubFf, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (args[0] === "-version") ${passThrough(realFf)}
+else {
+  fs.appendFileSync(${q(ffLog)}, line + "\\n");
+  if (fs.existsSync(${q(ffFail)}) && line.includes("16000")) { process.stderr.write("boom: cannot open the input\\n"); process.exit(1); }
+  else if (fs.existsSync(${q(ffBlock)}) && line.includes("16000")) {
+    if ((await import("node:child_process")).spawnSync(${q(realFf)}, args, { stdio: "inherit" }).status !== 0) process.exit(1);
+    const { dirname, join } = await import("node:path");
+    fs.mkdirSync(join(dirname(args.at(-1)), "a.wav")); process.exit(0);
+  } else ${passThrough(realFf)}
+}`);
+    const engine = (dir: string, name: string, body: string) => { fakeBin(dir, name, `(await import("node:fs")).appendFileSync(${q(asrLog)}, ${q(name + "\n")});\n${body}`); return dir; };
+    const stderr = (...lines: string[]) => `process.stderr.write(${q(lines.map((l) => l + "\n").join(""))});\n`;
     // whisper.cpp's own output for a language it does not know (exit 0, no json), captured from whisper-cli 1.9.5
-    const unknownLanguage = `printf '%s\\n' "whisper_lang_id: unknown language 'xx'" "error: unknown language 'xx'" "" "usage: whisper-cli [options] file0 file1 ..." "  -h,        --help                 [default] show this help message and exit" >&2\n`;
+    const unknownLanguage = stderr("whisper_lang_id: unknown language 'xx'", "error: unknown language 'xx'", "", "usage: whisper-cli [options] file0 file1 ...", "  -h,        --help                 [default] show this help message and exit");
     const pathWas = process.env.PATH, modelWas = process.env.AGENTCUT_WHISPER_MODEL;
-    const withPath = (...dirs: string[]) => { process.env.PATH = [...dirs, tools, "/usr/bin", "/bin"].join(":"); };
+    const withPath = (...dirs: string[]) => { process.env.PATH = [...dirs, tools].join(delimiter); };
     const len = 7.5, src = join(E, "len.wav"), still = join(E, "still.png"), model = join(tmp, "fake.bin");
     ff("-f", "lavfi", "-i", `sine=frequency=300:duration=${len}`, src);
     ff("-f", "lavfi", "-i", "color=c=red:size=64x64", "-frames:v", "1", still);
@@ -869,7 +880,7 @@ fi
     const started = (f: string) => (existsSync(f) ? readFileSync(f, "utf8").trim().split("\n") : []);
     try {
       process.env.AGENTCUT_WHISPER_MODEL = model;
-      const cli = engine(join(E, "cli"), "whisper-cli", `exit 0\n`);
+      const cli = engine(join(E, "cli"), "whisper-cli", "");
       withPath(cli, stubFf);
       let e = await err(() => AN.transcribe(join(E, "missing.wav"), "vi"));
       check("transcribe: a missing file is not_found and names the path", e.code === "not_found" && e.message.includes(join(E, "missing.wav")), e.message);
@@ -906,31 +917,31 @@ fi
       check("transcribe: a failed copy of the speech pieces is decode_failed with its cause, and starts no engine", e.code === "decode_failed" && e.message.includes("cannot prepare the audio extracted") && e.message.includes("EISDIR") && started(join(tmp, "whisper.calls")).length === heardBefore, { code: e.code, msg: e.message });
 
       // a failed engine: its first error line, or its exit status; usage text is not in the message
-      const usage = `echo "usage: whisper-cli [options] file0 file1 ..." >&2\necho "  -h, --help   show this help message and exit" >&2\n`;
-      for (const [label, body, want] of [["an error: line", `echo "whisper_init: loading failed" >&2\necho "error: failed to load the model" >&2\n${usage}exit 3\n`, "failed to load the model"], ["no error: line", `${usage}exit 3\n`, "3"]] as const) {
+      const usage = stderr("usage: whisper-cli [options] file0 file1 ...", "  -h, --help   show this help message and exit"), exit = (n: number) => `process.exitCode = ${n};\n`;
+      for (const [label, body, want] of [["an error: line", `${stderr("whisper_init: loading failed", "error: failed to load the model")}${usage}${exit(3)}`, "failed to load the model"], ["no error: line", `${usage}${exit(3)}`, "3"]] as const) {
         withPath(engine(join(E, "cli-fail"), "whisper-cli", body), stubFf);
         e = await err(() => AN.transcribe(src, "vi", model));
         check(`transcribe: a whisper.cpp failure with ${label} is asr_failed with a hint, and the message has no usage text`, e.code === "asr_failed" && e.message.includes(want) && !/usage|--help/.test(e.message) && !!e.hint, { code: e.code, msg: e.message });
       }
       // exit 0 and no output file: a language the engine does not know is bad_value (the value quoted); any other missing output is asr_failed, never internal
-      withPath(engine(join(E, "cli-lang"), "whisper-cli", `${unknownLanguage}exit 0\n`), stubFf);
+      withPath(engine(join(E, "cli-lang"), "whisper-cli", unknownLanguage), stubFf);
       e = await err(() => AN.transcribe(src, "xx", model));
       check("transcribe: whisper.cpp exits 0 with no output for an unknown language: bad_value naming the language", e.code === "bad_value" && e.message.includes("xx") && !/usage/.test(e.message), { code: e.code, msg: e.message });
-      withPath(engine(join(E, "cli-none"), "whisper-cli", `echo "error: failed to read the audio" >&2\nexit 0\n`), stubFf);
+      withPath(engine(join(E, "cli-none"), "whisper-cli", stderr("error: failed to read the audio")), stubFf);
       e = await err(() => AN.transcribe(src, "xx", model));
       check("transcribe: whisper.cpp exits 0 with no output and no language line: asr_failed with its error line, not internal", e.code === "asr_failed" && e.message.includes("failed to read the audio"), { code: e.code, msg: e.message });
       // python whisper: the model is a name (not checked), a failure gets the same treatment
       delete process.env.AGENTCUT_WHISPER_MODEL;
-      withPath(engine(join(E, "py"), "whisper", `echo "Traceback (most recent call last):" >&2\necho "ValueError: Unsupported language: xx" >&2\nexit 1\n`), stubFf);
+      withPath(engine(join(E, "py"), "whisper", stderr("Traceback (most recent call last):", "ValueError: Unsupported language: xx") + exit(1)), stubFf);
       e = await err(() => AN.transcribe(src, "xx", "base"));
       check("transcribe: python whisper failing on a language is bad_value naming it, and its model name is not checked as a path", e.code === "bad_value" && e.message.includes("xx") && !/Traceback/.test(e.message), { code: e.code, msg: e.message });
-      withPath(engine(join(E, "py-err"), "whisper", `echo "Traceback (most recent call last):" >&2\necho "RuntimeError: ran out of memory" >&2\nexit 1\n`), stubFf);
+      withPath(engine(join(E, "py-err"), "whisper", stderr("Traceback (most recent call last):", "RuntimeError: ran out of memory") + exit(1)), stubFf);
       e = await err(() => AN.transcribe(src, "vi", "base"));
       check("transcribe: another python whisper failure is asr_failed with its last exception line, not the traceback", e.code === "asr_failed" && e.message.includes("ran out of memory") && !/Traceback/.test(e.message), { code: e.code, msg: e.message });
-      withPath(engine(join(E, "py-code"), "whisper", `echo "Traceback (most recent call last):" >&2\nexit 1\n`), stubFf);
+      withPath(engine(join(E, "py-code"), "whisper", stderr("Traceback (most recent call last):") + exit(1)), stubFf);
       e = await err(() => AN.transcribe(src, "vi", "base"));
       check("transcribe: a python whisper failure with no exception line shows its exit status", e.code === "asr_failed" && e.message.includes("1") && !/Traceback/.test(e.message), { code: e.code, msg: e.message });
-      withPath(engine(join(E, "py-none"), "whisper", `exit 0\n`), stubFf);
+      withPath(engine(join(E, "py-none"), "whisper", ""), stubFf);
       e = await err(() => AN.transcribe(src, "vi"));
       check("transcribe: python whisper exiting 0 with no output is asr_failed", e.code === "asr_failed", { code: e.code, msg: e.message });
 
@@ -948,7 +959,7 @@ fi
 
       // add_captions reaches the same errors without passing api.transcribe
       process.env.AGENTCUT_WHISPER_MODEL = model;
-      withPath(engine(join(E, "cli-lang"), "whisper-cli", `${unknownLanguage}exit 0\n`), stubFf);
+      withPath(engine(join(E, "cli-lang"), "whisper-cli", unknownLanguage), stubFf);
       const Q = join(E, "proj");
       api.create(Q, { preset: "720p" });
       const was = JSON.stringify((await api.info(Q, "json")).timeline);
@@ -961,24 +972,24 @@ fi
   {
     const eng = join(tmp, "eng"), started = join(tmp, "eng.started");
     mkdirSync(eng);
-    const fake = (dir: string, n: string, extra = "") => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, n), `#!/bin/sh\necho "${n} $*" >> "${started}"\n${extra}`); chmodSync(join(dir, n), 0o755); };
+    const fake = (dir: string, n: string, extra = "") => fakeBin(dir, n, `${ARGS}fs.appendFileSync(${JSON.stringify(started)}, ${JSON.stringify(n + " ")} + args.join(" ") + "\\n");\n${extra}`);
     for (const n of ["whisper-cli", "piper", "uv"]) fake(eng, n);
-    const sysBin = process.platform === "darwin" ? "say" : "espeak-ng", engSys = join(tmp, "eng-sys"), engPy = join(tmp, "eng-py"); // separate dirs: PATH decides which of these exist
+    const sysBin = process.platform === "darwin" ? "say" : process.platform === "win32" ? "powershell" : "espeak-ng", engSys = join(tmp, "eng-sys"), engPy = join(tmp, "eng-py"); // separate dirs: PATH decides which of these exist
     fake(engSys, sysBin);
-    fake(engPy, "whisper", `while [ $# -gt 0 ]; do [ "$1" = "--output_dir" ] && printf '%s' '{"language":"vi","text":"Xin chào","segments":[{"words":[{"word":" Xin","start":0.1,"end":0.4},{"word":" chào","start":0.4,"end":0.8}]}]}' > "$2/a.json"; shift; done\n`);
+    fake(engPy, "whisper", `if (after("--output_dir")) fs.writeFileSync(after("--output_dir") + "/a.json", ${JSON.stringify('{"language":"vi","text":"Xin chào","segments":[{"words":[{"word":" Xin","start":0.1,"end":0.4},{"word":" chào","start":0.4,"end":0.8}]}]}')});`);
     writeFileSync(join(eng, "ggml.bin"), ""); writeFileSync(join(eng, "v.onnx"), "");
     const keys = ["PATH", "AGENTCUT_WHISPER_MODEL", "AGENTCUT_PIPER_MODEL", "AGENTCUT_UV", "AGENTCUT_TTS_PROVIDER"], was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
     const setEnv = (o: Record<string, string | undefined>) => { for (const [k, v] of Object.entries(o)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
     const engines = () => ({ transcribe: {}, tts: { providers: [] }, vision: { features: [] }, ...(api.capabilities() as any).engines }) as any; // an absent key fails its checks, not the run
     try {
-      setEnv({ PATH: eng, AGENTCUT_WHISPER_MODEL: join(eng, "ggml.bin"), AGENTCUT_PIPER_MODEL: join(eng, "v.onnx"), AGENTCUT_UV: join(eng, "uv"), AGENTCUT_TTS_PROVIDER: undefined });
+      setEnv({ PATH: eng, AGENTCUT_WHISPER_MODEL: join(eng, "ggml.bin"), AGENTCUT_PIPER_MODEL: join(eng, "v.onnx"), AGENTCUT_UV: fakePath(join(eng, "uv")), AGENTCUT_TTS_PROVIDER: undefined });
       let e = engines();
       check("engines.transcribe: whisper-cli on PATH + an existing model is available", e.transcribe.available === true && e.transcribe.engine === "whisper-cli" && e.transcribe.model === join(eng, "ggml.bin") && /auto/.test(e.transcribe.languages) && !e.transcribe.hint, e.transcribe);
       check("engines.tts: piper with a model is available, and the default provider are named",
         e.tts.default_provider === "system" && e.tts.providers.find((p: any) => p.name === "piper")?.available === true, e.tts);
       const system = () => engines().tts.providers.find((p: any) => p.name === "system")?.available;
       check("engines.tts: the system provider is not available without its engine on PATH", system() === false);
-      setEnv({ PATH: `${eng}:${engSys}` });
+      setEnv({ PATH: `${eng}${delimiter}${engSys}` });
       check("engines.tts: the system provider is available with its engine on PATH", system() === true);
       setEnv({ PATH: eng });
       check("engines.vision: AGENTCUT_UV pointing at a uv is available, with its ops and the matte_models pointer",
@@ -992,7 +1003,7 @@ fi
       setEnv({ AGENTCUT_WHISPER_MODEL: undefined, AGENTCUT_PIPER_MODEL: join(eng, "missing.onnx") });
       e = engines();
       check("engines.transcribe: a CLI without a model is not available, with a hint", e.transcribe.available === false && e.transcribe.engine === null && e.transcribe.model === null && /^whisper-cli found: set AGENTCUT_WHISPER_MODEL=/.test(e.transcribe.hint), e.transcribe);
-      setEnv({ PATH: `${eng}:${engPy}` });
+      setEnv({ PATH: `${eng}${delimiter}${engPy}` });
       check("engines.transcribe: python whisper on PATH without a model is available, with no model",
         engines().transcribe.available === true && engines().transcribe.engine === "whisper" && engines().transcribe.model === null && !engines().transcribe.hint, engines().transcribe);
       setEnv({ PATH: eng });
@@ -1001,7 +1012,7 @@ fi
       check("engines.transcribe: a model path that does not exist is not available, its engine is still the selected CLI, and the hint does not name a model argument", engines().transcribe.available === false && engines().transcribe.engine === "whisper-cli" && engines().transcribe.model === null && !/argument/.test(engines().transcribe.hint), engines().transcribe);
       check("capabilities started no engine binary (whisper-cli, piper, uv, the system engine, whisper)", !existsSync(started), existsSync(started) && readFileSync(started, "utf8"));
       // transcribe(), python branch: the one start of `whisper` is the transcription itself
-      setEnv({ PATH: `${eng}:${engPy}:${was.PATH}`, AGENTCUT_WHISPER_MODEL: undefined });
+      setEnv({ PATH: [eng, engPy, was.PATH].join(delimiter), AGENTCUT_WHISPER_MODEL: undefined });
       const py = await AN.transcribe(join(tmp, "reply.wav"), "vi"), runs = existsSync(started) ? readFileSync(started, "utf8").trim().split("\n") : [];
       check("transcribe (python whisper): started once, for the transcription itself (no probe call)", runs.length === 1 && runs[0].startsWith("whisper ") && runs[0].includes("--word_timestamps") && !runs[0].includes("--help")
         && py.text === "Xin chào" && py.words.map((w: any) => w.text).join() === "Xin,chào", { runs, py });
