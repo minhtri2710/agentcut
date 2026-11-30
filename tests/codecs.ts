@@ -3,7 +3,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
+import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS } from "./video-facts.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
@@ -442,16 +443,20 @@ console.log("alpha in vp8/vp9 webm sources");
     check("round trip: transparent area shows the red background", corner[0] > 240 && corner[1] < 16 && corner[2] < 16, corner);
     check("round trip: opaque video area is not red", !(c[0] > 240 && c[1] < 16 && c[2] < 16), c);
   }
-  if (process.platform !== "win32") { // an ffmpeg without the libvpx decoders: the alpha source fails closed
-    const real = (process.env.PATH ?? "").split(":").map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
+  { // an ffmpeg without the libvpx decoders: the alpha source fails closed
+    const real = realBin("ffmpeg");
     const bin = join(tmp, "nolibvpx");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\nif [ "$2" = "-decoders" ]; then "${real}" "$@" | grep -v libvpx; exit 0; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    fakeBin(bin, "ffmpeg", `const a = process.argv.slice(2);
+if (a[1] === "-decoders") {
+  const r = (await import("node:child_process")).spawnSync(${JSON.stringify(real)}, a, { encoding: "utf8" });
+  process.stdout.write(r.stdout.split("\\n").filter((l) => !l.includes("libvpx")).join("\\n")); process.exit(0);
+}
+${passThrough(real)}`);
     const code = `const {FrameSource}=await import(${JSON.stringify(join(import.meta.dir, "../src/media.ts"))});` +
       `const o={kind:"video",srcW:64,srcH:64,rate:24,fit:"fill",box:[64,64],facts:${JSON.stringify({ ...VIDEO_FACTS, format: "matroska,webm" })}};const t=(x)=>{try{new FrameSource({path:"a.webm",...o,...x});return "ok"}catch(e){return e.code+"|"+e.hint}};` +
       `console.log(JSON.stringify([t({codec:"vp9",alpha:true}),t({codec:"vp8",alpha:true}),t({codec:"vp9",alpha:false}),t({codec:"h264",alpha:true}),t({codec:"constructor",alpha:true})]))`;
     const c = spawnSync(process.execPath, ["--no-install", "-e", code], { cwd: tmp, encoding: "utf8",
-      env: { PATH: `${bin}:${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
+      env: { PATH: `${bin}${delimiter}${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
     const [a9, a8, op, h2, inherited] = JSON.parse(c.stdout || "[]");
     const hint = (x: string) => x.slice(x.indexOf("|") + 1);
     check("no libvpx decoder: alpha vp9 fails with missing_dependency and a hint naming libvpx-vp9",
@@ -462,11 +467,13 @@ console.log("alpha in vp8/vp9 webm sources");
     check("an inherited object key is not a codec", inherited === "ok", { inherited });
     { // a failed `-decoders` listing is not kept: the first alpha source fails closed, the next one works once the listing succeeds
       const flaky = join(tmp, "flaky");
-      mkdirSync(flaky);
-      writeFileSync(join(flaky, "ffmpeg"), `#!/bin/sh\nif [ "$2" = "-decoders" ] && [ ! -e "${join(flaky, "tried")}" ]; then : > "${join(flaky, "tried")}"; exit 1; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+      const tried = JSON.stringify(join(flaky, "tried"));
+      fakeBin(flaky, "ffmpeg", `const fs = await import("node:fs");
+if (process.argv[3] === "-decoders" && !fs.existsSync(${tried})) { fs.writeFileSync(${tried}, ""); process.exit(1); }
+${passThrough(real)}`);
       const two = code.replace(/console\.log\(JSON\.stringify\(\[.*$/, `console.log(JSON.stringify([t({codec:"vp9",alpha:true}),t({codec:"vp9",alpha:true})]))`);
       const f = spawnSync(process.execPath, ["--no-install", "-e", two], { cwd: tmp, encoding: "utf8",
-        env: { PATH: `${flaky}:${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
+        env: { PATH: `${flaky}${delimiter}${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
       const [first, second] = JSON.parse(f.stdout || "[]");
       check("a failed decoder listing is not cached", first?.startsWith("missing_dependency|") && second === "ok", { first, second, err: f.stderr.slice(0, 300) });
     }
@@ -915,15 +922,13 @@ console.log("decode and render failures");
     check("relink_asset with the same path records the picture's length, and the frame past it is then held", after?.data?.length > 100, after?.code ?? after?.message);
   }
   // N3/N4: the picture's last frame is decoded once per source, however often a jump past the end repeats, and nothing asks ffprobe
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "shim-bin"), log = join(tmp, "shim.log");
-    mkdirSync(bin);
-    for (const tool of ["ffmpeg", "ffprobe"]) {
-      const real = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
-      writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    }
+    for (const tool of ["ffmpeg", "ffprobe"])
+      fakeBin(bin, tool, `(await import("node:fs")).appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(tool)} + " " + process.argv.slice(2).join(" ") + "\\n");
+${passThrough(realBin(tool))}`);
     const PATH1 = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH1}`;
+    process.env.PATH = `${bin}${delimiter}${PATH1}`;
     const rs = new FrameSource({ path: join(m, "longaudio.mp4"), kind: "video", srcW: 64, srcH: 64, rate: 24, fit: "fill", box: [64, 64], srcDuration: 1, facts: (await api.probe(join(m, "longaudio.mp4"))) });
     const first = await rs.readAt(2.6).catch(() => Buffer.alloc(0));
     await rs.readAt(0.5);
@@ -1028,10 +1033,10 @@ console.log("decode and render failures");
 
   { // the subtitle sidecar a killed mux left beside the output: its name is derived from what embedSubtitles really uses
     const sdir = join(tmp, "sweep-sub"), bin = join(tmp, "fakebin-sub"), rec = join(tmp, "mux-args.txt"), video = join(sdir, "s.mp4");
-    mkdirSync(sdir); mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\nfor a; do echo "$a"; done > '${rec}'\nexit 1\n`, { mode: 0o755 });
+    mkdirSync(sdir);
+    fakeBin(bin, "ffmpeg", `(await import("node:fs")).writeFileSync(${JSON.stringify(rec)}, process.argv.slice(2).join("\\n") + "\\n"); process.exit(1);`);
     const { embedSubtitles } = await import("../src/subtitles.ts"), pathNow = process.env.PATH;
-    process.env.PATH = `${bin}:${pathNow}`;
+    process.env.PATH = `${bin}${delimiter}${pathNow}`;
     try { await embedSubtitles(video, [{ start: 0, end: 1, text: "x", clip: "c" }]); } catch { /* the stand-in fails the mux */ } finally { process.env.PATH = pathNow; }
     const args = readFileSync(rec, "utf8").trim().split("\n"), sidecar = basename(args[args.lastIndexOf("-i") + 1]);
     const other = HOST_TAG === "00000000" ? "11111111" : "00000000";

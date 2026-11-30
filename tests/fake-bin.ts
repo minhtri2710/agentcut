@@ -49,6 +49,8 @@ export function realBin(name: string, path = process.env.PATH ?? ""): string {
   throw new Error(`${name} is not on PATH`);
 }
 
-/** Logic text for a stand-in that hands its call to the real program `real` (stdio passed through) and exits with its status. */
+/** Logic text for a stand-in that hands its call to the real program `real` (stdio and catchable signals passed on) and exits with its status. */
 export const passThrough = (real: string) =>
-  `{ const r = (await import("node:child_process")).spawnSync(${JSON.stringify(real)}, process.argv.slice(2), { stdio: "inherit" }); process.exit(r.status ?? 1); }`;
+  `{ const c = (await import("node:child_process")).spawn(${JSON.stringify(real)}, process.argv.slice(2), { stdio: "inherit" });
+for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => c.kill(s));
+c.on("exit", (code) => process.exit(code ?? 1)); }`;

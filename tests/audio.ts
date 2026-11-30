@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
@@ -371,18 +372,19 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     return tlz;
   };
   const okOut = join(tmp, "zig10.wav"), copy = join(tmp, "graph-copy.txt");
-  let graphChars = -1; // the length of the -filter_complex argument of that mix, read through a stand-in ffmpeg (not on win32)
-  if (process.platform !== "win32") {
-    const gbin = join(tmp, "graphbin"), realF = process.env.PATH!.split(delimiter).map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
-    mkdirSync(gbin);
-    writeFileSync(join(gbin, "ffmpeg"), `#!/bin/sh\np=; for a in "$@"; do [ "$p" = "-filter_complex" ] && printf '%s' "$a" > '${copy}'; p=$a; done\nexec '${realF}' "$@"\n`, { mode: 0o755 });
+  let graphChars = -1; // the length of the -filter_complex argument of that mix, read through a stand-in ffmpeg
+  {
+    const gbin = join(tmp, "graphbin");
+    fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.indexOf("-filter_complex");
+if (i >= 0) (await import("node:fs")).writeFileSync(${JSON.stringify(copy)}, a[i + 1]);
+${passThrough(realBin("ffmpeg"))}`);
     const tlz = await zigProject("ramp-zig10", 10), realPath = process.env.PATH!;
     hasCodec("encoders", "pcm_s16le"); // read once from the real ffmpeg before the stand-in takes PATH
     process.env.PATH = gbin + delimiter + realPath;
     try { await buildAudio(tlz, okOut); } finally { process.env.PATH = realPath; }
     graphChars = readFileSync(copy, "utf8").length;
-  } else await buildAudio(await zigProject("ramp-zig10", 10), okOut);
-  check(`a 10 s zigzag ramp mixes with its graph under the smallest bound (${graphChars} chars of 30000)`, existsSync(okOut) && (graphChars === -1 || (graphChars > 1000 && graphChars < 25000)), graphChars);
+  }
+  check(`a 10 s zigzag ramp mixes with its graph under the smallest bound (${graphChars} chars of 30000)`, existsSync(okOut) && graphChars > 1000 && graphChars < 25000, graphChars);
   const bigOut = join(tmp, "zig600.wav");
   let big: any;
   try { await buildAudio(await zigProject("ramp-zig600", 600), bigOut); } catch (e: any) { big = e; }
@@ -482,24 +484,25 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
   await mix("loop", -14);
   clearInterval(iv);
   check(`timers fire while the mix runs (${ticks} ticks)`, ticks >= 5, ticks);
-  if (process.platform !== "win32") {
+  {
     // a stand-in ffmpeg records its pid and then waits: the abort must end that very process
     const bin = join(tmp, "fakebin"), pidFile = join(tmp, "fake.pid"), Q = join(tmp, "abort-proj");
-    mkdirSync(bin);
-    const realFfmpeg = process.env.PATH!.split(delimiter).map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
+    const realFfmpeg = realBin("ffmpeg");
+    // waits 60 s, after writing its pid, when its arguments joined by spaces contain `key`
+    const stall = (key: string) => `if (process.argv.slice(2).join(" ").includes(${JSON.stringify(key)})) { (await import("node:fs")).writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); await new Promise((r) => setTimeout(r, 60000)); process.exit(0); }\n`;
     // the stand-in waits only when an argument contains `key` (any call when key is empty); every other call runs the real ffmpeg
-    const standIn = (key: string) => writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n[ "$1" = "-version" ] && exit 0\ncase "$*" in *'${key}'*) echo $$ > '${pidFile}'; exec sleep 60;; esac\nexec '${realFfmpeg}' "$@"\n`, { mode: 0o755 });
+    const standIn = (key: string) => fakeBin(bin, "ffmpeg", `if (process.argv[2] === "-version") process.exit(0);\n${stall(key)}${passThrough(realFfmpeg)}`);
     api.create(Q, { width: 320, height: 240, fps: 24 });
     await applyLatest(Q, [{ op: "add_clip", track: "voice", src: join(m, "tone.wav"), at: 0, duration: 2 }]);
     hasCodec("encoders", "pcm_s16le"); // the encoder list is read once per process: read it from the real ffmpeg before the stand-in takes PATH
     const pq = api.openProject(Q), realPath = process.env.PATH!;
     // the stand-in sleeps 60 s, so a rejection within 5 s of the abort shows the abort stopped it rather than the child ending on its own
     // `tool`: the stand-in is that tool's own binary (it waits when an argument contains `key`, else exits `other`), and ffmpeg runs for real around it
-    const stallTool = (tool: string, key: string, other: number) => writeFileSync(join(bin, tool), `#!/bin/sh\ncase "$*" in *'${key}'*) echo $$ > '${pidFile}'; exec sleep 60;; esac\nexit ${other}\n`, { mode: 0o755 });
+    const stallTool = (tool: string, key: string, other: number) => fakeBin(bin, tool, `${stall(key)}process.exit(${other});`);
     // `ends`: the call is not rejected by the abort but ends with a result that satisfies it (the step is past the point where a cancel takes effect)
     const abortRun = async (name: string, key: string, start: (signal: AbortSignal) => Promise<unknown>, tool?: { name: string; other?: number }, ends?: (r: any) => unknown) => {
       const ac = new AbortController();
-      if (tool) { rmSync(join(bin, "ffmpeg"), { force: true }); stallTool(tool.name, key, tool.other ?? 0); } else standIn(key);
+      if (tool) { rmSync(fakePath(join(bin, "ffmpeg")), { force: true }); stallTool(tool.name, key, tool.other ?? 0); } else standIn(key);
       let err: any, res: any, pid = 0, aliveBefore = false, took = -1;
       rmSync(pidFile, { force: true });
       process.env.PATH = bin + delimiter + realPath;
@@ -564,10 +567,12 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     await abortRun("a beat analysis", "-f f32le", (signal) => api.analyze.beats(src, signal));
     await abortRun("review's music beats", "-f f32le", (signal) => api.review(BM, { beats: "music", signal }));
     await abortRun("snap_to_beats reading an audio file", "-f f32le", (signal) => applyLatest(BM, [{ op: "snap_to_beats", track: "main", beats: src }], { signal }));
-    writeFileSync(join(bin, "whisper-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 }); // found on PATH and never started: the extraction stops first
+    fakeBin(bin, "whisper-cli", "process.exit(0);"); // found on PATH and never started: the extraction stops first
     await abortRun("a transcription's audio extraction", "-ar 16000", (signal) => api.analyze.transcribe(src, "vi", src, undefined, undefined, signal));
-    const speaker = join(bin, process.platform === "darwin" ? "say" : "espeak-ng");
-    writeFileSync(speaker, `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "${process.platform === "darwin" ? "-o" : "-w"}" ] && cp '${src}' "$2"; shift; done\n`, { mode: 0o755 });
+    // this platform's speech engine: say and espeak-ng take the output after -o / -w, the PowerShell (SAPI) script reads it from AGENTCUT_SAPI_OUT
+    const [engine, outFlag] = process.platform === "darwin" ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+    fakeBin(bin, engine, `const a = process.argv.slice(2), i = a.indexOf(${JSON.stringify(outFlag)}), out = process.env.AGENTCUT_SAPI_OUT || (i >= 0 ? a[i + 1] : "");
+if (out) (await import("node:fs")).copyFileSync(${JSON.stringify(src)}, out);`);
     await abortRun("the speech conversion", "p0.wav", (signal) => api.analyze.tts("Hello there.", join(tmp, "abort-tts.wav"), undefined, undefined, Q, signal));
     await abortRun("the speech join", "parts.txt", (signal) => api.analyze.tts("Hello there.", join(tmp, "abort-join.wav"), undefined, undefined, Q, signal));
     // each speech tool: the stand-in is the tool and the key an argument only that call has. An engine's branch is chosen by process.platform, so a row presents the platform whose engine it stops
