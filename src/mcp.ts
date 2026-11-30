@@ -77,7 +77,10 @@ const TIME = z.number().finite().min(0);
 
 export function buildServer() {
   const state: { project?: string } = { project: process.env.AGENTCUT_PROJECT };
-  const lockedRoot = process.env.AGENTCUT_LOCK_PROJECT === "1" && state.project ? canonicalPath(state.project) : null;
+  const locked = process.env.AGENTCUT_LOCK_PROJECT === "1";
+  // a lock without a project must not start an unlocked server
+  if (locked && !state.project) throw new EditError("AGENTCUT_LOCK_PROJECT=1 needs AGENTCUT_PROJECT", "usage", "set AGENTCUT_PROJECT to the project folder the session is locked to");
+  const lockedRoot = locked ? canonicalPath(state.project!) : null;
   const runner = new JobRunner();
   runners.add(runner);
   if (stopping) runner.abortAll();

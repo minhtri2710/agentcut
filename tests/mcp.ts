@@ -417,6 +417,13 @@ if (process.platform !== "win32") {
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
   await cLocked.close();
+  for (const project of [undefined, ""]) { // a lock with no project to lock to fails closed: the server does not start
+    const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
+    delete e.AGENTCUT_PROJECT;
+    if (project !== undefined) e.AGENTCUT_PROJECT = project;
+    const r = spawnSync(cmd[0], cmd.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
+    check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: the server refuses to start`, r.status !== 0 && r.status !== null && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
+  }
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
