@@ -406,6 +406,7 @@ delete process.env.AGENTCUT_UPLOAD_MAX_MB;
 check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or chunked) it is 413 too_large and nothing is written; a limit that is not a finite number (only spaces, Infinity) is bad_value",
   JSON.stringify(capUps.map((r) => [r.status, r.j.error?.code ?? "ok"]).concat(capBad.map((r) => [r.status, r.j.error?.code]))) === '[[200,"ok"],[413,"too_large"],[413,"too_large"],[422,"bad_value"],[422,"bad_value"],[422,"bad_value"]]'
   && ["big.jpg", "stream.jpg", "odd.jpg"].every((f) => !existsSync(join(dir, "media", f))) && scratchLeft().length === 0, capUps.concat(capBad).map((r) => [r.status, r.j.error]));
+check("  and its hint routes the file to an import by path, which does not copy it (no copy=true)", /import_media path=/.test(capUps[1].j.error?.hint) && !capUps[1].j.error.hint.includes("copy=true"), capUps[1].j.error);
 const opsOctet = await new Promise<number>((ok) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });
   rq.end("{}");

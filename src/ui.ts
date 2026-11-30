@@ -216,7 +216,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     const ext = extname(name).toLowerCase();
     if (!UPLOAD_EXT.has(ext)) throw new EditError(`${name}: not a media file import_media takes`, "bad_type", `accepted: ${[...UPLOAD_EXT].join(" ")}`);
     const maxMb = UPLOAD_MAX_MB(), max = maxMb * 2 ** 20;
-    const tooLarge = () => new EditError(`${name} is larger than the upload limit of ${maxMb} MB`, "too_large", "import it by its path instead (import_media path=... copy=true), or raise AGENTCUT_UPLOAD_MAX_MB (0 = no limit)");
+    const tooLarge = () => new EditError(`${name} is larger than the upload limit of ${maxMb} MB`, "too_large", "import it by its path instead (the Media tab's path box, or import_media path=...): the project then uses the file where it is, with no copy; or raise AGENTCUT_UPLOAD_MAX_MB (0 = no limit)");
     if (max && Number(req.headers["content-length"]) > max) throw tooLarge(); // refused before a byte is written
     let got = 0;
     const capped = async function* (body: AsyncIterable<Buffer>) { for await (const c of body) { got += c.length; if (max && got > max) throw tooLarge(); yield c; } }; // a body with no length (chunked) stops at the limit
