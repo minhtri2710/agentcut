@@ -124,7 +124,7 @@ export function partSibling(file: string, base?: string): string {
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */
 export function commit(tmp: string, file: string) {
   try { renameSync(tmp, file); }
-  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" ? refuse(file) : notWritable(e) ?? e; }
+  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ? refuse(file) : notWritable(e) ?? e; } // Windows reports a directory there as EPERM
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
