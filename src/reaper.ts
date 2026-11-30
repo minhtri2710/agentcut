@@ -1,8 +1,7 @@
 // The reaper: an AgentCut process starts one with its first child process (proc.ts spawnChild) and lists every child it starts in a file the
 // reaper reads, <parent pid>-<reaper pid>-<token>.list in the children dir; the reaper deletes it when it has reaped, and a file whose parent and
-// reaper are both gone (killed together) is deleted by the next reaper setup (sweepLists). The reaper's stdin is a pipe from that process, so it reads EOF however the process ends (an exit, SIGKILL, a crash,
-// TerminateProcess on Windows, where every kill is one); it then kills each child still listed and leaves. A leaf module (node: imports only).
-import { spawnSync } from "node:child_process";
+// reaper are both gone (killed together) is deleted by the next reaper setup (sweepLists). The reaper's stdin is a pipe from that process, so it reads EOF however the process ends (an exit, SIGKILL, a crash);
+// it then kills each child still listed and leaves. POSIX only: Windows needs none (proc.ts). A leaf module (node: imports only).
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
@@ -21,10 +20,7 @@ function reap(list: string) {
   try { text = readFileSync(list, "utf8"); } catch { /* nothing was listed */ }
   // shortcut: a child that exited just before its parent died, with its "-" line not yet written, may have had its pid given to an unrelated
   // process by now, which this kills; the window is the gap between a child's exit and its parent's next event-loop turn. Upgrade: list a start time per pid.
-  for (const [pid, group] of listed(text)) {
-    if (process.platform === "win32") spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }); // /T: its whole tree
-    else try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
-  }
+  for (const [pid, group] of listed(text)) try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
   rmSync(list, { force: true });
   process.exit(0);
 }
