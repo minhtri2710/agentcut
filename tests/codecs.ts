@@ -213,16 +213,19 @@ console.log("still image (.png / .webp)");
     api.create(D8, { width: W, height: H, fps: 24 });
     await applyLatest(D8, [{ op: "add_clip", track: "overlay", src: so("lo.webp"), at: 0, duration: 1 }]);
     mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*) echo "ffmpeg version $FAKE_FFMPEG_VERSION Copyright"; exit 0;; *lo.webp*) echo "[dec:webp] Decoding error: Invalid data found when processing input" >&2; exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    const decodeWith = (version: string) => {
+    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*) echo "ffmpeg version $FAKE_FFMPEG_VERSION Copyright"; exit 0;; *lo.webp*) echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const decodeWith = (version: string, err = "[dec:webp @ 0x1] Decoding error: Invalid data found when processing input") => {
       const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "../src/api.ts"))}); try { await api.frame(${JSON.stringify(D8)}, 0.5, { out: ${JSON.stringify(join(tmp, `ff8-${version}.png`))}, scale: 1 }); console.log("{}"); } catch (e) { console.log(JSON.stringify({ code: e.code, message: e.message, hint: e.hint })); }`;
-      const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_FFMPEG_VERSION: version } });
+      const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_FFMPEG_VERSION: version, FAKE_FFMPEG_ERR: err } });
       try { return JSON.parse(r.stdout.trim().split("\n").pop()!); } catch { return { stdout: r.stdout, stderr: r.stderr.slice(-500) }; }
     };
     const on8 = decodeWith("8.0.1"), on9 = decodeWith("9.0.2");
     check("a lossy WebP FFmpeg 8.0.x cannot decode: decode_failed naming the FFmpeg found, the hint names 9.0 or newer and 7.1 or older",
       on8.code === "decode_failed" && on8.message?.includes("8.0.1") && /9\.0/.test(on8.hint ?? "") && /7\.1/.test(on8.hint ?? ""), on8);
     check("  under another FFmpeg the same failure is the plain decode error", on9.code === "decode_failed" && !on9.message?.includes("9.0.2") && !/7\.1/.test(on9.hint ?? ""), on9);
+    const lut = decodeWith("8.0.1", "[Parsed_lut3d_0 @ 0x1] 3D LUT is empty");
+    check("  under FFmpeg 8.0.x a failure outside the webp decoder (a filter) is the plain decode error with ffmpeg's message",
+      lut.code === "decode_failed" && lut.message?.includes("3D LUT is empty") && !lut.message.includes("8.0.1") && !/7\.1/.test(lut.hint ?? ""), lut);
   }
   const { r: res, f: ff1 } = await shot("shape.png", { start: 0.25 });
   check("result: exactly output/t/width/height/alpha/bytes, bytes = file size, no sheet", JSON.stringify(Object.keys(res).sort()) === JSON.stringify(["alpha", "bytes", "height", "output", "t", "width"])
