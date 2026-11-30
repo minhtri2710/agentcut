@@ -586,8 +586,8 @@ export class FrameSource {
       // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
       const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
       if (v?.[0] === 8 && v[1] === 0 && (await run("ffmpeg", ["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
-        throw new EditError(`cannot decode ${o.path}: FFmpeg ${v.join(".")} cannot decode this WebP (8.0.x fails on lossy WebP with transparency)`, "decode_failed",
-          "install FFmpeg 9.0 or newer, or 7.1 or older");
+        throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
+          "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
       throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
     }
     return r.out.subarray(0, n);
