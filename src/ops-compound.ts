@@ -42,7 +42,6 @@ function trim(n: Clip, head: number, tail: number, compound: string) {
 }
 
 export function registerCompoundOps(h: OpHelpers) {
-  h.PREFIX.compound ??= "cmp";
   const fillGaps = (tl: Timeline, gaps: Clip[]) => gaps.map((g) => (g.id = newId(tl, "gap")));
 
   /** the clips (and gaps) expand_compound stamped with `group.id === from`, on the group's home track first (the first id picks the compound's track) */

@@ -1,5 +1,5 @@
 // Colour grading (color field -> FFmpeg), scopes, and TTS provider selection / HTTP request building (local server, no network).
-// Run: bun tests/color-tts.ts [--keep]          (needs ffmpeg + curl on PATH)
+// Run: bun tests/color-tts.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -281,6 +281,7 @@ if [ -f "$d/unknown" ]; then printf 'Alpha Voice\\nBeta Voice\\n'; exit 3; fi
   } finally { Object.defineProperty(process, "platform", platform); process.env.PATH = pathWas; }
 }
 check("openai without config is a missing_dependency", await rejectsCode(() => AN.tts("x", join(tmp, "o.wav"), "openai:nova"), "missing_dependency") === true);
+check("openai key with newline is rejected as tts_failed", await rejectsCode(() => T.httpSpeech("x", tmp, "nova", undefined, { AGENTCUT_TTS_URL: "http://127.0.0.1:9/v1", AGENTCUT_TTS_KEY: "bad\nkey" }), "tts_failed") === true);
 
 console.log("tts over http (local server)");
 // the fake /v1/audio/speech server runs in its own process.

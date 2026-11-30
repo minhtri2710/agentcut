@@ -1,6 +1,6 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -30,6 +30,10 @@ const call = callOn(client);
 const writeLatest = async (c: typeof call, tool: "apply_ops" | "undo" | "redo", args: Record<string, unknown> = {}) =>
   c(tool, { ...args, revision: (await c("project_info", args.project ? { project: args.project } : {})).json.revision });
 check("guide", String((await call("guide")).json).includes("Mental model"));
+check("guide topic returns topic text and refuses unknown topic",
+  String((await call("guide", { topic: "pro-edit" })).json).includes("detach_audio")
+  && String((await call("guide", { topic: "all" })).json).includes("AI vision")
+  && (await call("guide", { topic: "no-such-topic" })).json?.error?.code === "bad_value");
 const created = await call("create_project", { path: join(tmp, "p"), preset: "youtube" });
 check("create_project", created.json.ok);
 const ap = await call("apply_ops", { revision: created.json.revision, ops: [
@@ -234,6 +238,11 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
   check("view_image of a missing file -> not_found", vm.json?.ok === false && vm.json.error.code === "not_found" && vd.json?.error?.code === "not_found", [vm.json ?? vm.r, vd.json ?? vd.r]);
   const vp = await call5("view_image", { path: join(tmp, "p.png") });
   check("view_image still returns a picture", vp.images.length === 1, vp.json ?? vp.r);
+  const huge = join(tmp, "huge.png");
+  writeFileSync(huge, ""); truncateSync(huge, 26 * 1024 * 1024);
+  const vh = await call5("view_image", { path: huge });
+  rmSync(huge, { force: true });
+  check("view_image refuses an image larger than 25 MiB", vh.json?.ok === false && vh.json.error?.code === "bad_request" && /too large/.test(vh.json.error?.message ?? ""), vh.json ?? vh.r);
 
   const H = join(tmp, "height-only"), ho = await call5("create_project", { path: H, preset: "reels", height: 500 });
   check("create_project with a preset and only a height keeps the preset's width", ho.json.ok && ho.json.settings.height === 500 && ho.json.settings.width === 1080, ho.json.settings);
@@ -390,6 +399,24 @@ if (process.platform !== "win32") {
   check("a stale revision is a conflict that names the client that changed the project", stale.json.error?.code === "conflict" && stale.json.error.message.includes('"agentcut-test" add_marker') && file() === before, stale.json);
   const back = await call("undo", { project: RQ, revision: first.json.revision });
   check("undo with the revision of the last result undoes", back.json.ok === true && back.json.revision === first.json.revision + 1, back.json);
+}
+{ // AGENTCUT_LOCK_PROJECT=1 confines MCP calls to the open project
+  const LP = join(tmp, "locked-proj");
+  await call("create_project", { path: LP, preset: "square" });
+  const cLocked = new Client({ name: "agentcut-locked-test", version: "1" });
+  await cLocked.connect(new StdioClientTransport({ command: cmd[0], args: cmd.slice(1), env: { ...env, AGENTCUT_PROJECT: LP, AGENTCUT_LOCK_PROJECT: "1" } }));
+  const callL = callOn(cLocked);
+  const lc = await callL("create_project", { path: join(tmp, "other-create") });
+  const lo = await callL("open_project", { path: join(tmp, "p") });
+  const lp = await callL("project_info", { project: join(tmp, "p") });
+  const lv = await callL("view_image", { path: join(tmp, "p.png") });
+  const le = await callL("export_timeline", { output: join(tmp, "escape.fcpxml") });
+  const li = await callL("project_info", {});
+  check("AGENTCUT_LOCK_PROJECT=1 disables create/open, refuses other projects and outside view_image/export, allows locked project",
+    lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
+    && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
+    { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
+  await cLocked.close();
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);

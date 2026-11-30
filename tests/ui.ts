@@ -2,7 +2,7 @@
 // SSE live sync for edits made by another process, path-traversal / host guards.
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
@@ -892,6 +892,22 @@ hold.close();
   const again = await jget("/api/state");
   check(`${N} clients that leave mid-stream: their file descriptors are released`, after - base < N / 2, { base, after });
   check("  and the server keeps serving", again.status === 200 && again.j.ok === true, again.status);
+    const badPlaced = await jget("/api/placed", { method: "POST", body: { id: "vid1", t: "nope" } });
+    check("/api/placed with non-finite t is bad_request (400)", badPlaced.status === 400 && badPlaced.j.error?.code === "bad_request", badPlaced);
+    const prevUp = process.env.AGENTCUT_UPLOAD_MAX_MB;
+    process.env.AGENTCUT_UPLOAD_MAX_MB = "0.001"; // ~1 KiB limit
+    try {
+      const bigUp = await fetch(`http://127.0.0.1:${ui.port}/api/upload?name=big.png`, {
+        method: "POST", headers: { "content-type": "application/octet-stream", origin: `http://127.0.0.1:${ui.port}` }, body: Buffer.alloc(4096),
+      });
+      const bigJson: any = await bigUp.json();
+      check("/api/upload past AGENTCUT_UPLOAD_MAX_MB is refused with 413 too_large", bigUp.status === 413 && bigJson.error?.code === "too_large", { status: bigUp.status, bigJson });
+    } finally {
+      if (prevUp === undefined) delete process.env.AGENTCUT_UPLOAD_MAX_MB; else process.env.AGENTCUT_UPLOAD_MAX_MB = prevUp;
+    }
+    const fRes = await fetch(`http://127.0.0.1:${ui.port}/files/renders/big.bin`);
+    check("/files/ sets sandbox CSP header", /sandbox/.test(fRes.headers.get("content-security-policy") ?? ""), fRes.headers.get("content-security-policy"));
+    await fRes.arrayBuffer();
   rmSync(join(dir, "renders", "big.bin"));
 }
 
@@ -917,8 +933,12 @@ console.log("chat");
       { type: "message_end", message: { role: "toolResult", isError: true, content: [{ type: "text", text: "conflict" }] } }, { type: "agent_end" }])
       === '[{"kind":"session","session":"p1"},{"kind":"text","text":"ok"},{"kind":"tool","name":"project_info","input":{"a":1}},{"kind":"tool_result","ok":false,"text":"conflict"},{"kind":"done","session":"p1"}]'
     && pe([{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "quota", content: [] } }, { type: "agent_end" }]) === '[{"kind":"done","error":"quota"}]');
-  check("acpAllowed: an agentcut MCP tool is allowed; a shell command, a file write or another server's tool is not, whatever its title says",
-    acpAllowed({ name: "mcp_agentcut_project_info" }) && acpAllowed({ name: "mcp__agentcut__apply_ops" }) && !acpAllowed({ name: "run_command", title: "mcp_agentcut_x" }) && !acpAllowed({ name: "write_file" })
+  check("acpAllowed: an agentcut MCP tool is allowed (name or devin _meta permissionRule); a shell command, a file write or another server's tool is not, whatever its title says",
+    acpAllowed({ name: "mcp_agentcut_project_info" }) && acpAllowed({ name: "mcp__agentcut__apply_ops" })
+    && acpAllowed({ _meta: { "cognition.ai/permissionRule": "mcp__agentcut__project_info" } })
+    && !acpAllowed({ _meta: { "cognition.ai/permissionRule": "mcp__devin__ask" } })
+    && !acpAllowed({ name: "run_command", _meta: { "cognition.ai/permissionRule": "mcp__agentcut__project_info" } })
+    && !acpAllowed({ name: "run_command", title: "mcp_agentcut_x" }) && !acpAllowed({ name: "write_file" })
     && !acpAllowed({ name: "mcp_devin_ask" }) && !acpAllowed({ name: "mcp_agentcut_x; rm" }) && !acpAllowed({}));
   const ev = (o: unknown) => JSON.stringify(chatEvents(JSON.stringify(o)));
   check("chatEvents: the session, text and tool calls (server prefix dropped), tool results, the end; anything else is no event",
@@ -1005,6 +1025,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       await jget("/api/chat", { method: "POST", body: { message: "more", cli: "agy" } });
       check("  the next agy message loads its session without showing the replayed history, and sends the message alone",
         await idle() && !since(n).some((e) => e.text === "OLD" || e.text === "OLDHello") && log1()[5].load === "a1" && log1()[6].prompt === "more", [since(n), log1().slice(5)]);
+      // ACP child that crashes before replying to initialize settles cleanly with done+error instead of hanging
+      writeFileSync(join(bin, "devin"), `#!/bin/sh\nexit 1\n`, { mode: 0o755 });
+      n = events.length;
+      const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
+      check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(n).some((e) => e.kind === "done" && !!e.error), since(n));
     } finally { process.env.PATH = PATH; }
   }
 }
@@ -1052,6 +1077,18 @@ console.log("dashboard");
     check("open starts that project's editor once and answers its URL", o1.j.ok && o2.j.url === o1.j.url && ed && ed.j.project === realpathSync(join(home, "alpha")), { o1: o1.j, state: ed && Object.keys(ed.j) });
     const gone = await jget("/api/open", { ...at, method: "POST", body: { name: "nope" } }), host = await raw("/api/projects", { ...at, host: "evil.test" });
     check("  a name with no project is not_found; another host is refused", gone.j.error?.code === "not_found" && host.status === 403, [gone.j, host.status]);
+    const dupBad = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "damaged", as: "damaged-copy" } });
+    check("  duplicating a damaged project fails cleanly and leaves no orphan folder", !dupBad.j.ok && dupBad.j.error?.code === "bad_revision" && !existsSync(join(home, "damaged-copy")), dupBad.j);
+    if (process.platform !== "win32") {
+      const extDir = join(tmp, "ext-target"); mkdirSync(extDir); writeFileSync(join(extDir, "secret.txt"), "secret");
+      symlinkSync(join(home, "alpha"), join(home, "sym-proj"));
+      const symOpen = await jget("/api/open", { ...at, method: "POST", body: { name: "sym-proj" } });
+      check("  opening a symlinked project folder is refused as unsafe_path", symOpen.j.error?.code === "unsafe_path", symOpen.j);
+      symlinkSync(join(extDir, "secret.txt"), join(home, "alpha", "media", "leak.txt"));
+      const dupSym = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "alpha", as: "alpha-sym" } });
+      rmSync(join(home, "alpha", "media", "leak.txt"), { force: true });
+      check("  duplicating a project containing a symlink refuses with unsafe_path and cleans up destination", dupSym.j.error?.code === "unsafe_path" && !existsSync(join(home, "alpha-sym")), dupSym.j);
+    }
   } finally {
     db.server.closeAllConnections?.();
     await new Promise((ok) => db.server.close(ok));
@@ -1230,6 +1267,22 @@ ui.server.closeAllConnections?.();
 await new Promise((ok) => ui.server.close(ok));
 await api.closeFrameCache(dir);
 check("closing the UI server drops its frame Renderer cache", api.frameCacheSize(dir) === 0, api.frameCacheSize(dir));
+{ // closing a UI server with a running background render aborts that job cleanly
+  const { startUi } = await import("../src/ui.ts");
+  const slowDir = join(tmp, "close-aborts-job");
+  api.create(slowDir, { preset: "youtube" });
+  await applyLatest(slowDir, [{ op: "add_clip", track: "main", type: "color", color: "#224466", duration: 30 }]);
+  const u = await startUi(slowDir, { port: 0 });
+  const started: any = await fetch(`http://127.0.0.1:${u.port}/api/render`, {
+    method: "POST", headers: { "content-type": "application/json", origin: `http://127.0.0.1:${u.port}` },
+    body: JSON.stringify({ format: ".mp4", quality: "high" }),
+  }).then((r) => r.json());
+  u.server.closeAllConnections?.();
+  await new Promise((ok) => u.server.close(ok));
+  await new Promise((ok) => setTimeout(ok, 400));
+  const filesLeft = existsSync(join(slowDir, "renders")) ? readdirSync(join(slowDir, "renders")) : [];
+  check("closing the UI server aborts a running background render and leaves no finished output", started.ok && started.status === "running" && filesLeft.length === 0, { started, filesLeft });
+}
 if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

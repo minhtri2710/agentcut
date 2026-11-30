@@ -166,7 +166,13 @@ export async function main(argv = process.argv.slice(2)) {
   call.cmd = cmd === "op" ? (pos[0] ?? "op") : cmd ?? "";
   if (f.version || cmd === "version") { console.log(VERSION); return; }
   if (!cmd || f.help || cmd === "help") { console.log(HELP); return; }
-  if (cmd === "guide" || cmd === "docs") { const { GUIDE } = await import("./docs.ts"); console.log(GUIDE.trim()); return; }
+  if (cmd === "guide" || cmd === "docs") {
+    const { GUIDE_TOPIC_NAMES, guideText } = await import("./docs.ts");
+    const body = guideText(pos[0]);
+    if (body === null) return emit({ ok: false, error: { code: "usage", message: `unknown guide topic '${pos[0]}'`, hint: `topics: ${GUIDE_TOPIC_NAMES.join(", ")}, all` } }, 2);
+    console.log(body);
+    return;
+  }
   if (cmd === "mcp") { const { startMcp } = await import("./mcp.ts"); await startMcp(); return; }
   const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);

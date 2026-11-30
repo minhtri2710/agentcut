@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // AgentCut MCP server (stdio). Tools mirror the CLI; preview tools return real images so the agent can SEE.
 // Claude Code: claude mcp add agentcut -- agentcut-mcp
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve as presolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as api from "./api.ts";
-import { GUIDE } from "./docs.ts";
+import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
 import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
-import { endJob, JOBS_KEPT } from "./jobs.ts";
+import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
 import { own } from "./own.ts";
-import type { DownloadProgress } from "./prepare.ts";
 import { declaredAuthor } from "./project.ts";
 import { VERSION } from "./version.ts";
 
@@ -23,10 +23,12 @@ After create_project/open_project the server remembers the project, so 'project'
 Help improve AgentCut: when something is slow, confusing, missing or broken, call report_feedback (one short call).`;
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-const state: { project?: string } = { project: process.env.AGENTCUT_PROJECT };
-const jobs = new Map<string, any>();
-/** tool calls the server has accepted and not yet finished; shutdown answers them before it exits */
+/** Max image size view_image will base64-encode into stdio JSON-RPC (25 MiB). */
+const MAX_VIEW_IMAGE_BYTES = 25 * 1024 * 1024;
+/** tool calls accepted by active servers and not yet finished; shutdown answers them before it exits */
 const calls = new Set<Promise<unknown>>();
+/** active JobRunners owned by buildServer() instances, aborted on shutdown */
+const runners = new Set<JobRunner>();
 /** aborted by shutdown(): every tool call's signal follows it */
 const stopCalls = new AbortController();
 /** transport sends not yet taken by stdout */
@@ -38,27 +40,63 @@ function fail(e: any) {
   const error = e instanceof EditError ? e.toJSON() : { code: "internal", message: `${e?.name}: ${e?.message}`, hint: "this is an AgentCut bug: it was logged; please also call report_feedback(kind='bug') with what you were doing", ...(process.env.AGENTCUT_DEBUG ? { trace: e?.stack } : {}) };
   return { content: [text({ ok: false, error })], isError: true };
 }
-function proj(p?: string) {
-  if (p) return p; // only create_project / open_project change the remembered project
-  if (state.project) return state.project;
-  throw new EditError("no project selected", "no_project", "call create_project or open_project first, or pass project=<folder>");
+/** Resolve deepest existing ancestor via realpathSync so containment checks work for both existing and not-yet-created paths. */
+function canonicalPath(p: string): string {
+  const abs = presolve(p), rest: string[] = [];
+  for (let d = abs; ; d = dirname(d)) {
+    try { return join(realpathSync.native(d), ...rest); }
+    catch (e: any) {
+      if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw new EditError(`cannot inspect ${d}: ${e.code ?? e.message}`, "unsafe_path");
+      if (dirname(d) === d) return abs;
+      rest.unshift(basename(d));
+    }
+  }
 }
 // the signal is the call's own (see registerTool in buildServer); `extra` is typed optional only because the SDK calls a tool without an inputSchema with one argument
 const wrap = <A>(f: (a: A, signal: AbortSignal) => any) => async (a: A, extra?: { signal: AbortSignal }) => { try { return ok(await f(a, extra!.signal)); } catch (e) { return fail(e); } };
 const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
 const image = (path: string): Content => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: own(MIME, path.split(".").pop()!.toLowerCase()) ?? "image/png" });
-/** view_image serves picture files only, not any readable file */
-function viewable(path: string) {
+/** view_image serves picture files only, within MAX_VIEW_IMAGE_BYTES, and inside lockedRoot when locked. */
+function viewable(path: string, lockedRoot: string | null) {
   const ext = path.split(".").pop()!.toLowerCase();
   if (!own(MIME, ext)) throw new EditError(`not an image file: ${path}`, "bad_request", `view_image shows ${Object.keys(MIME).join(", ")} files`);
-  if (!existsSync(path) || !statSync(path).isFile()) throw new EditError(`no image file at ${path}`, "not_found", "pass the path of a file that exists, e.g. a render's contact_sheet");
+  if (lockedRoot) checkInside(lockedRoot, path, "view_image path");
+  const st = statSync(path, { throwIfNoEntry: false });
+  if (!st?.isFile()) throw new EditError(`no image file at ${path}`, "not_found", "pass the path of a file that exists, e.g. a render's contact_sheet");
+  if (st.size > MAX_VIEW_IMAGE_BYTES) throw new EditError(`image file is too large (${(st.size / (1 << 20)).toFixed(1)} MB; limit ${MAX_VIEW_IMAGE_BYTES / (1 << 20)} MB)`, "bad_request", "resize the image or use preview_frame / contact_sheet with a smaller scale");
   return path;
+}
+function checkInside(lockedRoot: string, target: string, what: string) {
+  const c = canonicalPath(target);
+  if (c !== lockedRoot && !c.startsWith(lockedRoot + sep))
+    throw new EditError(`${what} '${target}' is outside the locked project ${lockedRoot}`, "forbidden", "this MCP session is locked to the open project: use a path inside the project folder");
 }
 // tool-schema bounds for the arguments that size a render or a sheet (api.sheet itself caps `every` at 64 frames)
 const SCALE = z.number().gt(0).max(4);
 const TIME = z.number().finite().min(0);
 
 export function buildServer() {
+  const state: { project?: string } = { project: process.env.AGENTCUT_PROJECT };
+  const lockedRoot = process.env.AGENTCUT_LOCK_PROJECT === "1" && state.project ? canonicalPath(state.project) : null;
+  const runner = new JobRunner();
+  runners.add(runner);
+  if (stopping) runner.abortAll();
+  const requireUnlocked = (tool: string) => {
+    if (lockedRoot) throw new EditError(`${tool} is disabled while this MCP session is locked to ${lockedRoot}`, "forbidden", "edit the open project directly");
+  };
+  const proj = (p?: string) => {
+    if (lockedRoot) {
+      if (p && canonicalPath(p) !== lockedRoot) throw new EditError(`this MCP session is locked to ${lockedRoot}`, "forbidden", "omit 'project' or pass the open project folder");
+      return lockedRoot;
+    }
+    if (p) return p; // only create_project / open_project change the remembered project
+    if (state.project) return state.project;
+    throw new EditError("no project selected", "no_project", "call create_project or open_project first, or pass project=<folder>");
+  };
+  const confine = (path: string | undefined, what: string) => {
+    if (lockedRoot && path) checkInside(lockedRoot, path, what);
+    return path;
+  };
   const s = new McpServer({ name: "agentcut", version: VERSION }, { instructions: INSTRUCTIONS });
   // every tool call is timed and its outcome logged for the feedback summary (errors, guessed names, slow calls);
   // it is also tracked in `calls` until it settles, so shutdown can answer it before exiting;
@@ -91,8 +129,14 @@ export function buildServer() {
   const P = z.string().optional().describe("project folder (optional after create/open)");
   const REV = z.number().int().optional().describe("REQUIRED (missing_revision without it; apply_ops may leave it out only with dry_run): the revision you last read, from project_info or the previous result's revision (create_project returns 0). If anyone saved since, the call fails with code 'conflict' naming who changed what, and changes nothing. undo needs none only while project.json is damaged");
 
-  s.registerTool("guide", { description: "Read first: how AgentCut works (tracks, magnetic timeline, templates, ops cheat-sheet, vocabulary, rules)." },
-    async () => ({ content: [text(GUIDE.trim())] }));
+  s.registerTool("guide", {
+    description: `Read first: how AgentCut works (mental model, templates, workflow, core ops). Pass topic (${GUIDE_TOPIC_NAMES.join(" | ")} | all) for detailed rules on a specific area.`,
+    inputSchema: { topic: z.string().optional().describe(`optional topic: ${GUIDE_TOPIC_NAMES.join(", ")}, or all`) },
+  }, async (a) => {
+    const body = guideText(a?.topic);
+    if (body === null) return fail(new EditError(`unknown guide topic '${a?.topic}'`, "bad_value", `topics: ${GUIDE_TOPIC_NAMES.join(", ")}, all`));
+    return { content: [text(body)] };
+  });
   s.registerTool("capabilities", { description: "Every clip type, transition, animation, motion, effect, filter/look, mask, text & caption preset, template, canvas preset and op name. `engines` says which transcription, TTS and vision engines are usable now." },
     wrap(() => api.capabilities()));
   s.registerTool("ops_reference", { description: "Every edit op accepted by apply_ops, with arguments." }, wrap(() => api.opsDoc()));
@@ -101,9 +145,9 @@ export function buildServer() {
   s.registerTool("create_project", {
     description: "Create a project folder and make it current; it starts at revision 0, which the result returns (your first apply_ops passes it). preset: reels|tiktok|shorts (1080x1920), youtube (1920x1080), square, portrait, 4k, 720p.",
     inputSchema: { path: z.string(), preset: z.string().default("reels"), width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().default(30), name: z.string().optional() },
-  }, wrap((a) => { const r = api.create(a.path, { preset: a.preset, width: a.width, height: a.height, fps: a.fps, name: a.name }); state.project = r.project; return r; }));
+  }, wrap((a) => { requireUnlocked("create_project"); const r = api.create(a.path, { preset: a.preset, width: a.width, height: a.height, fps: a.fps, name: a.name }); state.project = r.project; return r; }));
   s.registerTool("open_project", { description: "Select an existing project folder and return its summary.", inputSchema: { path: z.string() } },
-    wrap(async (a) => { const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
+    wrap(async (a) => { requireUnlocked("open_project"); const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
   s.registerTool("project_info", { description: "Compact text summary of the timeline (tracks bottom->top, clip ids/times) + validation counts. include_json returns the full JSON.", inputSchema: { project: P, include_json: z.boolean().default(false) } },
     wrap((a) => api.info(proj(a.project), a.include_json ? "both" : "summary")));
   s.registerTool("apply_ops", {
@@ -130,7 +174,7 @@ export function buildServer() {
   s.registerTool("audio_check", {
     description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice. source=<file> inspects a media file instead.",
     inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().default(1) },
-  }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: a.source, spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+  }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: confine(a.source, "audio_check source"), spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("motion_strip", {
     description: "Judge transitions/animations: rows of `frames` consecutive timestamped frames. Default one row per transition (with pad s either side); start/end inspect any range instead (e.g. a text's enter animation).",
     inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().default(10), pad: z.number().default(0.15) },
@@ -142,52 +186,37 @@ export function buildServer() {
 
   const noJob = (id: string) => ({ content: [text({ ok: false, error: new EditError(`no job ${id}`, "not_found", `jobs live in the server process: they are lost when it restarts, and only the newest ${JOBS_KEPT} finished ones are kept; a finished render's output file stays where it was written; re-run prepare (cached, idempotent) or render`).toJSON() })], isError: true });
   /** a job's state as the tool reply; `ok` is false for a job that failed or was cancelled unless the caller asked for the cancel */
-  const jobReply = (j: any, ok = j.status === "done" || j.status === "running") => {
-    const { promise, ctl, ...pub } = j;
-    return { content: [text({ ok, ...pub, elapsed: +(((j.finished ?? Date.now()) - j.started) / 1000).toFixed(1), ...(j.status === "running" ? { hint: `still running; call render_status(job_id='${j.job_id}') or cancel_job` } : {}) })], ...(ok ? {} : { isError: true }) };
+  const jobReply = (m: ManagedJob, isOk = m.record.status === "done" || m.record.status === "running") => {
+    const { id, ...pub } = m.record;
+    return { content: [text({ ok: isOk, job_id: id, ...pub, elapsed: +(((m.record.finished ?? Date.now()) - m.record.started) / 1000).toFixed(1), ...(m.record.status === "running" ? { hint: `still running; call render_status(job_id='${id}') or cancel_job` } : {}) })], ...(isOk ? {} : { isError: true }) };
   };
-  const cancelled = new WeakSet<object>(); // jobs stopped on purpose (cancel_job, the starting call); a shutdown abort is a failure with code aborted
-  // once shutdown has begun it has aborted every job itself and they fail, whoever asks
-  const cancel = (j: any, why: string) => { if (j.status === "running" && !stopCalls.signal.aborted) { cancelled.add(j); j.ctl.abort(new EditError(why, "aborted")); } };
   /** `callSignal`: the call that started the job; it stops the job only while this call waits, and a job that is still running when the wait ends runs on without it */
   const waitJob = async (id: string, secs: number, callSignal?: AbortSignal) => {
-    const j = jobs.get(id);
-    if (!j) return noJob(id);
-    const stop = () => cancel(j, "the call that started the job was cancelled");
+    const m = runner.get(id);
+    if (!m) return noJob(id);
+    const stop = () => runner.cancel(id, "the call that started the job was cancelled");
     if (callSignal?.aborted) stop(); else callSignal?.addEventListener("abort", stop, { once: true });
     try {
       const until = Date.now() + secs * 1000;
-      while (j.status === "running" && Date.now() < until) await Promise.race([j.promise, new Promise((r) => setTimeout(r, 300))]); // wakes when the job settles
+      while (m.record.status === "running" && Date.now() < until) await Promise.race([m.promise, new Promise((r) => setTimeout(r, 300))]); // wakes when the job settles
     } finally { callSignal?.removeEventListener("abort", stop); }
-    return jobReply(j);
+    return jobReply(m);
   };
   /** background job (render, prepare): progress 0..1, polled with render_status; `ctl` aborts it (cancel_job, shutdown) */
-  const startJob = (kind: string, project: string, run: (progress: (d: number, n: number, download?: DownloadProgress) => void, signal: AbortSignal) => Promise<unknown>) => {
-    const id = Math.random().toString(36).slice(2, 10);
-    const ctl = new AbortController();
-    const job: any = { job_id: id, kind, status: "running", progress: 0, started: Date.now(), project, ctl };
-    jobs.set(id, job);
-    if (stopping) ctl.abort(new EditError("the server is shutting down", "aborted")); // requested inside the shutdown window: nothing may start
-    job.promise = (async () => run((d, n, download) => { job.progress = +(d / n).toFixed(3); if (download) job.download = download; else delete job.download; }, ctl.signal))() // a synchronous throw in `run` becomes a failed job, never a `running` one with no promise
-      .then((r) => { job.status = "done"; job.progress = 1; job.result = r; delete job.download; }, (e) => {
-        delete job.download; // only a running job shows a download
-        job.error = e instanceof EditError ? e.toJSON() : { code: "internal", message: String(e?.message ?? e) };
-        job.status = cancelled.has(job) && job.error.code === "aborted" ? "cancelled" : "failed";
-        if (job.status === "failed" && job.error.code !== "aborted") recordCall("mcp", kind, Date.now() - job.started, { ok: false, error: job.error }, {}, "job");
-      })
-      .finally(() => {
-        job.finished = Date.now();
-        endJob(jobs, id, job);
-      });
-    return id;
-  };
+  const startJob = (kind: string, project: string, run: (progress: (d: number, n: number, download?: { model: string; bytes: number; total_bytes: number }) => void, signal: AbortSignal) => Promise<unknown>) =>
+    runner.start({
+      kind, extra: { project }, run,
+      onError: (j) => {
+        if (j.status === "failed" && j.error?.code !== "aborted") recordCall("mcp", kind, Date.now() - j.started, { ok: false, error: j.error }, {}, "job");
+      },
+    }).record.id;
   s.registerTool("render", {
     description: "Export by extension: .mp4 (H.264, codec=hevc for H.265), .mov (ProRes; codec=prores_4444 keeps alpha with a transparent background), .webm (VP9, alpha ok), .mkv, .gif, or audio only (.wav/.mp3/.m4a/.flac), or one still frame at start as .png/.webp (alpha kept with a transparent background; webp lossless at quality=high; no end, sheet or loudness). draft=true: half size + hardware encode (fast check). start/end render a section. Waits up to wait_seconds, else returns job_id for render_status. Result includes has_audio, contact_sheet (a file in previews/), loudness and qa (the written file against what was asked: missing_audio, size/fps/duration mismatch, frozen_picture while a video clip plays) - check them. A timeline with no audible clip gets no audio track: has_audio false, a warning, no loudness. For a Final Cut / Resolve project file use export_timeline. Keep wait_seconds below your client's request timeout: cancelling the call while it waits stops the render; once job_id is returned the render runs on, and cancel_job stops it.",
     inputSchema: { project: P, output: z.string().optional(), start: z.number().default(0), end: z.number().optional(), draft: z.boolean().default(false), quality: z.enum(["draft", "standard", "high"]).default("standard"), scale: SCALE.default(1), fast: z.boolean().optional().describe("hardware encode (default: on for draft, off otherwise)"), codec: z.enum(["auto", "h264", "hevc", "prores", "prores_4444", "vp9"]).default("auto"), alpha: z.boolean().optional().describe("keep transparency (default: on when background is transparent and the codec supports it)"), subtitles: z.boolean().default(false).describe("also embed the captions clips as a soft subtitle track (.mp4/.mov mov_text, .mkv srt, .webm webvtt)"), wait_seconds: z.number().default(55) },
   }, async (a, { signal }) => {
-    let project: string;
-    try { project = proj(a.project); } catch (e) { return fail(e); }
-    const id = startJob("render", project, (progress, signal) => api.render(project, { out: a.output, start: a.start, end: a.end, draft: a.draft, quality: a.quality, scale: a.scale, fast: a.fast, codec: a.codec, alpha: a.alpha, subtitles: a.subtitles, progress, signal }));
+    let project: string, output: string | undefined;
+    try { project = proj(a.project); output = confine(a.output, "render output"); } catch (e) { return fail(e); }
+    const id = startJob("render", project, (progress, signal) => api.render(project, { out: output, start: a.start, end: a.end, draft: a.draft, quality: a.quality, scale: a.scale, fast: a.fast, codec: a.codec, alpha: a.alpha, subtitles: a.subtitles, progress, signal }));
     return waitJob(id, a.wait_seconds, signal);
   });
   s.registerTool("prepare", {
@@ -206,24 +235,23 @@ export function buildServer() {
   s.registerTool("export_timeline", {
     description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
     inputSchema: { project: P, format: z.enum(["fcpxml", "otio"]).optional().describe("default: from the output extension (.fcpxml, .otio); fcpxml when there is no output"), output: z.string().optional() },
-  }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: a.output })));
+  }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") })));
   s.registerTool("export_captions", {
     description: "Write the captions clips as a subtitle file (.srt or .vtt) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.",
     inputSchema: { project: P, output: z.string().optional().describe(".srt or .vtt path"), format: z.enum(["srt", "vtt"]).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
-  }, wrap((a) => api.exportCaptions(proj(a.project), { out: a.output, format: a.format, ids: a.ids })));
+  }, wrap((a) => api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids })));
   s.registerTool("render_status", { description: "Status/result of a background job: render or prepare (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
     description: `Stop a running render or prepare job and wait until it has stopped: its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
     inputSchema: { job_id: z.string() },
   }, async (a) => {
-    const j = jobs.get(a.job_id);
-    if (!j) return noJob(a.job_id);
-    cancel(j, "the job was cancelled");
-    await j.promise;
-    return jobReply(j, j.status !== "failed");
+    const m = runner.cancel(a.job_id, "the job was cancelled");
+    if (!m) return noJob(a.job_id);
+    await m.promise;
+    return jobReply(m, m.record.status !== "failed");
   });
   s.registerTool("view_image", { description: "Return a local PNG/JPG (e.g. a render's contact_sheet) as an image.", inputSchema: { path: z.string() } },
-    async (a) => { try { return { content: [image(viewable(a.path))] }; } catch (e) { return fail(e); } });
+    async (a) => { try { return { content: [image(viewable(a.path, lockedRoot))] }; } catch (e) { return fail(e); } });
 
   s.registerTool("probe_media", { description: "Duration, size, fps, audio, alpha of a media file (video/image/audio/Lottie).", inputSchema: { path: z.string() } }, wrap((a) => api.probe(a.path)));
   s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
@@ -235,7 +263,7 @@ export function buildServer() {
   s.registerTool("transcribe", { description: "Word-level transcript (needs whisper.cpp + AGENTCUT_WHISPER_MODEL, or openai-whisper). model: a ggml model file (whisper.cpp) or a model name (openai-whisper), instead of AGENTCUT_WHISPER_MODEL. start/end (seconds of the media; start defaults to 0, end to the media end) transcribe only that stretch: pass the speech only, since whisper may invent text over a long music-only stretch; word times stay in media seconds, within start/end. Silences are left out before whisper (skipped_leading = seconds left out at the start); a music lead-in is not silence and still needs start.",
     inputSchema: { path: z.string(), language: z.string().optional(), model: z.string().optional(), start: TIME.optional(), end: TIME.optional() } }, wrap((a, signal) => api.analyze.transcribe(a.path, a.language, a.model, a.start, a.end, signal)));
   s.registerTool("tts", { description: "Text-to-speech into an audio file (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>'; see list_voices). rate: words/min. The output may not replace the project's own files. Returns path, duration and each sentence's [start, end]. To put speech on the timeline use op add_voiceover.",
-    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, a.output, a.voice, a.rate, a.project ?? state.project, signal)));
+    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, confine(a.output, "tts output"), a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal)));
   s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().default("") } }, wrap((a) => api.fonts(a.query)));
   s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a) => api.voices(a.lang)));
   s.registerTool("report_feedback", {
@@ -266,8 +294,8 @@ let stopping: Promise<void> | undefined;
  *  all of it ('drain' if the pipe was full); an empty write is no barrier under bun. Not covered: a request read after this loop has
  *  exited gets no reply. The SDK's server.close() does neither: it drops in-flight handlers and writes nothing. */
 async function drain() {
-  while ([...jobs.values()].some((j) => j.status === "running") || calls.size || sends.size) {
-    await Promise.allSettled([...[...jobs.values()].filter((j) => j.status === "running").map((j) => j.promise), ...calls, ...sends]);
+  while ([...runners].some((r) => r.hasRunning()) || calls.size || sends.size) {
+    await Promise.allSettled([...[...runners].flatMap((r) => r.runningPromises()), ...calls, ...sends]);
     await new Promise((r) => setImmediate(r)); // the SDK sends a handler's reply in microtasks after it returns
   }
 }
@@ -276,8 +304,9 @@ async function drain() {
  *  Idempotent: a second signal during shutdown does nothing. */
 export function shutdown(code: number) {
   stopping ??= (async () => {
-    stopCalls.abort(new EditError("the server is shutting down", "aborted"));
-    for (const j of jobs.values()) if (j.status === "running") j.ctl.abort(new EditError("the server is shutting down", "aborted"));
+    const reason = new EditError("the server is shutting down", "aborted");
+    for (const r of runners) r.abortAll(reason); // mark runners shuttingDown BEFORE aborting tool-call signals so waitJob does not turn shutdown aborts into "cancelled"
+    stopCalls.abort(reason);
     await Promise.race([drain(), new Promise((r) => setTimeout(r, SHUTDOWN_MS))]);
     process.exit(code);
   })();

@@ -2,12 +2,11 @@
 // No model keys live here: each CLI uses its own login. Its output becomes chat events for the page.
 // claude, pi and omp print JSON lines; agy and devin speak ACP (Agent Client Protocol) on stdio, and this side answers their permission requests.
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { dirname, extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { EditError } from "./model.ts";
-import { stopOnAbort } from "./proc.ts";
+import { selfCommand, stopOnAbort, terminate } from "./proc.ts";
+import { writeFile } from "./safe-write.ts";
 import { has } from "./tts.ts";
 
 export type ChatEvent = { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
@@ -26,15 +25,10 @@ export const chatEngine = () => {
 };
 
 /** agentcut's MCP server as this process can start it: the compiled binary re-invokes itself; otherwise mcp.ts/js beside this module, under bun with the launchers' flags */
-export function mcpCommand(): { command: string; args: string[] } {
-  const here = fileURLToPath(import.meta.url);
-  if (here.includes("$bunfs") || here.includes("~BUN")) return { command: process.execPath, args: ["mcp"] };
-  const flags = process.versions.bun ? ["--no-install", "--no-env-file", `--config=${join(dirname(here), "..", "scripts", "bunfig.empty.toml")}`] : [];
-  return { command: process.execPath, args: [...flags, join(dirname(here), `mcp${extname(here)}`)] };
-}
+export const mcpCommand = (): { command: string; args: string[] } => selfCommand("mcp", ["mcp"], import.meta.url);
 
 const instructions = (root: string) => `You are the editing assistant inside the AgentCut UI. The open project is ${root}; edit it only with the agentcut MCP tools (read guide first if unsure). A human watches the same timeline and may edit too: take the revision from project_info before writing.`;
-const mcpServers = (root: string) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: { AGENTCUT_PROJECT: root } } } });
+const mcpServers = (root: string) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: { AGENTCUT_PROJECT: root, AGENTCUT_LOCK_PROJECT: "1" } } } });
 
 /** How `cli` runs one message: its argv, working folder, the config files it reads there (written before each run), and whether it speaks ACP.
  *  Each keeps the same rule: the agentcut MCP server is the only tool set it may use to change anything, and the CLI's own config is not touched.
@@ -83,18 +77,32 @@ export function piEvents(line: string, last: { session?: string; error?: string 
   return [];
 }
 
-/** Whether an ACP permission request is for an agentcut MCP tool (agy names them mcp_agentcut_<tool>): only those are allowed, everything else is refused. */
-export const acpAllowed = (toolCall: any) => /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/.test(String(toolCall?.name ?? ""));
+const ACP_TOOL = /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/;
+/** Whether an ACP permission request is for an agentcut MCP tool (agy names them in toolCall.name, devin in toolCall._meta["cognition.ai/permissionRule"]): only those are allowed, everything else is refused. */
+export const acpAllowed = (toolCall: any) => ACP_TOOL.test(String(toolCall?.name ?? toolCall?._meta?.["cognition.ai/permissionRule"] ?? ""));
 
 /** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the agentcut MCP server, ask for a permission on every action where the CLI has such a mode,
  *  send the message (the instructions lead a new session's first message), answer permission requests, and turn session updates into chat events. Resolves with the session and an error, if any. */
-function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void): Promise<{ session?: string; error?: string }> {
-  let next = 0, replaying = false, said = "";
+function acpRun(cli: ChatCli, ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void): Promise<{ session?: string; error?: string }> {
+  let next = 0, replaying = false, said = "", closed: string | undefined;
   const waits = new Map<number, (m: any) => void>(), shown = new Set<string>();
   const write = (o: unknown) => { if (ch.stdin?.writable) ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...(o as object) }) + "\n"); };
-  const call = (method: string, params: unknown) => new Promise<any>((ok) => { const id = ++next; waits.set(id, ok); write({ id, method, params }); });
+  const call = (method: string, params: unknown) => {
+    if (closed !== undefined) return Promise.resolve({ error: { message: closed } });
+    return new Promise<any>((ok) => { const id = ++next; waits.set(id, ok); write({ id, method, params }); });
+  };
   const flush = () => { if (said.trim()) on({ kind: "text", text: said.trim() }); said = ""; };
-  createInterface({ input: ch.stdout! }).on("line", (l) => {
+  const rl = createInterface({ input: ch.stdout! });
+  const settleClosed = (why: string) => {
+    if (closed !== undefined) return;
+    closed = why;
+    rl.close();
+    for (const ok of waits.values()) ok({ error: { message: why } });
+    waits.clear();
+  };
+  ch.once("error", (e) => settleClosed(e.message));
+  ch.once("close", (code) => settleClosed(`agent exited ${code ?? "unexpectedly"}`));
+  rl.on("line", (l) => {
     let m: any;
     try { m = JSON.parse(l); } catch { return; }
     if (m.id !== undefined && !m.method) { waits.get(m.id)?.(m); waits.delete(m.id); return; }
@@ -108,7 +116,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
     if (m.method !== "session/update" || !u || replaying) return;
     if (u.sessionUpdate === "agent_message_chunk") said += u.content?.text ?? "";
     else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
-      if (!shown.has(u.toolCallId)) { shown.add(u.toolCallId); flush(); on({ kind: "tool", name: toolName(u.name ?? u.title), input: u.rawInput ?? {} }); }
+      if (!shown.has(u.toolCallId)) { shown.add(u.toolCallId); flush(); on({ kind: "tool", name: toolName(u.name ?? u.title ?? u._meta?.["cognition.ai/permissionRule"] ?? u.rawInput?.tool_name ?? "tool"), input: u.rawInput ?? {} }); }
       if (u.status === "completed" || u.status === "failed") on({ kind: "tool_result", ok: u.status === "completed", text: texts(u.rawOutput ?? u.content?.map?.((c: any) => c.content ?? c)) });
     }
   });
@@ -116,7 +124,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
   return (async () => {
     const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
     if (init.error) return { error: fail(init) };
-    const servers = [{ name: "agentcut", ...mcpCommand(), env: [{ name: "AGENTCUT_PROJECT", value: root }] }];
+    const servers = [{ name: "agentcut", ...mcpCommand(), env: [{ name: "AGENTCUT_PROJECT", value: root }, { name: "AGENTCUT_LOCK_PROJECT", value: "1" }] }];
     let sid = session, fresh = false, modes: any;
     if (sid) { replaying = true; const r = await call("session/load", { sessionId: sid, cwd, mcpServers: servers }); replaying = false; if (r.error) sid = undefined; else modes = r.result?.modes; }
     if (!sid) {
@@ -125,7 +133,9 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
       sid = r.result.sessionId as string; fresh = true; modes = r.result.modes;
       on({ kind: "session", session: sid });
     }
-    if ((modes?.availableModes ?? []).some((x: any) => x.id === "ask") && modes.currentModeId !== "ask") await call("session/set_mode", { sessionId: sid, modeId: "ask" }); // devin starts in accept-edits
+    // agy: "ask" prompts on every action; devin: "ask" is read-only (blocks non-readOnly MCP tools like apply_ops), while "smart" permits MCP calls through request_permission
+    const wantMode = cli === "devin" ? "smart" : "ask";
+    if ((modes?.availableModes ?? []).some((x: any) => x.id === wantMode) && modes.currentModeId !== wantMode) await call("session/set_mode", { sessionId: sid, modeId: wantMode });
     const r = await call("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: fresh ? `${instructions(root)}\n\n${message}` : message }] });
     flush();
     return { session: sid, ...(r.error ? { error: fail(r) } : {}) };
@@ -136,7 +146,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
 export function runChat(cli: ChatCli, root: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal): Promise<void> {
   if (!has(cli)) throw new EditError(`agent CLI '${cli}' not found`, "missing_dependency", INSTALL);
   const L = chatLaunch(cli, root, session);
-  for (const [f, text] of L.files) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, text); }
+  for (const [f, text] of L.files) writeFile(f, text, root);
   return new Promise((ok) => {
     const ch = spawn(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"] });
     stopOnAbort(ch, signal);
@@ -145,7 +155,7 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
     const end = (e: ChatEvent) => { if (e.kind === "done") { if (done) return; done = true; } on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
-    if (L.acp) acpRun(ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); ch.kill(); }, (e) => { err += String(e); ch.kill(); });
+    if (L.acp) acpRun(cli, ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
     else {
       ch.stdin.end(message); // on stdin: in argv a message that starts with '-' would be read as an option
       const last = {}, parse = cli === "claude" ? chatEvents : (l: string) => piEvents(l, last);
