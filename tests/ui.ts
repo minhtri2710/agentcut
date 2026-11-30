@@ -184,14 +184,17 @@ check("a frame time at the duration is refused as bad_value", late.status >= 400
 check("every response carries nosniff and a framing restriction", [page, st0, fr].every((r) => r.headers["x-content-type-options"] === "nosniff" && r.headers["x-frame-options"] === "DENY" && String(r.headers["content-security-policy"]).includes("frame-ancestors 'none'")), [page, st0, fr].map((r) => r.headers));
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
+await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
+/** renameSync or rmSync, retried on Windows while the file a just-ended ffmpeg read or wrote is still busy (released a moment after the process exits) */
+const settled = async (f: () => void) => { for (let i = 0; ; i++) { try { return f(); } catch (e: any) { if (i > 40 || !["EBUSY", "EPERM"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); } } };
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   let thumb: Awaited<ReturnType<typeof raw>>;
   try {
     ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=64x64:r=10:d=1", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1", "-map", "0:v", "-map", "1:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-disposition:v:0", "0", "-disposition:v:1", "default", srcAbs);
     thumb = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  } finally { rmSync(srcAbs, { force: true }); renameSync(keep, srcAbs); }
+  } finally { await settled(() => rmSync(srcAbs, { force: true })); await settled(() => renameSync(keep, srcAbs)); }
   const rgb = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: thumb.body }).stdout;
   check("a thumbnail reads the first video stream, not the default stream", thumb.status === 200 && rgb.length === 3 && rgb[0] < 30 && rgb[1] > 200 && rgb[2] < 30, [...rgb]);
 }
@@ -205,21 +208,23 @@ check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] 
 { // the file behind an asset changes (replaced in place): the next thumbnail is the new picture, and none is cached by the browser
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", srcAbs);
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: replaced in place -> a new picture, header no-cache", second.status === 200 && !second.body.equals(first.body) && second.headers["cache-control"] === "no-cache" && first.headers["cache-control"] === "no-cache", [first.status, second.status, first.headers["cache-control"], second.headers["cache-control"]]);
 }
 { // a replacement whose mtime was set back to the old value is still a new picture: the key also holds the size
-  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep", was = statSync(srcAbs);
-  const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
+  const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
+  utimesSync(srcAbs, sec, sec);
+  const was = statSync(srcAbs), first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-pix_fmt", "yuv420p", srcAbs);
-  utimesSync(srcAbs, was.atimeMs / 1000, was.mtimeMs / 1000);
+  utimesSync(srcAbs, sec, sec);
   const sameMtime = statSync(srcAbs).mtimeMs === was.mtimeMs && statSync(srcAbs).size !== was.size;
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: a replacement of another size with the old mtime -> a new picture", sameMtime && second.status === 200 && !second.body.equals(first.body), [sameMtime, first.status, second.status]);
 }
 { // a thumbnail is the picture at its time where an input seek there does not land: near the picture's start of an flv (h264, sound) or an avi (mpeg4, B-frames), and in an mpegts with a keyframe each second (its seek can land after the target)
@@ -892,7 +897,10 @@ hold.close();
 {
   mkdirSync(join(dir, "renders"), { recursive: true });
   writeFileSync(join(dir, "renders", "big.bin"), Buffer.alloc(64 * 1024 * 1024)); // far more than the socket buffers hold, so the stream is mid-read when the client leaves
-  const fds = () => readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+  // open descriptors (Windows: the process's handle count, which a leaked read stream raises by one each, as it does the descriptor count elsewhere)
+  const fds = () => process.platform === "win32"
+    ? Number(spawnSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`], { encoding: "utf8" }).stdout.trim())
+    : readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
   const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {
@@ -1053,7 +1061,7 @@ console.log("dashboard");
     check("  an existing name is exists; a path, a dot name or no text is bad_value", JSON.stringify(codes) === '["exists","bad_value","bad_value","bad_value"]', codes);
     const dup = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "alpha", as: "alpha2" } });
     const copy = api.openProject(join(home, "alpha2")).load();
-    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === join("media", "red.png"))
+    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === "media/red.png") /* a project-relative path is stored with / on every OS */
       && (await api.info(join(home, "alpha2"), "json")).errors === 0, copy);
     // media beside project.json (linked by a relative path, not under media/) is copied too; the history, previews and renders are not
     ff("-f", "lavfi", "-i", "color=c=blue:size=64x64", "-frames:v", "1", join(home, "alpha", "beside.png"));

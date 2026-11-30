@@ -467,8 +467,8 @@ console.log("output paths through another spelling of the root, font files, and 
     symlinkSync(p, lnk);
     await via(lnk, "root through a symlink");
   }
-  // plain /tmp is /private/tmp on macOS
-  if (realpathSync("/tmp") !== "/tmp") {
+  // plain /tmp is /private/tmp on macOS (Windows has no /tmp)
+  if (process.platform !== "win32" && realpathSync("/tmp") !== "/tmp") {
     const root = mkdtempSync("/tmp/agentcut-writes-");
     try { api.create(root, { preset: "reels" }); await applyLatest(root, [{ op: "add_clip", track: "main", src: join(m, "av.mp4") }]); await via(root, "root under /tmp"); } finally { rmSync(root, { recursive: true, force: true }); }
   }
