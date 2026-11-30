@@ -180,7 +180,8 @@ check("piper without a model is a missing_dependency", await rejectsCode(() => A
 {
   // an espeak-ng stand-in (first on PATH, presented as linux): it lists two voices and fails for a voice it does not list.
   // Presented as linux, the lookup wants the name without .exe; on Windows an empty file of that name answers it, and the start finds <name>.exe
-  const linuxFake = (dir: string, name: string) => { fakeBin(dir, name, espeak); if (process.platform === "win32") writeFileSync(join(dir, name), ""); };
+  const onWindows = process.platform === "win32"; // read before the rows below present the platform as linux
+  const linuxFake = (dir: string, name: string) => { fakeBin(dir, name, espeak); if (onWindows) writeFileSync(join(dir, name), ""); };
   const eDir = join(tmp, "fake-espeak");
   mkdirSync(eDir);
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-ar", "22050", join(eDir, "ok.wav"));
