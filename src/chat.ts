@@ -1,6 +1,6 @@
 // The UI's chat panel: a locally installed agent CLI run on one message, with agentcut's own MCP server for the open project as its tools.
 // No model keys live here: each CLI uses its own login. Its output becomes chat events for the page.
-// claude, pi and omp print JSON lines; agy and devin speak ACP (Agent Client Protocol) on stdio, and this side answers their permission requests.
+// claude, pi and omp print JSON lines; devin speaks ACP (Agent Client Protocol) on stdio, and this side answers its permission requests.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -13,10 +13,10 @@ export type ChatEvent = { kind: "session"; session: string } | { kind: "text"; t
   | { kind: "tool_result"; ok: boolean; text: string } | { kind: "done"; session?: string; error?: string; stopped?: boolean };
 
 /** the CLIs the panel can drive, in the order it offers them */
-export const CHAT_CLIS = ["claude", "pi", "omp", "agy", "devin"] as const;
+export const CHAT_CLIS = ["claude", "pi", "omp", "devin"] as const;
 export type ChatCli = (typeof CHAT_CLIS)[number];
 
-const INSTALL = "install one of these agent CLIs and sign in once: Claude Code (claude), pi, omp, Antigravity (agy) or Devin (devin); then reload this page";
+const INSTALL = "install one of these agent CLIs and sign in once: Claude Code (claude), pi, omp or devin; then reload this page";
 
 /** what the panel can drive: the CLIs found on PATH, or a hint to install one */
 export const chatEngine = () => {
@@ -30,23 +30,23 @@ export const mcpCommand = (): { command: string; args: string[] } => selfCommand
 const instructions = (root: string) => `You are the editing assistant inside the AgentCut UI. The open project is ${root}; edit it only with the agentcut MCP tools (read guide first if unsure). A human watches the same timeline and may edit too: take the revision from project_info before writing.`;
 const mcpServers = (root: string) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: { AGENTCUT_PROJECT: root, AGENTCUT_LOCK_PROJECT: "1" } } } });
 
-/** How `cli` runs one message: its argv, working folder, the config files it reads there (written before each run), and whether it speaks ACP.
+/** How `cli` runs one message: its argv, working folder, and the config files it reads there (written before each run).
  *  Each keeps the same rule: the agentcut MCP server is the only tool set it may use to change anything, and the CLI's own config is not touched.
  *  claude: no built-in tools, only this MCP server, its tools allowed without asking. pi: a scratch folder whose .pi/mcp.json names the server (trusted for the run),
  *  tools limited to codemode (a sandboxed script runner that sees only allowed tools) and agentcut's. omp: a scratch folder whose .mcp.json names it, no built-in tools.
- *  agy, devin: ACP, the server passed with the session; a tool call that asks permission is allowed only for an agentcut MCP tool (agy reads files without asking). */
-export function chatLaunch(cli: ChatCli, root: string, session?: string): { args: string[]; cwd: string; files: [string, string][]; acp: boolean } {
+ *  devin: ACP on stdio, given the locked server in session/new, smart mode, only agentcut MCP tools granted. */
+export function chatLaunch(cli: ChatCli, root: string, session?: string): { args: string[]; cwd: string; files: [string, string][]; acp?: boolean } {
   const scratch = join(root, ".agentcut", "chat", cli), servers = JSON.stringify(mcpServers(root));
-  if (cli === "claude") return { cwd: root, files: [], acp: false, args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
+  if (cli === "claude") return { cwd: root, files: [], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
     "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] };
-  if (cli === "pi") return { cwd: scratch, files: [[join(scratch, ".pi", "mcp.json"), servers]], acp: false, args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
+  if (cli === "pi") return { cwd: scratch, files: [[join(scratch, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
     "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", instructions(root), ...(session ? ["--session", session] : [])] };
-  if (cli === "omp") return { cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], acp: false, args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
+  if (cli === "omp") return { cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
     "--no-context-files", "--no-lsp", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] };
-  return { cwd: root, files: [], acp: true, args: cli === "devin" ? ["acp", "--process-model", "in-process"] : ["acp"] };
+  return { cwd: root, files: [], acp: true, args: ["acp", "--process-model", "in-process"] };
 }
 
-const toolName = (n: unknown) => String(n).replace(/^mcp_{1,2}agentcut_{1,2}/, "");
+const toolName = (n: unknown) => String(n).replace(/^mcp__agentcut_{1,2}/, ""); // claude, pi and devin: mcp__agentcut__<tool>; omp: mcp__agentcut_<tool>
 const texts = (c: unknown) => (Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("") : String(c ?? "")).slice(0, 400);
 
 /** one claude stream-json line as chat events (an unknown line is none) */
@@ -78,12 +78,12 @@ export function piEvents(line: string, last: { session?: string; error?: string 
 }
 
 const ACP_TOOL = /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/;
-/** Whether an ACP permission request is for an agentcut MCP tool (agy names them in toolCall.name, devin in toolCall._meta["cognition.ai/permissionRule"]): only those are allowed, everything else is refused. */
+/** Whether an ACP permission request is for an agentcut MCP tool (devin names them in toolCall._meta["cognition.ai/permissionRule"], or toolCall.name): only those are allowed, everything else is refused. */
 export const acpAllowed = (toolCall: any) => ACP_TOOL.test(String(toolCall?.name ?? toolCall?._meta?.["cognition.ai/permissionRule"] ?? ""));
 
-/** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the agentcut MCP server, ask for a permission on every action where the CLI has such a mode,
- *  send the message (the instructions lead a new session's first message), answer permission requests, and turn session updates into chat events. Resolves with the session and an error, if any. */
-function acpRun(cli: ChatCli, ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void): Promise<{ session?: string; error?: string }> {
+/** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the locked agentcut MCP server,
+ *  select smart mode (devin's ask mode is read-only and blocks non-readOnly MCP tools), answer permission requests, and stream chat events. */
+function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void): Promise<{ session?: string; error?: string }> {
   let next = 0, replaying = false, said = "", closed: string | undefined;
   const waits = new Map<number, (m: any) => void>(), shown = new Set<string>();
   const write = (o: unknown) => { if (ch.stdin?.writable) ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...(o as object) }) + "\n"); };
@@ -133,9 +133,7 @@ function acpRun(cli: ChatCli, ch: ChildProcess, root: string, cwd: string, messa
       sid = r.result.sessionId as string; fresh = true; modes = r.result.modes;
       on({ kind: "session", session: sid });
     }
-    // agy: "ask" prompts on every action; devin: "ask" is read-only (blocks non-readOnly MCP tools like apply_ops), while "smart" permits MCP calls through request_permission
-    const wantMode = cli === "devin" ? "smart" : "ask";
-    if ((modes?.availableModes ?? []).some((x: any) => x.id === wantMode) && modes.currentModeId !== wantMode) await call("session/set_mode", { sessionId: sid, modeId: wantMode });
+    if ((modes?.availableModes ?? []).some((x: any) => x.id === "smart") && modes.currentModeId !== "smart") await call("session/set_mode", { sessionId: sid, modeId: "smart" });
     const r = await call("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: fresh ? `${instructions(root)}\n\n${message}` : message }] });
     flush();
     return { session: sid, ...(r.error ? { error: fail(r) } : {}) };
@@ -155,7 +153,7 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
     const end = (e: ChatEvent) => { if (e.kind === "done") { if (done) return; done = true; } on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
-    if (L.acp) acpRun(cli, ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
+    if (L.acp) acpRun(ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
     else {
       ch.stdin.end(message); // on stdin: in argv a message that starts with '-' would be read as an option
       const last = {}, parse = cli === "claude" ? chatEvents : (l: string) => piEvents(l, last);

@@ -314,8 +314,16 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     {
       const p = await undone("cap-save-ok");
       fill(p, "undo", 100);
-      const c = await code(() => applyLatest(p, text("b")));
-      check("a save that succeeds at 100 undo entries prunes back to 100", c === "ok" && readdirSync(join(p, ".agentcut", "history", "undo")).length === 100, c);
+      const r: any = await applyLatest(p, text("b")), kept = readdirSync(join(p, ".agentcut", "history", "undo")).length, under: any = await undoLatest(p, 1);
+      check("a save that succeeds at 100 undo entries prunes back to 100 and says so (history_dropped 1, with its hint); a write under the cap says nothing",
+        r.history_dropped === 1 && typeof r.history_hint === "string" && kept === 100 && !("history_dropped" in under), [r, kept, under]);
+    }
+    {
+      const p = await project("cap-undo-ok");
+      await applyLatest(p, text("a")); await applyLatest(p, text("b")); await undoLatest(p, 1);
+      fill(p, "redo", 100);
+      const r: any = await undoLatest(p, 1);
+      check("an undo that succeeds at 100 redo entries prunes the redo stack back to 100 and says so (history_dropped 1)", r.history_dropped === 1 && readdirSync(join(p, ".agentcut", "history", "redo")).length === 100, r);
     }
     {
       const p = await undone("cap-undo");

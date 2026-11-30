@@ -5,7 +5,10 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
 
 - Setup: `bun install`. Run from source: `scripts/ac …` (CLI), the `.mcp.json` command (MCP; copy its flags to launch it by hand): they pass `--no-install --no-env-file --config=scripts/bunfig.empty.toml`, so a bunfig.toml and .env in the working dir are not read and nothing is auto-installed (tests/launchers.ts).
 - Check: `bun run check` (runs `typecheck`, `ui --check`, `AGENTS.md` sync + size cap, zero circular imports, `safe-write.ts` & Node-portability checks), then `bun run test` (or `bun --no-install scripts/test.ts --parallel`; suites: smoke, mcp, edit-ops, compound, codecs, frames, export, ui, audio, color-tts, verify, writes, vision, review, jobs, ui-browser, realmedia, launchers; they need a per-user TMPDIR, since the vision helper refuses a cache under a shared temp dir); ui-browser needs macOS and /usr/bin/sandbox-exec and fails without them. Export roundtrip
-  checks run when `AGENTCUT_OTIO_PY` (python with opentimelineio) / `AGENTCUT_FCPXML_DTD` are set.
+  checks run when `AGENTCUT_OTIO_PY` (python with opentimelineio and otio-fcpx-xml-adapter, e.g. a uv venv) / `AGENTCUT_FCPXML_DTD` (FCPXMLv1_10.dtd,
+  shipped inside Final Cut Pro) are set; the realmedia transcription round-trip when a whisper engine is found (whisper-cli, whisper-cpp or main with `AGENTCUT_WHISPER_MODEL`:
+  ggml-base.bin is what its 80% threshold was measured on; or the `whisper` command of openai-whisper, with its own default model); the real vision rows with `AGENTCUT_TEST_VISION=1` (downloads packages and models), plus `AGENTCUT_TEST_VISION_FACE=<image
+  or video with one face>` and `AGENTCUT_TEST_VISION_PERSON=<short clip of a person standing still>`. Set them for the test run only; each one unset prints a skipped line.
 - Build: `bun run build` -> `dist/` (Node >= 22 bundles); `bun run build -- --compile` -> `bin/agentcut` (single binary). `bun run ui` writes src/ui/page.gen.ts (the page as one string the server serves); `bun run ui --check` exits 1 when that file differs from a fresh build (launchers runs it; the committed file is the build of the pinned Bun).
 - Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>`, `bun scripts/bench-ops.ts`.
 - Deciding what to improve: start from `agentcut feedback summary --md` (ranked backlog from agent notes + auto-logged
@@ -13,7 +16,7 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   mark notes done with `agentcut feedback resolve <id>`. Tests use an isolated AGENTCUT_HOME - keep it that way.
 - `api.ts` is shared by `cli.ts` and `mcp.ts`: add features there once.
 - New op: `op(...)` in `ops.ts` (doc + args are surfaced to agents automatically); add clip fields to the tables in
-  `model.ts` (validation + schema come from them); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
+  `schema.ts` / `model.ts` (validation + schema come from them); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
   ops that copy/split clips must keep detached audio (`linkedAudio`) and nested compound ids (`renameNested`) consistent.
 - Contracts: CLI prints exactly one JSON object; errors are `EditError(message, code, hint)`; batches stay atomic and
   never save a timeline with new validation errors; renders are deterministic (effects are seeded by time).
@@ -21,3 +24,10 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   avoid Skia `imageSmoothingQuality` medium/high and `overlay`/`soft-light` full-frame blends (3-10x slower);
   cache static layers; reuse canvases (`scratch()`); keep FFmpeg doing decode/scale/filters.
 - Cross-platform: node: APIs only (no Bun-only APIs in src/), pathlib-style joins, no shell strings.
+- Commits: Conventional Commits. Subject `type(scope): summary`: at most 72 characters, imperative, no trailing period. Types: feat, fix, refactor,
+  perf, test, docs, build, ci, chore. Scope names the area touched, e.g. cli, ui, api, ops, audio, vision, tests, docs. Then a blank line and a body
+  that says why; the body is required for feat, fix, refactor and perf. What changed in detail goes in the body, never in the subject. Never
+  rewrite pushed history.
+- Pull requests: the title takes the same form as a commit subject, short enough that `<PR title> (#N)` stays within 72 characters (65 up to
+  PR #999, 64 from #1000). Merge with `gh pr merge N --merge --subject "<PR title> (#N)" --body "<why>"`, the body saying why as a commit's
+  does: the merge commit on main follows the convention too, and the local commit-msg hook never sees a commit GitHub creates.

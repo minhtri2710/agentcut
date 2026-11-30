@@ -193,6 +193,47 @@ console.log("history authors");
     const r = cli(args, { ...HC, ok: false });
     check(`a value flag ${what} is a usage error naming it, nothing saved`, r.ok === false && r.error.code === "usage" && r.error.message.includes(named) && /needs? a value/.test(r.error.message) && rev() === rev0 && cli(["history"], HC).undo.length === n1, r);
   }
+  const asPath = cli(["apply", JSON.stringify([{ op: "add_marker", t: 7 }]), "--author", "zed", "--revision", rev0], { ...HC, ok: false }), noFile = cli(["apply", "[v2] ops.json", "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  check("apply given JSON where its file path goes is a usage error pointing to --ops, nothing saved; a missing file, also one named like [v2] ops.json, is still not_found",
+    asPath.error?.code === "usage" && /--ops/.test(asPath.error.hint) && noFile.error?.code === "not_found" && rev() === rev0, [asPath, noFile]);
+  const afterBool = cli(["apply", "--dry-run", JSON.stringify([{ op: "add_marker", t: 7 }]), "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const afterJson = cli(["apply", "--json", JSON.stringify([{ op: "add_marker", t: 7 }]), "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const jsonObj = cli(["apply", "--json", JSON.stringify({ ops: [{ op: "add_marker", t: 7 }] }), "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const jsonPath = cli(["apply", "--json", "[v2] ops.json", "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const badObj = cli(["op", "add_marker", "--json", '{"t": 1,', "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  check("a switch takes no value: JSON ops after --dry-run or --json stay in the path's place, and --json takes a JSON object only after op; all usage pointing to --ops, nothing saved; a file named like [v2] ops.json after --json is still that file (not_found); a broken object after op --json is bad_json",
+    [afterBool, afterJson, jsonObj].every((r) => r.error?.code === "usage" && /--ops/.test(r.error.hint)) && /only after op/.test(jsonObj.error?.message) && jsonPath.error?.code === "not_found" && badObj.error?.code === "bad_json" && rev() === rev0,
+    [afterBool, afterJson, jsonObj, jsonPath, badObj]);
+  const otherOp = cli(["op", "add_marker", "t=7", "--json", JSON.stringify({ op: "set_settings", fps: 24 }), "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const lastCall = () => JSON.parse(readFileSync(join(tmp, "home", "feedback", "events.jsonl"), "utf8").trim().split("\n").at(-1)!);
+  const logged = lastCall(), otherAdd = cli(["add", "op=set_settings", "fps=24", "--author", "zed", "--revision", rev0], { ...HC, ok: false });
+  const noName = cli(["op", "--json", JSON.stringify({ op: "add_marker", t: 7 }), "--author", "zed", "--revision", rev0], { ...HC, ok: false }), unsaved = rev() === rev0;
+  const sameOp = cli(["op", "add_marker", "--json", JSON.stringify({ op: "add_marker", t: 7 }), "--author", "zed", "--revision", rev0], HC);
+  check("the op named on the command line is the op: an op field in --json or op=... naming another, or no NAME, is usage, nothing saved, and the call is logged under that name; an op field repeating NAME is fine",
+    otherOp.error?.code === "usage" && otherAdd.error?.code === "usage" && noName.error?.code === "usage" && /needs NAME/.test(noName.error.message) && unsaved && logged.cmd === "add_marker" && logged.code === "usage" && sameOp.ok === true,
+    [otherOp, otherAdd, noName, logged, sameOp]);
+  const revP = rev(), at = (args: string[]) => cli([...args, "--author", "zed", "--revision", String(revP)], { ...HC, ok: false });
+  const pairName = at(["op", "t=2"]), pairLog = lastCall(), jsonName = at(["op", JSON.stringify({ op: "add_marker", t: 7 })]), jsonLog = lastCall();
+  const pairId = at(["set", "t=2"]), noId = [at(["set"]), at(["rm"])], noNote = cli(["feedback", "resolve"], { ...HC, ok: false });
+  const noPath = [cli(["probe"], { ...HC, ok: false }), cli(["transcribe"], { ...HC, ok: false }), cli(["beats", "--markers"], { ...HC, ok: false })]; // beats: the FILE before the author and revision
+  check("a NAME or ID the command needs is never guessed: missing, or a key=value field or JSON in its place, is usage (op t=2, op '{...}', set t=2, set/rm and feedback resolve with no ID, probe/transcribe/beats with no FILE), nothing saved; op t=2 and op '{...}' are logged as op with no guessed name; the feedback hint names notes, not clip ops",
+    [pairName, jsonName, pairId, ...noId, noNote, ...noPath].every((r) => r.error?.code === "usage") && rev() === revP && [pairLog, jsonLog].every((l) => l.cmd === "op" && l.code === "usage" && !l.misses) && /feedback list/.test(noNote.error?.hint),
+    [pairName, pairLog, jsonName, jsonLog, pairId, ...noId, noNote, ...noPath]);
+  // a clip id is free text: one that starts with [ is still an ID; one holding = reaches its clip by the route the hint gives, with rm's switches in it
+  const odd = cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", type: "text", text: "x", duration: 1, id: "[b-roll]" }, { op: "add_clip", track: "text", type: "text", text: "y", at: 1, duration: 1, id: "a=b" },
+    { op: "add_clip", track: "text", type: "text", text: "z", attach_to: "a=b", offset: 0, duration: 1, id: "a=b-tag" }, { op: "add_clip", track: "text", type: "text", text: "w", at: 2, duration: 1, id: "a=b-next" }]), "--author", "zed"], HC);
+  const rmBracket = cliLatest(["rm", "[b-roll]", "--author", "zed"], HC), rmPair = cli(["rm", "a=b", "--keep-attached", "--ripple", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
+  const routeRaw = /--json '(.*)'/.exec(rmPair.error?.hint ?? "")?.[1] ?? "{}", routeJson = routeRaw.replace("<the clip id as a JSON string>", JSON.stringify("a=b")); // the hint's route, filled in as it says
+  const revUnfilled = rev(), unfilled = cli(["op", "remove_clip", "--json", routeRaw, "--author", "zed", "--revision", revUnfilled], { ...HC, ok: false }); // run as printed, unedited
+  check("  the route run unedited is bad_json and changes nothing: its placeholder is not an id any clip could hold", unfilled.error?.code === "bad_json" && rev() === revUnfilled, unfilled);
+  const route = cliLatest(["op", "remove_clip", "--json", routeJson, "--author", "zed"], HC), clipsNow = JSON.parse(readFileSync(join(H, "project.json"), "utf8")).tracks.flatMap((t: any) => t.clips);
+  check("rm takes a clip id that starts with [ as its ID; an id holding = is usage, and the --json route its hint names removes that clip as rm --keep-attached --ripple asked: its attached clip stays, the gap closes",
+    odd.ok && rmBracket.ok && rmPair.error?.code === "usage" && route.ok && !clipsNow.some((c: any) => c.id === "a=b") && clipsNow.some((c: any) => c.id === "a=b-tag" && !c.attach_to)
+    && clipsNow.find((c: any) => c.id === "a=b-next")?.start === 1, [odd, rmBracket, rmPair, route, clipsNow]);
+  const rmField = cli(["rm", "ripple=true", "--author", "zed", "--revision", rev()], { ...HC, ok: false }); // a field where the ID goes: the hint's route names the placeholder, never the field
+  check("  and the route's id is the marked placeholder, not the refused argument", rmField.error?.code === "usage" && rmField.error.hint.includes('"id":<the clip id as a JSON string>') && !rmField.error.hint.includes("ripple=true"), rmField);
+  const bare = cli(["apply", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
+  check("apply with no FILE, '-' or --ops is usage, never a read of stdin", bare.error?.code === "usage" && /--ops/.test(bare.error.hint), bare);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
   check("guard: --flag=value still joins its value", eq.ok === true && top().author === "zed", top());
   const neg = cli(["op", "add_marker", "t=9", "--revision", "-1"], { ...HC, ok: false });
@@ -229,8 +270,13 @@ console.log("required revision");
   }
   const stale = cli(["beats", join(m, "beat.wav"), "--markers", "--revision", now - 1], VF);
   check("beats --markers honours --revision: a stale one is a conflict and nothing is saved", stale.ok === false && stale.error.code === "conflict" && snap() === before, stale);
+  // the undo stack at its cap, filled with copies of its newest entry named as newer ones: the markers write deletes the real oldest entry
+  const { MAX_HISTORY } = await import("../src/project.ts"), undoDir = join(hist, "undo"), top = readdirSync(undoDir).sort().at(-1)!;
+  for (let i = readdirSync(undoDir).length; i < MAX_HISTORY; i++) copyFileSync(join(undoDir, top), join(undoDir, `${String(9000 + i).padStart(19, "0")}.json`));
   const fresh = cli(["beats", join(m, "beat.wav"), "--markers", "--revision", now], VC);
-  check("  and the current one saves the markers at the next revision", fresh.markers_added > 0 && rev() === now + 1, { markers_added: fresh.markers_added, rev: rev() });
+  check("  and the current one saves the markers at the next revision, returns that revision, and says the history cap deleted the oldest entry (history_dropped 1)",
+    fresh.markers_added > 0 && rev() === now + 1 && fresh.revision === now + 1 && fresh.history_dropped === 1 && readdirSync(undoDir).length === MAX_HISTORY,
+    { markers_added: fresh.markers_added, rev: rev(), revision: fresh.revision, history_dropped: fresh.history_dropped });
 }
 
 console.log("look");

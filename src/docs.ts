@@ -71,11 +71,12 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 
   ui: `
 ## Working alongside a human (agentcut ui)
-- \`agentcut ui [DIR] [--port 4810]\` serves a local web UI on 127.0.0.1 (on a folder with no project: a dashboard to open, create or duplicate projects; in a project: timeline, viewer, form/JSON inspector, keyframes, compounds, media pool with drag-and-drop upload into media/, library of looks/effects/transitions/text/captions/templates with rendered previews, transcript panel with remove_range cuts, review & undo-history panels, EN/VI switch, and an agent chat panel).
-- Chat panel drives a local agent CLI (claude, pi, omp, agy, devin) against an agentcut MCP server locked to the open project (AGENTCUT_LOCK_PROJECT=1).
+- \`agentcut ui [DIR] [--port 4810]\` serves a local web UI on 127.0.0.1 (on a folder with no project: a dashboard to open, create or duplicate projects; in a project: timeline, viewer, form/JSON inspector, keyframes, compounds, media pool with drag-and-drop upload into media/ up to AGENTCUT_UPLOAD_MAX_MB (default 4096; 0 = no limit; larger files fail with too_large — import by path instead), library of looks/effects/transitions/text/captions/templates with rendered previews, transcript panel with remove_range cuts, review & undo-history panels, EN/VI switch, and an agent chat panel).
+- Chat panel drives a local agent CLI (claude, pi, omp, devin) against an agentcut MCP server locked to the open project (AGENTCUT_LOCK_PROJECT=1).
 - UI edits land in the same project.json with author "you"; always re-read (info / project_info) before planning more edits.
-- Revision & author rules:
+- Revision, history cap & author rules:
   - Every history-writing call requires the last-read revision (CLI --revision N; MCP revision; init/create_project return 0; dry runs, read-only calls and prepare do not). Stale revision -> code "conflict" naming who changed what (details.changes); nothing changes. undo needs no revision only while project.json is damaged.
+  - Undo and redo stacks each keep at most 100 entries; when a write drops older entries, the result reports history_dropped and history_hint.
   - Every history entry records an author (1-64 plain chars; "you" and "unknown" are reserved). CLI requires --author NAME or $AGENTCUT_AUTHOR (dry-run and prepare included); MCP uses its declared client name (fallback "mcp"); UI uses "you". history/undo/redo list {label, author, movedBy?}.
 - Hand-off to a human editor: export_timeline (CLI: agentcut export -o edit.fcpxml | edit.otio; MCP format=fcpxml|otio). Exports cuts, in-points, crossfades, constant speed, titles, connected clips, and volume (FCPXML only; OTIO keeps volume as metadata). Report result.skipped and result.approximated to the human.
 `.trim(),

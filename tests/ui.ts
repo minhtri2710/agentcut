@@ -380,13 +380,13 @@ const split = await new Promise<string>((ok) => {
 check("POST body keeps multi-byte text whole across chunks", split.includes("nope_ệ") && !split.includes("\uFFFD"), split.slice(0, 300));
 
 // a file dropped on the page: its bytes go to media/ under its own name, never over another file, and only as octet-stream
-const upload = (name: string, body: Buffer, o: { type?: string; origin?: string } = {}) => new Promise<{ status: number; j: any }>((ok, fail) => {
+const upload = (name: string, body: Buffer, o: { type?: string; origin?: string; chunked?: boolean } = {}) => new Promise<{ status: number; j: any }>((ok, fail) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/upload?name=" + encodeURIComponent(name), method: "POST",
     headers: { host: `127.0.0.1:${ui.port}`, "content-type": o.type ?? "application/octet-stream", ...(o.origin ? { origin: o.origin } : {}) } }, (res) => {
     const ch: Buffer[] = []; res.on("data", (c) => ch.push(c)); res.on("end", () => ok({ status: res.statusCode!, j: JSON.parse(Buffer.concat(ch).toString()) }));
   });
   rq.on("error", fail);
-  rq.end(body);
+  if (o.chunked) { rq.write(body.subarray(0, body.length >> 1)); rq.end(body.subarray(body.length >> 1)); } else rq.end(body); // two writes: no content-length, the body is chunked
 });
 const jpg = readFileSync(join(media, "p.jpg"));
 const up1 = await upload("drop.jpg", jpg), up2 = await upload("drop.jpg", jpg);
@@ -397,6 +397,16 @@ const badUps = await Promise.all([upload("../x.jpg", jpg), upload(".hidden.jpg",
 check("an upload whose name is a path or hidden is bad_value, a non-media file bad_type, JSON 415, another origin 403; nothing is written",
   JSON.stringify(badUps.map((r) => [r.status, r.j.error?.code])) === '[[422,"bad_value"],[422,"bad_value"],[422,"bad_type"],[415,"bad_request"],[403,"forbidden"]]'
   && ["x.jpg", ".hidden.jpg", "notes.txt", "drop-2.jpg"].every((f) => !existsSync(join(dir, "media", f))) && !existsSync(join(tmp, "x.jpg")) && scratchLeft().length === 0, badUps.map((r) => [r.status, r.j.error]));
+// the upload limit (MB, read per request): a body past it is refused whether it says its length up front or streams without one; nothing lands in media/
+process.env.AGENTCUT_UPLOAD_MAX_MB = String(1000 / 2 ** 20); // 1000 bytes
+const capUps = [await upload("small.jpg", Buffer.alloc(1000)), await upload("big.jpg", Buffer.alloc(1001)), await upload("stream.jpg", Buffer.alloc(4000), { chunked: true })];
+const capBad: { status: number; j: any }[] = [];
+for (const v of ["lots", " ", "Infinity"]) { process.env.AGENTCUT_UPLOAD_MAX_MB = v; capBad.push(await upload("odd.jpg", Buffer.alloc(10))); } // " " is no number and Infinity no limit: only 0 means none
+delete process.env.AGENTCUT_UPLOAD_MAX_MB;
+check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or chunked) it is 413 too_large and nothing is written; a limit that is not a finite number (only spaces, Infinity) is bad_value",
+  JSON.stringify(capUps.map((r) => [r.status, r.j.error?.code ?? "ok"]).concat(capBad.map((r) => [r.status, r.j.error?.code]))) === '[[200,"ok"],[413,"too_large"],[413,"too_large"],[422,"bad_value"],[422,"bad_value"],[422,"bad_value"]]'
+  && ["big.jpg", "stream.jpg", "odd.jpg"].every((f) => !existsSync(join(dir, "media", f))) && scratchLeft().length === 0, capUps.concat(capBad).map((r) => [r.status, r.j.error]));
+check("  and its hint routes the file to an import by path, which does not copy it (no copy=true)", /import_media path=/.test(capUps[1].j.error?.hint) && !capUps[1].j.error.hint.includes("copy=true"), capUps[1].j.error);
 const opsOctet = await new Promise<number>((ok) => {
   const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });
   rq.end("{}");
@@ -914,7 +924,7 @@ hold.close();
 // ---------------------------------------------------------------- chat: the agent CLI (a stand-in claude here) on one message, its events to every page
 console.log("chat");
 {
-  const { chatLaunch, chatEvents, piEvents, acpAllowed } = await import("../src/chat.ts");
+  const { acpAllowed, chatLaunch, chatEvents, piEvents } = await import("../src/chat.ts");
   const a = chatLaunch("claude", "/p/root", "s0").args, mcp = JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
   check("chatArgs: streamed JSON, no built-in tools, only the agentcut MCP server for the project, its tools allowed, the session resumed",
     a[0] === "-p" && a[1] === "--output-format" && a[a.indexOf("--output-format") + 1] === "stream-json" && a[a.indexOf("--tools") + 1] === "" && a.includes("--strict-mcp-config")
@@ -922,11 +932,11 @@ console.log("chat");
     && mcp.env.AGENTCUT_PROJECT === "/p/root" && existsSync(mcp.args[mcp.args.length - 1]) && mcp.args[mcp.args.length - 1].endsWith("mcp.ts"), a);
   const pi = chatLaunch("pi", "/p/root", "s0"), omp = chatLaunch("omp", "/p/root", "s0"), named = (f: [string, string][]) => f.map(([p, t]) => [p, JSON.parse(t).mcpServers.agentcut.env.AGENTCUT_PROJECT]);
   check("chatLaunch pi: a scratch folder whose .pi/mcp.json names the project's server, trusted for the run; only codemode and agentcut's tools; the session resumed",
-    pi.cwd === join("/p/root", ".agentcut", "chat", "pi") && JSON.stringify(named(pi.files)) === JSON.stringify([[join(pi.cwd, ".pi", "mcp.json"), "/p/root"]]) && !pi.acp
+    pi.cwd === join("/p/root", ".agentcut", "chat", "pi") && JSON.stringify(named(pi.files)) === JSON.stringify([[join(pi.cwd, ".pi", "mcp.json"), "/p/root"]])
     && pi.args.includes("--approve") && pi.args[pi.args.indexOf("--tools") + 1] === "codemode,mcp__agentcut*" && pi.args[pi.args.indexOf("--mode") + 1] === "json" && pi.args[pi.args.indexOf("--session") + 1] === "s0", pi);
-  check("chatLaunch omp: a scratch .mcp.json, no built-in tools or extensions; the session resumed; agy and devin speak ACP in the project folder",
+  check("chatLaunch omp: a scratch .mcp.json, no built-in tools or extensions; the session resumed",
     omp.cwd === join("/p/root", ".agentcut", "chat", "omp") && JSON.stringify(named(omp.files)) === JSON.stringify([[join(omp.cwd, ".mcp.json"), "/p/root"]]) && omp.args.includes("--no-tools") && omp.args.includes("--no-extensions")
-    && omp.args[omp.args.indexOf("--resume") + 1] === "s0" && chatLaunch("agy", "/p/root").acp && chatLaunch("devin", "/p/root").acp && chatLaunch("devin", "/p/root").cwd === "/p/root", omp);
+    && omp.args[omp.args.indexOf("--resume") + 1] === "s0", omp);
   const pe = (lines: unknown[]) => { const last = {}; return JSON.stringify(lines.flatMap((o) => piEvents(JSON.stringify(o), last))); };
   check("piEvents: the session, a finished assistant message's text and tool calls (server prefix dropped), tool results, the end with the session; a failed model request ends with its error",
     pe([{ type: "session", id: "p1" }, { type: "message_update" }, { type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "ok" }, { type: "toolCall", name: "mcp__agentcut_project_info", arguments: { a: 1 } }] } },
@@ -973,63 +983,33 @@ console.log("chat");
       check("  New chat forgets the session; an empty message is bad_request", reset.j.ok && (await jget("/api/chat")).j.session === null && empty.status === 400, empty.j);
       process.env.PATH = "/usr/bin:/bin";
       const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { message: "hi" } });
-      check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
+      check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
     } finally { process.env.PATH = PATH; }
-    // pi (a stand-in printing pi's JSON lines) in its scratch folder, then agy (a stand-in ACP agent): permissions, a resumed session without its replayed history, ask mode
-    const piArgs = join(tmp, "pi.args"), acpLog = join(tmp, "acp.log");
+    // pi (a stand-in printing pi's JSON lines) in its scratch folder, its session resumed
+    const piArgs = join(tmp, "pi.args");
     writeFileSync(join(bin, "pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${piArgs}"\npwd -P > "${piArgs}.cwd"\ncat > /dev/null\n`
       + `echo '{"type":"session","id":"p1"}'\necho '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Pi here"},{"type":"toolCall","name":"codemode","arguments":{"code":"x"}}]}}'\n`
       + `echo '{"type":"message_end","message":{"role":"toolResult","isError":false,"content":[{"type":"text","text":"rev 3"}]}}'\necho '{"type":"agent_end"}'\n`, { mode: 0o755 });
-    writeFileSync(join(bin, "agy"), `#!${process.execPath}
-const fs = require("node:fs"), log = (x) => fs.appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(x) + "\\n"), out = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
-const up = (u) => out({ method: "session/update", params: { sessionId: "a1", update: u } });
-let prompt;
-require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => {
-  const m = JSON.parse(l);
-  if (m.method === "initialize") return out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
-  if (m.method === "session/new") { log({ new: m.params }); return out({ id: m.id, result: { sessionId: "a1", modes: { currentModeId: "code", availableModes: [{ id: "code" }, { id: "ask" }] } } }); }
-  if (m.method === "session/load") { log({ load: m.params.sessionId }); up({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD" } }); return out({ id: m.id, result: { modes: { currentModeId: "ask", availableModes: [{ id: "ask" }] } } }); }
-  if (m.method === "session/set_mode") { log({ mode: m.params.modeId }); return out({ id: m.id, result: {} }); }
-  if (m.method === "session/prompt") {
-    prompt = m.id; log({ prompt: m.params.prompt[0].text });
-    up({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hel" } }); up({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "lo" } });
-    up({ sessionUpdate: "tool_call", toolCallId: "t1", name: "mcp_agentcut_project_info", status: "pending", rawInput: {} });
-    return out({ id: 900, method: "session/request_permission", params: { sessionId: "a1", toolCall: { name: "mcp_agentcut_project_info" }, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } });
-  }
-  if (m.id === 900) { log({ p900: m.result.outcome.optionId }); return out({ id: 901, method: "session/request_permission", params: { sessionId: "a1", toolCall: { name: "run_command", title: "rm -rf x" }, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } }); }
-  if (m.id === 901) { log({ p901: m.result.outcome.optionId }); up({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "rev 3" }); return out({ id: prompt, result: { stopReason: "end_turn" } }); }
-});
-`, { mode: 0o755 });
     process.env.PATH = `${bin}:${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
       const eng = await jget("/api/chat"), bad = await jget("/api/chat", { method: "POST", body: { message: "hi", cli: "bash" } });
-      check("the panel lists the agent CLIs found on PATH; an unknown CLI is bad_request", eng.j.clis.includes("pi") && eng.j.clis.includes("agy") && bad.status === 400 && bad.j.error.code === "bad_request", [eng.j, bad.j]);
-      let n = events.length;
+      check("the panel lists the agent CLIs found on PATH; an unknown CLI is bad_request", eng.j.clis.includes("pi") && eng.j.clis.includes("claude") && bad.status === 400 && bad.j.error.code === "bad_request", [eng.j, bad.j]);
+      const n = events.length;
       await jget("/api/chat", { method: "POST", body: { message: "hi", cli: "pi" } });
       check("POST /api/chat with cli pi: run in its scratch folder, whose .pi/mcp.json names this project's server; its text, tool call, result and end reach the page",
         await idle() && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Pi here"
         && readFileSync(piArgs + ".cwd", "utf8").trim() === realpathSync(join(dir, ".agentcut", "chat", "pi")) && JSON.parse(readFileSync(join(dir, ".agentcut", "chat", "pi", ".pi", "mcp.json"), "utf8")).mcpServers.agentcut.env.AGENTCUT_PROJECT === dir, since(n));
       await jget("/api/chat", { method: "POST", body: { message: "again", cli: "pi" } });
-      check("  the next pi message resumes its session; switching to agy starts a new conversation", await idle() && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
-      n = events.length;
-      await jget("/api/chat", { method: "POST", body: { message: "edit it", cli: "agy" } });
-      const log1 = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      check("agy over ACP: a new session with the agentcut server for this project, ask mode, the instructions before the first message; the agentcut tool allowed, the shell command refused; text in one piece",
-        await idle() && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Hello" && since(n)[3].name === "project_info"
-        && since(n)[4].ok === true && since(n)[5].session === "a1"
-        && log1()[0].new.mcpServers[0].name === "agentcut" && log1()[0].new.mcpServers[0].env[0].value === dir && log1()[1].mode === "ask" && /AgentCut UI[\s\S]*edit it$/.test(log1()[2].prompt)
-        && log1()[3].p900 === "yes" && log1()[4].p901 === "no", [since(n), log1()]);
-      n = events.length;
-      await jget("/api/chat", { method: "POST", body: { message: "more", cli: "agy" } });
-      check("  the next agy message loads its session without showing the replayed history, and sends the message alone",
-        await idle() && !since(n).some((e) => e.text === "OLD" || e.text === "OLDHello") && log1()[5].load === "a1" && log1()[6].prompt === "more", [since(n), log1().slice(5)]);
-      // ACP child that crashes before replying to initialize settles cleanly with done+error instead of hanging
+      check("  the next pi message resumes its session", await idle() && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
+      await jget("/api/chat", { method: "POST", body: { message: "now claude", cli: "claude" } });
+      check("  switching to claude starts a new conversation: pi's session is not resumed", await idle() && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
+      // ACP child (devin) that exits immediately settles cleanly with done+error instead of hanging
       writeFileSync(join(bin, "devin"), `#!/bin/sh\nexit 1\n`, { mode: 0o755 });
-      n = events.length;
+      const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
-      check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(n).some((e) => e.kind === "done" && !!e.error), since(n));
+      check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
     } finally { process.env.PATH = PATH; }
   }
 }

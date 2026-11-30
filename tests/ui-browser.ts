@@ -6,12 +6,13 @@
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
+import { t } from "../src/ui/i18n.ts";
 
 const CHROME = resolveChrome();
 if (!CHROME || !existsSync(CHROME)) {
@@ -20,6 +21,15 @@ if (!CHROME || !existsSync(CHROME)) {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// fills a project's undo stack to its cap with copies of its newest entry, named as newer ones; returns them, for the caller to delete.
+// The next write deletes the stack's real oldest entry, which deleting the fillers does not bring back.
+const fillUndo = (dir: string) => {
+  const undoDir = join(dir, ".agentcut", "history", "undo"), top = readdirSync(undoDir).sort().at(-1)!, fillers: string[] = [];
+  for (let n = BigInt(top.slice(0, -5)), i = readdirSync(undoDir).length; i < MAX_HISTORY; i++) { const f = join(undoDir, `${(++n).toString().padStart(19, "0")}.json`); copyFileSync(join(undoDir, top), f); fillers.push(f); }
+  return fillers;
+};
+// the page's message for a write at revision rev that deleted 1 entry (errorsRemain, when the fixture has errors, goes between the two)
+const droppedMsg = (rev: number) => `$("msg").textContent.startsWith(${JSON.stringify(t("applied", rev))}) && $("msg").textContent.endsWith(${JSON.stringify(t("historyDropped", 1))})`;
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-uib-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -28,6 +38,7 @@ mkdirSync(join(tmp, "cache", "models", "u2netp"), { recursive: true }); writeFil
 const api = await import("./author-api.ts");
 // the page's own writes carry the revision it shows; the fixtures the rows set up from outside are not about concurrency: a write reads the project's revision (info) and applies at it
 const { startUi } = await import("../src/ui.ts");
+const { MAX_HISTORY } = await import("../src/project.ts"); // after AGENTCUT_CACHE: project.ts loads fonts.ts, which reads it
 const dir = join(tmp, "proj"), media = join(tmp, "media");
 mkdirSync(media);
 ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", join(media, "a.mp4"));
@@ -113,6 +124,8 @@ const press = async (key: string, code: string, vk: number, text?: string, modif
   await page("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers });
 };
 const SPACE = () => press(" ", "Space", 32, " "), ENTER = () => press("Enter", "Enter", 13, "\r");
+/** a synthetic keydown on the focused element (never trusted, so the browser runs no Back/Forward for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
+const modArrows = () => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: "ArrowRight", bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
 /** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
@@ -380,6 +393,16 @@ try {
   check("a marker added from the Apply-ops box lands in project.json", await untilFile((tl) => (tl.markers ?? []).length === 1 && tl.markers[0].t === 2 && tl.markers[0].label === "beat"), load().markers);
   check("  and the ruler shows it at its time", await until("marker shown", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 1 && parseFloat(document.querySelector("#ruler .marker").style.left) === 2 * ${zoomPps}`),
     await js(`[document.querySelectorAll("#ruler .marker").length, ${shownRev}]`));
+  { // the undo stack at its cap: the page's next edit deletes the oldest entry, and its message says so
+    const fillers = fillUndo(dir);
+    const revCap = load().revision;
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 2.2, label: "cap-notice" }]));
+    check("an edit from the page that pushes the history past its cap says in the message box that the oldest entry was deleted", await until("history notice", `${atRev(revCap + 1)} && ${droppedMsg(revCap + 1)}`),
+      await js(`$("msg").textContent`));
+    for (const f of fillers) rmSync(f, { force: true });
+    await applyLatest(dir, [{ op: "clear_markers", match: "cap-notice" }]); // the rows below count the markers
+    await until("cap marker gone", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 1`);
+  }
   const revOk = load().revision;
   await opsBox(JSON.stringify([
     { op: "add_clip", track: "g", type: "color", color: "blue", id: "gv", at: 0, duration: 0.4 },
@@ -594,7 +617,8 @@ try {
     return n.filter(function (x) { return x.tabIndex === 0; }).length === 1 && n.every(function (x) { return x.getAttribute("role") === "button" && x.getAttribute("aria-label").indexOf(x.dataset.id + ", " + type[x.dataset.id] + ", ") === 0; });
   })()`));
   check("Tab reaches the clips at the one tab stop", await tabTo(`e.classList.contains("clip")`) && await js(`document.activeElement.dataset.id`) === order[0], await js(`[document.activeElement.dataset.id, ${JSON.stringify(order)}]`));
-  const t0 = await nowT();
+  const t0 = await nowT(), onClip = await modArrows();
+  check("Alt/Cmd/Ctrl+Right on a keyboard-focused clip stays the browser's: not cancelled, the focus does not walk, the playhead stays", onClip.every(([, cancelled]) => !cancelled) && await js(`document.activeElement.dataset.id`) === order[0] && await nowT() === t0, [onClip, await js(`document.activeElement.dataset.id`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("Right moves the focus to the next clip in time order and does not move the playhead", await js(`document.activeElement.dataset.id`) === order[1] && await nowT() === t0 && await js(`document.activeElement.tabIndex`) === 0, await js(`[document.activeElement.dataset.id, $("time").textContent]`));
   await press("ArrowLeft", "ArrowLeft", 37);
@@ -619,14 +643,17 @@ try {
   await until("nested view", `!(${atTop}) && !!document.querySelector('[data-id="rb"]')`);
   await click(`[data-id="rb"]`);
   const tm = await nowT();
+  await js(`window.freeArrows = 0; window.addEventListener("keydown", function (e) { if (/^Arrow(Left|Right)$/.test(e.key) && !e.altKey && !e.metaKey && !e.ctrlKey && !e.defaultPrevented) window.freeArrows++; })`); // an uncancelled arrow also scrolls the timeline (animated), under the next ruler click
   await press("ArrowRight", "ArrowRight", 39);
   check("after a mouse click on a clip that took focus, Right steps the playhead instead of walking the clips", Math.abs(await nowT() - (tm + 1 / 30)) < 1e-3 && await js(`document.activeElement.dataset.id`) === "rb", await js(`[$("time").textContent, document.activeElement.dataset.id, ${tm}]`));
   await js(`document.querySelector("#crumbs a").click()`);
   await until("top view", atTop);
   await js(`document.activeElement.blur()`);
   await seekTo(1);
+  const onPage = await modArrows();
+  check("with no clip focused, Alt/Cmd/Ctrl+Right stays the browser's: not cancelled, the playhead stays", onPage.every(([, cancelled]) => !cancelled) && Math.abs(await nowT() - 1) < 1e-3, [onPage, await js(`$("time").textContent`)]);
   await press("ArrowRight", "ArrowRight", 39);
-  check("with no clip focused, Right still steps the playhead by a frame", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3, await js(`$("time").textContent`));
+  check("with no clip focused, Right still steps the playhead by a frame, and the page cancels the key (the browser does not also scroll the timeline)", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3 && await js(`window.freeArrows`) === 0, await js(`[$("time").textContent, window.freeArrows]`));
   const revZ = load().revision;
   check("Tab reaches Contact sheet", await tabTo(`e.id === "sheet"`), await js(`document.activeElement.id`));
   await press("z", "KeyZ", 90, undefined, 2);
@@ -810,6 +837,22 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("a file dropped on the Media tab is copied into the project's media/ and imported", await untilFile((tl) => Object.keys(tl.assets).length === before + 1 && Object.values(tl.assets).some((a: any) => /media[\\/]dropped\.jpg$/.test(a.path)))
       && existsSync(join(dir, "media", "dropped.jpg")), { paths: Object.values(load().assets).map((a: any) => a.path), msg: await js(`$("msg").textContent`) });
     await until("dropped listed", `${atRev(load().revision)} && document.querySelectorAll("#mlist .asset").length === ${before + 1}`);
+    { // a drop of three files whose second is past the upload limit: the first lands and is imported, the message names the one never sent
+      const jpgPath = String(load().assets[jpgId].path), jpgSize = readFileSync(resolve(dir, jpgPath)).length;
+      process.env.AGENTCUT_UPLOAD_MAX_MB = String((jpgSize + 100) / 2 ** 20); // just past the jpg; the server is in this process and reads it per upload
+      const revDrop = load().revision;
+      try {
+        await js(`(async function(){
+          var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();
+          dt.items.add(new File([b], "first.jpg", { type: "image/jpeg" })); dt.items.add(new File([new Uint8Array(${jpgSize} + 1000)], "big.jpg", { type: "image/jpeg" })); dt.items.add(new File([new Uint8Array(10)], "after.jpg", { type: "image/jpeg" }));
+          $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+        })()`);
+        check("  a drop stopped by a file past the upload limit keeps what it imported before it, and names the files it did not send", await until("not uploaded", `$("msg").className === "err" && $("msg").textContent.indexOf("big.jpg") >= 0 && $("msg").textContent.endsWith(${JSON.stringify(t("notUploaded", "after.jpg"))})`)
+          && load().revision === revDrop + 1 && Object.values(load().assets).some((a: any) => /media[\\/]first\.jpg$/.test(a.path)) && !existsSync(join(dir, "media", "big.jpg")) && !existsSync(join(dir, "media", "after.jpg")),
+          { msg: await js(`$("msg").textContent`), rev: load().revision, revDrop });
+      } finally { delete process.env.AGENTCUT_UPLOAD_MAX_MB; }
+      await until("first listed", atRev(load().revision));
+    }
     await js(`(function(){
       var item = [].filter.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset === ${JSON.stringify(jpgId)}; })[0], dt = new DataTransfer();
       item.dispatchEvent(new DragEvent("dragstart", { dataTransfer: dt, bubbles: true }));
@@ -1138,10 +1181,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       && load().revision === revQ, await js(`$("terr") && $("terr").textContent`));
     await js(`__set($("tpl").querySelector('[name="text"]'), "Stay hungry")`);
     const endQ = ends(resolved(load())); // before Build: the end of main the section follows
+    const tplFillers = fillUndo(dir); // Build at a full undo stack: its message says the oldest entry went
     await click("#tgo");
     const quoted = (tl: any) => tl.tracks.flatMap((t: any) => t.clips).filter((c: any) => c.text === "\u201cStay hungry\u201d");
     check("  with it filled in, Build adds the template's clips in one step and closes the dialog", await untilFile((tl) => tl.revision === revQ + 1 && quoted(tl).length === 1)
       && await until("closed", `!$("tpl").open`), quoted(load()));
+    check("  and at a full undo stack its message says the oldest history entry was deleted", await until("template notice", `${droppedMsg(revQ + 1)}`), await js(`$("msg").textContent`));
+    for (const f of tplFillers) rmSync(f, { force: true });
     check("  on a timeline with clips the quote is a section after main's end: its text starts 0.4 s into it", Math.abs(quoted(load())[0].start - (endQ + 0.4)) < 1e-6, { start: quoted(load())[0].start, endQ });
     await until("quote seen", atRev(load().revision));
     await click("#undo");

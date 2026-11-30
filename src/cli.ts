@@ -55,11 +55,11 @@ function parseArgs(argv: string[]) {
     else if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split(/=(.*)/s, 2);
       if (v !== undefined) flags[k] = (BOOL.has(k) || OPT.has(k)) && (v === "false" || v === "true") ? v === "true" : v;
-      else if (BOOL.has(k) && !/^[[{]/.test(argv[i + 1] ?? "")) flags[k] = true;
+      else if (BOOL.has(k) && !(k === "json" && /^\s*\{/.test(argv[i + 1] ?? ""))) flags[k] = true; // a switch takes no value; only --json may, a JSON object (op --json '{...}'): bad JSON there is bad_json
       else if (OPT.has(k) && !(argv[i + 1] ?? "-").startsWith("-")) flags[k] = argv[++i];
       else if (OPT.has(k)) flags[k] = true;
       else if (VALUE.has(k)) { flags[k] = take(i, a); if (flags[k] !== undefined) i++; }
-      else flags[k] = argv[++i]; // an unknown flag (main refuses it by name), or a BOOL flag followed by JSON text, which is its value (op --json '{...}')
+      else flags[k] = argv[++i]; // an unknown flag (main refuses it by name), or --json followed by text that opens a JSON object, which is its value
     } else pos.push(a);
   }
   return { flags, pos, missing };
@@ -74,6 +74,30 @@ function kv(pairs: string[]) {
     setDotted(out, p.slice(0, i).trim(), val(p.slice(i + 1)));
   }
   return out;
+}
+
+/** A positional the command needs, as `form` shows it (op NAME key=value...): missing is usage. A NAME or ID that is a key=value field (notName), or a
+ *  NAME that is JSON (op names are known words; a clip id is free text and may start with [), is usage too: never run or looked up as a name.
+ *  A FILE (file) may hold anything. `hint`: what to do instead, for the command's own kind of name. */
+const notName = (v: string, what: string) => v.includes("=") || (what === "NAME" && /^\s*[[{]/.test(v));
+function need(v: string | undefined, what: string, form: string, o: { file?: boolean; hint?: string } = {}): string {
+  const cmd = form.slice(0, form.indexOf(what)).trim(), hint = o.hint ?? `e.g. agentcut ${form}`;
+  if (v === undefined || v === "") throw new EditError(`${cmd} needs ${what}: agentcut ${form}`, "usage", hint);
+  if (!o.file && notName(v, what)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
+  return v;
+}
+/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` with its fields as JSON, the command's switches among them.
+ *  The id is a placeholder that is not JSON until it is replaced (any string is a valid clip id), so the route run unedited is bad_json and changes nothing. */
+const ID_SLOT = "<the clip id as a JSON string>";
+const clipHint = (form: string, op: string, fields: Record<string, unknown>) => {
+  const rest = JSON.stringify(fields).slice(1); // "}" or the fields after the id
+  return `e.g. agentcut ${form}; an id holding = goes in the op's --json, with ${ID_SLOT} replaced by it, e.g. "a=b": agentcut op ${op} --json '{"id":${ID_SLOT}${rest === "}" ? "" : ","}${rest}'`;
+};
+
+/** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
+function named(op: string, fields: Record<string, any>) {
+  if ("op" in fields && fields.op !== op) throw new EditError(`the command line names op ${op}, so its fields cannot name op ${JSON.stringify(fields.op)}`, "usage", "run each op as its own call (agentcut op NAME ...), or leave op out of the fields");
+  return { ...fields, op };
 }
 
 let pretty = false;
@@ -115,11 +139,14 @@ function fail(e: any) {
   return emit({ ok: false, error: { code: "internal", message: `${e?.name}: ${e?.message}`, hint: "this is an AgentCut bug: it was logged; please also run `agentcut feedback add kind=bug title=...` with what you were doing", ...(process.env.AGENTCUT_DEBUG ? { trace: e?.stack } : {}) } }, 3);
 }
 
+const isJsonOps = (s: string) => { try { const v = JSON.parse(s); return v !== null && typeof v === "object"; } catch { return false; } };
 async function readOps(file: string | undefined, inline: string | undefined) {
   let data: any;
   if (inline) data = JSON.parse(inline);
-  else if (!file || file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); data = JSON.parse(Buffer.concat(b).toString("utf8")); }
+  else if (!file) throw new EditError("apply needs its ops: agentcut apply FILE|- [--ops JSON]", "usage", "pass a JSON file, '-' to read them from stdin, or --ops '[...]'"); // never a silent wait on a terminal
+  else if (file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); data = JSON.parse(Buffer.concat(b).toString("utf8")); }
   else {
+    if (!existsSync(file) && isJsonOps(file)) throw new EditError("apply takes a file path, not JSON: the ops given in its place were not read", "usage", "pass them with --ops '[...]', as a JSON file, or on stdin with '-'");
     if (!existsSync(file)) throw new EditError(`ops file not found: ${file}`, "not_found", "pass a JSON file, '-' for stdin, or --ops '[...]'");
     data = JSON.parse(readFileSync(file, "utf8"));
   }
@@ -163,7 +190,7 @@ export async function main(argv = process.argv.slice(2)) {
   const { flags: f, pos, missing } = parseArgs(argv);
   pretty = !!f.pretty || !!process.stdout.isTTY;
   const cmd = pos.shift();
-  call.cmd = cmd === "op" ? (pos[0] ?? "op") : cmd ?? "";
+  call.cmd = cmd === "op" && pos[0] && !notName(pos[0], "NAME") ? pos[0] : cmd ?? ""; // an op call is logged under its NAME, never under a field given in its place
   if (f.version || cmd === "version") { console.log(VERSION); return; }
   if (!cmd || f.help || cmd === "help") { console.log(HELP); return; }
   if (cmd === "guide" || cmd === "docs") {
@@ -177,6 +204,7 @@ export async function main(argv = process.argv.slice(2)) {
   const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
+  if (typeof f.json === "string" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `--json takes JSON only after op NAME (op NAME --json '{...}'); for ${cmd} it is a switch, so the JSON after it was not read`, hint: "pass apply its ops with --ops '[...]', as a JSON file, or on stdin with '-'" } }, 2);
   const api = await import("./api.ts");
   const { declaredAuthor, requireRevision: needRevision } = await import("./project.ts");
   const requireRevision: (v: unknown) => void = needRevision; // an assertion function can be called only through an annotated name
@@ -197,10 +225,13 @@ export async function main(argv = process.argv.slice(2)) {
         if (f.text) { console.log(res.summary); return; }
         break;
       case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
-      case "op": res = await api.apply(P, [{ op: pos.shift(), ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) }], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break;
-      case "add": res = await api.apply(P, [{ op: "add_clip", ...kv(pos) }], { author: who(), revision: based(), signal }); break;
-      case "set": res = await api.apply(P, [{ op: "update_clip", id: pos.shift(), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
-      case "rm": res = await api.apply(P, [{ op: "remove_clip", id: pos[0], ripple: !!f.ripple, keep_attached: !!f["keep-attached"] }], { author: who(), revision: based(), signal }); break;
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
+      case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
+      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
+      case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap
+        const sw = { ripple: !!f.ripple, keep_attached: !!f["keep-attached"] };
+        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
+      }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
@@ -233,22 +264,27 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       case "history": res = api.history(P); break;
-      case "probe": res = (await api.probe(pos[0])); break;
+      case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "beats": {
+        const file = need(pos[0], "FILE", "beats FILE [--markers]", { file: true });
         const author = f.markers ? who() : undefined, revision = f.markers ? based() : undefined; // before the analysis: a refused author or a missing revision costs nothing
-        res = await api.analyze.beats(pos[0], signal);
-        if (f.markers) { await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision }); res.markers_added = res.beats.length; }
+        res = await api.analyze.beats(file, signal);
+        if (f.markers) { // what the write says, as apply says it (revision, errors/warnings, prepare_needed, history_dropped); duration stays the audio's
+          const { ok: _ok, project: _project, dry_run: _dry, results: _results, duration: _duration, ...write } = await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision });
+          res = { ...res, ...write, markers_added: res.beats.length };
+        }
         if (!f.full && res.beats.length > 64) { res.beats = res.beats.slice(0, 64); res.beats_truncated = true; }
         break;
       }
-      case "scenes": res = await api.analyze.scenes(pos[0], num(f.threshold, "--threshold"), signal); break;
-      case "silence": res = await api.analyze.silence(pos[0], num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
-      case "loudness": res = await api.analyze.loudness(pos[0], signal); break;
-      case "transcribe": res = await api.analyze.transcribe(pos[0], f.language, f.model, f.start, f.end, signal); break;
+      case "scenes": res = await api.analyze.scenes(need(pos[0], "FILE", "scenes FILE", { file: true }), num(f.threshold, "--threshold"), signal); break;
+      case "silence": res = await api.analyze.silence(need(pos[0], "FILE", "silence FILE", { file: true }), num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
+      case "loudness": res = await api.analyze.loudness(need(pos[0], "FILE", "loudness FILE", { file: true }), signal); break;
+      case "transcribe": res = await api.analyze.transcribe(need(pos[0], "FILE", "transcribe FILE", { file: true }), f.language, f.model, f.start, f.end, signal); break;
       case "subject": { // cached in the project: -p / $AGENTCUT_PROJECT must name one (else no_project); with neither, the nearest project.json, else the user cache
+        const file = need(pos[0], "FILE", "subject FILE", { file: true });
         let root: string | undefined;
         try { root = api.openProject(P).root; } catch (e: any) { if (e.code !== "no_project" || P || process.env.AGENTCUT_PROJECT) throw e; }
-        res = await api.analyze.subject(pos[0], num(f.fps, "--fps"), f["allow-download"], root); break;
+        res = await api.analyze.subject(file, num(f.fps, "--fps"), f["allow-download"], root); break;
       }
       case "prepare": {
         if (f.status) { res = api.prepareStatus(P); break; }
@@ -275,7 +311,7 @@ export async function main(argv = process.argv.slice(2)) {
         else if (sub === "summary" || sub === "report") {
           if (f.md !== undefined || sub === "report") { const r = api.feedback.report(typeof f.md === "string" ? f.md : undefined, num(f.days, "--days")); if (r.markdown && !f.pretty) { console.log(r.markdown); return; } res = r; }
           else res = api.feedback.summary(num(f.days, "--days"), num(f.limit, "--limit"));
-        } else if (sub === "resolve") res = api.feedback.resolve(pos[0], f.status, f.note);
+        } else if (sub === "resolve") res = api.feedback.resolve(need(pos[0], "ID", "feedback resolve ID [--status wontfix]", { hint: "the note ids are in agentcut feedback list, e.g. agentcut feedback resolve fb001" }), f.status, f.note);
         else return emit({ ok: false, error: { code: "usage", message: `unknown feedback command '${sub}'`, hint: "feedback add|list|summary|resolve" } }, 2);
         break;
       }
