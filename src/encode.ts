@@ -15,7 +15,7 @@ import { run, selfCommand, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
-import { commit, createFile, ensureDir, HOST_TAG, partSibling } from "./safe-write.ts";
+import { commit, createFile, ensureDir, HOST_TAG, partSibling, removeTemp } from "./safe-write.ts";
 
 export type VideoCodec = "h264" | "hevc" | "prores" | "prores_4444" | "vp9";
 export type Codec = VideoCodec | "auto";
@@ -230,8 +230,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
@@ -335,8 +335,8 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
     }
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
