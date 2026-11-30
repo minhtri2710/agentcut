@@ -11,7 +11,7 @@ import {
 import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
-const MAX_HISTORY = 100;
+export const MAX_HISTORY = 100;
 const LOCK_WAIT_MS = 10_000;
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
@@ -253,9 +253,9 @@ export class Project {
     return found.sort((a, b) => a.r - b.r).map(({ author, label }) => ({ author, label }));
   }
 
-  /** Write tl if it is based on the revision on disk (else EditError "conflict"); returns the new revision. `author` is who made the change: the history
-   *  entry records it (missing_author / bad_author otherwise). */
-  save(tl: Timeline, label: string, author: string | undefined): number {
+  /** Write tl if it is based on the revision on disk (else EditError "conflict"); returns the new revision, and how many of the oldest undo entries
+   *  the cap removed (dropped). `author` is who made the change: the history entry records it (missing_author / bad_author otherwise). */
+  save(tl: Timeline, label: string, author: string | undefined): { revision: number; dropped: number } {
     checkVersion(tl, "the timeline to save", "save only a timeline loaded from the project");
     const by = checkAuthor(author);
     resolve(tl);
@@ -279,8 +279,7 @@ export class Project {
         throw e;
       }
       try { rmSync(aside, { recursive: true, force: true }); } catch { /* inert: no stack reads this name */ }
-      this.prune("undo");
-      return tl.revision;
+      return { revision: tl.revision, dropped: this.prune("undo") };
     });
   }
 
@@ -321,10 +320,13 @@ export class Project {
     writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), timeline: content }), this.root);
     return file;
   }
-  /** Drop the oldest entries above the cap. Called only after the project write has succeeded: a call that fails must leave the history as it was,
-   *  so nothing is pruned before the commit point. A failure here is not a failure of the call (it is already done); the extra entry is harmless and the next call prunes it. */
+  /** Drop the oldest entries above the cap; returns how many went, which the call reports (history_dropped), so the loss is never silent. Called only after the project
+   *  write has succeeded: a call that fails must leave the history as it was, so nothing is pruned before the commit point. A failure here is not a failure of the
+   *  call (it is already done); the extra entry is harmless and the next call prunes it. */
   private prune(name: string) {
-    try { const e = this.entries(name); for (const old of e.slice(0, Math.max(0, e.length - MAX_HISTORY))) unlinkSync(old); } catch { /* committed already */ }
+    let n = 0;
+    try { const e = this.entries(name); for (const old of e.slice(0, Math.max(0, e.length - MAX_HISTORY))) { unlinkSync(old); n++; } } catch { /* committed already */ }
+    return n;
   }
   /** A history entry (label, author, revision, timeline text, and who last moved it between the stacks); an entry that is not valid JSON, has no revision that is a
    *  whole number >= 0, or names an author that is not plain text, is a named error. The one place that reads an entry without an author as UNKNOWN_AUTHOR,
@@ -375,15 +377,16 @@ export class Project {
       // the damaged file is taken to have the number the hint gives (the history's highest + 1), and the entry that keeps it records that number: the undone state lands on the next one
       if (rev === undefined) rev = (this.highestStored(true) ?? -1) + 1;
       this.entries(to); // the stack this call writes to is verified before the first write
+      let dropped = 0;
       for (const sn of snaps) {
         const pushed = this.push(to, cur, rev, sn.label, sn.author, by);
         sn.tl.revision = ++rev;
         try { this.write(sn.tl); } catch (err) { rmSync(pushed, { force: true }); throw err; } // the snapshot stays where it was until the project file is written
         unlinkSync(sn.file);
-        this.prune(to);
+        dropped += this.prune(to);
         cur = readFileSync(this.file, "utf8");
       }
-      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by })), revision: rev, requested: steps, done: snaps.length };
+      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by })), revision: rev, requested: steps, done: snaps.length, dropped };
     });
   }
   /** base: the revision the caller saw, required (missing_revision), except for an undo while project.json is unreadable (a redo there fails with the file's error); any other revision on disk is a conflict. `author` is who undoes or redoes: the moved entry keeps its own author and records this one as movedBy. */
