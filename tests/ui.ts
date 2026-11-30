@@ -113,24 +113,25 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   const file = join(dir, "project.json"), good = readFileSync(file, "utf8"), bad = JSON.parse(good);
   bad.tracks.find((t: any) => t.id === "main").clips[0].not_a_field = 1;
   writeFileSync(file, JSON.stringify(bad));
-  const e: any = await api.frameImage(dir, 999, { scale: 0.25, reuse: true }).catch((x) => x);
+  const r = await raw("/api/frame?t=999&scale=0.25");
   writeFileSync(file, good);
-  check("a reused frame of an invalid timeline is invalid_timeline, not a time error", e.code === "invalid_timeline", { code: e.code, message: e.message });
+  const e = r.type === "application/json" ? JSON.parse(r.body.toString()).error : undefined;
+  check("/api/frame of an invalid timeline is 422 invalid_timeline, not a time error", r.status === 422 && e?.code === "invalid_timeline", { status: r.status, error: e });
 }
-{ // a request queued on a cached Renderer that then fails starts over from the project as it is now, and its answer is that timeline's
+{ // a request queued on a cached Renderer that then fails starts over from the project as it is now (here shrunk from 4 s to 1 s), and its answer is that timeline's
   const { renderCachedFrame } = await import("../src/frame-cache.ts");
-  const tlOf = (revision: number) => ({ revision, tracks: [] }) as any;
-  let current = tlOf(1), made = 0;
+  const tlOf = (revision: number, duration: number) => ({ revision, settings: { fps: 30, duration }, tracks: [], assets: {} }) as any;
+  let current = tlOf(1, 4), made = 0;
   const p: any = { root: join(tmp, "retry-fake"), load: () => current, requireValid: () => {}, absolutized: (x: any) => x };
   const renderMod: any = async () => ({
     encodeStill: (b: Buffer) => b,
-    Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
+    Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2, 1); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
   });
-  const opts = (tl: any) => ({ p, tl, scale: 0.25, time: (at: any) => at.revision, guides: false, format: "jpeg" as const, drawable: (_: any, x: any) => x, renderMod });
-  const first = renderCachedFrame(opts(current), 0).catch((x) => x), second = renderCachedFrame(opts(current), 0).catch((x) => x);
-  const [a, b]: any[] = await Promise.all([first, second]);
-  check("a request queued on a failing cached Renderer is answered from the reloaded project (its revision and time)",
-    a instanceof Error && b.revision === 2 && b.t === 2 && String(b.data) === "made by renderer 2", { a: String(a), b: b instanceof Error ? String(b) : { ...b, data: String(b.data) } });
+  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
+  const [a, b, c]: any[] = await Promise.all([ask(0.5), ask(0.5), ask(2)]);
+  const shown = (x: any) => x instanceof Error ? { error: String(x), code: (x as any).code } : { ...x, data: String(x.data) };
+  check("requests queued on a failing cached Renderer are answered from the reloaded project: its revision, and a time past its new end is refused",
+    a instanceof Error && b.revision === 2 && b.t === 0.5 && String(b.data) === "made by renderer 2" && c?.code === "bad_value", { a: shown(a), b: shown(b), c: shown(c) });
 }
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });

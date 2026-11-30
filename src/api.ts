@@ -213,21 +213,6 @@ function inRange(name: string, v: unknown, lo: number, hi = Infinity, o: { whole
   if (!ok) throw new M.EditError(`${name} must be ${o.whole ? "a whole number" : "a number"} ${hi === Infinity ? `${o.open ? "above" : "of at least"} ${lo}` : `from ${lo} to ${hi}`}, got ${JSON.stringify(v)}`, "bad_value");
 }
 
-/** A timeline with no duration has no frame to show. */
-const emptyTimeline = (what: string) => new M.EditError(`the timeline is empty: ${what}`, "empty", "add clips first");
-
-/** A time outside a timeline that has a duration, as the error every frame request gives: the hint names the last frame that exists. */
-const outsideTimeline = (tl: M.Timeline, T: number, message: string, name: string) => new M.EditError(message, "bad_value",
-  `a frame is one point in time: use 0 <= ${name} < ${+T.toFixed(3)} (the duration); the last frame starts at ${+Math.max(0, T - 1 / tl.settings.fps).toFixed(3)}`);
-
-/** The time of a single frame (a preview, scopes or a still): 0 <= t < duration. `name` is the argument the caller gave it as. */
-function frameTime(tl: M.Timeline, t: number | string, name: string) {
-  const tt = M.parseTime(t), T = M.totalDuration(M.resolve(M.clone(tl)));
-  if (!(T > 0)) throw emptyTimeline("there is no frame to show");
-  if (!(tt >= 0 && tt < T)) throw outsideTimeline(tl, T, `${name} ${tt}s is outside the timeline`, name);
-  return tt;
-}
-
 /** One rendered frame as encoded bytes (no file written). */
 export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean } = {}): Promise<FrameResult> {
   const p = openProject(project);
@@ -237,11 +222,11 @@ export async function frameImage(project: string | undefined, t: number | string
     try { scale = scaleOf(o.scale, 0.5); }
     catch { return frameImage(project, t, { ...o, reuse: false }); }
     return renderCachedFrame({
-      p, tl, scale, time: (at) => frameTime(at, t, "t"), guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
+      p, tl, scale, t, guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
     });
   }
   p.requireValid(tl);
-  const tt = frameTime(tl, t, "t");
+  const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
   return { t: tt, revision: tl.revision, data: await renderFrame(drawable(p, tl), p.root, tt, scaleOf(o.scale, 0.5), !!o.guides, o.format ?? "jpeg") };
 }
@@ -271,7 +256,7 @@ export async function scopes(project: string | undefined, t: number | string, o:
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
-  const tt = frameTime(tl, t, "t");
+  const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
   const out = outPath(p, o.out, `previews/scopes-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   refuseSource(p.root, tl, out);
@@ -286,7 +271,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   const tl = p.load();
   p.requireValid(tl);
   const T = M.totalDuration(M.resolve(tl));
-  if (!(T > 0)) throw emptyTimeline("a sheet has no frames to show");
+  if (!(T > 0)) throw M.emptyTimeline("a sheet has no frames to show");
   let ts: number[];
   if (o.every !== undefined && !(o.every > 0)) throw new M.EditError(`every must be a number above 0, got ${JSON.stringify(o.every)}`, "bad_value");
   if (o.count !== undefined && !(Number.isInteger(o.count) && o.count >= 1 && o.count <= MAX_SHEET_TILES)) throw new M.EditError(`count must be a whole number from 1 to ${MAX_SHEET_TILES}, got ${JSON.stringify(o.count)}`, "bad_value");
@@ -297,7 +282,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
     if (list.length > MAX_SHEET_TILES) throw new M.EditError(`times lists ${list.length} frames; a sheet holds at most ${MAX_SHEET_TILES}`, "bad_value", "split it into several sheets");
     ts = list.map((x) => M.parseTime(x));
     const bad = ts.filter((t) => !(t >= 0 && t < T));
-    if (bad.length) throw outsideTimeline(tl, T, `times ${bad.join(", ")} ${bad.length > 1 ? "are" : "is"} outside the timeline (the duration is ${+T.toFixed(3)}s)`, "each time");
+    if (bad.length) throw M.outsideTimeline(tl, T, `times ${bad.join(", ")} ${bad.length > 1 ? "are" : "is"} outside the timeline (the duration is ${+T.toFixed(3)}s)`, "each time");
   } else if (o.every) { ts = []; for (let t = 0; t < T && ts.length < 64; t += o.every) ts.push(+t.toFixed(3)); }
   else { const n = Math.max(1, o.count ?? 12); ts = Array.from({ length: n }, (_, i) => +((T * (i + 0.5)) / n).toFixed(3)); }
   const { contactSheet } = await renderMod();
@@ -410,7 +395,7 @@ async function renderStill(project: string | undefined, out: string, o: { start?
   if (o.codec && o.codec.toLowerCase() !== "auto") throw new M.EditError(`codec '${o.codec}' doesn't apply to ${ext}`, "bad_codec", "omit codec for a still image, or render a video");
   if (o.end !== undefined) throw new M.EditError(`end doesn't apply to ${ext}: a still renders one frame at start`, "bad_value", "omit end, or render a video");
   if (o.subtitles) throw new M.EditError(`subtitles don't apply to ${ext}`, "bad_value", "omit subtitles, or render .mp4/.mov/.mkv/.webm");
-  const t = frameTime(tl, o.start ?? 0, "start");
+  const t = M.frameTime(tl, o.start ?? 0, "start");
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }
   const at = drawable(p, tl);

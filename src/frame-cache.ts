@@ -2,6 +2,7 @@
 // evicts on timeline or asset stat change, caps active Renderers at 2, and closes idle ones after 30 s.
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { frameTime } from "./layout.ts";
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
@@ -11,8 +12,8 @@ export interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
-  /** the frame's time on a timeline, read only once it is known valid (an invalid timeline is reported as such, not as a bad time) */
-  time: (tl: M.Timeline) => number;
+  /** the frame's time, checked against the timeline only once that is known valid (an invalid timeline is reported as such, not as a bad time) */
+  t: number | string;
   guides: boolean;
   format: "png" | "jpeg";
   drawable: (p: Project, tl: M.Timeline) => M.Timeline;
@@ -89,7 +90,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     p.requireValid(tl);
     if (candidate) candidate.validFp = validFp;
   }
-  const tt = o.time(tl);
+  const tt = frameTime(tl, o.t, "t");
   const { Renderer, encodeStill } = await renderMod();
   const dt = drawable(p, tl);
   const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
