@@ -1218,7 +1218,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
         && JSON.stringify(parts(load()).map((c: any) => [c.in ?? 0, c.duration, c.start])) === JSON.stringify([[0, 1, 20], [2.4, 0.6, 21]]), { plainDel, parts: parts(load()) });
       await until("delete cut seen", atRev(load().revision));
       await click("#undo");
-      await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1);
+      check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
       writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
