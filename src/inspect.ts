@@ -153,7 +153,7 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
       }
     }
     faceChecks = await textOverFaces(tl, root, r, texts, out, o.signal);
-  } finally { r.close(); }
+  } finally { await r.close(); }
 
   // black frames: sample the composite at low resolution
   if (o.black !== false && T > 0) for (const f of await blackRuns(tl, root, T, fps, o)) out.push(f);
@@ -315,7 +315,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
           for (const n of g.want.get(j) ?? []) { stats.read++; resolved(n, bright); }
         }
       }
-      src.close();
+      await src.close();
       const now = statSync(file, { throwIfNoEntry: false });
       if (now?.size === size && now.mtimeMs === mtime && src.pixelKey === pk) saveDarkMemo(root, g.key, g.memo); // a file that changed while it was read, or a decoder that fell back, is not that key's
     }
@@ -325,7 +325,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
       stats.rendered++;
       resolved(n, brightCount(r.pixels()));
     }
-  } finally { r.close(); }
+  } finally { await r.close(); }
   const black = tts.filter((tt, n) => dark[n] && !dips.some(([a, b]) => tt >= a - 1e-6 && tt <= b + 1e-6));
   const out: Finding[] = [], texts = textSpans(tl.tracks, (u) => u, 0, T);
   for (let i = 0; i < black.length; i++) {
