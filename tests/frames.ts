@@ -220,6 +220,13 @@ row("30 and 25 fps sources on 120 fps: fresh, streamed and the rule agree", [...
   s.forEach((x) => x.close());
   check("a source frame halfway between two slots shows from the later slot: slot 2 holds frame 1, slot 3 shows frame 2", got[0] === 1 && got[1] === 2, got);
 }
+{ // close() resolves once the decoder has exited: a call that ends by closing its sources leaves no ffmpeg holding a file (Windows refuses to delete an open one)
+  const s = await source(v24.plain, 30, 0);
+  await read(s, 5, 30);
+  const proc = (s as any).proc as import("node:child_process").ChildProcess | null;
+  await s.close();
+  check("a decoding source's close() resolves after its ffmpeg has exited", !!proc && (proc.exitCode !== null || proc.signalCode !== null), { pid: proc?.pid, exit: proc?.exitCode, signal: proc?.signalCode });
+}
 row("split equals unsplit: 24 fps on 30 and 60 in mp4, mkv and webm, cut at slot 7 and 20", await attempt(async () => {
   const bad: string[] = [];
   for (const file of [v24.plain, v24.aac, mkv24, webm24]) for (const tl of [30, 60]) for (const cut of [7, 20]) {

@@ -703,8 +703,13 @@ export class FrameSource {
     return this.tip!;
   }
 
-  close() {
-    if (this.proc) { try { this.proc.stdout?.destroy(); this.proc.kill("SIGKILL"); } catch { /* ignore */ } }
+  /** Stops the decoder. Resolves once its process has exited: until then it holds the source open, and Windows refuses to delete an open file. */
+  close(): Promise<void> {
+    const p = this.proc;
     this.proc = null; this.stream = null;
+    if (!p || p.pid === undefined || p.exitCode !== null || p.signalCode !== null) return Promise.resolve();
+    const gone = new Promise<void>((ok) => { p.once("exit", () => ok()); p.once("error", () => ok()); });
+    try { p.stdout?.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
+    return gone;
   }
 }

@@ -657,6 +657,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("render -o into folders that do not exist below one without write access: the hint names the one that exists", deep.error?.code === "not_writable" && deep.error.hint.includes(basename(outDir)) && !deep.error.hint.includes("/new"), deep);
   const eperm = S.notWritable({ code: "EPERM", path: join(tmp, "x", "f") }), eacces = S.notWritable({ code: "EACCES", path: join(tmp, "x", "f") });
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
+  const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x");
+  mkdirSync(scratch, { recursive: true });
+  let thrown: unknown;
+  chmodSync(held, 0o555);
+  try { await S.removeTemp(scratch); } catch (e) { thrown = e; } finally { chmodSync(held, 0o700); }
+  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error) and leaves it for the sweep",
+    thrown === undefined && existsSync(scratch), String(thrown));
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });

@@ -14,7 +14,7 @@ import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
-import { commit, createFile, ensureDir, HOST_TAG, partSibling } from "./safe-write.ts";
+import { commit, createFile, ensureDir, HOST_TAG, partSibling, removeTemp } from "./safe-write.ts";
 
 export type VideoCodec = "h264" | "hevc" | "prores" | "prores_4444" | "vp9";
 export type Codec = VideoCodec | "auto";
@@ -172,7 +172,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
     failed = false;
   } finally {
     enc.stdin!.end();
-    r.close();
+    await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again
     if (failed || signal?.aborted) { enc.kill(); await exited; }
   }
@@ -229,8 +229,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
@@ -334,8 +334,8 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
     }
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
