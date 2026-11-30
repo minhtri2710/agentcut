@@ -467,10 +467,12 @@ console.log("history: damaged project.json, failed saves, clock steps");
     const d = await mk("hist-b", ["e1", "e2", "e3"]);
     await undoLatest(d);
     const h0 = JSON.stringify(api.history(d)), pj = readFileSync(join(d, "project.json"), "utf8");
-    chmodSync(d, 0o500); // no new file can be created beside project.json
+    // no save can replace project.json: on POSIX its folder takes no new file; Windows has no folder write bit, but it does not rename a file over a read-only one
+    const lock = (on: boolean) => (process.platform === "win32" ? chmodSync(join(d, "project.json"), on ? 0o444 : 0o644) : chmodSync(d, on ? 0o500 : 0o700));
+    lock(true);
     const s = await code(() => applyLatest(d, [{ op: "add_marker", t: 9, label: "x" }]));
     const u = await code(() => undoLatest(d));
-    chmodSync(d, 0o700);
+    lock(false);
     check("a save that fails keeps the redo stack and adds no undo entry", s !== "ok" && JSON.stringify(api.history(d)) === h0, { s, h: api.history(d) });
     check("an undo that fails keeps its snapshot and project.json", u !== "ok" && JSON.stringify(api.history(d)) === h0 && readFileSync(join(d, "project.json"), "utf8") === pj, { u, h: api.history(d) });
     const top = join(d, ".agentcut", "history", "undo"), file = readdirSync(top).sort().pop()!;
