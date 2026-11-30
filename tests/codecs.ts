@@ -246,7 +246,7 @@ console.log("timeline without an audible clip: no audio track");
   { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
     const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
     const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
-    const durs = [...new Set(j.packets.map((p: any) => +p.duration))];
+    const durs = [...new Set<number>(j.packets.map((p: any) => +p.duration))];
     check("silent .mp4, 2 workers: every frame lasts 1/24 s and starts on the frame grid", pts.length === 48 && durs.length === 1 && durs[0] * 24 * num === den && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, durs, pts: pts.slice(0, 6) });
   }
   const { outputQa } = await import("../src/analyze.ts");
