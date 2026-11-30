@@ -124,8 +124,8 @@ const press = async (key: string, code: string, vk: number, text?: string, modif
   await page("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers });
 };
 const SPACE = () => press(" ", "Space", 32, " "), ENTER = () => press("Enter", "Enter", 13, "\r");
-/** a synthetic keydown on the focused element (never trusted, so the browser runs no Back/Forward for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
-const modArrows = () => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: "ArrowRight", bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
+/** a synthetic keydown of key on the focused element (never trusted, so the browser runs no Back/Forward or delete for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
+const modKey = (key: string) => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
 /** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
@@ -617,7 +617,7 @@ try {
     return n.filter(function (x) { return x.tabIndex === 0; }).length === 1 && n.every(function (x) { return x.getAttribute("role") === "button" && x.getAttribute("aria-label").indexOf(x.dataset.id + ", " + type[x.dataset.id] + ", ") === 0; });
   })()`));
   check("Tab reaches the clips at the one tab stop", await tabTo(`e.classList.contains("clip")`) && await js(`document.activeElement.dataset.id`) === order[0], await js(`[document.activeElement.dataset.id, ${JSON.stringify(order)}]`));
-  const t0 = await nowT(), onClip = await modArrows();
+  const t0 = await nowT(), onClip = await modKey("ArrowRight");
   check("Alt/Cmd/Ctrl+Right on a keyboard-focused clip stays the browser's: not cancelled, the focus does not walk, the playhead stays", onClip.every(([, cancelled]) => !cancelled) && await js(`document.activeElement.dataset.id`) === order[0] && await nowT() === t0, [onClip, await js(`document.activeElement.dataset.id`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("Right moves the focus to the next clip in time order and does not move the playhead", await js(`document.activeElement.dataset.id`) === order[1] && await nowT() === t0 && await js(`document.activeElement.tabIndex`) === 0, await js(`[document.activeElement.dataset.id, $("time").textContent]`));
@@ -650,7 +650,7 @@ try {
   await until("top view", atTop);
   await js(`document.activeElement.blur()`);
   await seekTo(1);
-  const onPage = await modArrows();
+  const onPage = await modKey("ArrowRight");
   check("with no clip focused, Alt/Cmd/Ctrl+Right stays the browser's: not cancelled, the playhead stays", onPage.every(([, cancelled]) => !cancelled) && Math.abs(await nowT() - 1) < 1e-3, [onPage, await js(`$("time").textContent`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("with no clip focused, Right still steps the playhead by a frame, and the page cancels the key (the browser does not also scroll the timeline)", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3 && await js(`window.freeArrows`) === 0, await js(`[$("time").textContent, window.freeArrows]`));
@@ -931,6 +931,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await press("ArrowDown", "ArrowDown", 40);
     const second = await js(`document.querySelectorAll("#rail [role=tab]")[1].id`);
     check("the tool rail is a vertical tab list: Down opens the next tool and moves focus to it", await until("rail down", `document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), await js(`document.activeElement.id`));
+    const railMod = await modKey("ArrowDown");
+    check("  Down with Cmd, Ctrl or Alt stays the browser's: not cancelled, the same tool stays open and focused", railMod.every(([, cancelled]) => !cancelled)
+      && await js(`document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), { railMod, at: await js(`document.activeElement.id`) });
     await press("End", "End", 35);
     check("  End the last", await until("rail end", `document.activeElement === document.querySelector("#rail [role=tab]:last-child")`), await js(`document.activeElement.id`));
     check("  the page is still drawn after the rail moved (no exception unmounted it)", await until("still drawn", `!!$("zfit")`), consoleErrors.slice(-5));
@@ -1235,6 +1238,10 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       check("  clicking a word seeks to it on the timeline", Math.abs(await nowT() - 21) < 0.02, await nowT());
       await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);
       const revCut = load().revision;
+      await js(`document.querySelectorAll("#words .word")[2].focus()`);
+      const modDel = [...await modKey("Backspace"), ...await modKey("Delete")];
+      await sleep(300); // a cut posts /api/transcript, then /api/ops: the revision half may miss a slow one, defaultPrevented pins it
+      check("  Backspace or Delete with Cmd, Ctrl or Alt on picked words stays the browser's: not cancelled, nothing cut", modDel.every(([, cancelled]) => !cancelled) && load().revision === revCut, { modDel, rev: load().revision, revCut });
       await click("#txcut");
       const parts = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.filter((c: any) => c.asset === talkAsset);
       check("  shift-click picks the run and Cut removes exactly its stretch: the clip plays 0..1 s and 2.4..3 s of its media, back to back", await untilFile((tl) => tl.revision === revCut + 1)
@@ -1242,6 +1249,16 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await until("cut seen", atRev(load().revision));
       await click("#undo");
       check("  and undo restores the whole clip", await untilFile((tl) => tl.revision === revCut + 2 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
+      await until("undo seen", atRev(load().revision));
+      // plain Delete on picked words is the page's: it cuts the same stretch as the button
+      await js(`document.querySelectorAll("#words .word")[1].click()`);
+      await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);
+      const plainDel = await js(`(function(){ var w = document.querySelectorAll("#words .word")[2]; w.focus(); var e = new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }); w.dispatchEvent(e); return e.defaultPrevented; })()`);
+      check("  plain Delete on picked words cuts them, as Cut does", plainDel === true && await untilFile((tl) => tl.revision === revCut + 3)
+        && JSON.stringify(parts(load()).map((c: any) => [c.in ?? 0, c.duration, c.start])) === JSON.stringify([[0, 1, 20], [2.4, 0.6, 21]]), { plainDel, parts: parts(load()) });
+      await until("delete cut seen", atRev(load().revision));
+      await click("#undo");
+      check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
       writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
