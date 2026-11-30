@@ -282,8 +282,9 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       await mix(o.signal);
       await encodeFrames(new Renderer(structuredClone(rtl), root, scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else {
-      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly
-      const segExt = ext === ".mov" ? ".mov" : ext === ".webm" ? ".webm" : ".mkv";
+      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly; .mov keeps the encoder's
+      // time base, where Matroska's millisecond timestamps would round each frame and leave a joined .mp4 a few ms short of n / fps
+      const segExt = ext === ".webm" || ext === ".mkv" ? ext : ".mov";
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
