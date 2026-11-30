@@ -4,11 +4,11 @@
 // models unless AGENTCUT_TEST_VISION_MODELS names a dir laid out as <name>/<name>.onnx to copy into its own cache); with
 // AGENTCUT_TEST_VISION_FACE=<image or video with one face> it also checks that the face branch finds it. Without the flag a SKIPPED line lists the rows.
 // Run: bun tests/vision.ts [--keep]          (needs ffmpeg on PATH)
-import { fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-vision-"));
@@ -948,24 +948,23 @@ def remove(*a, **k): raise SystemExit("stub rembg")
         writeFileSync(join(stubs, "cv2.py"), "");
       }
 
-      // the decoder child: a fake ffmpeg (a shell script first on PATH) and a stub numpy; the `track` command reads every frame with the real helper text
+      // the decoder child: a fake ffmpeg (first on PATH) and a stub numpy; the `track` command reads every frame with the real helper text
       writeFileSync(join(stubs, "numpy.py"), "uint8 = 0\nclass _A:\n  def __init__(s, b): s.b = b\n  def reshape(s, *a): return s\ndef frombuffer(b, t): return _A(b)\n");
       writeFileSync(join(stubs, "cv2.py"), "");
       const bin = join(tmp, "fake-ffmpeg-bin");
-      mkdirSync(bin);
-      const fakeFfmpeg = (body: string) => { writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, "ffmpeg"), 0o755); };
+      const fakeFfmpeg = (body: string) => fakeBin(bin, "ffmpeg", ARGS + body);
       const decode = (timeout: number) => {
         const job = JSON.stringify({ cmd: "track", path: "x", w: 2, h: 2, fps: 1, container_start: 0, seek: null, start: 0, duration: 2, at: 0, box: [0, 0, 0.5, 0.5] });
         const r = spawnSync("python3", ["-I", "-S", "-B", "-c", boot, stubs, script, job], { cwd: run, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout,
-          env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: join(run, "home") } });
+          env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, HOME: join(run, "home") } });
         return { status: r.status, signal: r.signal, stderr: r.stderr.slice(-300) };
       };
       // a decoder that dies with no error text after two frames (2x2 bgr24 = 12 bytes a frame)
-      fakeFfmpeg("head -c 24 /dev/zero; exit 1");
+      fakeFfmpeg("process.stdout.write(Buffer.alloc(24)); process.exitCode = 1;");
       const silent = decode(20_000);
       check("helper: a decoder that exits non-zero with empty stderr fails the run (no short result)", silent.status !== 0 && silent.signal === null && /ffmpeg exited 1/.test(silent.stderr), silent);
       // a decoder that writes far more than a pipe holds to stderr before it writes any frame
-      fakeFfmpeg("yes x | head -c 400000 >&2; exit 0");
+      fakeFfmpeg(`process.stderr.write("x\\n".repeat(200000));`);
       const flood = decode(8_000);
       check("helper: a decoder that fills stderr does not block the run (finishes, no timeout)", flood.signal === null && flood.status !== null && /no frames decoded/.test(flood.stderr), flood);
 
@@ -1052,7 +1051,10 @@ print(json.dumps([sum(1 << k for k in range(16) if f.b[(2 * 160 + 10 * k + 5) * 
       // encoder cannot finish writing `out` afterwards. The fake decoder never writes a frame; the fake encoder writes `out` one second after its stdin ends.
       writeFileSync(join(stubs, "rembg.py"), "def new_session(model): return None\ndef remove(*a, **k): raise SystemExit('stub rembg')\n");
       const pids = join(run, "children.pids"), late = join(run, "late.mov");
-      fakeFfmpeg(`echo $$ >> ${JSON.stringify(pids)}\ncase " $* " in *" pipe:0 "*) cat >/dev/null; sleep 1; for a; do o=$a; done; echo late > "$o";; *) exec sleep 30;; esac`);
+      // the encoder (reads pipe:0) writes its output 1 s after its input ends; the decoder waits 30 s
+      fakeFfmpeg(`fs.appendFileSync(${JSON.stringify(pids)}, process.pid + "\\n");
+if (args.includes("pipe:0")) { process.stdin.resume(); process.stdin.on("end", () => setTimeout(() => fs.writeFileSync(args.at(-1), "late\\n"), 1000)); }
+else setTimeout(() => {}, 30000);`);
       const unused = join(run, "unused.onnx");
       writeFileSync(unused, "small model fixture");
       const matteJob = JSON.stringify({ cmd: "matte", kind: "video", model: "u2netp", w: 2, h: 2, fps: 1, container_start: 0, path: "x", out: late, model_file: unused, model_sha256: (await import("node:crypto")).createHash("sha256").update("small model fixture").digest("hex") });
@@ -1061,7 +1063,7 @@ print(json.dumps([sum(1 << k for k in range(16) if f.b[(2 * 160 + 10 * k + 5) * 
       const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
       for (const how of ["stdin closed", "SIGTERM"] as const) {
         rmSync(pids, { force: true }); rmSync(late, { force: true });
-        const h = spawn("python3", ["-I", "-S", "-B", "-c", boot, stubs, script, matteJob], { cwd: run, stdio: ["pipe", "ignore", "ignore"], env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: join(run, "home") } });
+        const h = spawn("python3", ["-I", "-S", "-B", "-c", boot, stubs, script, matteJob], { cwd: run, stdio: ["pipe", "ignore", "ignore"], env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, HOME: join(run, "home") } });
         const exited = new Promise<number | null>((res) => h.on("exit", (c) => res(c)));
         try {
           for (let i = 0; i < 200 && kids().length < 2; i++) await pause(50);

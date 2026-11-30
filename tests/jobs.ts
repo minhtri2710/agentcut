@@ -1,11 +1,11 @@
 // Slow work off the edit path + bounded caches: project lock under concurrent processes (stale-lock reclaim race),
 // prepare as an MCP background job with progress (render_status), not_prepared fail-fast, cache info/prune, previews cap.
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
-import { fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applyLatest, check, failures, ff } from "./harness.ts";
@@ -722,19 +722,16 @@ console.log("cancel a render or prepare job");
   // A cancel takes effect until the output is written, plus the subtitle mux. A stand-in ffmpeg on PATH holds the loudness pass (extras) or the subtitle
   // mux so the cancel lands in that phase; every other call goes to the real one. The cancel is made once the stand-in has started: no sleeps.
   {
-    const realFfmpeg = spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim();
     const bin = join(tmp, "stub-bin"), markLoud = join(tmp, "stub-loud.mark"), markMux = join(tmp, "stub-mux.mark"), markMix = join(tmp, "stub-mix.mark"), pidMix = join(tmp, "stub-mix.pid");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh
-case "$*" in
-  *ebur128*) : > ${JSON.stringify(markLoud)}; exec sleep 60 ;;
-  *mov_text*) : > ${JSON.stringify(markMux)}; exec sleep 60 ;;
-  *mix.wav*) [ -n "$STUB_HOLD_MIX" ] && { trap '' INT TERM; sleep 30 & echo $! > ${JSON.stringify(pidMix)}; : > ${JSON.stringify(markMix)}; wait; exit 1; } ;;
-esac
-exec ${JSON.stringify(realFfmpeg)} "$@"
-`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
-    const withBin = `${bin}:${process.env.PATH}`;
+    fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" "), wait = (ms) => new Promise((r) => setTimeout(r, ms));
+if (line.includes("ebur128")) { fs.writeFileSync(${JSON.stringify(markLoud)}, ""); await wait(60000); process.exit(0); }
+if (line.includes("mov_text")) { fs.writeFileSync(${JSON.stringify(markMux)}, ""); await wait(60000); process.exit(0); }
+if (line.includes("mix.wav") && process.env.STUB_HOLD_MIX) {
+  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => {});
+  fs.writeFileSync(${JSON.stringify(pidMix)}, String(process.pid)); fs.writeFileSync(${JSON.stringify(markMix)}, ""); await wait(30000); process.exit(1);
+}
+${passThrough(realBin("ffmpeg"))}`);
+    const withBin = `${bin}${delimiter}${process.env.PATH}`;
     const tone = join(m, "with-audio.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const mkAudio = async (name: string) => { const P = join(tmp, name); api.create(P, { preset: "720p" }); await applyLatest(P, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]); return P; };
@@ -772,7 +769,7 @@ exec ${JSON.stringify(realFfmpeg)} "$@"
       rmSync(markMix, { force: true });
       const r = cli(P, ["render", "--draft", "--quiet"], { PATH: withBin, STUB_HOLD_MIX: "1" });
       const held = await until(() => existsSync(markMix), 60_000);
-      const procs = [...new Set([...tree(r.pid), ...(existsSync(pidMix) ? readFileSync(pidMix, "utf8").split(/\s+/).filter(Boolean).map(Number) : [])])]; // the stand-in's sleep is recorded by the stand-in itself
+      const procs = [...new Set([...tree(r.pid), ...(existsSync(pidMix) ? readFileSync(pidMix, "utf8").split(/\s+/).filter(Boolean).map(Number) : [])])]; // the stand-in records its own pid
       process.kill(r.pid, "SIGTERM");
       await sleep(300);
       try { process.kill(r.pid, "SIGINT"); } catch { /* already gone: the row fails below */ }
@@ -821,16 +818,15 @@ exec ${JSON.stringify(realFfmpeg)} "$@"
   // still reports the signal, not the decoder's failure
   {
     const P = await mk("cancel-cli-group"), bin = join(tmp, "decode-bin"), mark = join(tmp, "decode.mark");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh
-case "$*" in *-version*|*-hide_banner*) exec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@" ;; esac
-[ -e ${JSON.stringify(mark)} ] && { echo "decoder failed" >&2; exit 1; }
-: > ${JSON.stringify(mark)}
-trap 'echo "decoder interrupted" >&2; exit 1' INT TERM
-while :; do sleep 0.05; done
-`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
-    const r = cli(P, ["frame", "1"], { PATH: `${bin}:${process.env.PATH}` }, true);
+    fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
+else if (fs.existsSync(${JSON.stringify(mark)})) { process.stderr.write("decoder failed\\n"); process.exit(1); }
+else {
+  fs.writeFileSync(${JSON.stringify(mark)}, "");
+  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => { process.stderr.write("decoder interrupted\\n"); process.exit(1); });
+  setInterval(() => {}, 50);
+}`);
+    const r = cli(P, ["frame", "1"], { PATH: `${bin}${delimiter}${process.env.PATH}` }, true);
     const decoding = await until(() => existsSync(mark), 60_000);
     process.kill(-r.pid, "SIGINT");
     await until(() => r.exit, 20_000);
