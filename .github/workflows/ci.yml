@@ -15,6 +15,12 @@ jobs:
         with:
           bun-version: "1.4.5"
       - run: bun install --frozen-lockfile
+      - name: Orphans under bun
+        run: bun diag/orphans.ts
+      - name: Orphans in a compiled binary
+        run: |
+          bun build diag/orphans.ts --compile --outfile orphans.exe
+          ./orphans.exe
       - name: Probe under bun (control)
         run: bun diag/probe.ts
       - name: Probe compiled with --minify (as scripts/build.ts)
