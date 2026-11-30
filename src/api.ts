@@ -18,7 +18,7 @@ import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
-import { checkAuthor, findProject, Project, refuseSource, requireRevision, summarize } from "./project.ts";
+import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import type { Renderer } from "./render.ts";
 import { writeFile } from "./safe-write.ts";
 
@@ -216,6 +216,9 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   try { return await applyRounds(p, list, o); } finally { AN.release(p); }
 }
 
+/** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
+export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
+
 async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
   for (;;) {
     o.signal?.throwIfAborted();
@@ -225,7 +228,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
     if (o.revision !== undefined) p.checkRevision(o.revision, tl.revision);
     const cur = M.resolve(structuredClone(tl)); // validate resolves a copy, so its paths index the resolved order
     const curKey = issueKeyer(cur), before = new Set(p.validate(cur).filter((i) => i.level === "error").flatMap((i) => [curKey(i), curKey(i, true)]));
-    let saved = false; // files the ops wrote into media/ stay only when the batch is saved
+    let saved = false, dropped = 0; // files the ops wrote into media/ stay only when the batch is saved
     try {
       const [next, results] = await applyOps(p, tl, list);
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
@@ -237,10 +240,10 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
         const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
-        p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author); saved = true;
+        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
-      return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep };
+      return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) };
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
       await AN.compute(p, e.req, o.signal);
@@ -635,8 +638,8 @@ export async function render(project: string | undefined, o: {
 
 /** author: who undoes or redoes (required, like apply's): each moved entry is reported as {label, author, movedBy} with its own author and this one as movedBy. */
 /** revision: the one the caller saw, required (missing_revision) unless project.json is damaged: then undo (not redo) restores the last good version and needs none. */
-export const undo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.undo(steps, revision, author); return { undone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())) }; };
-export const redo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.redo(steps, revision, author); return { redone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())) }; };
+export const undo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.undo(steps, revision, author); return { undone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
+export const redo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.redo(steps, revision, author); return { redone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
 export const history = (project?: string) => openProject(project).history();
 export const probe = (path: string) => probeMedia(presolve(path));
 export const fonts = async (q = "", limit = 60) => { await loadCanvas(); return { fonts: listFonts(q, limit) }; };
@@ -699,7 +702,7 @@ export const prepare = (project?: string, o: { progress?: (done: number, total: 
   checkAuthor(o.author); // before the sweep and any computing: a call with no identity does nothing
   const p = openProject(project);
   CACHE.sweepStale(p);
-  return PREP.prepare(p, o);
+  return PREP.prepare(p, o).then(({ dropped, ...r }) => ({ ...r, ...historyDropped(dropped) }));
 };
 export const prepareStatus = (project?: string) => PREP.prepareStatus(openProject(project));
 export const cache = {
