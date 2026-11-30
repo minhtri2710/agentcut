@@ -325,7 +325,7 @@ console.log("caption sources and subtitle export");
   let dirErr: any;
   try { parseSrt(asDir); } catch (e) { dirErr = e; }
   check("a directory given as the srt is a named error with the path in the hint, not an internal one", dirErr?.code === "bad_media" && dirErr.hint?.includes(asDir), { code: dirErr?.code, hint: dirErr?.hint });
-  if (process.getuid?.() !== 0) {
+  if (process.platform !== "win32" && process.getuid?.() !== 0) { // chmod cannot make a file unreadable on Windows or for root
     const locked = join(tmp, "locked.srt");
     writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
     chmodSync(locked, 0);
