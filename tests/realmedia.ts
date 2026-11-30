@@ -154,11 +154,13 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
   const vo = join(P, r.path), segs = (await AN.silence(vo, -40, 0.15)).speech;
   const cap = (await api.info(P, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "captions");
   const firsts = cap.words.filter((_: any, i: number) => i === 0 || /[.!?]$/.test(cap.words[i - 1].text));
-  check(`voiceover ${r.duration.toFixed(2)} s`, r.duration > 3, r);
-  // the pauses come from the installed voice: a Linh build that runs its sentences together (the macOS CI runner's) gives nothing to align to
-  if (segs.length !== 3) console.log(`  - caption alignment skipped: this 'Linh' voice gives ${segs.length} speech segment(s) for 3 sentences, not 3 ${JSON.stringify(segs)}`);
-  else check("each sentence's caption starts with its speech segment (not inside a pause)",
-    firsts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - segs[i][0]) < 0.05), { firsts, segs });
+  // each sentence is synthesized on its own, so its span in the file is its own length (the same synthesis gives the spans); its caption starts where speech
+  // starts inside that span. That is the speech segment's start when the voice pauses between sentences, the span's start when it runs them together.
+  const spans = (await AN.tts(text, join(tmp, "tts-spans.wav"), "Linh")).sentences;
+  const onset = (s: { start: number; end: number }) => { const g = segs.find(([, y]) => y > s.start + 0.05); return g ? Math.max(g[0], s.start) : NaN; };
+  check(`voiceover ${r.duration.toFixed(2)} s: 3 sentences whose spans add up to it`, r.duration > 3 && spans.length === 3 && Math.abs(spans[2].end - r.duration) < 1 / 30, { spans, duration: r.duration });
+  check("each sentence's caption starts where its speech starts (not inside a pause)",
+    firsts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - onset(spans[i])) < 0.05), { firsts, segs, spans });
   check("caption words keep their diacritics", cap.words.map((w: any) => w.text).join(" ") === text);
   await applyLatest(P, [{ op: "add_clip", track: "main", src: video }, { op: "add_clip", track: "music", src: music, at: 0, until_end: true, fade_out: 1 }, { op: "enhance_voice", track: "voice" }]);
   const out = join(tmp, "tts.mp4");
