@@ -77,10 +77,12 @@ console.log("filters");
   await applyLatest(Q, [{ op: "add_clip", track: "main", src: join(m, "grey.mp4"), duration: 2 }]);
   const unknown = await applyLatest(Q, [{ op: "update_clip", id: "vid1", set: { filters: [{ type: "not_a_filter" }] } }]).catch((e) => e);
   check("an unknown filter type is rejected with the filter list", unknown.code === "validation_failed" && unknown.details?.issues?.some((i: any) => i.message.includes("unknown filter") && i.hint.includes("lut")), unknown.details);
-  // every character that is special in a filtergraph, plus a space and "=" , in the directory and file name
-  const dir = join(tmp, "lut q'x:y,z[w]v;u\\t= s");
+  // every character that is special in a filtergraph, plus a space and "=" , in the directory and file name (Windows forbids ":" and "\\"
+  // in a name; there the drive letter's ":" is in the path)
+  const win = process.platform === "win32";
+  const dir = join(tmp, win ? "lut q'x,y[w]v;u= s" : "lut q'x:y,z[w]v;u\\t= s");
   mkdirSync(dir);
-  const cube = join(dir, "red a'b:c,d[e];f.cube");
+  const cube = join(dir, win ? "red a'b,d[e];f.cube" : "red a'b:c,d[e];f.cube");
   const all = (rgb: string) => ["LUT_3D_SIZE 2", ...Array(8).fill(rgb)].join("\n") + "\n";
   writeFileSync(cube, all("1 0 0"));
   const b0 = meanRgb((await api.frame(Q, 1, { out: join(tmp, "nolut.png") })).image);
