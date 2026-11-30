@@ -547,6 +547,8 @@ for (const [kind, how, mode, name] of [
   ["prepare", "eof", "silent", "R6: stdin EOF during a slow prepare"],
   ["render", "eof", "silent", "R6: stdin EOF during a multi-worker render"],
 ] as const) {
+  // the MCP render picks its own worker count: a host with under 4 CPUs (the macOS CI runner has 3) renders the 12 s clip with one worker, no segments
+  if (kind === "render" && (await import("../src/encode.ts")).defaultWorkers(12 * 30, 30) < 2) { console.log(`  - skipped: ${name} (this host renders it with one worker)`); continue; }
   const r = await stopDuring(kind, how, mode);
   const want = how === "term" ? 143 : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
