@@ -223,13 +223,15 @@ console.log("history authors");
   const odd = cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", type: "text", text: "x", duration: 1, id: "[b-roll]" }, { op: "add_clip", track: "text", type: "text", text: "y", at: 1, duration: 1, id: "a=b" },
     { op: "add_clip", track: "text", type: "text", text: "z", attach_to: "a=b", offset: 0, duration: 1, id: "a=b-tag" }, { op: "add_clip", track: "text", type: "text", text: "w", at: 2, duration: 1, id: "a=b-next" }]), "--author", "zed"], HC);
   const rmBracket = cliLatest(["rm", "[b-roll]", "--author", "zed"], HC), rmPair = cli(["rm", "a=b", "--keep-attached", "--ripple", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
-  const routeJson = (/--json '(.*)'/.exec(rmPair.error?.hint ?? "")?.[1] ?? "{}").replace("<clip id>", "a=b"); // the hint's route with its placeholder filled in, as the hint says
+  const routeRaw = /--json '(.*)'/.exec(rmPair.error?.hint ?? "")?.[1] ?? "{}", routeJson = routeRaw.replace("<the clip id as a JSON string>", JSON.stringify("a=b")); // the hint's route, filled in as it says
+  const revUnfilled = rev(), unfilled = cli(["op", "remove_clip", "--json", routeRaw, "--author", "zed", "--revision", revUnfilled], { ...HC, ok: false }); // run as printed, unedited
+  check("  the route run unedited is bad_json and changes nothing: its placeholder is not an id any clip could hold", unfilled.error?.code === "bad_json" && rev() === revUnfilled, unfilled);
   const route = cliLatest(["op", "remove_clip", "--json", routeJson, "--author", "zed"], HC), clipsNow = JSON.parse(readFileSync(join(H, "project.json"), "utf8")).tracks.flatMap((t: any) => t.clips);
   check("rm takes a clip id that starts with [ as its ID; an id holding = is usage, and the --json route its hint names removes that clip as rm --keep-attached --ripple asked: its attached clip stays, the gap closes",
     odd.ok && rmBracket.ok && rmPair.error?.code === "usage" && route.ok && !clipsNow.some((c: any) => c.id === "a=b") && clipsNow.some((c: any) => c.id === "a=b-tag" && !c.attach_to)
     && clipsNow.find((c: any) => c.id === "a=b-next")?.start === 1, [odd, rmBracket, rmPair, route, clipsNow]);
   const rmField = cli(["rm", "ripple=true", "--author", "zed", "--revision", rev()], { ...HC, ok: false }); // a field where the ID goes: the hint's route names the placeholder, never the field
-  check("  and the route's id is the marked placeholder, not the refused argument", rmField.error?.code === "usage" && rmField.error.hint.includes('"id":"<clip id>"') && !rmField.error.hint.includes("ripple=true"), rmField);
+  check("  and the route's id is the marked placeholder, not the refused argument", rmField.error?.code === "usage" && rmField.error.hint.includes('"id":<the clip id as a JSON string>') && !rmField.error.hint.includes("ripple=true"), rmField);
   const bare = cli(["apply", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
   check("apply with no FILE, '-' or --ops is usage, never a read of stdin", bare.error?.code === "usage" && /--ops/.test(bare.error.hint), bare);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
