@@ -957,6 +957,27 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
+{ // the list file of each parent and its reaper: the reaper deletes it when its parent has ended; one left by a parent killed together with its
+  // reaper is deleted by the next process that starts a reaper, and never one whose parent or reaper is still running
+  const kids = join(tmp, "cache", "children"), one = join(tmp, "one-child.ts");
+  mkdirSync(kids, { recursive: true });
+  writeFileSync(one, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
+await new Promise((r) => c.once("exit", r));
+console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
+`);
+  const dead = deadPid(), dead2 = deadPid(), orphan = `${dead}-${dead2}-0badc0de.list`, parentUp = `${process.pid}-${dead}-0badc0de.list`, reaperUp = `${dead}-${process.pid}-0badc0de.list`;
+  for (const f of [orphan, parentUp, reaperUp]) writeFileSync(join(kids, f), "+1\n");
+  const r = spawnSync(process.execPath, ["--no-install", one], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  const mine = () => readdirSync(kids).filter((f) => j && f.startsWith(`${j.pid}-${j.reaper}-`));
+  const ended = !!j && (await until(() => !mine().length, 5000));
+  check("a process's list file is deleted by its reaper once the process has ended", ended, { j, left: readdirSync(kids), err: r.stderr.slice(-300) });
+  check("a list whose parent and reaper are both gone is deleted by the next reaper setup; one whose parent or reaper is running is kept",
+    !existsSync(join(kids, orphan)) && existsSync(join(kids, parentUp)) && existsSync(join(kids, reaperUp)), readdirSync(kids));
+  for (const f of [parentUp, reaperUp]) rmSync(join(kids, f), { force: true });
+}
+
 console.log("sweep of a dead process's leftovers");
 {
   const P6 = join(tmp, "proj-atomic"), cacheD = join(P6, ".agentcut", "cache"), tmpD = join(P6, ".agentcut", "tmp");

@@ -1,12 +1,13 @@
 // Child processes: every one AgentCut starts goes through spawnChild, which lists it for the reaper (reaper.ts), so none outlives this process.
 // Imports node: and parse.ts only, so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { closeSync, ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EditError } from "./parse.ts";
+import { listName, sweepLists } from "./reaper.ts";
 
 /** How to launch a sibling AgentCut entry point (e.g. mcp, segment-worker): the compiled binary re-invokes itself with `compiledArgs`;
  *  otherwise runs `<moduleName><ext>` beside `importUrl`, under Bun with the launchers' isolation flags. */
@@ -28,12 +29,13 @@ function guard() {
     if (reaper.lost || reaper.ch.exitCode !== null || reaper.ch.signalCode !== null) { reaper.lost = true; throw lostError(); }
     return reaper;
   }
-  const dir = join(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"), "children"), list = join(dir, `${process.pid}-${randomBytes(4).toString("hex")}.list`);
+  const dir = join(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"), "children"), token = randomBytes(4).toString("hex");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fd = openSync(list, "a", 0o600);
+  sweepLists(dir); // lists left by a parent killed together with its reaper
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
-  const ch = spawn(c.command, [...c.args, list], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
-  if (ch.pid === undefined) { closeSync(fd); throw lostError(); }
+  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+  if (ch.pid === undefined) throw lostError();
+  const fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600);
   const r: Reaper = (reaper = { ch, fd, live: 0, lost: false });
   ch.once("exit", () => { r.lost = true; });
   ch.once("error", () => { r.lost = true; });
