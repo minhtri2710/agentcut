@@ -173,7 +173,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
     failed = false;
   } finally {
     enc.stdin!.end();
-    r.close();
+    await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again
     if (failed || signal?.aborted) { enc.kill(); await exited; }
   }
