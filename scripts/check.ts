@@ -22,14 +22,17 @@ const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
 if (agents !== GUIDE.trim() + "\n") fail("agents-sync", "AGENTS.md differs from src/docs.ts GUIDE; run `bun run docs`");
 if (Buffer.byteLength(agents, "utf8") > 16384) fail("agents-size", `AGENTS.md is ${Buffer.byteLength(agents, "utf8")} bytes (limit 16384)`);
 
-// 4. Zero circular value imports in src/ (src/ui too; the generated page is not source): imports and `export ... from` re-exports, by path
+// 4. Zero circular value imports in src/ (src/ui too; the generated page is not source), as Bun's parser reads them: static imports, side-effect
+// imports and `export ... from` re-exports, by path (type-only and dynamic imports start no cycle). The parser refuses a shebang line, so that is blanked.
 const walk = (d: string): string[] => readdirSync(join(root, d), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
   .flatMap((e) => e.isDirectory() ? walk(`${d}/${e.name}`) : /\.tsx?$/.test(e.name) && e.name !== "page.gen.ts" ? [`${d}/${e.name}`] : []);
 const srcFiles = walk("src");
+const scanner = { ts: new Bun.Transpiler({ loader: "ts" }), tsx: new Bun.Transpiler({ loader: "tsx" }) };
 const adj = new Map<string, string[]>();
 for (const f of srcFiles) {
   const s = readFileSync(join(root, f), "utf8");
-  const imps = [...s.matchAll(/(?:^|\n)\s*(?:import|export)\s+(?!type\s)[^;]*?from\s+['"](\.\.?\/[^'"]+)['"]/g)].map((m) => posix.join(posix.dirname(f), m[1]));
+  const imps = scanner[f.endsWith(".tsx") ? "tsx" : "ts"].scanImports(s.replace(/^#!.*/, ""))
+    .filter((i) => i.kind === "import-statement" && /^\.\.?\//.test(i.path)).map((i) => posix.join(posix.dirname(f), i.path));
   adj.set(f, imps);
 }
 const state = new Map<string, number>(), stack: string[] = [];
