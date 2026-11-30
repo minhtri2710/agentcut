@@ -261,8 +261,13 @@ console.log("required revision");
   }
   const stale = cli(["beats", join(m, "beat.wav"), "--markers", "--revision", now - 1], VF);
   check("beats --markers honours --revision: a stale one is a conflict and nothing is saved", stale.ok === false && stale.error.code === "conflict" && snap() === before, stale);
+  // the undo stack at its cap, filled with copies of its newest entry named as newer ones: the markers write deletes the real oldest entry
+  const { MAX_HISTORY } = await import("../src/project.ts"), undoDir = join(hist, "undo"), top = readdirSync(undoDir).sort().at(-1)!;
+  for (let i = readdirSync(undoDir).length; i < MAX_HISTORY; i++) copyFileSync(join(undoDir, top), join(undoDir, `${String(9000 + i).padStart(19, "0")}.json`));
   const fresh = cli(["beats", join(m, "beat.wav"), "--markers", "--revision", now], VC);
-  check("  and the current one saves the markers at the next revision", fresh.markers_added > 0 && rev() === now + 1, { markers_added: fresh.markers_added, rev: rev() });
+  check("  and the current one saves the markers at the next revision, returns that revision, and says the history cap deleted the oldest entry (history_dropped 1)",
+    fresh.markers_added > 0 && rev() === now + 1 && fresh.revision === now + 1 && fresh.history_dropped === 1 && readdirSync(undoDir).length === MAX_HISTORY,
+    { markers_added: fresh.markers_added, rev: rev(), revision: fresh.revision, history_dropped: fresh.history_dropped });
 }
 
 console.log("look");

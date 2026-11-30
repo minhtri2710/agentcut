@@ -254,7 +254,10 @@ export async function main(argv = process.argv.slice(2)) {
         const file = need(pos[0], "FILE", "beats FILE [--markers]", { file: true });
         const author = f.markers ? who() : undefined, revision = f.markers ? based() : undefined; // before the analysis: a refused author or a missing revision costs nothing
         res = await api.analyze.beats(file, signal);
-        if (f.markers) { await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision }); res.markers_added = res.beats.length; }
+        if (f.markers) { // what the write says, as apply says it (revision, errors/warnings, prepare_needed, history_dropped); duration stays the audio's
+          const { ok: _ok, project: _project, dry_run: _dry, results: _results, duration: _duration, ...write } = await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision });
+          res = { ...res, ...write, markers_added: res.beats.length };
+        }
         if (!f.full && res.beats.length > 64) { res.beats = res.beats.slice(0, 64); res.beats_truncated = true; }
         break;
       }

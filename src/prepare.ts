@@ -52,7 +52,7 @@ function requireModels(jobs: V.Derived[]) {
 /** author: who the pending requests are applied for; the history entry records it (api.prepare checks it before anything runs, Project.save again). */
 export async function prepare(p: Project, o: { progress?: (done: number, total: number, download?: DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean; author?: string } = {}) {
   const computed: Dict[] = [];
-  let applied: Dict[] = [], revision = p.load().revision;
+  let applied: Dict[] = [], revision = p.load().revision, dropped = 0;
   // a round computes what is missing now; a pending track_to on a pending reframe only shows its job in the next round
   for (let round = 0; ; round++) {
     o.signal?.throwIfAborted();
@@ -62,11 +62,11 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
         const [next, results] = (await applyOps(p, tl, ops));
         if ([...allClips(next.tracks)].some((c) => c.pending))
           throw new EditError("prepare could not resolve every pending vision request", "vision_failed", "inspect clip.pending in the full project info; remove a stale request with update_clip set={pending:null}");
-        try { revision = p.save(next, "prepare", o.author); }
+        try { ({ revision, dropped } = p.save(next, "prepare", o.author)); }
         catch (e) { if (e instanceof EditError && e.code === "conflict" && round < 5) continue; throw e; }
         applied = results;
       }
-      return { revision, computed, applied, ready: true };
+      return { revision, computed, applied, ready: true, dropped };
     }
     if (round > ORDER.length) {
       // the timeline moved since prepare started: edits kept adding requests, not a bug

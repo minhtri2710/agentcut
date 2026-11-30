@@ -1,7 +1,7 @@
 import { t } from "./i18n.ts";
 import { $, changed, st } from "./state.ts";
 import { errText } from "./text.ts";
-import type { ApiError } from "./types.ts";
+import type { ApiError, Dict } from "./types.ts";
 
 // The message box is written here, not drawn from st: a message must show again when it repeats the last one.
 
@@ -10,6 +10,9 @@ export const NO_STATE: ApiError = { code: "no_state", get message() { return t("
 
 /** the box shows a message that only says the page has no state: the next state takes it away, and no other message */
 let stateless = false;
+
+/** a write's result whose history cap deleted the oldest entries (history_dropped): the human reads it beside the ok message, as the agent reads history_hint */
+export const droppedNote = (r: Dict | undefined) => (r?.history_dropped ? t("historyDropped", r.history_dropped) : "");
 
 export function show(kind: "ok" | "err", text: string) {
   const m = $("msg");
