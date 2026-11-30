@@ -132,6 +132,21 @@ export function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha
 export interface SegmentJob { tl: Timeline; root: string; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string }
 
 /** Scratch dir of one render: `<project>/.agentcut/tmp/render-<pid>-<rand>/`. The pid lets cache.ts sweepStale remove it after a crash. */
+function diagRm(path: string, dir: boolean) {
+  const t0 = Date.now();
+  for (let i = 0; ; i++) {
+    try { rmSync(path, { recursive: dir, force: true }); if (i) console.error(`DIAG freed ${path} after ${Date.now() - t0} ms`); return; }
+    catch (e: any) {
+      if (i === 0) {
+        console.error(`DIAG ${e.code} rm ${path}`);
+        try { console.error("DIAG left:", JSON.stringify(readdirSync(path, { recursive: true }))); } catch (x: any) { console.error("DIAG readdir", x.code); }
+        try { console.error(require("node:child_process").execFileSync("tasklist", ["/FO", "CSV", "/NH"], { encoding: "utf8" }).split("\n").filter((l: string) => /ffmpeg|bun|node/i.test(l)).join("\n")); } catch (x: any) { console.error("DIAG tasklist", x.message); }
+      }
+      if (Date.now() - t0 > 20000) { console.error(`DIAG still ${e.code} after 20 s`); throw e; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
 const renderTmp = (root: string) => mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `render-${process.pid}-`));
 
 /** Remove the `<name>.part-<pid>-<HOST_TAG>-<12 hex><ext>` files a dead process of this machine left beside `output` (SIGKILL, power loss).
@@ -230,8 +245,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    diagRm(tmp, true);
+    diagRm(part, false);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
@@ -335,8 +350,8 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
     }
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    diagRm(tmp, true);
+    diagRm(part, false);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
