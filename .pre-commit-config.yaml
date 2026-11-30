@@ -16,7 +16,7 @@ repos:
         stages: [pre-push]
       - id: agentcut-test
         name: AgentCut full test suite
-        entry: bun --no-install scripts/test.ts --parallel
+        entry: bun --no-install scripts/test.ts
         language: system
         pass_filenames: false
         stages: [pre-push]
