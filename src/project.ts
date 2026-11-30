@@ -152,14 +152,23 @@ export function reclaim(file: string, held: string, token: string) {
   if (c !== null) reclaim(claim, c, token);
 }
 
+/** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening or
+ *  linking that name meanwhile fails with EPERM or EACCES (a link refusal reports EPERM as unsupported_fs). While waiting for the lock
+ *  that means busy; past the deadline the error itself is thrown. */
+const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES", "unsupported_fs"].includes(e?.code);
+
 /** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  while (!createExclusive(file, token)) {
-    const held = readOr(file);
-    if (held !== null) reclaim(file, held, token);
-    if (Date.now() > until) throw new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+  for (let last: unknown; ;) {
+    try {
+      if (createExclusive(file, token)) break;
+      const held = readOr(file);
+      if (held !== null) reclaim(file, held, token);
+      last = undefined;
+    } catch (e) { if (!deletePending(e)) throw e; last = e; }
+    if (Date.now() > until) throw last ?? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
