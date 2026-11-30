@@ -86,8 +86,9 @@ function need(v: string | undefined, what: string, form: string, o: { file?: boo
   if (!o.file && notName(v, what)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
   return v;
 }
-/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` with its fields as JSON, the command's switches among them; the id is a placeholder (the refused argument may be a field, not an id) */
-const clipHint = (form: string, op: string, fields: Record<string, unknown>) => `e.g. agentcut ${form}; an id holding = goes in the op's --json: agentcut op ${op} --json '${JSON.stringify({ id: "a=b", ...fields })}'`;
+/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` with its fields as JSON, the command's switches among them.
+ *  The id is a marked placeholder, never the refused argument (it may be a field) nor an id a project could hold, so the route run unedited removes nothing. */
+const clipHint = (form: string, op: string, fields: Record<string, unknown>) => `e.g. agentcut ${form}; an id holding = goes in the op's --json, with <clip id> replaced by it: agentcut op ${op} --json '${JSON.stringify({ id: "<clip id>", ...fields })}'`;
 
 /** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
 function named(op: string, fields: Record<string, any>) {
