@@ -27,5 +27,6 @@ Agent-first video editor. Read [AGENTS.md](AGENTS.md) to *use* it; this file is 
   perf, test, docs, build, ci, chore. Scope names the area touched, e.g. cli, ui, api, ops, audio, vision, tests, docs. Then a blank line and a body
   that says why; the body is required for feat, fix, refactor and perf. What changed in detail goes in the body, never in the subject. Never
   rewrite pushed history.
-- Pull requests: the title takes the same form as a commit subject, at most 65 characters so that the merge subject below stays within 72.
-  Merge with `gh pr merge N --merge --subject "<PR title> (#N)"`, so the merge commit on main follows the convention too.
+- Pull requests: the title takes the same form as a commit subject, short enough that `<PR title> (#N)` stays within 72 characters (65 up to
+  PR #999, 64 from #1000). Merge with `gh pr merge N --merge --subject "<PR title> (#N)" --body "<why>"`, the body saying why as a commit's
+  does: the merge commit on main follows the convention too, and the local commit-msg hook never sees a commit GitHub creates.
