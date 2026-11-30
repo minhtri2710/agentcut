@@ -316,7 +316,11 @@ export function shutdown(code: number) {
 }
 
 export async function startMcp() {
-  const server = buildServer();
+  let server: ReturnType<typeof buildServer>;
+  try { server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
+    process.stderr.write(`agentcut mcp: ${e?.message ?? e}${e?.hint ? ` (${e.hint})` : ""}\n`);
+    return process.exit(e instanceof EditError && e.code === "usage" ? 2 : 1);
+  }
   for (const [sig, n] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]] as const) process.on(sig, () => shutdown(128 + n));
   process.stdin.on("end", () => shutdown(0)).on("close", () => shutdown(0));
   // a closed reader must not change the exit code: the reply is lost, the stop goes on (bounded by SHUTDOWN_MS)

@@ -421,8 +421,10 @@ if (process.platform !== "win32") {
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
     delete e.AGENTCUT_PROJECT;
     if (project !== undefined) e.AGENTCUT_PROJECT = project;
-    const r = spawnSync(cmd[0], cmd.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
-    check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: the server refuses to start`, r.status !== 0 && r.status !== null && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
+      const r = spawnSync(launch[0], launch.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
+      check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: ${how} refuses to start, exit 2, the reason on stderr and stdout (the protocol stream) empty`, r.status === 2 && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
+    }
   }
 }
 await client.close();
