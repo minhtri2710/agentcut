@@ -235,6 +235,18 @@ const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null)
   void s.close();
   await s.close();
   check("a source's second close() also resolves only after the decoder the first one stopped has exited", exited(proc), { pid: proc?.pid, exit: proc?.exitCode, signal: proc?.signalCode });
+  const b = await source(v24.plain, 30, 0);
+  await read(b, 5, 30);
+  // a seek back stops the running decoder and starts another before its first await; that one fails to start (no ffmpeg on PATH), so a close()
+  // that waited only for the current decoder would answer within microtasks, before the stopped one's exit can be seen
+  const before = (b as any).proc, PATH = process.env.PATH;
+  process.env.PATH = "";
+  const reading = b.readAt(2 / 30).catch(() => null);
+  process.env.PATH = PATH;
+  const after = (b as any).proc;
+  await b.close();
+  check("a source's close() also resolves only after the decoder a seek back stopped has exited", after !== before && after?.pid === undefined && exited(before), { before: before?.pid, after: after?.pid, exit: before?.exitCode, signal: before?.signalCode });
+  await reading; await b.close(); // the failed read's software retry may have started a decoder after the close
   const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
   const P = join(tmp, "close-layer"), made = api.create(P, { width: W, height: H, fps: 30 });
   await api.apply(P, [{ op: "add_clip", track: "main", src: v24.plain, duration: 1 }, { op: "add_clip", track: "text", text: "after", at: 1, duration: 3 }], { revision: made.revision });
