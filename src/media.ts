@@ -1,10 +1,10 @@
 // Media probing and decoding through FFmpeg pipes (async, back-pressured, exact-size frame reads).
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { run } from "./proc.ts";
+import { run, spawnChild } from "./proc.ts";
 import { COLOR_SPACES, conversionChain, conversionFor, EditError, FILTER_SPECS, filterParam, matrixFor, missingFacts, NO_LENGTH_HINT, NO_MATRIX, seeksBefore, type VideoFacts } from "./model.ts";
 
 export const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".avif"]);
@@ -541,7 +541,7 @@ export class FrameSource {
       unsought = k === this.passStart(n) && this.fillsPass();
       if (!unsought) this.passEnd = this.passStart(n + 1) - 1;
     }
-    this.proc = spawn("ffmpeg", this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought), { stdio: ["ignore", "pipe", "pipe"] });
+    this.proc = spawnChild("ffmpeg", this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought), { stdio: ["ignore", "pipe", "pipe"] });
     const proc = this.proc;
     if (!this.lengthCheck) { this.lengthCheck = this.checkLoopLength(); this.lengthCheck.catch(() => {}); } // awaited by readAt; this keeps a read that fails first from leaving it unhandled
     // Decoder text printed before the first frame is out belongs to the frames decoded ahead of the first slot (after a seek into a format whose seek can land mid-GOP, they miss their references)
@@ -573,7 +573,7 @@ export class FrameSource {
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
     const r = await new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
-      const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+      const p = spawnChild("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
       const chunks: Buffer[] = []; let err = "";
       p.stdout!.on("data", (d: Buffer) => chunks.push(d));
       p.stderr!.on("data", (d) => { if (err.length < 2000) err += d; });
@@ -595,7 +595,7 @@ export class FrameSource {
     // a source with no known length has no slot to start from: its last second, whichever frame the grid starts at
     const a = end ? this.args(Math.max(0, Math.floor((end - this.tailIn(end)) * o.rate) - 2), "tail")
       : ["-v", "error", "-nostdin", "-sseof", "-1", ...this.input, "-an", "-sn", "-vf", [`fps=${o.rate}:${FPS_END}`, ...this.vf].join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"];
-    const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawnChild("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
     p.stderr!.resume();
     const fs = new FrameStream(p, this.w * this.h * 4);
     let out: Buffer | null = null;

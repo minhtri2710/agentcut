@@ -513,7 +513,7 @@ const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
 let caseNo = 0;
 /** start `kind` (prepare: a slow matte; render: a multi-worker render), wait until it is visibly working, stop the server by `how`, report what is left */
-async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent") {
+async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent") {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
   const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog });
@@ -529,7 +529,7 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
-  if (how === "term") process.kill(srv.pid, "SIGTERM"); else srv.child.stdin.end();
+  if (how === "term") process.kill(srv.pid, "SIGTERM"); else if (how === "kill") process.kill(srv.pid, "SIGKILL"); else srv.child.stdin.end();
   const exited = await until(() => srv.exit, 10_000);
   const exitMs = srv.exit ? srv.exit.at - t0 : Infinity;
   const gone = await until(() => procs.every((p) => !isAlive(p)), Math.max(0, 3000 - (performance.now() - t0)));
@@ -550,6 +550,12 @@ for (const [kind, how, mode, name] of [
   const want = how === "term" ? 143 : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
     r.working && r.exited && r.exitMs < 3000 && r.code === want && r.gone && clean(r), r);
+}
+// killed outright (SIGKILL; TerminateProcess on Windows): the server runs no code, its reaper stops what it started: the helper's tree (uv's process
+// group) and the render workers, whose own reapers stop their ffmpeg. What a stop cleans (part files, temp dirs) is left to the next sweep.
+for (const [kind, mode] of [["prepare", "deaf"], ["render", "silent"]] as const) {
+  const r = await stopDuring(kind, "kill", mode);
+  check(`R7: SIGKILL during a ${kind}${kind === "prepare" ? ` (helper '${mode}')` : ""}: every process it started (${r.procs.length}) is dead within 3 s`, r.working && r.procs.length >= 3 && r.exited && r.gone, r);
 }
 for (const mode of ["silent", "stubborn", "deaf"]) {
   const r = await stopDuring("prepare", "term", mode);
@@ -702,7 +708,7 @@ console.log("cancel a render or prepare job");
     rmSync(uvLog, { force: true });
     const job = await tc("prepare", { project: P, wait_seconds: 0 });
     const working = await until(() => existsSync(uvLog) && partsIn(cacheD).length > 0, 30_000);
-    const procs = [...new Set([...tree(srv.pid), ...readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number)])];
+    const procs = readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number); // what the job started: the helper and its two ffmpeg (the server's reaper stays with the server)
     const c = await tc("cancel_job", { job_id: job.job_id });
     const gone = await until(() => procs.every((p) => !isAlive(p)), 3000);
     for (const p of procs) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
@@ -781,6 +787,19 @@ ${passThrough(realBin("ffmpeg"))}`);
         held && j?.ok === false && j.error.code === "aborted" && /cache prune/.test(j.error.hint) && /output path/.test(j.error.hint) && !/were removed/.test(j.error.hint) && r.exit?.signal === "SIGINT" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
       check("  renders/ holds what the hint says may remain: the reserved 0-byte output and part files, and no finished output", outs.some((f) => !f.includes(".part-") && statSync(join(R, f)).size === 0) && outs.every((f) => f.includes(".part-") || statSync(join(R, f)).size === 0), outs);
       check("  the render's temp dir is left behind, and cache prune removes it", left.length === 1 && (api.cache.prune(P), !renderTmpLeft(P).length), { left, after: renderTmpLeft(P) });
+    }
+    // a CLI render killed outright (SIGKILL; TerminateProcess on Windows, where every stop is one): nothing in the process runs, and the ffmpeg it was
+    // running (the stand-in holding the mix, deaf to signals) is stopped anyway, by the reaper the CLI started with its first child
+    {
+      const P = await mkAudio("kill-hard");
+      rmSync(markMix, { force: true }); rmSync(pidMix, { force: true });
+      const r = cli(P, ["render", "--draft", "--quiet"], { PATH: withBin, STUB_HOLD_MIX: "1" });
+      const held = await until(() => existsSync(markMix), 60_000), mix = existsSync(pidMix) ? Number(readFileSync(pidMix, "utf8")) : 0;
+      process.kill(r.pid, "SIGKILL");
+      await until(() => r.exit, 20_000);
+      const gone = mix > 0 && (await until(() => !isAlive(mix), 5000));
+      if (mix > 0 && isAlive(mix)) try { process.kill(mix, "SIGKILL"); } catch { /* gone */ }
+      check("a CLI render killed outright: the ffmpeg it was running is stopped within 5 s", held && gone, { held, mix, exit: r.exit });
     }
     // MCP: cancel_job while the subtitle mux runs: the job is cancelled, the error names the output, which stays (committed) without a subtitle stream
     {
@@ -914,6 +933,25 @@ console.log("vision helper script (python3)");
 }
 
 // a dead process's leftovers are swept at the next prepare, render and cache prune; nothing else is touched
+console.log("reaper gone before its process");
+{ // fail closed: once the reaper has exited, no child is started (reaper_lost), and the CLI reports that as its one JSON error
+  const script = join(tmp, "reaper-gone.ts");
+  writeFileSync(script, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const first = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
+await new Promise((r) => first.once("exit", r));
+const pid = reaperPid();
+process.kill(pid, "SIGKILL");
+const up = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+for (let i = 0; i < 200 && up(); i++) await new Promise((r) => setTimeout(r, 25)); // gone once this process has reaped it, which also delivers its exit
+let code = "started", hint = "";
+try { spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" }); } catch (e) { code = e.code; hint = e.hint; }
+console.log(JSON.stringify({ pid, code, hint }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
+
 console.log("sweep of a dead process's leftovers");
 {
   const P6 = join(tmp, "proj-atomic"), cacheD = join(P6, ".agentcut", "cache"), tmpD = join(P6, ".agentcut", "tmp");
