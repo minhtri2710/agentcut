@@ -589,6 +589,20 @@ setTimeout(() => {}, 60000);
   if (child > 0 && isAlive(child)) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
   check("a child started with group and detached set ends within 3 s when its process is killed outright", started && gone, { child, out });
 }
+{ // child handling follows the OS the process runs on, read once at load: a platform presented to the code under test (the tts engine rows present
+  // another) does not start a reaper on Windows, nor skip it elsewhere
+  const script = join(tmp, "presented-platform.ts");
+  writeFileSync(script, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+Object.defineProperty(process, "platform", { value: process.platform === "win32" ? "linux" : "win32" });
+const c = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
+await new Promise((r) => c.once("exit", r));
+console.log(JSON.stringify({ reaper: reaperPid() ?? null }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("with another platform presented, a child still gets the real OS's handling: a reaper on POSIX, none on Windows",
+    r.status === 0 && j !== null && (process.platform === "win32" ? j.reaper === null : j.reaper > 0), { status: r.status, out: r.stdout.slice(0, 200), err: r.stderr.slice(-300) });
+}
 for (const mode of ["silent", "stubborn", "deaf"]) {
   const r = await stopDuring("prepare", "term", mode);
   check(`R3: SIGTERM, helper '${mode}' (${{ silent: "dies on SIGTERM", stubborn: "ignores SIGTERM, leaves on stdin EOF", deaf: "ignores both: SIGKILL" }[mode]}): the helper and its ffmpeg children (${r.procs.length} processes) are dead, server exited in ${sec(r)}`,
