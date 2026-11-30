@@ -77,6 +77,7 @@ for (const L of launchers) {
 
   console.log("segment worker");
   reset();
+  rmSync(join(work, "renders", "w.mp4"), { force: true }); // the working dir is shared: the file is this launcher's only if it was not there before
   const rd = cli(L.cli, ["render", "-o", "renders/w.mp4", "--draft", "--no-sheet", "--quiet", "--workers", "2"], work);
   named("render with 2 workers ran in the working dir", rd.ok !== false && rd.workers === 2 && existsSync(join(work, "renders", "w.mp4")), rd);
   named("segment workers: bunfig.toml in the working dir is not loaded", !existsSync(marker));
@@ -126,7 +127,7 @@ for (const L of launchers) {
     const note = run(["feedback", "add", "kind=idea", "title=flag check"], tmp).json;
     const rs = run(["feedback", "resolve", note.id, "--status", "wontfix"], tmp);
     named("feedback resolve --status wontfix stores the value", rs.json?.status === "wontfix", rs.out.slice(0, 300));
-    const md = join(tmp, "backlog.md");
+    const md = join(io, "backlog.md"); // this launcher's own folder: an earlier launcher's file cannot pass the check
     const sm = run(["feedback", "summary", "--md", md], tmp);
     named("feedback summary --md FILE writes the file", sm.json?.ok === true && existsSync(md), sm.out.slice(0, 300));
     run(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "Hi", at: 0, duration: 1, attach_to: "c1" }]), "--revision", String(rev()), "-p", io], tmp);
