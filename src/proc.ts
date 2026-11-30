@@ -1,4 +1,8 @@
-// Child processes: every one AgentCut starts goes through spawnChild, which lists it for the reaper (reaper.ts), so none outlives this process.
+// Child processes: every one AgentCut starts goes through spawnChild, so none outlives this process. On POSIX it lists each for the reaper
+// (reaper.ts). Windows has no reaper: libuv (Node and Bun) puts each child that is not detached in a job object that kills it when this process
+// ends, however it ends, and a child that is itself a libuv process does the same for its own; a grandchild started by another program (python
+// under uv) is in no job and stops on its stdin's end (vision-py.ts). A detached child is in no job, so on Windows none is ever started detached.
+// Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
 // Imports node: and parse.ts only, so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
@@ -44,18 +48,20 @@ function guard() {
   return r;
 }
 
-/** The pid of this process's reaper (none before its first child). */
+/** The pid of this process's reaper (none before its first child, and none on Windows). */
 export const reaperPid = () => reaper?.ch.pid;
 
-/** spawn, with the child listed for the reaper before it is returned (a synchronous write). `group`: on POSIX the child leads its own process
- *  group and the reaper kills the group (a child that starts its own children, as uv does); on Windows the reaper kills the child's tree anyway.
- *  Fails closed: once the reaper is gone no child is started (reaper_lost). */
+/** spawn, with the child listed for the reaper before it is returned (a synchronous write). `group`: the child leads its own process group and
+ *  the reaper kills the group (a child that starts its own children, as uv does). Fails closed: once the reaper is gone no child is started
+ *  (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and `detached` are ignored. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
-  const r = guard(), { group, ...o } = opts, own = !!group && process.platform !== "win32";
-  const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(own ? { detached: true } : {}) });
+  const { group, ...o } = opts;
+  if (process.platform === "win32") return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
+  const r = guard();
+  const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   const pid = ch.pid;
   if (pid === undefined) return ch; // not started: its 'error' event says why
-  writeSync(r.fd, `+${pid}${own ? " g" : ""}\n`);
+  writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`);
   r.live++;
   ch.once("exit", () => {
     if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over

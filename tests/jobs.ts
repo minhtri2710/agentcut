@@ -496,27 +496,36 @@ console.log("shutdown while a job runs");
 const slowUv = fakePath(join(tmp, "slow-uv")), uvLog = join(tmp, "slow-uv.log");
 // behaves like vision-py.ts matte(): decoder ffmpeg -> this process -> encoder ffmpeg -> job.out, ~25 s, no progress lines.
 // FAKE_UV_MODE: silent = exits on SIGTERM or stdin EOF; stubborn = ignores SIGTERM, exits on stdin EOF; deaf = ignores both (needs SIGKILL)
+// FAKE_UV_SPLIT: like uv itself, this process only starts the helper (itself again) with its own stdio and waits for it; the helper and its ffmpeg are
+// started as python and its children are on Windows, outside the job object of the process that started them (detached there), and on stdin EOF
+// the helper kills its ffmpeg and leaves, as vision-py.ts does
 writeFake(slowUv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
+const outside = { detached: process.platform === "win32" };
+if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
+  const h = spawn(process.execPath, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, FAKE_UV_HELPER: "1" }, ...outside });
+  h.on("exit", (code) => process.exit(code ?? 1));
+} else {
+const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1)), own = process.env.FAKE_UV_HELPER ? outside : {};
 if (mode === "stubborn" || mode === "deaf") process.on("SIGTERM", () => appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n")); // the server sent it: its stop has begun
-if (mode !== "deaf") { process.stdin.on("end", () => process.exit(143)); process.stdin.resume(); }
-const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
-const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
+if (mode !== "deaf") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
+const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"], ...own });
+const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"], ...own });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
 enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
+}
 `);
 const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
 let caseNo = 0;
 /** start `kind` (prepare: a slow matte; render: a multi-worker render), wait until it is visibly working, stop the server by `how`, report what is left */
-async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent") {
+async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent", env: Record<string, string> = {}) {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
-  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog });
+  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog, ...env });
   await srv.init();
   const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
@@ -551,11 +560,34 @@ for (const [kind, how, mode, name] of [
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
     r.working && r.exited && r.exitMs < 3000 && r.code === want && r.gone && clean(r), r);
 }
-// killed outright (SIGKILL; TerminateProcess on Windows): the server runs no code, its reaper stops what it started: the helper's tree (uv's process
-// group) and the render workers, whose own reapers stop their ffmpeg. What a stop cleans (part files, temp dirs) is left to the next sweep.
+// killed outright (SIGKILL; TerminateProcess on Windows): the server runs no code. On POSIX its reaper stops what it started: the helper's tree (uv's
+// process group) and the render workers, whose own reapers stop their ffmpeg; on Windows the job object of each process does (proc.ts). What a stop
+// cleans (part files, temp dirs) is left to the next sweep.
 for (const [kind, mode] of [["prepare", "deaf"], ["render", "silent"]] as const) {
   const r = await stopDuring(kind, "kill", mode);
   check(`R7: SIGKILL during a ${kind}${kind === "prepare" ? ` (helper '${mode}')` : ""}: every process it started (${r.procs.length}) is dead within 3 s`, r.working && r.procs.length >= 3 && r.exited && r.gone, r);
+}
+{ // a helper that is not the server's own child, as python under uv: on Windows it and its ffmpeg are in no job object of the server's, and leave on
+  // their stdin's end (on POSIX the reaper kills uv's group, which holds them)
+  const r = await stopDuring("prepare", "kill", "silent", { FAKE_UV_SPLIT: "1" });
+  check(`R7: SIGKILL during a prepare whose helper runs under uv: uv, the helper and its ffmpeg (${r.procs.length} processes) are dead within 3 s`, r.working && r.procs.length >= 4 && r.exited && r.gone, r);
+}
+{ // a child asked to lead its own process group, or even to be detached, still ends when its process is killed outright: on POSIX the reaper kills
+  // its group; on Windows spawnChild never detaches, as a detached child is in no job object and would outlive it
+  const script = join(tmp, "group-child.ts");
+  writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", group: true, detached: true });
+console.log(c.pid);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), child = Number(out.trim());
+  p.kill("SIGKILL");
+  const gone = started && (await until(() => !isAlive(child), 3000));
+  if (child > 0 && isAlive(child)) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+  check("a child started with group and detached set ends within 3 s when its process is killed outright", started && gone, { child, out });
 }
 for (const mode of ["silent", "stubborn", "deaf"]) {
   const r = await stopDuring("prepare", "term", mode);
@@ -789,7 +821,7 @@ ${passThrough(realBin("ffmpeg"))}`);
       check("  the render's temp dir is left behind, and cache prune removes it", left.length === 1 && (api.cache.prune(P), !renderTmpLeft(P).length), { left, after: renderTmpLeft(P) });
     }
     // a CLI render killed outright (SIGKILL; TerminateProcess on Windows, where every stop is one): nothing in the process runs, and the ffmpeg it was
-    // running (the stand-in holding the mix, deaf to signals) is stopped anyway, by the reaper the CLI started with its first child
+    // running (the stand-in holding the mix, deaf to signals) is stopped anyway: by the reaper the CLI started with its first child, on Windows by the job object
     {
       const P = await mkAudio("kill-hard");
       rmSync(markMix, { force: true }); rmSync(pidMix, { force: true });
@@ -933,6 +965,9 @@ console.log("vision helper script (python3)");
 }
 
 // a dead process's leftovers are swept at the next prepare, render and cache prune; nothing else is touched
+// the reaper's own rows: POSIX only, as Windows has no reaper (proc.ts: libuv's job object stops the children there); listed with CoS among the rows
+// that cannot run on Windows
+if (process.platform !== "win32") {
 console.log("reaper gone before its process");
 { // fail closed: once the reaper has exited, no child is started (reaper_lost), and the CLI reports that as its one JSON error
   const script = join(tmp, "reaper-gone.ts");
@@ -971,6 +1006,7 @@ console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
   check("a list whose parent and reaper are both gone is deleted by the next reaper setup; one whose parent or reaper is running is kept",
     !existsSync(join(kids, orphan)) && existsSync(join(kids, parentUp)) && existsSync(join(kids, reaperUp)), readdirSync(kids));
   for (const f of [parentUp, reaperUp]) rmSync(join(kids, f), { force: true });
+}
 }
 
 console.log("sweep of a dead process's leftovers");
