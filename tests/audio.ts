@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
@@ -502,7 +502,11 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     // `ends`: the call is not rejected by the abort but ends with a result that satisfies it (the step is past the point where a cancel takes effect)
     const abortRun = async (name: string, key: string, start: (signal: AbortSignal) => Promise<unknown>, tool?: { name: string; other?: number }, ends?: (r: any) => unknown) => {
       const ac = new AbortController();
-      if (tool) { rmSync(fakePath(join(bin, "ffmpeg")), { force: true }); stallTool(tool.name, key, tool.other ?? 0); } else standIn(key);
+      if (tool) {
+        rmSync(fakePath(join(bin, "ffmpeg")), { force: true }); stallTool(tool.name, key, tool.other ?? 0);
+        // a presented platform's lookup wants the name without .exe: on Windows an empty file of that name answers it, the start finds <name>.exe
+        if (process.platform === "win32") writeFileSync(join(bin, tool.name), "");
+      } else standIn(key);
       let err: any, res: any, pid = 0, aliveBefore = false, took = -1;
       rmSync(pidFile, { force: true });
       process.env.PATH = bin + delimiter + realPath;
@@ -614,7 +618,8 @@ if (out) (await import("node:fs")).copyFileSync(${JSON.stringify(src)}, out);`);
       rmSync(pidFile, { force: true });
       const t1 = Date.now();
       const settled = await Promise.race([
-        run("sh", ["-c", `echo $$ > '${pidFile}'; trap '' TERM; exec yes`], { maxBuffer: 4096 }).then((r) => { res = r; took = Date.now() - t1; return true; }),
+        run(fakeBin(bin, "spew", `${ARGS}process.on("SIGTERM", () => {}); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const line = Buffer.alloc(65536, "y\\n"), more = () => process.stdout.write(line, more); more();`), [], { maxBuffer: 4096 }).then((r) => { res = r; took = Date.now() - t1; return true; }),
         new Promise((r) => setTimeout(() => r(false), 5000)),
       ]);
       if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, "utf8")) || 0;
