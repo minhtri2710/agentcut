@@ -581,7 +581,13 @@ export class FrameSource {
       p.on("close", (status) => res({ status, out: Buffer.concat(chunks), err }));
     });
     if (endOk && r.status === 0 && !r.out.length) return null;
-    if (r.status !== 0 || r.out.length < n) throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
+    if (r.status !== 0 || r.out.length < n) {
+      const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
+      if (v?.[0] === 8 && v[1] === 0) // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can
+        throw new EditError(`cannot decode ${o.path}: FFmpeg ${v.join(".")} cannot decode this WebP (8.0.x fails on lossy WebP with transparency)`, "decode_failed",
+          "install FFmpeg 9.0 or newer, or 7.1 or older");
+      throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
+    }
     return r.out.subarray(0, n);
   }
 
