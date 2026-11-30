@@ -155,12 +155,16 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
   const cap = (await api.info(P, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "captions");
   const firsts = cap.words.filter((_: any, i: number) => i === 0 || /[.!?]$/.test(cap.words[i - 1].text));
   // each sentence is synthesized on its own, so its span in the file is its own length (the same synthesis gives the spans); its caption starts where speech
-  // starts inside that span. That is the speech segment's start when the voice pauses between sentences, the span's start when it runs them together.
+  // starts inside that span and ends where it ends there. That is the speech segment's start or end when the voice pauses at that side of the sentence,
+  // the span's own when it runs on (a voice may pause only after a sentence, as Linh on macOS does: then only the ends tell a caption placed over speech from one spread over the span).
   const spans = (await AN.tts(text, join(tmp, "tts-spans.wav"), "Linh")).sentences;
   const onset = (s: { start: number; end: number }) => { const g = segs.find(([, y]) => y > s.start + 0.05); return g ? Math.max(g[0], s.start) : NaN; };
+  const offset = (s: { start: number; end: number }) => { const g = segs.findLast(([x]) => x < s.end - 0.05); return g ? Math.min(g[1], s.end) : NaN; };
+  const lasts = cap.words.filter((w: any, i: number) => i === cap.words.length - 1 || /[.!?]$/.test(w.text));
   check(`voiceover ${r.duration.toFixed(2)} s: 3 sentences whose spans add up to it`, r.duration > 3 && spans.length === 3 && Math.abs(spans[2].end - r.duration) < 1 / 30, { spans, duration: r.duration });
-  check("each sentence's caption starts where its speech starts (not inside a pause)",
-    firsts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - onset(spans[i])) < 0.05), { firsts, segs, spans });
+  check("each sentence's caption starts where its speech starts and ends where it ends (not inside a pause)",
+    firsts.length === 3 && lasts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - onset(spans[i])) < 0.05)
+    && lasts.every((w: any, i: number) => Math.abs(w.end - offset(spans[i])) < 0.05), { firsts, lasts, segs, spans });
   check("caption words keep their diacritics", cap.words.map((w: any) => w.text).join(" ") === text);
   await applyLatest(P, [{ op: "add_clip", track: "main", src: video }, { op: "add_clip", track: "music", src: music, at: 0, until_end: true, fade_out: 1 }, { op: "enhance_voice", track: "voice" }]);
   const out = join(tmp, "tts.mp4");
