@@ -893,7 +893,10 @@ hold.close();
 {
   mkdirSync(join(dir, "renders"), { recursive: true });
   writeFileSync(join(dir, "renders", "big.bin"), Buffer.alloc(64 * 1024 * 1024)); // far more than the socket buffers hold, so the stream is mid-read when the client leaves
-  const fds = () => readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+  // open descriptors (Windows: the process's handle count, which a leaked read stream raises by one each, as it does the descriptor count elsewhere)
+  const fds = () => process.platform === "win32"
+    ? Number(spawnSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`], { encoding: "utf8" }).stdout.trim())
+    : readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
   const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {

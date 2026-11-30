@@ -355,6 +355,7 @@ check("matte: opaque half keeps the clip", isColor(px(after.image, 600, 180), [0
 const mc = nCalls("matte");
 const rend: any = await api.render(B, { out: join(tmp, "bg.mp4"), quality: "draft" });
 check("render reuses the cached matte", nCalls("matte") === mc && rend.frames === 60, { calls: nCalls("matte"), rend });
+await api.closeFrameCache(B); // its cached decoders hold the matte open, and Windows cannot remove an open file
 rmSync(join(B, ".agentcut", "cache"), { recursive: true });
 const gone: any = await api.frame(B, 1, { scale: 0.5, out: join(tmp, "rb-again.png") }).catch((e) => e);
 check("deleted cache -> preview fails fast, never computes", gone.code === "not_prepared" && nCalls("matte") === mc, gone);
