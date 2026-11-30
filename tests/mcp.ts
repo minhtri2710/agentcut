@@ -1,6 +1,6 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -424,6 +424,29 @@ if (process.platform !== "win32") {
     for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
       const r = spawnSync(launch[0], launch.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
       check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: ${how} refuses to start, exit 2, the reason on stderr and stdout (the protocol stream) empty`, r.status === 2 && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
+    }
+  }
+  if (process.platform !== "win32") { // a stderr pipe that is full when the refusal is written (a launcher that reads it late): the reason still arrives before the exit. A FIFO filled first; POSIX only (mkfifo)
+    const fifo = join(tmp, "lock-stderr");
+    spawnSync("mkfifo", [fifo]);
+    const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
+    delete e.AGENTCUT_PROJECT;
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
+      const rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK), wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
+      const ch = spawn(launch[0], launch.slice(1), { stdio: ["pipe", "pipe", wfd], env: e });
+      closeSync(wfd);
+      let code: number | null | undefined;
+      const gone = new Promise<void>((ok) => ch.once("exit", (c) => { code = c; ok(); }));
+      await new Promise((r) => setTimeout(r, 1500)); // its own startup, the refusal written into the full pipe
+      const early = code !== undefined, buf = Buffer.alloc(65536);
+      let text = "";
+      const drain = () => { for (;;) { let n = 0; try { n = readSync(rfd, buf); } catch { return; } if (!n) return; text += buf.subarray(0, n).toString(); } };
+      const t = setInterval(drain, 20);
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 15_000))]);
+      clearInterval(t); drain(); closeSync(rfd);
+      if (code === undefined) ch.kill("SIGKILL");
+      check(`AGENTCUT_LOCK_PROJECT=1 with no project and stderr full at startup: ${how} waits for the reason to be read, then exits 2`, !early && code === 2 && /AGENTCUT_PROJECT/.test(text), { early, code, err: text.replace(/x+/g, "").slice(-300) });
     }
   }
 }
