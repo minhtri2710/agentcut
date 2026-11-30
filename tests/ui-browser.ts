@@ -113,6 +113,8 @@ const press = async (key: string, code: string, vk: number, text?: string, modif
   await page("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers });
 };
 const SPACE = () => press(" ", "Space", 32, " "), ENTER = () => press("Enter", "Enter", 13, "\r");
+/** a synthetic keydown on the focused element (never trusted, so the browser runs no Back/Forward for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
+const modArrows = () => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: "ArrowRight", bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
 /** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
@@ -594,7 +596,8 @@ try {
     return n.filter(function (x) { return x.tabIndex === 0; }).length === 1 && n.every(function (x) { return x.getAttribute("role") === "button" && x.getAttribute("aria-label").indexOf(x.dataset.id + ", " + type[x.dataset.id] + ", ") === 0; });
   })()`));
   check("Tab reaches the clips at the one tab stop", await tabTo(`e.classList.contains("clip")`) && await js(`document.activeElement.dataset.id`) === order[0], await js(`[document.activeElement.dataset.id, ${JSON.stringify(order)}]`));
-  const t0 = await nowT();
+  const t0 = await nowT(), onClip = await modArrows();
+  check("Alt/Cmd/Ctrl+Right on a keyboard-focused clip stays the browser's: not cancelled, the focus does not walk, the playhead stays", onClip.every(([, cancelled]) => !cancelled) && await js(`document.activeElement.dataset.id`) === order[0] && await nowT() === t0, [onClip, await js(`document.activeElement.dataset.id`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("Right moves the focus to the next clip in time order and does not move the playhead", await js(`document.activeElement.dataset.id`) === order[1] && await nowT() === t0 && await js(`document.activeElement.tabIndex`) === 0, await js(`[document.activeElement.dataset.id, $("time").textContent]`));
   await press("ArrowLeft", "ArrowLeft", 37);
@@ -619,13 +622,15 @@ try {
   await until("nested view", `!(${atTop}) && !!document.querySelector('[data-id="rb"]')`);
   await click(`[data-id="rb"]`);
   const tm = await nowT();
-  await js(`window.freeArrows = 0; window.addEventListener("keydown", function (e) { if (/^Arrow(Left|Right)$/.test(e.key) && !e.defaultPrevented) window.freeArrows++; })`); // an uncancelled arrow also scrolls the timeline (animated), under the next ruler click
+  await js(`window.freeArrows = 0; window.addEventListener("keydown", function (e) { if (/^Arrow(Left|Right)$/.test(e.key) && !e.altKey && !e.metaKey && !e.ctrlKey && !e.defaultPrevented) window.freeArrows++; })`); // an uncancelled arrow also scrolls the timeline (animated), under the next ruler click
   await press("ArrowRight", "ArrowRight", 39);
   check("after a mouse click on a clip that took focus, Right steps the playhead instead of walking the clips", Math.abs(await nowT() - (tm + 1 / 30)) < 1e-3 && await js(`document.activeElement.dataset.id`) === "rb", await js(`[$("time").textContent, document.activeElement.dataset.id, ${tm}]`));
   await js(`document.querySelector("#crumbs a").click()`);
   await until("top view", atTop);
   await js(`document.activeElement.blur()`);
   await seekTo(1);
+  const onPage = await modArrows();
+  check("with no clip focused, Alt/Cmd/Ctrl+Right stays the browser's: not cancelled, the playhead stays", onPage.every(([, cancelled]) => !cancelled) && Math.abs(await nowT() - 1) < 1e-3, [onPage, await js(`$("time").textContent`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("with no clip focused, Right still steps the playhead by a frame, and the page cancels the key (the browser does not also scroll the timeline)", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3 && await js(`window.freeArrows`) === 0, await js(`[$("time").textContent, window.freeArrows]`));
   const revZ = load().revision;
