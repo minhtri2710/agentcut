@@ -54,3 +54,10 @@ export const passThrough = (real: string) =>
   `{ const c = (await import("node:child_process")).spawn(${JSON.stringify(real)}, process.argv.slice(2), { stdio: "inherit" });
 for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => c.kill(s));
 c.on("exit", (code) => process.exit(code ?? 1)); }`;
+
+/** Put first in a stand-in's logic: `fs`, its arguments `args`, `after(flag)` (the argument after `flag`) and `hold(pidFile)`
+ *  (writes its pid there, then waits 60 s: a test that stops it sees that very process end). */
+export const ARGS = `import * as fs from "node:fs";
+const args = process.argv.slice(2), after = (f) => { const i = args.indexOf(f); return i < 0 ? undefined : args[i + 1]; };
+const hold = async (pidFile) => { fs.writeFileSync(pidFile, String(process.pid)); await new Promise((r) => setTimeout(r, 60000)); process.exit(0); };
+`;

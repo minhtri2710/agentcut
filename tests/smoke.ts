@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { ARGS, fakeBin } from "./fake-bin.ts";
 import { check, failures, ff } from "./harness.ts";
 
 const CLI = process.env.AGENTCUT_BIN ? [process.env.AGENTCUT_BIN] : [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
@@ -487,21 +488,21 @@ console.log("cli surface: --start/--end, transcribe, tts");
 {
   const talk = join(m, "talk.wav"), model = join(tmp, "fake.bin"), tr = (...a: string[]) => cli(["transcribe", talk, ...a], { ok: false }).error.code;
   check("transcribe: end <= start, a negative start and a start past the media's end are bad_value", [tr("--start", "2", "--end", "1"), tr("--start", "-1", "--end", "1"), tr("--start", "999")].every((c) => c === "bad_value"));
-  if (process.platform !== "win32") { // the fake engine is a shell script
+  {
   const bin = join(tmp, "asr-bin");
-  mkdirSync(bin);
   writeFileSync(model, ""); // the engine is a stand-in, but the model path is checked
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-m" ] && echo "$2" > "${tmp}/asr.model"; [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}' > "$2.json"; shift; done\n`);
-  chmodSync(join(bin, "whisper-cli"), 0o755);
+  const words = `if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});\n`;
+  fakeBin(bin, "whisper-cli", `${ARGS}if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");\n${words}`);
   const PATH = process.env.PATH;
   process.env.PATH = `${bin}${delimiter}${PATH}`;
   let got: any;
   try { got = cli(["transcribe", talk, "--language", "vi", "--model", model, "--start", "1", "--end", "2"]); } finally { process.env.PATH = PATH; }
   check("transcribe: the model reaches the engine and the range shifts the word times (media seconds)", readFileSync(join(tmp, "asr.model"), "utf8").trim() === model && got.words[0].start === 1.2 && got.words[0].end === 1.5, got);
   // each error names its cause and is raised before an engine starts; a failed engine is reported by its own error line, not its usage text
-  const asr = (body: string) => writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\n${body}`, { mode: 0o755 });
+  const asr = (body: string) => fakeBin(bin, "whisper-cli", ARGS + body);
+  const err = (...lines: string[]) => `process.stderr.write(${JSON.stringify(lines.map((l) => l + "\n").join(""))});\n`;
   const fail = (...a: string[]) => cli(["transcribe", ...a], { ok: false }).error;
-  const length = String(cli(["probe", talk]).duration), usage = `echo "usage: whisper-cli [options] file0 file1 ..." >&2\necho "  -h, --help   show this help message and exit" >&2\n`;
+  const length = String(cli(["probe", talk]).duration), usage = err("usage: whisper-cli [options] file0 file1 ...", "  -h, --help   show this help message and exit");
   process.env.PATH = `${bin}${delimiter}${PATH}`;
   try {
     const missing = fail(join(tmp, "nope.wav")), still = fail(join(m, "p.png")), noModel = fail(talk, "--model", join(tmp, "no-such.bin"));
@@ -512,27 +513,27 @@ console.log("cli surface: --start/--end, transcribe, tts");
     { // a range from 0 of a file with a picture whose input seek there does not land (h264 in an flv, in an avi): the engine hears the whole range. It ends at the sound's end (2 s), so a late start shortens it
       const heard = ["flv", "avi"].map((ext) => {
         const f = join(m, `ns.${ext}`), got = join(tmp, `heard-${ext}.wav`);
-        asr(`while [ $# -gt 0 ]; do [ "$1" = "-f" ] && cp "$2" "${got}"; [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}' > "$2.json"; shift; done\n`);
+        asr(`if (after("-f")) fs.copyFileSync(after("-f"), ${JSON.stringify(got)});\n${words}`);
         ff("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=2", "-f", "lavfi", "-i", "sine=f=300:d=2", "-c:v", "libx264", "-c:a", ext === "flv" ? "aac" : "pcm_s16le", f);
         const r = cli(["transcribe", f, "--language", "vi", "--model", model, "--start", "0", "--end", "2"], { ok: false });
         return { ext, ok: r.ok, heard: existsSync(got) ? cli(["probe", got]).duration : null };
       });
       check("transcribe: a range from 0 of an flv or avi with an h264 picture reaches the engine whole (2 s within 1 %)", heard.every((h) => h.ok && Math.abs(h.heard - 2) <= 0.02), heard);
     }
-    asr(`printf '%s\\n' "whisper_lang_id: unknown language 'xx'" "error: unknown language 'xx'" "" "usage: whisper-cli [options] file0 file1 ..." >&2\nexit 0\n`);
+    asr(err("whisper_lang_id: unknown language 'xx'", "error: unknown language 'xx'", "", "usage: whisper-cli [options] file0 file1 ..."));
     const lang = fail(talk, "--model", model, "--language", "xx");
     check("transcribe: the engine exits 0 with no output for an unknown language: bad_value naming it", lang.code === "bad_value" && lang.message.includes("xx") && !/usage/.test(lang.message), lang);
-    asr(`printf '%s\\n' "ggml_metal_init: error: something" "error: unknown language 'xx'" >&2\nexit 0\n`);
+    asr(err("ggml_metal_init: error: something", "error: unknown language 'xx'"));
     const logged = fail(talk, "--model", model, "--language", "xx");
     check("transcribe: the engine's own error line wins over a library's `<name>: error:` log line printed before it", logged.code === "bad_value" && logged.message === "unknown language 'xx'", logged);
-    asr(`echo "error: failed to read the audio" >&2\nexit 0\n`);
+    asr(err("error: failed to read the audio"));
     const quiet = fail(talk, "--model", model, "--language", "xx");
     check("transcribe: the engine exits 0 with no output and no language line: asr_failed with its error line", quiet.code === "asr_failed" && quiet.message.includes("failed to read the audio"), quiet);
-    asr(`${usage}exit 3\n`);
+    asr(`${usage}process.exitCode = 3;\n`);
     const usageOnly = fail(talk, "--model", model);
     check("transcribe: an engine failure shows its exit status, never its usage text", usageOnly.code === "asr_failed" && usageOnly.message.includes("3") && !/usage|--help/.test(usageOnly.message), usageOnly);
     // the other engine (no model named, so no whisper.cpp) reports an argument error as "whisper: error: ..." after its usage line
-    const argError = (arg: string) => writeFileSync(join(bin, "whisper"), `#!/bin/sh\necho "usage: whisper [-h] [--model MODEL] audio [audio ...]" >&2\necho "whisper: error: argument ${arg}: invalid choice: 'xx' (choose from 'af', 'am', 'ar')" >&2\nexit 2\n`, { mode: 0o755 });
+    const argError = (arg: string) => fakeBin(bin, "whisper", `${err("usage: whisper [-h] [--model MODEL] audio [audio ...]", `whisper: error: argument ${arg}: invalid choice: 'xx' (choose from 'af', 'am', 'ar')`)}process.exitCode = 2;\n`);
     const modelNow = process.env.AGENTCUT_WHISPER_MODEL;
     delete process.env.AGENTCUT_WHISPER_MODEL;
     try {

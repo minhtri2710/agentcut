@@ -1,6 +1,6 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
-import { fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -262,16 +262,18 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
   await c5.close();
 }
 // transcribe model/start/end and the tts tool, against fake engines on PATH (no real ASR or TTS runs)
-if (process.platform !== "win32") {
-  const { chmodSync, existsSync, mkdirSync } = await import("node:fs");
+{
+  const { existsSync } = await import("node:fs");
   const bin = join(tmp, "engine-bin"), model = join(tmp, "fake.bin"), say = process.platform === "darwin";
-  mkdirSync(bin);
   writeFileSync(model, ""); // the engine is a stand-in, but the model path is checked
   spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=5", join(tmp, "talk.wav")]);
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-m" ] && echo "$2" > "${tmp}/asr.model"; [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}' > "$2.json"; shift; done\n`);
-  writeFileSync(join(bin, say ? "say" : "espeak-ng"), `#!/bin/sh\n${say ? `[ "$1" = "-v" ] && [ "$2" = "?" ] && { printf 'Linh                vi_VN    # Xin chào\\n'; exit 0; }\n` : ""}while [ $# -gt 0 ]; do [ "$1" = "${say ? "-o" : "-w"}" ] && cp "${join(tmp, "talk.wav")}" "$2"; shift; done\n`);
-  for (const f of ["whisper-cli", say ? "say" : "espeak-ng"]) chmodSync(join(bin, f), 0o755);
-  const env6: Record<string, string | undefined> = { ...env, PATH: `${bin}:${process.env.PATH}` }; delete env6.AGENTCUT_PROJECT; delete env6.AGENTCUT_WHISPER_MODEL;
+  fakeBin(bin, "whisper-cli", `${ARGS}if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
+  // this platform's speech engine writes talk.wav (say and espeak-ng: after -o / -w; the PowerShell SAPI script: to AGENTCUT_SAPI_OUT)
+  const [speaker, outFlag] = say ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+  fakeBin(bin, speaker, `${ARGS}${say ? `if (args[0] === "-v" && args[1] === "?") { process.stdout.write("Linh                vi_VN    # Xin chào\\n"); process.exit(0); }\n` : ""}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
+if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
+  const env6: Record<string, string | undefined> = { ...env, PATH: `${bin}${delimiter}${process.env.PATH}` }; delete env6.AGENTCUT_PROJECT; delete env6.AGENTCUT_WHISPER_MODEL;
   const c6 = new Client({ name: "agentcut-test-6", version: "1" });
   await c6.connect(new StdioClientTransport({ command: cmd[0], args: cmd.slice(1), env: env6 as Record<string, string> }));
   const call6 = callOn(c6), TP = join(tmp, "tts-proj");
@@ -297,13 +299,14 @@ if (process.platform !== "win32") {
   await c6.close();
 }
 // a client's cancel and the server's stop each end a tool call's ffmpeg child: a stand-in ffmpeg records its pid and waits 60 s
-if (process.platform !== "win32") {
+{
   const bin = join(tmp, "stall-bin"), pidFile = join(tmp, "stall.pid");
-  const real = process.env.PATH!.split(delimiter).map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
-  mkdirSync(bin);
-  const stall = (key: string) => writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n[ "$1" = "-version" ] && exit 0\ncase "$*" in *'${key}'*) echo $$ > '${pidFile}'; exec sleep 60;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const real = realBin("ffmpeg");
+  const stall = (key: string) => fakeBin(bin, "ffmpeg", `${ARGS}if (args[0] === "-version") process.exit(0);
+if (args.join(" ").includes(${JSON.stringify(key)})) await hold(${JSON.stringify(pidFile)});
+${passThrough(real)}`);
   const stallEnv = { ...env, PATH: bin + delimiter + process.env.PATH, AGENTCUT_WHISPER_MODEL: join(tmp, "fake.bin") }; // an engine and a model, so a transcription reaches its extraction (the engine is never started)
-  writeFileSync(join(bin, "whisper-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fakeBin(bin, "whisper-cli", "process.exit(0);");
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); while (performance.now() - t < ms && !cond()) await sleep(25); return !!cond(); };
@@ -311,8 +314,9 @@ if (process.platform !== "win32") {
   // the stand-in sleeps 60 s, so a child gone within 5 s shows the server stopped it
   const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !alive(pid), 5000)); if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); return ok; };
   // transcribe, analyze_silence, tts and apply_ops add_captions transcribe= reach ffmpeg first: tts through a stand-in speech engine that writes talk.wav
-  const speaker = process.platform === "darwin" ? "say" : "espeak-ng";
-  writeFileSync(join(bin, speaker), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "${speaker === "say" ? "-o" : "-w"}" ] && cp '${join(tmp, "talk.wav")}' "$2"; shift; done\n`, { mode: 0o755 });
+  const [speaker, outFlag] = process.platform === "darwin" ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+  fakeBin(bin, speaker, `${ARGS}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
+if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const SP = join(tmp, "stall-proj");
   await call("create_project", { path: SP, preset: "youtube" });
   const SC = join(tmp, "stall-scopes"); // scopes renders a frame, so the timeline needs a duration
