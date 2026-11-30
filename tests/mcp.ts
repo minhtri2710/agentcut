@@ -1,5 +1,6 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
+import { fakePath, writeFake } from "./fake-bin.ts";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -124,12 +125,11 @@ for (const [label, v] of [["version+1", V + 1], ["no version", undefined]] as co
 // that records any run: the gate and the download come before the helper, so it never runs, and the rows do not depend on a uv on the host.
 if (process.env.AGENTCUT_MCP) console.log("  - allow_download pass-through skipped: a compiled server takes no --preload");
 else {
-  const { chmodSync, existsSync } = await import("node:fs");
+  const { existsSync } = await import("node:fs");
   const { FACE_MODEL } = await import("../src/vision.ts");
-  const fetchLog = join(tmp, "mcp-fetch.log"), stub = join(tmp, "mcp-fetch-stub.ts"), uv2 = join(tmp, "mcp-uv-unused.sh"), uv2Ran = join(tmp, "mcp-uv-unused.ran");
+  const fetchLog = join(tmp, "mcp-fetch.log"), stub = join(tmp, "mcp-fetch-stub.ts"), uv2 = fakePath(join(tmp, "mcp-uv-unused")), uv2Ran = join(tmp, "mcp-uv-unused.ran");
   writeFileSync(stub, `import { appendFileSync } from "node:fs";\nglobalThis.fetch = (async (u: unknown) => { appendFileSync(${JSON.stringify(fetchLog)}, String(u) + "\\n"); return new Response("no", { status: 404 }); }) as typeof fetch;\n`);
-  writeFileSync(uv2, `#!/bin/sh\n: > ${JSON.stringify(uv2Ran)}\nexit 1\n`);
-  chmodSync(uv2, 0o755);
+  writeFake(uv2, `(await import("node:fs")).writeFileSync(${JSON.stringify(uv2Ran)}, ""); process.exit(1);\n`);
   const fetched = () => { try { return readFileSync(fetchLog, "utf8").split("\n").filter(Boolean); } catch { return []; } };
   const c2 = new Client({ name: "agentcut-test-2", version: "1" });
   await c2.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", stub, resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_UV: uv2 } }));
@@ -149,16 +149,15 @@ else {
 // analyze_subject caches in the project (the project arg, else the one the server remembers) and in the user cache with none; auto_reframe then reuses
 // the project's result. This server runs a stand-in for uv (AGENTCUT_UV) that answers every subject job with a fixed track, so no real helper runs.
 {
-  const { readdirSync, mkdirSync, chmodSync } = await import("node:fs");
+  const { readdirSync, mkdirSync } = await import("node:fs");
   const { FACE_MODEL } = await import("../src/vision.ts");
-  const cache3 = join(tmp, "cache3"), uv = join(tmp, "mcp-fake-uv.mjs"), uvLog = join(tmp, "mcp-fake-uv.log");
-  writeFileSync(uv, `#!/usr/bin/env node
+  const cache3 = join(tmp, "cache3"), uv = fakePath(join(tmp, "mcp-fake-uv")), uvLog = join(tmp, "mcp-fake-uv.log");
+  writeFake(uv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 const job = JSON.parse(process.argv.at(-1)), n = job.fps ? Math.max(2, Math.round((job.duration ?? 4) * job.fps)) : 1;
 appendFileSync(${JSON.stringify(uvLog)}, job.cmd + "\\n");
 process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) => ({ t: +((job.start ?? 0) + i / (job.fps ?? 6)).toFixed(4), x: 0.5, y: 0.5, kind: "saliency", score: 0.5 })) }));
 `);
-  chmodSync(uv, 0o755);
   mkdirSync(join(cache3, "models", FACE_MODEL.name), { recursive: true });
   writeFileSync(join(cache3, "models", FACE_MODEL.name, `${FACE_MODEL.name}.onnx`), "");
   const env3: Record<string, string | undefined> = { ...env, AGENTCUT_CACHE: cache3, AGENTCUT_UV: uv };

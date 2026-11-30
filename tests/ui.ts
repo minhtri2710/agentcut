@@ -1,6 +1,7 @@
 // Web UI + project concurrency: revision conflicts across processes, no lost edits under parallel writers, HTTP endpoints,
 // SSE live sync for edits made by another process, path-traversal / host guards.
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
+import { fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -500,8 +501,8 @@ check("SSE reported the job", await waitJob(job.id));
 
 // ---------------------------------------------------------------- not_prepared: hint + prepare job
 console.log("prepare");
-const fake = join(tmp, "fake-uv.mjs");
-writeFileSync(fake, `#!/usr/bin/env node
+const fake = fakePath(join(tmp, "fake-uv"));
+writeFake(fake, `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
 const vf = "scale=" + job.w + ":" + job.h + ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,W/2),0,255)'";
@@ -509,7 +510,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-chmodSync(fake, 0o755);
 process.env.AGENTCUT_UV = fake;
 await applyLatest(dir, [{ op: "remove_background", id: vid.id }]);
 const np = await jget("/api/frame?t=0.5&scale=0.25");
@@ -539,14 +539,13 @@ check("  the slot is free: the next request is a new job", !!fj.id && fj2.kind =
 // download consent: only a literal allow_download=true reaches the helper; without it the job fails with the model list and nothing runs
 console.log("prepare consent");
 {
-  const log = join(tmp, "consent-uv.log"), capture = join(tmp, "consent-uv.mjs");
-  writeFileSync(capture, `#!/usr/bin/env node
+  const log = join(tmp, "consent-uv.log"), capture = fakePath(join(tmp, "consent-uv"));
+  writeFake(capture, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(log)}, process.argv.at(-1) + "\\n");
 process.stderr.write("stopped before any fetch");
 process.exit(1);
 `);
-  chmodSync(capture, 0o755);
   process.env.AGENTCUT_UV = capture;
   const dirC = join(tmp, "consent");
   api.create(dirC, { preset: "square" });

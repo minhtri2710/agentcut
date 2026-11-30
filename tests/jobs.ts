@@ -1,6 +1,7 @@
 // Slow work off the edit path + bounded caches: project lock under concurrent processes (stale-lock reclaim race),
 // prepare as an MCP background job with progress (render_status), not_prepared fail-fast, cache info/prune, previews cap.
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
+import { fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -118,9 +119,9 @@ const m = join(tmp, "media");
 mkdirSync(m);
 ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=320x180:r=30:d=2", "-pix_fmt", "yuv420p", join(m, "green.mp4"));
 ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-pix_fmt", "yuv420p", join(m, "src.mp4"));
-const calls = join(tmp, "calls.log"), fake = join(tmp, "fake-uv.mjs");
+const calls = join(tmp, "calls.log"), fake = fakePath(join(tmp, "fake-uv"));
 // matte = left half transparent; emits progress lines like the real helper, and is slow enough to outlive a 0 s wait
-writeFileSync(fake, `#!/usr/bin/env node
+writeFake(fake, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
@@ -132,7 +133,6 @@ if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 for (let i = 1; i <= 60; i += 10) { process.stderr.write("AGENTCUT_PROGRESS " + i + "\\n"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 60 }));
 `);
-chmodSync(fake, 0o755);
 const nCalls = () => (existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).length : 0);
 
 // ---------------------------------------------------------------- prepare as an MCP job
@@ -493,10 +493,10 @@ process.stdout.write(JSON.stringify({ hist, undone }));
 
 // the server stops (stdin EOF, SIGTERM) while a job runs: every job is aborted, children and temp files are gone, and it exits inside the SDK client's 2 s window
 console.log("shutdown while a job runs");
-const slowUv = join(tmp, "slow-uv.mjs"), uvLog = join(tmp, "slow-uv.log");
+const slowUv = fakePath(join(tmp, "slow-uv")), uvLog = join(tmp, "slow-uv.log");
 // behaves like vision-py.ts matte(): decoder ffmpeg -> this process -> encoder ffmpeg -> job.out, ~25 s, no progress lines.
 // FAKE_UV_MODE: silent = exits on SIGTERM or stdin EOF; stubborn = ignores SIGTERM, exits on stdin EOF; deaf = ignores both (needs SIGKILL)
-writeFileSync(slowUv, `#!/usr/bin/env node
+writeFake(slowUv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
@@ -509,7 +509,6 @@ enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
 enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
 `);
-chmodSync(slowUv, 0o755);
 const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
 let caseNo = 0;

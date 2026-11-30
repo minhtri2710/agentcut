@@ -4,6 +4,7 @@
 // models unless AGENTCUT_TEST_VISION_MODELS names a dir laid out as <name>/<name>.onnx to copy into its own cache); with
 // AGENTCUT_TEST_VISION_FACE=<image or video with one face> it also checks that the face branch finds it. Without the flag a SKIPPED line lists the rows.
 // Run: bun tests/vision.ts [--keep]          (needs ffmpeg on PATH)
+import { fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,8 +41,8 @@ ff("-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30:d=2", "-pix_fmt", "yuv420p"
 
 // ---------------------------------------------------------------- fake uv
 const calls = join(tmp, "calls.log");
-const fake = join(tmp, "fake-uv.mjs");
-writeFileSync(fake, `#!/usr/bin/env node
+const fake = fakePath(join(tmp, "fake-uv"));
+writeFake(fake, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
@@ -78,7 +79,6 @@ else { // matte: source with its LEFT half transparent
 }
 process.stdout.write(JSON.stringify(out));
 `);
-chmodSync(fake, 0o755);
 process.env.AGENTCUT_UV = fake;
 /** a model file as the matte models dir holds it: <cache>/models/<name>/<name>.onnx (the content is never read by the fake uv) */
 const modelFile = (name: string) => join(process.env.AGENTCUT_CACHE!, "models", name, `${name}.onnx`);
@@ -497,8 +497,8 @@ console.log("the vision helper always runs from a private per-user dir");
   const { dirname, basename, isAbsolute, relative, sep } = await import("node:path");
   const want = createHash("sha256").update(VISION_PY).digest("hex");
   const log = join(tmp, "helper-runs.jsonl");
-  const rec = join(tmp, "recording-uv.mjs");
-  writeFileSync(rec, `#!/usr/bin/env node
+  const rec = fakePath(join(tmp, "recording-uv"));
+  writeFake(rec, `#!/usr/bin/env node
 import { appendFileSync, chmodSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
@@ -513,7 +513,6 @@ if (process.env.FAKE_UV_LOCK) chmodSync(dirname(script), 0o500); // the run dir 
 const r = spawnSync(${JSON.stringify(fake)}, argv, { encoding: "utf8" });
 process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);
 `);
-  chmodSync(rec, 0o755);
   type Run = { argv: string[]; script: string; sha: string | null; mode: number | null; cwd: string };
   const runs = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) as Run[];
   const within = (p: string, dir: string) => p === dir || p.startsWith(dir + sep);
@@ -763,9 +762,9 @@ console.log("asset record");
 // ---------------------------------------------------------------- matte models are downloaded only on request
 console.log("matte models: prepare refuses an uncached model unless allow_download is set");
 {
-  const gateLog = join(tmp, "gate-runs.jsonl"), gateUv = join(tmp, "gate-uv.mjs");
+  const gateLog = join(tmp, "gate-runs.jsonl"), gateUv = fakePath(join(tmp, "gate-uv"));
   // records whether the job holds allow_download, its model_sha256 and the U2NET_HOME variable only, then hands over to the fake above
-  writeFileSync(gateUv, `#!/usr/bin/env node
+  writeFake(gateUv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
@@ -773,7 +772,6 @@ appendFileSync(${JSON.stringify(gateLog)}, JSON.stringify({ cmd: job.cmd, hasAll
 const r = spawnSync(${JSON.stringify(fake)}, process.argv.slice(2), { encoding: "utf8" });
 process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);
 `);
-  chmodSync(gateUv, 0o755);
   const gateRuns = () => (existsSync(gateLog) ? readFileSync(gateLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) as { cmd: string; hasAllow: boolean; sha: string | null; home: string | null; ort: string | null }[];
   const MODEL = "u2net_human_seg", cacheRoot = process.env.AGENTCUT_CACHE!, modelDir = join(cacheRoot, "models");
   const G = join(tmp, "gate");
@@ -881,9 +879,8 @@ globalThis.fetch = (async () => new Response(new ReadableStream({ async start(c)
 
     // a matte helper that fails with the model file present: the hint names it
     {
-      const failUv = join(tmp, "fail-uv.mjs");
-      writeFileSync(failUv, `#!/usr/bin/env node\nprocess.stderr.write("stub load failure\\n"); process.exit(1);\n`);
-      chmodSync(failUv, 0o755);
+      const failUv = fakePath(join(tmp, "fail-uv"));
+      writeFake(failUv, `#!/usr/bin/env node\nprocess.stderr.write("stub load failure\\n"); process.exit(1);\n`);
       const F = join(tmp, "gate-fail");
       api.create(F, { preset: "720p" });
       await apply(F, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2 }, { op: "remove_background", id: "vid1", model: MODEL }]);
@@ -1235,9 +1232,8 @@ console.log("the face model: descriptor, job, gate, download");
     check("CLI subject --allow-download with the model present runs and says what it followed", c2.status === 0 && c2j.ok === true && typeof c2j.subject === "string" && Array.isArray(c2j.samples), { status: c2.status, out: c2.stdout.slice(0, 300) });
 
     // a helper that fails with the model present: the hint names the file
-    const failUv = join(tmp, "fail-subject-uv.mjs");
-    writeFileSync(failUv, `#!/usr/bin/env node\nprocess.stderr.write("stub load failure\\n"); process.exit(1);\n`);
-    chmodSync(failUv, 0o755);
+    const failUv = fakePath(join(tmp, "fail-subject-uv"));
+    writeFake(failUv, `#!/usr/bin/env node\nprocess.stderr.write("stub load failure\\n"); process.exit(1);\n`);
     process.env.AGENTCUT_UV = failUv;
     const bad = await inCache(G, () => caught(() => api.analyze.subject(rb, 9.5)));
     process.env.AGENTCUT_UV = fake;
@@ -1347,9 +1343,9 @@ console.log("the face model: descriptor, job, gate, download");
 console.log("the vision helper's Python range and the u2netp pin");
 {
   const { createHash } = await import("node:crypto");
-  const logFile = join(tmp, "py-runs.jsonl"), pyUv = join(tmp, "py-uv.mjs");
+  const logFile = join(tmp, "py-runs.jsonl"), pyUv = fakePath(join(tmp, "py-uv"));
   // records argv and the u2netp file as the helper would find it under U2NET_HOME, then fails with FAKE_PY_ERR on stderr
-  writeFileSync(pyUv, `#!/usr/bin/env node
+  writeFake(pyUv, `#!/usr/bin/env node
 import { appendFileSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -1360,7 +1356,6 @@ function lstatMode(f) { return statSync(f).mode & 0o777; }
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), home, model }) + "\\n");
 process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(2);
 `);
-  chmodSync(pyUv, 0o755);
   type PyRun = { argv: string[]; home: string | null; model: { sha: string; mode: number } | null };
   const pyRuns = () => (existsSync(logFile) ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) as PyRun[];
   const caught = async (f: () => unknown) => { try { await f(); return null as any; } catch (e: any) { return e; } };
@@ -1595,14 +1590,13 @@ if (!person) console.log("SKIPPED: real RVM flicker row (set AGENTCUT_TEST_VISIO
 console.log("matte frame count, missing source, prune");
 {
   // a helper that exits 0 with a file at the output path but reports no frames: it must not be cached
-  const emptyUv = join(tmp, "empty-matte-uv.mjs");
-  writeFileSync(emptyUv, `#!/usr/bin/env node
+  const emptyUv = fakePath(join(tmp, "empty-matte-uv"));
+  writeFake(emptyUv, `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
 const job = JSON.parse(process.argv.at(-1));
 writeFileSync(job.out, "x");
 process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
 `);
-  chmodSync(emptyUv, 0o755);
   const Z = join(tmp, "empty-matte");
   api.create(Z, { preset: "720p" });
   await apply(Z, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2 }, { op: "remove_background", id: "vid1" }]);

@@ -5,6 +5,7 @@
 // Run: bun tests/ui-browser.ts [--keep]   (needs ffmpeg; CHROME=/path/to/chrome is the only binary tried when set)
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
+import { fakePath, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -682,9 +683,9 @@ try {
   }
 
   console.log("not_prepared");
-  const fake = join(tmp, "fake-uv.mjs"), holdFile = join(tmp, "helper-hold");
+  const fake = fakePath(join(tmp, "fake-uv")), holdFile = join(tmp, "helper-hold");
   // the helper starts only once `holdFile` is gone (a row creates it to look at the page while the helper has not reported a frame)
-  writeFileSync(fake, `#!/usr/bin/env node
+  writeFake(fake, `#!/usr/bin/env node
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 while (existsSync(${JSON.stringify(holdFile)})) await new Promise((r) => setTimeout(r, 20));
@@ -694,7 +695,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-  chmodSync(fake, 0o755);
   process.env.AGENTCUT_UV = fake;
   await applyLatest(dir, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 1, id: "rb1" }, { op: "remove_background", id: "rb1" }]);
   check("viewer shows not_prepared with its hint and a Prepare action", await until("not_prepared", `$("vstat").textContent.indexOf("not prepared") >= 0 && $("vstat").textContent.indexOf("render_status") > 0 && $("prepare").style.display === ""`),
