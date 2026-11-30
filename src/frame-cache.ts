@@ -11,7 +11,8 @@ export interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
-  tt: number;
+  /** the frame's time, read only once the timeline is known valid (an invalid timeline is reported as such, not as a bad time) */
+  time: () => number;
   guides: boolean;
   format: "png" | "jpeg";
   drawable: (p: Project, tl: M.Timeline) => M.Timeline;
@@ -79,7 +80,7 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 }
 
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
-  const { p, tl, scale, tt, guides, format, drawable, renderMod } = o;
+  const { p, tl, scale, guides, format, drawable, renderMod } = o;
   const rawAssetStats = frameAssetStats(p.absolutized(tl));
   const validFp = `${JSON.stringify(tl)}\n${rawAssetStats}`;
   const key = `${p.root}|${scale}`;
@@ -88,6 +89,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     p.requireValid(tl);
     if (candidate) candidate.validFp = validFp;
   }
+  const tt = o.time();
   const { Renderer, encodeStill } = await renderMod();
   const dt = drawable(p, tl);
   const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;

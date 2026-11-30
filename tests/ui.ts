@@ -109,6 +109,14 @@ for (const t of frameSequence) {
   frameIdentity.push({ t, status: cached.status, same: cached.body.equals(fresh.data), bytes: cached.body.length, expected: fresh.data.length });
 }
 check("reused /api/frame bytes match fresh renderers across ascending, descending, and jump seeks", frameIdentity.every((x) => x.status === 200 && x.same), frameIdentity);
+{ // a hand-edited invalid project.json: a reused frame reports the invalid timeline, even for a time past its end
+  const file = join(dir, "project.json"), good = readFileSync(file, "utf8"), bad = JSON.parse(good);
+  bad.tracks.find((t: any) => t.id === "main").clips[0].not_a_field = 1;
+  writeFileSync(file, JSON.stringify(bad));
+  const e: any = await api.frameImage(dir, 999, { scale: 0.25, reuse: true }).catch((x) => x);
+  writeFileSync(file, good);
+  check("a reused frame of an invalid timeline is invalid_timeline, not a time error", e.code === "invalid_timeline", { code: e.code, message: e.message });
+}
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });
   await api.apply(layersDir, Array.from({ length: 3 }, () => ({ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2.5 })), { revision: madeLayers.revision });

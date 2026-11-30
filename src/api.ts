@@ -237,7 +237,7 @@ export async function frameImage(project: string | undefined, t: number | string
     try { scale = scaleOf(o.scale, 0.5); }
     catch { return frameImage(project, t, { ...o, reuse: false }); }
     return renderCachedFrame({
-      p, tl, scale, tt: frameTime(tl, t, "t"), guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
+      p, tl, scale, time: () => frameTime(tl, t, "t"), guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
     });
   }
   p.requireValid(tl);
