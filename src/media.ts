@@ -416,6 +416,7 @@ export class FrameSource {
   w: number; h: number; view: [number, number];
   private vf: string[];
   private proc: ChildProcess | null = null;
+  private running = new Set<ChildProcess>(); // every decoder this source started that has not exited: close() waits for all of them
   private stream: FrameStream | null = null;
   private pos = -1;
   private tip: Buffer | null = null; // the newest frame the running stream produced: the frame at `pos` (null: the stream has produced none since it was spawned)
@@ -541,7 +542,7 @@ export class FrameSource {
       unsought = k === this.passStart(n) && this.fillsPass();
       if (!unsought) this.passEnd = this.passStart(n + 1) - 1;
     }
-    this.proc = spawn("ffmpeg", this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought), { stdio: ["ignore", "pipe", "pipe"] });
+    this.proc = this.ffmpeg(this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought));
     const proc = this.proc;
     if (!this.lengthCheck) { this.lengthCheck = this.checkLoopLength(); this.lengthCheck.catch(() => {}); } // awaited by readAt; this keeps a read that fails first from leaving it unhandled
     // Decoder text printed before the first frame is out belongs to the frames decoded ahead of the first slot (after a seek into a format whose seek can land mid-GOP, they miss their references)
@@ -573,7 +574,7 @@ export class FrameSource {
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
     const r = await new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
-      const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+      const p = this.ffmpeg(a);
       const chunks: Buffer[] = []; let err = "";
       p.stdout!.on("data", (d: Buffer) => chunks.push(d));
       p.stderr!.on("data", (d) => { if (err.length < 2000) err += d; });
@@ -595,7 +596,7 @@ export class FrameSource {
     // a source with no known length has no slot to start from: its last second, whichever frame the grid starts at
     const a = end ? this.args(Math.max(0, Math.floor((end - this.tailIn(end)) * o.rate) - 2), "tail")
       : ["-v", "error", "-nostdin", "-sseof", "-1", ...this.input, "-an", "-sn", "-vf", [`fps=${o.rate}:${FPS_END}`, ...this.vf].join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"];
-    const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = this.ffmpeg(a);
     p.stderr!.resume();
     const fs = new FrameStream(p, this.w * this.h * 4);
     let out: Buffer | null = null;
@@ -703,13 +704,20 @@ export class FrameSource {
     return this.tip!;
   }
 
-  /** Stops the decoder. Resolves once its process has exited: until then it holds the source open, and Windows refuses to delete an open file. */
+  private ffmpeg(args: string[]) {
+    const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.running.add(p);
+    const done = () => this.running.delete(p);
+    p.once("exit", done); p.once("error", done);
+    return p;
+  }
+
+  /** Stops the decoder. Resolves once every decoder this source started has exited (also those a seek or an earlier close stopped):
+   *  until then one may hold the source open, and Windows refuses to delete an open file. */
   close(): Promise<void> {
     const p = this.proc;
     this.proc = null; this.stream = null;
-    if (!p || p.pid === undefined || p.exitCode !== null || p.signalCode !== null) return Promise.resolve();
-    const gone = new Promise<void>((ok) => { p.once("exit", () => ok()); p.once("error", () => ok()); });
-    try { p.stdout?.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
-    return gone;
+    if (p) try { p.stdout?.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
+    return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {});
   }
 }

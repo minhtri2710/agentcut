@@ -303,7 +303,12 @@ export class Layer {
     return cv;
   }
 
-  close(): Promise<void> { const done = Promise.all([this.src?.close(), this.child?.close()]).then(() => {}); this.src = undefined; this.staticFr = undefined; this.child = undefined; return done; }
+  private closing = new Set<Promise<void>>(); // closes started and not yet done: a later close() waits for them too (the render loop closes a finished layer without waiting)
+  close(): Promise<void> {
+    for (const c of [this.src?.close(), this.child?.close()]) if (c) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+    this.src = undefined; this.staticFr = undefined; this.child = undefined;
+    return Promise.all(this.closing).then(() => {});
+  }
 }
 
 const shadowCache = new WeakMap<Canvas, { key: string; canvas: Canvas; pad: number }>();
