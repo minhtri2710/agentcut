@@ -696,16 +696,16 @@ else ${passThrough(realBin("ffmpeg"))}`);
   }
   // a play asked for again after its job was cancelled, while the old job is still stopping, is a new job (the old one reads cancelled and must not be joined);
   // a stand-in ffmpeg holds the render and records its pid; a holder it starts shares its output and lives 1 s past it, so the job takes 1 s to stop
-  // after the stand-in is gone (a job ends when its child's output closes; that works the same where a stop cannot be caught, as on Windows)
+  // after the stand-in is gone (a job ends when its child's output closes; that works the same where a stop cannot be caught, as on Windows). The holder
+  // is detached: on Windows a child that is not is in its parent's job object and is killed with it
   {
     const bin = join(tmp, "stub-play-bin"), started = join(tmp, "stub-play.started"), tone = join(media, "with-audio.mp4");
     const holder = fakeBin(bin, "holder", `const pid = Number(process.argv[2]), alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
-(await import("node:fs")).writeFileSync(${JSON.stringify(started + ".holder")}, String(process.pid));
 const t = setInterval(() => { if (!alive()) { clearInterval(t); setTimeout(() => process.exit(0), 1000); } }, 20);`);
     fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
 if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
 else {
-  (await import("node:child_process")).spawn(${JSON.stringify(holder)}, [String(process.pid)], { stdio: ["ignore", "inherit", "inherit"] });
+  (await import("node:child_process")).spawn(${JSON.stringify(holder)}, [String(process.pid)], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
   fs.writeFileSync(${JSON.stringify(started)}, String(process.pid));
   setTimeout(() => {}, 60000);
 }`);
@@ -721,15 +721,13 @@ else {
       const old = await play();
       const startedPid = () => (existsSync(started) ? Number(readFileSync(started, "utf8")) : 0), held = await poll(() => startedPid() > 0);
       const cancelling = jget(`/api/jobs/${old.id}/cancel`, { method: "POST", port: up.port, body: {} }); // answers once the old job has stopped
-      const isUp = (p: number) => { try { process.kill(p, 0); return true; } catch { return false; } }, t0 = Date.now();
-      const pid = startedPid(), stopping = await poll(() => !isUp(pid)), stoppedMs = Date.now() - t0;
-      const again = await play(), stillRunning = await status(old.id), statusMs = Date.now() - t0;
-      const holderPid = existsSync(started + ".holder") ? Number(readFileSync(started + ".holder", "utf8")) : 0, holderUp = holderPid > 0 && isUp(holderPid);
+      const pid = startedPid(), stopping = await poll(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
+      const again = await play(), stillRunning = await status(old.id);
       const joined = await play();
       await cancelling;
       const fourth = await play();
       check("a play asked for again while its cancelled job is still stopping is a new job; later requests join the new job, also after the old one has ended",
-        held && stopping && stillRunning === "running" && again.id !== old.id && joined.id === again.id && fourth.id === again.id, { held, stopping, stillRunning, old: old.id, again: again.id, joined: joined.id, fourth: fourth.id, stoppedMs, statusMs, holderPid, holderUp });
+        held && stopping && stillRunning === "running" && again.id !== old.id && joined.id === again.id && fourth.id === again.id, { held, stopping, stillRunning, old: old.id, again: again.id, joined: joined.id, fourth: fourth.id });
       await jget(`/api/jobs/${again.id}/cancel`, { method: "POST", port: up.port, body: {} });
     } finally { process.env.PATH = was; }
     up.server.closeAllConnections?.();
