@@ -177,9 +177,10 @@ check("piper without a model is a missing_dependency", await rejectsCode(() => A
     check("espeak voice names like en-us and en+f3 pass the voice check", (await Promise.all(["en-us", "en+f3", "vi", "mb-en1"].map(bv))).every((r) => r?.code !== "bad_voice"));
   } finally { Object.defineProperty(process, "platform", platform); }
 }
-// presented as linux, whose lookup takes a program name without .exe: Windows starts only .exe files, so these rows run elsewhere
-if (process.platform !== "win32") {
-  // an espeak-ng stand-in (first on PATH, presented as linux): it lists two voices and fails for a voice it does not list
+{
+  // an espeak-ng stand-in (first on PATH, presented as linux): it lists two voices and fails for a voice it does not list.
+  // Presented as linux, the lookup wants the name without .exe; on Windows an empty file of that name answers it, and the start finds <name>.exe
+  const linuxFake = (dir: string, name: string) => { fakeBin(dir, name, espeak); if (process.platform === "win32") writeFileSync(join(dir, name), ""); };
   const eDir = join(tmp, "fake-espeak");
   mkdirSync(eDir);
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-ar", "22050", join(eDir, "ok.wav"));
@@ -191,7 +192,7 @@ if (fs.existsSync(d + "/broken")) { process.stderr.write("synthesis broke\\n"); 
 const voice = after("-v") ?? "";
 if (["", "en-us", "en-us+f3", "vi"].includes(voice)) fs.copyFileSync(d + "/ok.wav", after("-w"));
 else { process.stderr.write("Failed to read voice " + voice + "\\n"); process.exit(1); }`;
-  fakeBin(eDir, "espeak-ng", espeak);
+  linuxFake(eDir, "espeak-ng");
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!, pathWas = process.env.PATH;
   Object.defineProperty(process, "platform", { value: "linux" });
   process.env.PATH = `${eDir}${delimiter}${pathWas}`;
@@ -205,7 +206,7 @@ else { process.stderr.write("Failed to read voice " + voice + "\\n"); process.ex
     check("espeak: a failing synthesis with a voice only the mbrola listing shows is a tts_failed, not a bad_voice", mb?.code === "tts_failed", mb && { code: mb.code, msg: mb.message });
     check("espeak: an installed voice, with or without a variant, synthesizes", (await speak("vi")) === null && (await speak("en-us+f3")) === null);
     const plain = join(tmp, "fake-espeak-plain");
-    fakeBin(plain, "espeak", espeak);
+    linuxFake(plain, "espeak");
     copyFileSync(join(eDir, "ok.wav"), join(plain, "ok.wav"));
     process.env.PATH = [plain, ...pathWas!.split(delimiter).filter((d) => !existsSync(join(d, "espeak-ng")))].join(delimiter); // a real espeak-ng would be preferred over the stand-in espeak
     const badPlain = await speak("zz-nope");
