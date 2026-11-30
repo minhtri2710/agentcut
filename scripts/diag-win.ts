@@ -1,22 +1,22 @@
-// Windows diagnosis for EBUSY on render cleanup (temporary; diag-windows branch only).
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+// Windows probe (diag branch only): one compiled fake host, copied under tool names, runs <name>.mjs beside it.
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, linkSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as api from "../src/api.ts";
-const { openProject } = api;
-import { renderVideo } from "../src/encode.ts";
-const tmp = mkdtempSync(join(tmpdir(), "diag-")), ff = (...a: string[]) => execFileSync("ffmpeg", ["-v", "error", "-y", ...a]);
-const P = join(tmp, "p"); api.create(P, { width: 64, height: 64, fps: 24 });
-ff("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=3", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", "-shortest", join(tmp, "a.mp4"));
-await api.apply(P, [{ op: "add_clip", track: "main", src: join(tmp, "a.mp4"), duration: 3 }], { author: "zed", revision: 0 });
-const p = openProject(P), tl = () => p.absolutized(openProject(P).load());
-const tryit = async (name: string, f: () => Promise<unknown>) => { const t = Date.now(); try { await f(); console.log(name, "OK"); } catch (e: any) { console.log(name, "->", e.code, e.message.slice(0, 200), `${Date.now() - t} ms`); } };
-await tryit("A progress throws, 2 workers", () => renderVideo(tl(), p.root, join(P, "renders", "pg.mp4"), { workers: 2, end: 1, progress: () => { throw new Error("progress boom"); } }));
-const Q = join(tmp, "q"); api.create(Q, { width: 64, height: 64, fps: 24 });
-ff("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=3", "-pix_fmt", "yuv420p", join(tmp, "bad.mp4"));
-await api.apply(Q, [{ op: "add_clip", track: "overlay", src: join(tmp, "bad.mp4"), at: 0, duration: 2 }], { author: "zed", revision: 0 });
-writeFileSync(join(tmp, "bad.mp4"), "not media at all");
-const q = openProject(Q), qtl = () => q.absolutized(openProject(Q).load());
-await tryit("B bad media, 1 worker", () => renderVideo(qtl(), q.root, join(Q, "renders", "w1.mp4"), { workers: 1 }));
-await tryit("C bad media, 2 workers", () => renderVideo(qtl(), q.root, join(Q, "renders", "w2.mp4"), { workers: 2 }));
+const d = mkdtempSync(join(tmpdir(), "fk-")), exe = process.platform === "win32" ? ".exe" : "";
+writeFileSync(join(d, "host.ts"), `import { basename, dirname, join } from "node:path"; import { pathToFileURL } from "node:url";
+const name = basename(process.execPath).replace(/\\.exe$/i, ""); await import(pathToFileURL(join(dirname(process.execPath), name + ".mjs")).href);`);
+let t = Date.now();
+const b = spawnSync(process.execPath, ["build", "--compile", join(d, "host.ts"), "--outfile", join(d, "host" + exe)], { encoding: "utf8" });
+console.log("compile", b.status, Date.now() - t, "ms", b.stderr.slice(-300));
+copyFileSync(join(d, "host" + exe), join(d, "ffmpeg" + exe));
+try { linkSync(join(d, "host" + exe), join(d, "sleeper" + exe)); console.log("hardlink ok"); } catch (e: any) { console.log("hardlink", e.code); copyFileSync(join(d, "host" + exe), join(d, "sleeper" + exe)); }
+writeFileSync(join(d, "ffmpeg.mjs"), `let s = ""; process.stdin.on("data", (c) => s += c); process.stdin.on("end", () => { console.log(JSON.stringify({ args: process.argv.slice(2), stdin: s, exe: process.execPath })); process.exit(process.argv.includes("fail") ? 4 : 0); });`);
+writeFileSync(join(d, "sleeper.mjs"), `console.log("up"); setTimeout(() => {}, 60000);`);
+const env = { ...process.env, PATH: d + (process.platform === "win32" ? ";" : ":") + process.env.PATH };
+const r = spawnSync("ffmpeg", ["-i", "a b.mp4", "fail"], { input: "hello", encoding: "utf8", env });
+console.log("by name:", r.status, r.stdout.trim(), r.error?.message ?? "");
+const s = spawn("sleeper", [], { env, stdio: ["pipe", "pipe", "pipe"] });
+s.stdout.once("data", () => { t = Date.now(); s.kill(); });
+s.on("close", (code, sig) => { console.log("killed sleeper closed after", Date.now() - t, "ms", code, sig); process.exit(0); });
+setTimeout(() => { console.log("sleeper did not close in 10 s"); process.exit(1); }, 10000);
