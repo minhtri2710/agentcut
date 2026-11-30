@@ -86,8 +86,8 @@ function need(v: string | undefined, what: string, form: string, o: { file?: boo
   if (!o.file && notName(v, what)) throw new EditError(`${cmd} needs ${what} before the key=value fields, got ${JSON.stringify(v)}: agentcut ${form}`, "usage", hint);
   return v;
 }
-/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` is that op as JSON, the command's switches among its fields */
-const clipHint = (form: string, op: string, fields: Record<string, unknown>) => `e.g. agentcut ${form}; an id holding = goes in --json, the switches as its fields: agentcut op ${op} --json '${JSON.stringify(fields)}'`;
+/** set/rm: the form, and the route for an id the positional cannot carry (one holding =): `op` with its fields as JSON, the command's switches among them; the id is a placeholder (the refused argument may be a field, not an id) */
+const clipHint = (form: string, op: string, fields: Record<string, unknown>) => `e.g. agentcut ${form}; an id holding = goes in the op's --json: agentcut op ${op} --json '${JSON.stringify({ id: "a=b", ...fields })}'`;
 
 /** The op the command line names, with its fields: a field `op` naming another op is refused, never run in its place (the call is logged under the command line's name). */
 function named(op: string, fields: Record<string, any>) {
@@ -216,10 +216,10 @@ export async function main(argv = process.argv.slice(2)) {
       case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
       case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
-      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { id: "a=b", set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
+      case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
       case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap
         const sw = { ripple: !!f.ripple, keep_attached: !!f["keep-attached"] };
-        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", { id: pos[0] || "a=b", ...sw }) }), ...sw }], { author: who(), revision: based(), signal }); break;
+        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
       }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;

@@ -227,6 +227,8 @@ console.log("history authors");
   const route = cliLatest(["op", "remove_clip", "--json", routeJson, "--author", "zed"], HC), clipsNow = JSON.parse(readFileSync(join(H, "project.json"), "utf8")).tracks.flatMap((t: any) => t.clips);
   check("rm takes a clip id that starts with [ as its ID; an id holding = is usage, and the --json route its hint names removes that clip and, as rm --keep-attached asked, keeps its attached clip",
     odd.ok && rmBracket.ok && rmPair.error?.code === "usage" && route.ok && !clipsNow.some((c: any) => c.id === "a=b") && clipsNow.some((c: any) => c.id === "a=b-tag" && !c.attach_to), [odd, rmBracket, rmPair, route]);
+  const rmField = cli(["rm", "ripple=true", "--author", "zed", "--revision", rev()], { ...HC, ok: false }); // a field where the ID goes: the hint's route names a placeholder id, never the field
+  check("  and the route's id is a placeholder, not the refused argument", rmField.error?.code === "usage" && /"id":"a=b"/.test(rmField.error.hint) && !rmField.error.hint.includes("ripple=true"), rmField);
   const bare = cli(["apply", "--author", "zed", "--revision", rev()], { ...HC, ok: false });
   check("apply with no FILE, '-' or --ops is usage, never a read of stdin", bare.error?.code === "usage" && /--ops/.test(bare.error.hint), bare);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
