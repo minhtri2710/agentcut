@@ -64,13 +64,27 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
   const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   const pid = ch.pid;
   if (pid === undefined) return ch; // not started: its 'error' event says why
-  writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`);
+  try { writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`); } catch (e) {
+    listFailed(r, e);
+    try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
+    throw lostError();
+  }
   r.live++;
   ch.once("exit", () => {
-    if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over
-    else writeSync(r.fd, `-${pid}\n`);
+    // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
+    try {
+      if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over
+      else writeSync(r.fd, `-${pid}\n`);
+    } catch (e) { listFailed(r, e); }
   });
   return ch;
+}
+
+/** The list can no longer be written (a full disk, a closed fd): the reaper cannot be told about new children, so none is started (fail closed). */
+function listFailed(r: Reaper, e: unknown) {
+  if (r.lost) return;
+  r.lost = true;
+  try { process.stderr.write(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started\n`); } catch { /* stderr closed */ }
 }
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`
