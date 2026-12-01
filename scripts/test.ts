@@ -47,6 +47,8 @@ const runSuite = (s: string) => new Promise<string | undefined>((done) => {
     if (ch.pid === undefined) return;
     killed = killTree(ch.pid);
     // the suite itself refused the kill: it may never close, so it fails now and the next suite runs
+    // shortcut: the surviving suite still holds the stdout/stderr it inherited, so a caller reading them through a pipe (the pre-push hook) waits
+    // until that pid, named in the failure, is killed by hand. Upgrade if a suite is ever seen refusing: relay suite output through pipes the runner can close
     if (killed.failed[0]?.startsWith(`${ch.pid} `)) end(timedOutFail());
   }, timeoutS * 1000);
   const end = (fail?: string) => { clearTimeout(timer); done(fail); };
