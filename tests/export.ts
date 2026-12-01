@@ -343,5 +343,5 @@ console.log("caption sources and subtitle export");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
-if (!process.argv.includes("--keep") && !failures()) removeTmp(tmp);
+if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

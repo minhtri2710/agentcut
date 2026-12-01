@@ -798,6 +798,6 @@ console.log("inherited names are no eq or compressor presets");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) removeTmp(tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all audio checks passed in ${el}s`);

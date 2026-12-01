@@ -1071,5 +1071,5 @@ console.log("cache containment (symlinks)");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all jobs checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) removeTmp(tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

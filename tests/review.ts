@@ -805,6 +805,6 @@ console.log("a transition on a free track plays from the clip it starts over, wh
   check("  and validate warns that the transition plays from no clip", (await api.validate(Q)).issues.some((i: any) => i.level === "warning" && /<inc>\.transition$/.test(i.path)), (await api.validate(Q)).issues);
 }
 
-if (process.argv.includes("--keep")) console.log("kept", tmp); else removeTmp(tmp);
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall review checks passed");
 process.exit(failures() ? 1 : 0);

@@ -175,5 +175,5 @@ await client.close();
 while (serverPid && (() => { try { process.kill(serverPid, 0); return true; } catch { return false; } })()) await new Promise((r) => setTimeout(r, 20));
 
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - verify checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) removeTmp(tmp); else console.log("kept", tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp); else console.log("kept", tmp);
 process.exit(failures() ? 1 : 0);

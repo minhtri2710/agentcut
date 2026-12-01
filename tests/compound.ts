@@ -452,5 +452,5 @@ console.log("retimed compound: the warning names only what plays now but is not 
 }
 
 console.log(failures() ? `\n${failures()} FAILED` : "\nall compound checks passed");
-if (!process.argv.includes("--keep")) removeTmp(tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

@@ -1019,6 +1019,6 @@ fi
   check("an hsl range that only the prototype chain holds is refused", gradeIssues({ hsl: { toString: { hue: 10 } } }).some(([k]) => k === "hsl.toString"));
   check("an easing name that only the prototype chain holds eases linearly", ease("constructor", 0.3) === 0.3, ease("constructor", 0.3));
 }
-if (process.argv.includes("--keep")) console.log("kept", tmp); else removeTmp(tmp);
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall color/tts checks passed");
 process.exit(failures() ? 1 : 0);

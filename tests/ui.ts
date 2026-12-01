@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { basename, join, resolve } from "node:path";
 import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
@@ -208,8 +208,6 @@ check("every response carries nosniff and a framing restriction", [page, st0, fr
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
 await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
-/** renameSync or rmSync, retried on Windows while the file a just-ended ffmpeg read or wrote is still busy (released a moment after the process exits) */
-const settled = async (f: () => void) => { for (let i = 0; ; i++) { try { return f(); } catch (e: any) { if (i > 40 || !["EBUSY", "EPERM"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); } } };
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   await settled(() => renameSync(srcAbs, keep));
@@ -1366,6 +1364,6 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   const filesLeft = existsSync(join(slowDir, "renders")) ? readdirSync(join(slowDir, "renders")) : [];
   check("closing the UI server aborts a running background render and leaves no finished output", started.ok && started.status === "running" && filesLeft.length === 0, { started, filesLeft });
 }
-if (!process.argv.includes("--keep")) removeTmp(tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

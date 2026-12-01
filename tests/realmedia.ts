@@ -218,6 +218,6 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) removeTmp(tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all realmedia checks passed in ${el}s`);

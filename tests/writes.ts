@@ -739,6 +739,6 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
-if (process.argv.includes("--keep")) console.log("kept", tmp); else removeTmp(tmp);
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);

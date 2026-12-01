@@ -1434,7 +1434,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   if (!gone) { chrome.kill("SIGKILL"); await Promise.race([exited, sleep(5000)]); }
   ui.server.closeAllConnections?.();
   await new Promise((ok) => ui.server.close(ok));
-  if (!process.argv.includes("--keep")) removeTmp(tmp);
+  if (!process.argv.includes("--keep")) await removeTmp(tmp);
 }
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui-browser checks passed");
 process.exit(failures() ? 1 : 0);

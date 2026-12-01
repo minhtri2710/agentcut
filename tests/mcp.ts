@@ -465,5 +465,5 @@ if (process.platform !== "win32") {
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-removeTmp(tmp);
+await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

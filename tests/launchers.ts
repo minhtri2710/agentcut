@@ -228,5 +228,5 @@ check(`package.json scripts: every bun command passes --no-install${bareBun.leng
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"}  (${tmp})`);
-if (!failures()) removeTmp(tmp);
+if (!failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

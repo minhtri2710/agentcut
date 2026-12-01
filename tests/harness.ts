@@ -19,15 +19,18 @@ export function ff(...args: string[]) {
   if (r.status !== 0) throw new Error(`ffmpeg failed: ${r.stderr}`);
 }
 
-/** removes a suite's tmp dir. On Windows a file stays busy for a moment after the process that held it exited (measured on CI: no process
- *  and no handle left, a retry 6 ms later succeeds), so the busy codes are retried on removeTemp's schedule (src/safe-write.ts); any other
- *  error, or one that outlasts it, is thrown */
-export function removeTmp(dir: string) {
-  for (let wait = 50; ; wait *= 2) {
-    try { rmSync(dir, { recursive: true, force: true }); return; }
-    catch (e: any) { if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait); }
+/** runs `f` (a rename or removal), retried while Windows still holds a file that a process which just ended read or wrote: it is released a
+ *  moment after the exit (measured on CI: no process and no handle left, a retry 7 ms later succeeds). EBUSY, EPERM and ENOTEMPTY are
+ *  retried every 50 ms for up to 2 s, then thrown; the wait yields, so the suite's own handles can close meanwhile */
+export async function settled<T>(f: () => T): Promise<T> {
+  for (let i = 0; ; i++) {
+    try { return f(); }
+    catch (e: any) { if (i >= 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); }
   }
 }
+
+/** removes a suite's tmp dir, through settled */
+export const removeTmp = (dir: string) => settled(() => rmSync(dir, { recursive: true, force: true }));
 
 /** apply at the project's current revision, for rows that are not about concurrency (the rows about revisions pass theirs by hand).
  *  The API is imported on first call, after the suite has set AGENTCUT_HOME / AGENTCUT_CACHE.
