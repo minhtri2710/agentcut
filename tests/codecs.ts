@@ -185,9 +185,10 @@ console.log("still image (.png / .webp)");
     const i = existsSync(so(f)) ? (await api.probe(so(f))) : null;
     check(`${name}: written, kind image, alpha, canvas size`, i?.kind === "image" && i.alpha === true && i.width === W && i.height === H && r.alpha === true && r.width === W && r.height === H, { r, i });
     const v = parseFfmpegVersion(ffmpegVersion());
-    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0) {
-      // this FFmpeg cannot decode the file back (8.0.x fails on lossy WebP with transparency; 7.1 and 9.0 can): reading it is the named error instead
-      // (ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11)
+    // FFmpeg 8.0.x fails on lossy WebP with transparency (7.1 and 9.0 can; ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11), told as the product tells it:
+    // by the version and by the file failing to decode on its own, so an 8.0.x build with the fix takes the plain path
+    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0 && existsSync(so(f)) && spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-i", so(f), "-frames:v", "1", "-f", "null", "-"]).status !== 0) {
+      // this FFmpeg cannot decode the file back: reading it is the named error instead
       check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk, existsSync(so(f)) && chunks(so(f)));
       const dir = join(tmp, `still-in-${f}`);
       api.create(dir, { width: W, height: H, fps: 24 });
@@ -279,6 +280,23 @@ console.log("timeline without an audible clip: no audio track");
     const rs: any = await timed(`silent .mp4, ${workers} worker(s)`, () => api.render(SP, { out: so(`mute${workers}.mp4`), workers }));
     check(`silent .mp4, ${workers} worker(s): no audio stream, has_audio false, warned, no loudness`, kinds(so(`mute${workers}.mp4`)) === "video" && mute(rs), { k: kinds(so(`mute${workers}.mp4`)), rs });
     check(`silent .mp4, ${workers} worker(s): the QA of the written file finds nothing`, rs.qa?.ok === true && rs.qa.issues.length === 0, rs.qa);
+  }
+  { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    const durs = [...new Set<number>(j.packets.map((p: any) => +p.duration))];
+    check("silent .mp4, 2 workers: every frame lasts 1/24 s and starts on the frame grid", pts.length === 48 && durs.length === 1 && durs[0] * 24 * num === den && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, durs, pts: pts.slice(0, 6) });
+  }
+  { // two segments that end between milliseconds (73 frames at 24 fps each = 3.041666 s): the join still puts every frame on the grid and keeps all 146.
+    // FFmpeg 5.1 placed each segment after the previous one's millisecond-rounded .mov duration (off the grid here; frames lost over 16 segments)
+    const OP = join(tmp, "odd-split");
+    api.create(OP, { width: W, height: H, fps: 24 });
+    await applyLatest(OP, [{ op: "add_clip", track: "main", type: "color", color: "#336699", duration: 146 / 24 }]);
+    const out = join(OP, "renders", "odd.mp4"), rs: any = await api.render(OP, { out, workers: 2 });
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", out], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    check("2 workers over 146 frames (segments ending between milliseconds): all 146 frames, each starting on the frame grid",
+      rs.frames === 146 && pts.length === 146 && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, n: pts.length, off: pts.filter((p: number, k: number) => p * 24 * num !== k * den).slice(0, 5) });
   }
   const { outputQa } = await import("../src/analyze.ts");
   const want = { duration: 2, width: W, height: H, fps: 24, has_audio: false };
