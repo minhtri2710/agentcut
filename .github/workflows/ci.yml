@@ -27,8 +27,10 @@ jobs:
       - name: verify.ts x6 and vision.ts x3, final temp removal hooked
         shell: bash
         run: |
+          set +e
           for s in verify verify verify verify verify verify vision vision vision; do
             echo "=== $s $(date -u +%T)"
             bun --no-install --preload ./diag/td-hook.ts tests/$s.ts > out.txt 2>&1; echo "exit=$?"
-            grep -E "TEARDOWN|^  |OK - |checks passed|failed" out.txt | grep -vE "^  ✓" | head -60
+            tail -3 out.txt
+            sed -n '/TEARDOWN RM FAILED/,/retry:/p' out.txt
           done
