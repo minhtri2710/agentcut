@@ -2,10 +2,10 @@
 // music-like bed: enhance_voice, pitch on speech, soft subtitles in mp4/mov/mkv/webm, add_voiceover -> captions -> render.
 // Skips (exit 0) when `say` or the Linh voice is unavailable (Linux CI). Run: bun tests/realmedia.ts [--keep]
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const voices = spawnSync("say", ["-v", "?"], { encoding: "utf8" });
 if (voices.error || !/^Linh\b/m.test(voices.stdout ?? "")) {
@@ -218,6 +218,6 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all realmedia checks passed in ${el}s`);

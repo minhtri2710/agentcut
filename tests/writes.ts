@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, ls
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { EditError } from "../src/model.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-writes-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -739,6 +739,6 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
-if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });
+if (process.argv.includes("--keep")) console.log("kept", tmp); else removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);

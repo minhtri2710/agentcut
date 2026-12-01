@@ -1,11 +1,11 @@
 // Compound clips: make_compound / expand_compound must not change what renders (frames + audio mix).
 // Run: bun tests/compound.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-compound-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store
@@ -452,5 +452,5 @@ console.log("retimed compound: the warning names only what plays now but is not 
 }
 
 console.log(failures() ? `\n${failures()} FAILED` : "\nall compound checks passed");
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
