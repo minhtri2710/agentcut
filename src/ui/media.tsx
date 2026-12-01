@@ -17,15 +17,19 @@ const fileName = (p?: string) => (p || "").split(/[\\/]/).pop() || "";
 /** a length as CapCut labels a thumbnail: m:ss */
 const fmt = (s: number) => Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
 
-/** each dropped file goes to media/ (POST /api/upload), then one import_media, in turn; the first failure stops the rest, and its message names them */
+/** each dropped file goes to media/ (POST /api/upload), then one import_media, in turn; the first failure stops the rest, and its message names them.
+ *  The first import is at the page's revision; each next one is at the revision the previous import returned, which the page's own state may not show
+ *  yet (it follows the stream). */
 async function uploadAll(files: File[]) {
+  let revision: number | undefined;
   for (const [i, f] of files.entries()) {
     st.uploading = f.name; changed();
     let done = false;
     try {
       const r = await fetch("/api/upload?name=" + encodeURIComponent(f.name), { method: "POST", headers: { "content-type": "application/octet-stream" }, body: f }).then((x) => x.json());
       if (!r.ok) throw r.error as ApiError;
-      done = !!(await ops([{ op: "import_media", path: r.path }], "import " + f.name));
+      const res = await ops([{ op: "import_media", path: r.path }], "import " + f.name, revision);
+      if (res) { done = true; revision = res.revision; }
     } catch (e) { fail(e as ApiError); }
     if (!done) { const rest = files.slice(i + 1).map((x) => x.name); if (rest.length) $("msg").textContent += t("notUploaded", rest.join(", ")); break; }
   }
