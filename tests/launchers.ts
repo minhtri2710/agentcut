@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { check, failures } from "./harness.ts";
@@ -211,6 +211,9 @@ else {
 }
 
 console.log("test runner deadline");
+// running: signal 0 reaches it and, on POSIX, it is not a zombie (a killed process its parent has not reaped yet)
+const alive = (pid: number) => { try { process.kill(pid, 0); } catch { return false; }
+  return process.platform === "win32" || !spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"); };
 { // a suite that hangs is cut at its deadline: it fails by name with the deadline, it and every process under it are killed, and the next suite still runs
   const d = join(tmp, "runner"), pids = join(d, "pids"), hang = join(d, "hang.ts"), ok = join(d, "ok.ts");
   mkdirSync(d, { recursive: true });
@@ -225,13 +228,26 @@ setInterval(() => {}, 1000);
   const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang, ok], { encoding: "utf8", timeout: 30_000 });
   const secs = (performance.now() - t0) / 1000;
   const listed = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
-  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   let left = listed.filter(alive);
   for (let i = 0; i < 60 && left.length; i++) { await new Promise((res) => setTimeout(res, 50)); left = listed.filter(alive); }
   for (const p of left) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
   check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
     r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
     { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
+}
+if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
+  const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "ps"), "#!/bin/sh\nexec sleep 3600\n", { mode: 0o755 });
+  writeFileSync(hang, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(pids)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`);
+  const t0 = performance.now();
+  const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+  const secs = (performance.now() - t0) / 1000, pid = existsSync(pids) ? Number(readFileSync(pids, "utf8")) : 0;
+  let up = pid > 0 && alive(pid);
+  for (let i = 0; i < 60 && up; i++) { await new Promise((res) => setTimeout(res, 50)); up = alive(pid); }
+  if (up) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite whose process table cannot be read (ps hangs) still fails at its deadline and is killed, within the lookup's bound, and says its child processes were not listed",
+    r.status === 1 && secs < 40 && pid > 0 && !up && r.stderr.includes("timed out after 2s") && r.stderr.includes("could not be listed"), { status: r.status, signal: r.signal, secs, pid, up, err: r.stderr.slice(-400) });
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"}  (${tmp})`);

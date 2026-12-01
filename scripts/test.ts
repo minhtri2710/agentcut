@@ -18,25 +18,32 @@ for (let i = 2; i < process.argv.length; i++) {
 if (!(timeoutS > 0)) { console.error("--timeout takes a number of seconds above 0"); process.exit(2); }
 const suites = args.length ? args : SUITES;
 
-/** [pid, parent pid] of every process, read once */
-const procTable = (): number[][] => (process.platform === "win32"
-  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], { encoding: "utf8" })
-  : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout?.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2 && r.every((n) => n > 0)) ?? []; // no table (the tool failed to start): the suite itself is still killed
-/** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented) */
-function killTree(pid: number) {
+// the process table is read within this time: a lookup that hangs (ps, PowerShell) must not hold the deadline up, the suite is then killed without its tree
+const LOOKUP_MS = 20_000;
+/** [pid, parent pid] of every process, read once; undefined when the lookup failed to start, failed or timed out */
+function procTable(): number[][] | undefined {
+  const opts = { encoding: "utf8" as const, timeout: LOOKUP_MS, killSignal: "SIGKILL" as const };
+  const r = process.platform === "win32"
+    ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], opts)
+    : spawnSync("ps", ["-A", "-o", "pid=,ppid="], opts);
+  return r.status === 0 ? r.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((row) => row.length === 2 && row.every((n) => n > 0)) : undefined;
+}
+/** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented). False when the tree could not be listed: only `pid` was killed. */
+function killTree(pid: number): boolean {
   const t = procTable(), all = [pid];
-  for (let i = 0; i < all.length; i++) for (const [c, p] of t) if (p === all[i] && !all.includes(c)) all.push(c);
+  for (let i = 0; i < all.length; i++) for (const [c, p] of t ?? []) if (p === all[i] && !all.includes(c)) all.push(c);
   for (const p of all) try { process.kill(p, "SIGKILL"); } catch { /* already gone */ }
+  return t !== undefined;
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
   const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; if (ch.pid !== undefined) killTree(ch.pid); }, timeoutS * 1000);
+  let timedOut = false, tree = true;
+  const timer = setTimeout(() => { timedOut = true; if (ch.pid !== undefined) tree = killTree(ch.pid); }, timeoutS * 1000);
   const end = (fail?: string) => { clearTimeout(timer); done(fail); };
   ch.once("error", (e) => end(`${s} (${e.message})`));
-  ch.once("close", (status, signal) => end(timedOut ? `${s} (timed out after ${timeoutS}s: it and its child processes were killed)`
+  ch.once("close", (status, signal) => end(timedOut ? `${s} (timed out after ${timeoutS}s: ${tree ? "it and its child processes were killed" : "it was killed; its child processes could not be listed, so any left running were not"})`
     : status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined));
 });
 
