@@ -149,7 +149,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
   const p = openProject(project);
-  try { return await applyRounds(p, list, o); } finally { AN.release(p); }
+  try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
 }
 
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
