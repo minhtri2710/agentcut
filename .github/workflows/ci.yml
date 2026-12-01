@@ -46,9 +46,6 @@ jobs:
       - name: Static, typecheck & invariant gate
         run: bun run check
 
-      - name: Build Node distribution
-        run: bun run build
-
       - name: Run full test suite (macOS)
         if: runner.os == 'macOS'
         run: bun --no-install scripts/test.ts
