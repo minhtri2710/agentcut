@@ -97,12 +97,13 @@ console.log("filters");
   }
   check("lut at a path with filtergraph-special characters is applied", Math.abs(b0[0] - b0[1]) < 8 && b1[0] > 200 && b1[1] < 40 && b1[2] < 40, { b0, b1 });
   { // a file name that ends in a space: ffmpeg must be handed that exact name, space included (an unescaped value loses its trailing space).
-    // Where the file can exist, lut3d rejects its type '.cube '; on Windows, which drops a trailing space from a name it creates, it cannot open it.
-    // Either message names the space; a name that lost it is a recognised .cube that opens or is missing as trail.cube:
+    // Where the file can exist, lut3d opens it, then rejects its type '.cube '; on Windows, which drops a trailing space from a name it creates,
+    // it cannot open it and names the whole path, space included. A name that lost the space is a recognised .cube that opens or is missing as trail.cube:
     const sp = join(dir, "trail.cube ");
     writeFileSync(sp, all("1 0 0"));
     const r = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0x808080:s=16x16:d=0.1", "-vf", filterChain([{ type: "lut", path: sp }])[0], "-frames:v", "1", "-f", "null", "-"], { encoding: "utf8" });
-    check("lut path ending in a space names that exact file", /'\.cube ' file type|trail\.cube : No such file/.test(r.stderr), r.stderr);
+    const named = process.platform === "win32" ? r.stderr.includes(`${sp.replace(/\\/g, "/")}: No such file`) : r.stderr.includes("'.cube ' file type");
+    check("lut path ending in a space names that exact file", named, r.stderr);
   }
   // filter parameter values are typed and validated before they enter a filter graph: numbers in range, colours as 0xRRGGBB
   const R = join(tmp, "projr");
