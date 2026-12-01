@@ -77,7 +77,10 @@ const TIME = z.number().finite().min(0);
 
 export function buildServer() {
   const state: { project?: string } = { project: process.env.AGENTCUT_PROJECT };
-  const lockedRoot = process.env.AGENTCUT_LOCK_PROJECT === "1" && state.project ? canonicalPath(state.project) : null;
+  const locked = process.env.AGENTCUT_LOCK_PROJECT === "1";
+  // a lock without a project must not start an unlocked server
+  if (locked && !state.project) throw new EditError("AGENTCUT_LOCK_PROJECT=1 needs AGENTCUT_PROJECT", "usage", "set AGENTCUT_PROJECT to the project folder the session is locked to");
+  const lockedRoot = locked ? canonicalPath(state.project!) : null;
   const runner = new JobRunner();
   runners.add(runner);
   if (stopping) runner.abortAll();
@@ -312,8 +315,21 @@ export function shutdown(code: number) {
   })();
 }
 
+/** how long a refusal to start waits for stderr to take its reason (a full pipe that a launcher reads late) before it exits without it */
+const STDERR_WAIT_MS = 20_000;
 export async function startMcp() {
-  const server = buildServer();
+  let server: ReturnType<typeof buildServer>;
+  try { server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
+    // exits from the write callback (as cli.ts emit): a pipe may take the bytes after write() returns, and process.exit() would cut them; a full
+    // pipe nobody reads holds that callback back, so it exits after STDERR_WAIT_MS anyway. Never returns, so `agentcut mcp` goes no further
+    // shortcut: on Windows the write itself blocks the process on a full pipe, so the timer cannot fire (diag PR #84, run 46578222751; the
+    // refusal is the first stderr write, so only a pipe other processes filled blocks it). Upgrade when Node or Bun can write a Windows pipe without blocking.
+    const code = e instanceof EditError && e.code === "usage" ? 2 : 1;
+    return new Promise<never>(() => {
+      setTimeout(() => process.exit(code), STDERR_WAIT_MS);
+      process.stderr.write(`agentcut mcp: ${e?.message ?? e}${e?.hint ? ` (${e.hint})` : ""}\n`, () => process.exit(code));
+    });
+  }
   for (const [sig, n] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]] as const) process.on(sig, () => shutdown(128 + n));
   process.stdin.on("end", () => shutdown(0)).on("close", () => shutdown(0));
   // a closed reader must not change the exit code: the reply is lost, the stop goes on (bounded by SHUTDOWN_MS)
