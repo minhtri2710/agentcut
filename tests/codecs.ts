@@ -185,9 +185,10 @@ console.log("still image (.png / .webp)");
     const i = existsSync(so(f)) ? (await api.probe(so(f))) : null;
     check(`${name}: written, kind image, alpha, canvas size`, i?.kind === "image" && i.alpha === true && i.width === W && i.height === H && r.alpha === true && r.width === W && r.height === H, { r, i });
     const v = parseFfmpegVersion(ffmpegVersion());
-    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0) {
-      // this FFmpeg cannot decode the file back (8.0.x fails on lossy WebP with transparency; 7.1 and 9.0 can): reading it is the named error instead
-      // (ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11)
+    // FFmpeg 8.0.x fails on lossy WebP with transparency (7.1 and 9.0 can; ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11), told as the product tells it:
+    // by the version and by the file failing to decode on its own, so an 8.0.x build with the fix takes the plain path
+    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0 && existsSync(so(f)) && spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-i", so(f), "-frames:v", "1", "-f", "null", "-"]).status !== 0) {
+      // this FFmpeg cannot decode the file back: reading it is the named error instead
       check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk, existsSync(so(f)) && chunks(so(f)));
       const dir = join(tmp, `still-in-${f}`);
       api.create(dir, { width: W, height: H, fps: 24 });

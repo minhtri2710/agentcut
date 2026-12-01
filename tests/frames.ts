@@ -220,6 +220,45 @@ row("30 and 25 fps sources on 120 fps: fresh, streamed and the rule agree", [...
   s.forEach((x) => x.close());
   check("a source frame halfway between two slots shows from the later slot: slot 2 holds frame 1, slot 3 shows frame 2", got[0] === 1 && got[1] === 2, got);
 }
+{ // close() resolves once the decoder has exited: a call that ends by closing its sources leaves no ffmpeg holding a file (Windows refuses to delete an open one)
+  const s = await source(v24.plain, 30, 0);
+  await read(s, 5, 30);
+  const proc = (s as any).proc as import("node:child_process").ChildProcess | null;
+  await s.close();
+  check("a decoding source's close() resolves after its ffmpeg has exited", !!proc && (proc.exitCode !== null || proc.signalCode !== null), { pid: proc?.pid, exit: proc?.exitCode, signal: proc?.signalCode });
+}
+const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null);
+{ // a close() that was not awaited (the render loop closes a finished layer so) leaves a later close() waiting for that decoder too
+  const s = await source(v24.plain, 30, 0);
+  await read(s, 5, 30);
+  const proc = (s as any).proc;
+  void s.close();
+  await s.close();
+  check("a source's second close() also resolves only after the decoder the first one stopped has exited", exited(proc), { pid: proc?.pid, exit: proc?.exitCode, signal: proc?.signalCode });
+  const b = await source(v24.plain, 30, 0);
+  await read(b, 5, 30);
+  // a seek back stops the running decoder and starts another before its first await; that one fails to start (no ffmpeg on PATH), so a close()
+  // that waited only for the current decoder would answer within microtasks, before the stopped one's exit can be seen
+  const before = (b as any).proc, PATH = process.env.PATH;
+  (b as any).hw = true; // the failed start then asks for the software retry, which a read still in flight would start after the close
+  process.env.PATH = join(tmp, "no-such-dir"); // a missing folder only: with an empty PATH, ubuntu CI still started ffmpeg
+  const reading = b.readAt(2 / 30).catch(() => null);
+  process.env.PATH = PATH;
+  const after = (b as any).proc;
+  await b.close();
+  check("a source's close() also resolves only after the decoder a seek back stopped has exited", !!after && after !== before && after.pid === undefined && exited(before), { before: before?.pid, after: after && { pid: after.pid }, exit: before?.exitCode, signal: before?.signalCode });
+  const got = await reading;
+  check("a read still in flight when its source closes starts no decoder after the close: it fails", got === null && (b as any).running.size === 0 && (b as any).proc === null, { got: got && "a frame", running: (b as any).running.size, proc: (b as any).proc?.pid });
+  const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
+  const P = join(tmp, "close-layer"), made = api.create(P, { width: W, height: H, fps: 30 });
+  await api.apply(P, [{ op: "add_clip", track: "main", src: v24.plain, duration: 1 }, { op: "add_clip", track: "text", text: "after", at: 1, duration: 3 }], { revision: made.revision });
+  const pj = new Project(P), R = new Renderer(pj.absolutized(resolve(pj.load())), pj.root, 1);
+  await R.frame(0.5);
+  const video = R.layers.find((L) => L.type === "video") as any, dec = video?.src?.proc;
+  await R.frame(2.5); // more than 1 s past the video's end: the render loop closes its layer without waiting
+  await R.close();
+  check("a renderer's close() resolves only after the decoder of a layer the render loop already closed has exited", exited(dec), { pid: dec?.pid, exit: dec?.exitCode, signal: dec?.signalCode });
+}
 row("split equals unsplit: 24 fps on 30 and 60 in mp4, mkv and webm, cut at slot 7 and 20", await attempt(async () => {
   const bad: string[] = [];
   for (const file of [v24.plain, v24.aac, mkv24, webm24]) for (const tl of [30, 60]) for (const cut of [7, 20]) {

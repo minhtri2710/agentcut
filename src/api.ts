@@ -248,7 +248,7 @@ export async function placedAt(project: string | undefined, id: string, tl: numb
     const at = await r.placedCentre(id, Math.max(0, tl));
     if (!at) throw new M.EditError(`clip '${id}' is not drawn at ${tl} s of it`, "not_found", "pick a visual clip on a visible track, inside its length");
     return { revision: tl0.revision, x: +at[0].toFixed(1), y: +at[1].toFixed(1) };
-  } finally { r.close(); }
+  } finally { await r.close(); }
 }
 
 /** Objective exposure/colour check of the composited frame at t: waveform + vectorscope + histogram image and luma/chroma stats. */
