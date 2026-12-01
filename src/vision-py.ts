@@ -8,7 +8,9 @@ import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
 export const VISION_PY = String.raw`
 import json, os, signal, stat, subprocess, sys, tempfile, threading
 
-if os.name == "nt":  # a hard kill (TerminateProcess) runs no handler here: we join a kill-on-close job, whose only handle dies with us and takes our ffmpeg children along
+# A hard kill of this process (TerminateProcess) runs no handler, so on Windows we join a kill-on-close job: its only handle dies with us and takes our
+# ffmpeg children along. It covers that kill only; vision.ts stops us by closing stdin, which needs no job. Fails closed where Windows refuses the job.
+if os.name == "nt":
     import ctypes
     from ctypes import wintypes as _w
     _k = ctypes.WinDLL("kernel32", use_last_error=True)
