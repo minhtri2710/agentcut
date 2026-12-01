@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          for s in verify verify verify verify verify verify vision vision vision; do
+          for s in verify verify verify verify verify verify verify verify verify verify; do
             echo "=== $s $(date -u +%T)"
             bun --no-install --preload ./diag/td-hook.ts tests/$s.ts > out.txt 2>&1; echo "exit=$?"
             tail -3 out.txt
