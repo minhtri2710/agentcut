@@ -3,7 +3,7 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -252,10 +252,11 @@ setInterval(() => {}, 1000);
     r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
     { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
   // a kill that is refused (not a process already gone) is reported by pid, not counted as done: a preload makes every SIGKILL after the suite's own one fail with EPERM
-  const refuse = join(d, "refuse.ts");
-  writeFileSync(refuse, `const kill = process.kill.bind(process); let n = 0;
-process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" && n++ > 0) throw Object.assign(new Error("refused"), { code: "EPERM" }); return kill(pid, sig); }) as typeof process.kill;
-`);
+  // refuser(k): a preload under which every SIGKILL from the k-th one on (0: the first) throws EPERM
+  const refuser = (k: number) => { const f = join(d, `refuse-${k}.ts`); writeFileSync(f, `const kill = process.kill.bind(process); let n = 0;
+process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" && n++ >= ${k}) throw Object.assign(new Error("refused"), { code: "EPERM" }); return kill(pid, sig); }) as typeof process.kill;
+`); return f; };
+  const refuse = refuser(1);
   rmSync(pids, { force: true });
   const rr = spawnSync(process.execPath, ["--no-install", "--preload", refuse, resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000 });
   const two = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
@@ -266,6 +267,20 @@ process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" 
   check("a hung suite whose child refuses the kill: the suite is killed, and the failure names the child that could not be killed instead of claiming it was",
     rr.status === 1 && two.length === 2 && !suiteUp && childUp && rr.stderr.includes(`could not be killed: ${two[1]} (EPERM)`) && !rr.stderr.includes("child processes were killed"),
     { status: rr.status, two, suiteUp, childUp, err: rr.stderr.slice(-400) });
+  // the suite itself refuses the kill: it stays up and never closes, so the runner must not wait for it; it fails by pid and the next suite runs.
+  // Output goes to files: a pipe would stay open as long as the refusing suite, which holds it
+  rmSync(pids, { force: true });
+  const so = join(d, "stuck.out"), se = join(d, "stuck.err"), [fo, fe] = [openSync(so, "w"), openSync(se, "w")], t1 = performance.now();
+  const rs = spawnSync(process.execPath, ["--no-install", "--preload", refuser(0), resolve(root, "scripts/test.ts"), "--timeout", "2", hang, ok], { stdio: ["ignore", fo, fe], timeout: 30_000 });
+  const secs1 = (performance.now() - t1) / 1000;
+  closeSync(fo); closeSync(fe);
+  const sOut = readFileSync(so, "utf8"), sErr = readFileSync(se, "utf8");
+  const stuck = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  const stuckUp = stuck.length === 2 && alive(stuck[0]);
+  for (const p of stuck) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite that refuses its own kill: the runner fails it at the deadline naming its pid, without waiting for it to exit, and the next suite runs",
+    rs.status === 1 && secs1 < 20 && stuckUp && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("ok suite ran"),
+    { status: rs.status, signal: rs.signal, secs1, stuck, stuckUp, err: sErr.slice(-400), out: sOut.slice(-200) });
   // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
   const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
   check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",

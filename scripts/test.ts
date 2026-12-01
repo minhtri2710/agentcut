@@ -42,12 +42,19 @@ function killTree(pid: number): { listed: boolean; failed: string[] } {
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
   const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
   let timedOut = false, killed = { listed: true, failed: [] as string[] };
-  const timer = setTimeout(() => { timedOut = true; if (ch.pid !== undefined) killed = killTree(ch.pid); }, timeoutS * 1000);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (ch.pid === undefined) return;
+    killed = killTree(ch.pid);
+    // the suite itself refused the kill: it may never close, so it fails now and the next suite runs
+    if (killed.failed[0]?.startsWith(`${ch.pid} `)) end(timedOutFail());
+  }, timeoutS * 1000);
   const end = (fail?: string) => { clearTimeout(timer); done(fail); };
   ch.once("error", (e) => end(`${s} (${e.message})`));
   const how = () => killed.failed.length ? `these could not be killed: ${killed.failed.join(", ")}${killed.listed ? "" : "; its child processes could not be listed either"}`
     : killed.listed ? "it and its child processes were killed" : "it was killed; its child processes could not be listed, so any left running were not";
-  ch.once("close", (status, signal) => end(timedOut ? `${s} (timed out after ${timeoutS}s: ${how()})`
+  const timedOutFail = () => `${s} (timed out after ${timeoutS}s: ${how()})`;
+  ch.once("close", (status, signal) => end(timedOut ? timedOutFail()
     : status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined));
 });
 
