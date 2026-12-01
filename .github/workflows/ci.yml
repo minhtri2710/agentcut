@@ -9,7 +9,7 @@ permissions:
 jobs:
   hard-kill-mut:
     runs-on: windows-latest
-    timeout-minutes: 50
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -23,11 +23,11 @@ jobs:
       - name: launchers, as is (the hard-kill rows)
         if: always()
         shell: bash
-        run: bun --no-install tests/launchers.ts 2>&1 | grep -E "killed outright|launchers|failed|passed" || true
+        run: timeout 1200 bun --no-install tests/launchers.ts > as-is.log 2>&1; echo "exit=$?"; grep -E "killed outright|^launchers|failed|passed|✗" as-is.log | cut -c1-300 || true
       - name: launchers, Windows children spawned detached (mutation)
         if: always()
         shell: bash
         run: |
           sed -i 's/if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false });/if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: true });/' src/proc.ts
           grep -n "onWindows) return spawn" src/proc.ts
-          bun --no-install tests/launchers.ts 2>&1 | grep -E "killed outright|launchers|failed|passed" || true
+          timeout 1200 bun --no-install tests/launchers.ts > mut.log 2>&1; echo "exit=$? (124 = hung past 20 min)"; grep -E "killed outright|^launchers|hard kill|failed|passed|✗" mut.log | cut -c1-300 || true; echo "--- last lines"; tail -15 mut.log | cut -c1-300
