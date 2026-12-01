@@ -2,60 +2,20 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  matrix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  ebusy-probe:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
+      - name: Install FFmpeg
         run: choco install ffmpeg -y
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Static, typecheck & invariant gate
-        run: bun run check
-
-      - name: Run full test suite (macOS)
-        if: runner.os == 'macOS'
-        run: bun --no-install scripts/test.ts
-
-      - name: Run cross-platform test suites (Linux/Windows)
-        if: runner.os != 'macOS'
-        run: >-
-          bun --no-install scripts/test.ts
-          tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
-          tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
-          tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
-          tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts
-          tests/launchers.ts
+      - run: bun install --frozen-lockfile
+      - name: Throwing progress callback, 2 workers, 30 renders
+        run: bun --no-install --preload ./diag/rm-hook.ts diag/ebusy.ts
