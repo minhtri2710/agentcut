@@ -365,6 +365,18 @@ cli(["render", "-o", "renders/clip.gif", "--end", "2", "--no-sheet", "--quiet"],
 cli(["render", "-o", "renders/master.mov", "--end", "1", "--no-sheet", "--quiet", "--scale", "0.5"], C);
 cli(["render", "-o", "renders/fast.mp4", "--end", "2", "--fast", "--no-sheet", "--quiet"], C);
 for (const f of ["full.mp4", "part.webm", "clip.gif", "master.mov", "fast.mp4"]) check(`export ${f}`, statSync(join(P, "renders", f)).size > 1000);
+{ // progress lines go to stderr: a client that closes its stderr reader (it reads only the JSON) still gets the result, and the CLI exits 0
+  const { AGENTCUT_AUTHOR: _inherited, ...env } = process.env;
+  const r = await new Promise<{ code: number | null; out: string }>((done) => {
+    const ch = spawn(CLI[0], [...CLI.slice(1), "render", "-o", "renders/progress.mp4", "--end", "2", "--draft", "--no-sheet", "--workers", "1"], { cwd: P, env: { ...env, AGENTCUT_AUTHOR: "smoke" }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    ch.stdout!.on("data", (d) => { out += d; });
+    ch.stderr!.destroy();
+    ch.on("close", (code) => done({ code, out }));
+  });
+  const j = (() => { try { return JSON.parse(r.out); } catch { return null; } })();
+  check("render with progress on and the stderr reader closed: the result still reaches stdout and the CLI exits 0", r.code === 0 && j?.ok === true && j.frames > 0, { code: r.code, out: r.out.slice(0, 300) });
+}
 const pr = cli(["probe", "renders/full.mp4"], C);
 check("output 1080x1080 with audio", pr.width === 1080 && pr.has_audio, pr);
 

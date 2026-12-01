@@ -153,7 +153,7 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
       }
     }
     faceChecks = await textOverFaces(tl, root, r, texts, out, o.signal);
-  } finally { r.close(); }
+  } finally { await r.close(); }
 
   // black frames: sample the composite at low resolution
   if (o.black !== false && T > 0) for (const f of await blackRuns(tl, root, T, fps, o)) out.push(f);
@@ -234,7 +234,7 @@ const brightCount = (px: ArrayLike<number>) => {
 };
 
 /** What a plain clip's samples share with other clips: `base` is the source frame (at the timeline rate) its in-point sits on, `phase` how far past it. */
-interface Plain { src: FrameSource; key: string; base: number; file: string; mtime: number; size: number }
+interface Plain { layer: Layer; src: FrameSource; key: string; base: number; file: string; mtime: number; size: number }
 interface Group { key: string; owner: Plain; memo: Map<number, number>; want: Map<number, number[]> } // want: frame -> the samples that need it
 
 /** The raw-copy fast path of Renderer.frame, seen from outside: the clip is the whole picture wherever it is the top layer and no transition runs. Null: render it. */
@@ -247,7 +247,7 @@ function plainOf(L: Layer, r: Renderer): Plain | null {
   if (!st?.isFile()) return null;
   const x = parseTime(c.in ?? 0) * r.fps, near = Math.round(x), phase = Math.abs(x - near) < 1e-6 ? 0 : x - Math.floor(x);
   const src = L.media(), base = phase ? Math.floor(x) : near;
-  return { src, base, file: path, mtime: st.mtimeMs, size: st.size, key: JSON.stringify([path, st.size, st.mtimeMs, src.pixelKey, r.W, r.H, phase.toFixed(5)]) };
+  return { layer: L, src, base, file: path, mtime: st.mtimeMs, size: st.size, key: JSON.stringify([path, st.size, st.mtimeMs, src.pixelKey, r.W, r.H, phase.toFixed(5)]) };
 }
 
 /** [id, start, end] of the text and captions clips that are drawn on the timeline. A compound's nested clips are mapped through its in-point and speed (as Layer.subT) and cut to the compound's own span. */
@@ -304,7 +304,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
     }
     for (const g of groups.values()) {
       if (!g.want.size) continue;
-      const { src, base, file, size, mtime } = g.owner, js = [...g.want.keys()].sort((a, b) => a - b), pk = src.pixelKey;
+      const { layer, src, base, file, size, mtime } = g.owner, js = [...g.want.keys()].sort((a, b) => a - b), pk = src.pixelKey;
       const gap = Math.max(4, 5 * r.fps); // frames: a gap up to this is read through; a longer one is seeked over (a heuristic; measured: 45-frame reads at 1080p, seek included, at 0.11-0.35 s, and about 1.3 ms a frame once streaming)
       for (let i = 0, hi = 0; i < js.length; i = hi + 1) {
         for (hi = i; hi + 1 < js.length && js[hi + 1] - js[hi] <= gap; hi++);
@@ -315,7 +315,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
           for (const n of g.want.get(j) ?? []) { stats.read++; resolved(n, bright); }
         }
       }
-      src.close();
+      await layer.close(); // through the layer: a closed source starts no decoder, so a sample drawn later reads a fresh one
       const now = statSync(file, { throwIfNoEntry: false });
       if (now?.size === size && now.mtimeMs === mtime && src.pixelKey === pk) saveDarkMemo(root, g.key, g.memo); // a file that changed while it was read, or a decoder that fell back, is not that key's
     }
@@ -325,7 +325,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
       stats.rendered++;
       resolved(n, brightCount(r.pixels()));
     }
-  } finally { r.close(); }
+  } finally { await r.close(); }
   const black = tts.filter((tt, n) => dark[n] && !dips.some(([a, b]) => tt >= a - 1e-6 && tt <= b + 1e-6));
   const out: Finding[] = [], texts = textSpans(tl.tracks, (u) => u, 0, T);
   for (let i = 0; i < black.length; i++) {

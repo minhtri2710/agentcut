@@ -352,14 +352,23 @@ console.log("prepare vs concurrent edits");
 
 // ---------------------------------------------------------------- the server as a raw child (stdin EOF, signals, exit code)
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); while (performance.now() - t < ms && !cond()) await sleep(25); return !!cond(); };
+// the answer is the last check, not a new one: a check can take long (tree on Windows) and the state can change after it
+const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
-const kids = (pid: number): number[] => spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number);
-const tree = (pid: number): number[] => kids(pid).flatMap((k) => [k, ...tree(k)]);
+// [pid, parent pid] of every process, in one read (PowerShell starts in about a second on Windows, so a query per process let a render end mid-walk)
+const procTable = (): number[][] => (process.platform === "win32"
+  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], { encoding: "utf8" })
+  : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2 && r.every((n) => n > 0));
+/** the descendants of `pid` */
+const tree = (pid: number): number[] => {
+  const t = procTable(), seen = new Set<number>([pid]), out: number[] = [];
+  for (let i = -1; i < out.length; i++) for (const [c, p] of t) if (p === (i < 0 ? pid : out[i]) && !seen.has(c)) { seen.add(c); out.push(c); }
+  return out;
+};
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
-function mcpProc(env: Record<string, string>) {
-  const child = spawn(process.execPath, [resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
+  const child = spawn(process.execPath, [...bunArgs, resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
   let buf = "", id = 0, exit: { code: number | null; signal: string | null; at: number } | null = null;
   const waiting = new Map<number, (m: any) => void>();
   child.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.trim()) { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id); } } });
@@ -464,10 +473,12 @@ console.log("history: damaged project.json, failed saves, clock steps");
     const d = await mk("hist-b", ["e1", "e2", "e3"]);
     await undoLatest(d);
     const h0 = JSON.stringify(api.history(d)), pj = readFileSync(join(d, "project.json"), "utf8");
-    chmodSync(d, 0o500); // no new file can be created beside project.json
+    // no save can replace project.json: on POSIX its folder takes no new file; Windows has no folder write bit, but it does not rename a file over a read-only one
+    const lock = (on: boolean) => (process.platform === "win32" ? chmodSync(join(d, "project.json"), on ? 0o444 : 0o644) : chmodSync(d, on ? 0o500 : 0o700));
+    lock(true);
     const s = await code(() => applyLatest(d, [{ op: "add_marker", t: 9, label: "x" }]));
     const u = await code(() => undoLatest(d));
-    chmodSync(d, 0o700);
+    lock(false);
     check("a save that fails keeps the redo stack and adds no undo entry", s !== "ok" && JSON.stringify(api.history(d)) === h0, { s, h: api.history(d) });
     check("an undo that fails keeps its snapshot and project.json", u !== "ok" && JSON.stringify(api.history(d)) === h0 && readFileSync(join(d, "project.json"), "utf8") === pj, { u, h: api.history(d) });
     const top = join(d, ".agentcut", "history", "undo"), file = readdirSync(top).sort().pop()!;
@@ -511,21 +522,28 @@ enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frame
 `);
 const m12 = join(m, "long.mp4");
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
+// the MCP render picks its worker count from the CPUs (defaultWorkers): a server shown 4 renders the 12 s clip with 2 workers on any host, one shown
+// 2 with one (the macOS CI runner has 3 CPUs, which picks 1). A preload sets it on the module object, which the named import in src/encode.ts reads.
+const cpusPreload = (n: number) => { const f = join(tmp, `cpus-${n}.ts`); writeFileSync(f, `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node:os").availableParallelism = () => ${n};\n`); return f; };
+const preloads = { 1: cpusPreload(2), 2: cpusPreload(4) };
 let caseNo = 0;
-/** start `kind` (prepare: a slow matte; render: a multi-worker render), wait until it is visibly working, stop the server by `how`, report what is left */
-async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent") {
+/** start `kind` (prepare: a slow matte; render: a render with `workers` workers), wait until it is visibly working, stop the server by `how`, report what is left */
+async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode = "silent", workers: 1 | 2 = 2) {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
-  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog });
+  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog }, kind === "render" ? ["--preload", preloads[workers]] : []);
   await srv.init();
   const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
     ? [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), duration: 2 }, { op: "remove_background", id: "vid1" }]
     : [{ op: "add_clip", track: "main", src: m12, duration: 12 }] });
   const job = await srv.call(kind, kind === "prepare" ? { wait_seconds: 0 } : { output: out, wait_seconds: 0 });
+  const segs = () => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg")));
   const working = kind === "prepare"
     ? await until(() => existsSync(uvLog) && partsIn(cacheD).length, 30_000)
-    : await until(() => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg"))) && tree(srv.pid).length >= 3, 60_000);
+    : workers === 2 ? await until(() => segs() && tree(srv.pid).length >= 3, 60_000)
+    // one worker: the server encodes into the part file itself, with no segment files (a two-worker join also writes the part file, after its segments)
+    : await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1 && !segs(), 60_000);
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
@@ -540,13 +558,14 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
 }
 const clean = (r: Awaited<ReturnType<typeof stopDuring>>) => !r.parts.length && !r.tmpLeft.length && !r.outLeft.length && !r.osTmpLeft.length;
 const sec = (r: { exitMs: number }) => `${(r.exitMs / 1000).toFixed(2)}s`;
-for (const [kind, how, mode, name] of [
-  ["prepare", "term", "silent", "R2: SIGTERM during a slow prepare"],
-  ["render", "term", "silent", "R2: SIGTERM during a multi-worker render"],
-  ["prepare", "eof", "silent", "R6: stdin EOF during a slow prepare"],
-  ["render", "eof", "silent", "R6: stdin EOF during a multi-worker render"],
+for (const [kind, how, workers, name] of [
+  ["prepare", "term", 2, "R2: SIGTERM during a slow prepare"],
+  ["render", "term", 2, "R2: SIGTERM during a multi-worker render"],
+  ["prepare", "eof", 2, "R6: stdin EOF during a slow prepare"],
+  ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
+  ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
-  const r = await stopDuring(kind, how, mode);
+  const r = await stopDuring(kind, how, "silent", workers);
   const want = how === "term" ? 143 : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
     r.working && r.exited && r.exitMs < 3000 && r.code === want && r.gone && clean(r), r);
@@ -735,7 +754,7 @@ ${passThrough(realBin("ffmpeg"))}`);
     const tone = join(m, "with-audio.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const mkAudio = async (name: string) => { const P = join(tmp, name); api.create(P, { preset: "720p" }); await applyLatest(P, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]); return P; };
-    const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).sort().join();
+    const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
 
     // MCP: cancel_job while the loudness pass runs
     {
