@@ -657,31 +657,36 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("render -o into folders that do not exist below one without write access: the hint names the one that exists", deep.error?.code === "not_writable" && deep.error.hint.includes(basename(outDir)) && !deep.error.hint.includes("/new"), deep);
   const eperm = S.notWritable({ code: "EPERM", path: join(tmp, "x", "f") }), eacces = S.notWritable({ code: "EACCES", path: join(tmp, "x", "f") });
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
-  // removeTemp in a process of its own (its note is a synchronous write to fd 2): a temp folder whose parent is read-only is left, named on
-  // stderr, and nothing is thrown; with the stderr reader closed (a client that only reads stdout) the result still reaches stdout
+  // removeTemp in a process of its own (stderr is the process's fd 2): a temp folder whose parent is read-only is left, named on stderr, and
+  // nothing is thrown; with the stderr reader closed (a client that only reads stdout), or with a stderr pipe nobody reads that its notes
+  // fill many times over (a client that ignores stderr), the result still reaches stdout
   const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x"), rtScript = join(tmp, "remove-temp.ts");
   mkdirSync(scratch, { recursive: true });
   writeFileSync(rtScript, `import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
 for await (const _ of process.stdin) { /* the parent ends stdin once its stderr reader is closed or kept */ }
 let thrown = null;
-try { await removeTemp(process.argv[2]); } catch (e) { thrown = String(e); }
+try { for (let i = Number(process.argv[3] ?? 1); i > 0; i--) await removeTemp(process.argv[2]); } catch (e) { thrown = String(e); }
 process.stdout.write(JSON.stringify({ thrown }) + "\\n");
 `);
-  const runRemove = (closeErr: boolean) => new Promise<{ status: number | null; signal: string | null; out: string; err: string }>((done) => {
-    const ch = spawn(process.execPath, ["--no-install", rtScript, scratch], { stdio: ["pipe", "pipe", "pipe"] });
+  // "unread": stderr is never read, and the row ends when the result line arrives (buffered notes may keep the child's pipe busy) or after 10 s
+  const runRemove = (errMode: "read" | "closed" | "unread", times = 1) => new Promise<{ status: number | null; signal: string | null; out: string; err: string }>((done) => {
+    const ch = spawn(process.execPath, ["--no-install", rtScript, scratch, String(times)], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
-    ch.stdout!.on("data", (d) => { out += d; });
-    if (closeErr) ch.stderr!.destroy(); else ch.stderr!.on("data", (d) => { err += d; });
+    const end = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.stdout!.on("data", (d) => { out += d; if (errMode === "unread" && out.includes("\n")) ch.kill("SIGKILL"); });
+    if (errMode === "closed") ch.stderr!.destroy(); else if (errMode === "read") ch.stderr!.on("data", (d) => { err += d; }); else ch.stderr!.pause();
     ch.stdin!.end();
-    ch.on("close", (status, signal) => done({ status, signal, out, err }));
+    ch.on("close", (status, signal) => { clearTimeout(end); done({ status, signal, out, err }); });
   });
   chmodSync(held, 0o555);
-  let named, closed;
-  try { named = await runRemove(false); closed = await runRemove(true); } finally { chmodSync(held, 0o700); }
+  let named, closed, unread;
+  try { named = await runRemove("read"); closed = await runRemove("closed"); unread = await runRemove("unread", 2000); } finally { chmodSync(held, 0o700); }
   check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it and names it on stderr",
     named.status === 0 && named.out.includes('"thrown":null') && existsSync(scratch) && named.err.includes(scratch), named);
   check("  with the stderr reader closed, the note does not end the process: the result still reaches stdout and it exits 0",
     closed.status === 0 && closed.out.includes('"thrown":null'), closed);
+  check("  with a stderr pipe nobody reads, 2000 notes (far more than the pipe holds) do not block it: the result still reaches stdout",
+    unread.out.includes('"thrown":null'), { ...unread, out: unread.out.slice(0, 200) });
   // scopes and embedSubtitles end with that cleanup too: an ffmpeg that writes its temp, makes the folder read-only (as Windows holds a file
   // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's, and the temp stays
   const realFf = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), lockBin = join(tmp, "lock-bin");
