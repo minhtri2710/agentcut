@@ -426,12 +426,13 @@ if (process.platform !== "win32") {
       check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: ${how} refuses to start, exit 2, the reason on stderr and stdout (the protocol stream) empty`, r.status === 2 && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
     }
   }
-  if (process.platform !== "win32") { // a stderr pipe that is full when the refusal is written (a launcher that reads it late): the reason still arrives before the exit. A FIFO filled first; POSIX only (mkfifo)
+  if (process.platform !== "win32") { // a stderr pipe that is full when the refusal is written (a launcher that reads it late): the reason still arrives before the exit;
+    // one nobody ever reads does not hold the server: it exits 2 after its 20 s wait. A FIFO filled first; POSIX only (mkfifo)
     const fifo = join(tmp, "lock-stderr");
     spawnSync("mkfifo", [fifo]);
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
     delete e.AGENTCUT_PROJECT;
-    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) for (const reads of [true, false]) {
       const rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK), wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
       for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
       const ch = spawn(launch[0], launch.slice(1), { stdio: ["pipe", "pipe", wfd], env: e });
@@ -441,6 +442,15 @@ if (process.platform !== "win32") {
       const within = async (ms: number) => { let t: ReturnType<typeof setTimeout> | undefined; await Promise.race([gone, new Promise((r) => (t = setTimeout(r, ms)))]); clearTimeout(t); };
       // nothing is read until the server has exited by itself or 10 s have passed: one that does not wait for its stderr exits right after its
       // startup (well under a second here), one that waits cannot exit before the pipe is read
+      if (!reads) { // nothing is ever read: the server must still exit by itself, after its 20 s wait
+        const t0 = performance.now();
+        await within(40_000);
+        const secs = (performance.now() - t0) / 1000;
+        closeSync(rfd);
+        if (code === undefined) ch.kill("SIGKILL");
+        check(`  ${how} with that stderr never read: it does not wait forever, it exits 2 after its 20 s wait`, code === 2 && secs >= 15, { code, secs });
+        continue;
+      }
       await within(10_000);
       const early = code !== undefined, buf = Buffer.alloc(65536);
       let text = "";
