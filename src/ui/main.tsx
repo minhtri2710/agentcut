@@ -19,7 +19,7 @@ import { Library } from "./library.tsx";
 import { Media } from "./media.tsx";
 import { History, Review } from "./review.tsx";
 import { Transcript } from "./transcript.tsx";
-import { initKeyboard } from "./keyboard.ts";
+import { browserKey, initKeyboard } from "./keyboard.ts";
 import { clearStateless, fail } from "./messages.ts";
 import { $, changed, findClip, onChange, refreshView, st } from "./state.ts";
 import { Timeline } from "./timeline.tsx";
@@ -106,7 +106,7 @@ const TABS = [
 function railKeys(e: React.KeyboardEvent) {
   const i = TABS.findIndex((x) => x.id === st.tab), n = TABS.length;
   const j = e.key === "ArrowDown" ? (i + 1) % n : e.key === "ArrowUp" ? (i - 1 + n) % n : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
-  if (j < 0) return;
+  if (j < 0 || browserKey(e)) return;
   e.preventDefault();
   st.tab = TABS[j].id; changed();
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());

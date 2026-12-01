@@ -4,6 +4,7 @@ import { AudioLines, Scissors } from "lucide-react";
 import { api, ops } from "./api.ts";
 import { clipWords, cutWords } from "./edits.ts";
 import { t } from "./i18n.ts";
+import { browserKey } from "./keyboard.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
 import { changed, findClip, S, st, V } from "./state.ts";
@@ -45,7 +46,7 @@ export function Transcript() {
   );
   const ws = clipWords(c, tx.words), x = st.txSel && st.txSel.id === c.id && ws[st.txSel.a] && ws[st.txSel.b] ? st.txSel : null, sel = x && [Math.min(x.a, x.b), Math.max(x.a, x.b)];
   return (
-    <div id="transcript" className="pbody" onKeyDown={(e) => { if ((e.key === "Delete" || e.key === "Backspace") && sel) { e.preventDefault(); e.stopPropagation(); cut(c); } }}>
+    <div id="transcript" className="pbody" onKeyDown={(e) => { if ((e.key === "Delete" || e.key === "Backspace") && sel && !browserKey(e)) { e.preventDefault(); e.stopPropagation(); cut(c); } }}>
       <div className="mut">{t("txHint")}</div>
       <div className="row"><Button id="txcut" size="sm" variant="destructive" icon={ico(Scissors)} label={t("txCut")} isDisabled={!sel} onClick={() => cut(c)} /></div>
       <p id="words">
