@@ -269,18 +269,23 @@ process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" 
     { status: rr.status, two, suiteUp, childUp, err: rr.stderr.slice(-400) });
   // the suite itself refuses the kill: it stays up and never closes, so the runner must not wait for it; it fails by pid and the next suite runs.
   // Output goes to files: a pipe would stay open as long as the refusing suite, which holds it
+  // the next suite reports whether the refused one is still up while it runs (on Windows it may go when the runner exits)
   rmSync(pids, { force: true });
+  const next = join(d, "next.ts");
+  writeFileSync(next, `const pid = Number(require("node:fs").readFileSync(${JSON.stringify(pids)}, "utf8").split(" ")[0]);
+let up = true; try { process.kill(pid, 0); } catch { up = false; }
+console.log("refused suite up: " + up);
+`);
   const so = join(d, "stuck.out"), se = join(d, "stuck.err"), [fo, fe] = [openSync(so, "w"), openSync(se, "w")], t1 = performance.now();
-  const rs = spawnSync(process.execPath, ["--no-install", "--preload", refuser(0), resolve(root, "scripts/test.ts"), "--timeout", "2", hang, ok], { stdio: ["ignore", fo, fe], timeout: 30_000 });
+  const rs = spawnSync(process.execPath, ["--no-install", "--preload", refuser(0), resolve(root, "scripts/test.ts"), "--timeout", "2", hang, next], { stdio: ["ignore", fo, fe], timeout: 30_000 });
   const secs1 = (performance.now() - t1) / 1000;
   closeSync(fo); closeSync(fe);
   const sOut = readFileSync(so, "utf8"), sErr = readFileSync(se, "utf8");
   const stuck = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
-  const stuckUp = stuck.length === 2 && alive(stuck[0]);
   for (const p of stuck) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
-  check("a hung suite that refuses its own kill: the runner fails it at the deadline naming its pid, without waiting for it to exit, and the next suite runs",
-    rs.status === 1 && secs1 < 20 && stuckUp && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("ok suite ran"),
-    { status: rs.status, signal: rs.signal, secs1, stuck, stuckUp, err: sErr.slice(-400), out: sOut.slice(-200) });
+  check("a hung suite that refuses its own kill: the runner fails it at the deadline naming its pid, and the next suite runs while it is still up",
+    rs.status === 1 && secs1 < 20 && stuck.length === 2 && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("refused suite up: true"),
+    { status: rs.status, signal: rs.signal, secs1, stuck, err: sErr.slice(-400), out: sOut.slice(-200) });
   // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
   const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
   check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
