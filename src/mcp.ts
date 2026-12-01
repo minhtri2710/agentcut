@@ -322,6 +322,8 @@ export async function startMcp() {
   try { server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
     // exits from the write callback (as cli.ts emit): a pipe may take the bytes after write() returns, and process.exit() would cut them; a full
     // pipe nobody reads holds that callback back, so it exits after STDERR_WAIT_MS anyway. Never returns, so `agentcut mcp` goes no further
+    // shortcut: on Windows the write itself blocks the process on a full pipe, so the timer cannot fire (diag PR #84, run 46578222751; the
+    // refusal is the first stderr write, so only a pipe other processes filled blocks it). Upgrade when Node or Bun can write a Windows pipe without blocking.
     const code = e instanceof EditError && e.code === "usage" ? 2 : 1;
     return new Promise<never>(() => {
       setTimeout(() => process.exit(code), STDERR_WAIT_MS);
