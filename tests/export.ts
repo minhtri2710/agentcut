@@ -329,10 +329,11 @@ console.log("caption sources and subtitle export");
     const locked = join(tmp, "locked.srt");
     writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
     // Windows has no read bit: an ACL entry denies reading to everyone (S-1-1-0)
-    if (process.platform === "win32") spawnSync("icacls", [locked, "/deny", "*S-1-1-0:(R)"], { stdio: "ignore" }); else chmodSync(locked, 0);
+    const deny = process.platform === "win32" ? spawnSync("icacls", [locked, "/deny", "*S-1-1-0:(R)"], { encoding: "utf8" }) : (chmodSync(locked, 0), undefined);
     let lockErr: any;
     try { parseSrt(locked); } catch (e) { lockErr = e; }
-    check("an unreadable srt is a named error with the path in the hint", lockErr?.code === "bad_media" && lockErr.hint?.includes(locked), { code: lockErr?.code, hint: lockErr?.hint });
+    check("an unreadable srt is a named error with the path in the hint", lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
+      { code: lockErr?.code, hint: lockErr?.hint, ...(deny && { icacls: { status: deny.status, out: deny.stdout, err: deny.stderr || deny.error?.message } }) });
     if (process.platform === "win32") spawnSync("icacls", [locked, "/reset"], { stdio: "ignore" }); // so the temp dir can be removed
   } else console.log("  - running as root: the unreadable-srt row is skipped");
 }
