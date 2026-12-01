@@ -528,10 +528,12 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
     ? [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), duration: 2 }, { op: "remove_background", id: "vid1" }]
     : [{ op: "add_clip", track: "main", src: m12, duration: 12 }] });
   const job = await srv.call(kind, kind === "prepare" ? { wait_seconds: 0 } : { output: out, wait_seconds: 0 });
+  const segs = () => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg")));
   const working = kind === "prepare"
     ? await until(() => existsSync(uvLog) && partsIn(cacheD).length, 30_000)
-    : workers === 2 ? await until(() => renderTmpLeft(proj).some((d) => existsSync(join(proj, ".agentcut", "tmp", d)) && readdirSync(join(proj, ".agentcut", "tmp", d)).some((f) => f.startsWith("seg"))) && tree(srv.pid).length >= 3, 60_000)
-    : await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1, 60_000); // one worker: the server encodes into the part file itself
+    : workers === 2 ? await until(() => segs() && tree(srv.pid).length >= 3, 60_000)
+    // one worker: the server encodes into the part file itself, with no segment files (a two-worker join also writes the part file, after its segments)
+    : await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1 && !segs(), 60_000);
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
