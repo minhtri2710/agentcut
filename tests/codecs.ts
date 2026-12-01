@@ -14,6 +14,7 @@ const api = await import("./author-api.ts");
 // this suite's rows are about media and rendering, not concurrency: a write reads the project's revision (info) and applies at it
 const { renderVideo, workerFailure } = await import("../src/encode.ts");
 const { HOST_TAG } = await import("../src/safe-write.ts");
+const { ffmpegVersion, parseFfmpegVersion } = await import("../src/media.ts");
 const { openProject } = api;
 
 const t0 = performance.now();
@@ -183,6 +184,19 @@ console.log("still image (.png / .webp)");
     const { r } = await shot(f, o);
     const i = existsSync(so(f)) ? (await api.probe(so(f))) : null;
     check(`${name}: written, kind image, alpha, canvas size`, i?.kind === "image" && i.alpha === true && i.width === W && i.height === H && r.alpha === true && r.width === W && r.height === H, { r, i });
+    const v = parseFfmpegVersion(ffmpegVersion());
+    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0) {
+      // this FFmpeg cannot decode the file back (8.0.x fails on lossy WebP with transparency; 7.1 and 9.0 can): reading it is the named error instead
+      // (ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11)
+      check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk, existsSync(so(f)) && chunks(so(f)));
+      const dir = join(tmp, `still-in-${f}`);
+      api.create(dir, { width: W, height: H, fps: 24 });
+      await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: so(f), at: 0, duration: 1 }]);
+      const e: any = await api.frame(dir, 0.5, { out: join(dir, "previews", "x.png"), scale: 1 }).catch((x) => x);
+      check(`${name}: FFmpeg ${v.join(".")} cannot decode it back: decode_failed naming that FFmpeg, the hint names 9.0 or newer and 7.1 or older`,
+        e?.code === "decode_failed" && e.message.includes(v.join(".")) && /9\.0 or newer/.test(e.hint ?? "") && /7\.1 or older/.test(e.hint ?? ""), e && { code: e.code, message: e.message, hint: e.hint });
+      continue;
+    }
     check(`${name}: transparent corner, opaque centre`, existsSync(so(f)) && corner(so(f))[3] === 0 && red(centre(so(f))), existsSync(so(f)) && { c: corner(so(f)), m: centre(so(f)) });
     if (chunk) check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk && (chunk === "VP8L" || !chunks(so(f)).includes("VP8L")), existsSync(so(f)) && chunks(so(f)));
     const dir = join(tmp, `still-in-${f}`);
@@ -191,6 +205,29 @@ console.log("still image (.png / .webp)");
     const pv = join(dir, "previews", "x.png");
     await api.frame(dir, 0.5, { out: pv, scale: 1 }).catch(() => {});
     check(`${name}: re-imported, the transparent corner shows the background`, existsSync(pv) && px(rgbaFrame(pv, 0), 4, 4).join() === "0,255,0,255" && red(px(rgbaFrame(pv, 0), W / 2, H / 2)), existsSync(pv) && px(rgbaFrame(pv, 0), 4, 4));
+  }
+  if (process.platform !== "win32") { // the stand-in ffmpeg is a shell script
+    // FFmpeg 8.0.x cannot decode a lossy WebP with transparency: the error names the FFmpeg found and the versions that work. Told by
+    // the version and by the file failing on its own, so another build, or a failure elsewhere in the decode, gets the plain error. A stand-in ffmpeg
+    // reports the version and fails the decode, and answers the file's own decode (-f null) itself, never with the FFmpeg installed (an 8.0.x one fails it):
+    // it fails with FAKE_FILE_FAILS set and succeeds without.
+    const real = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), bin = join(tmp, "ffmpeg8-bin"), D8 = join(tmp, "still-ff8");
+    api.create(D8, { width: W, height: H, fps: 24 });
+    await applyLatest(D8, [{ op: "add_clip", track: "overlay", src: so("lo.webp"), at: 0, duration: 1 }]);
+    mkdirSync(bin);
+    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*) echo "ffmpeg version $FAKE_FFMPEG_VERSION Copyright"; exit 0;; *"-f null"*) [ -n "$FAKE_FILE_FAILS" ] || exit 0; echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; *lo.webp*) echo "$FAKE_FFMPEG_ERR" >&2; exit 1;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const decodeWith = (version: string, err = "[dec:webp @ 0x1] Decoding error: Invalid data found when processing input", fileFails = true) => {
+      const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "../src/api.ts"))}); try { await api.frame(${JSON.stringify(D8)}, 0.5, { out: ${JSON.stringify(join(tmp, `ff8-${version}.png`))}, scale: 1 }); console.log("{}"); } catch (e) { console.log(JSON.stringify({ code: e.code, message: e.message, hint: e.hint })); }`;
+      const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_FFMPEG_VERSION: version, FAKE_FFMPEG_ERR: err, FAKE_FILE_FAILS: fileFails ? "1" : "" } });
+      try { return JSON.parse(r.stdout.trim().split("\n").pop()!); } catch { return { stdout: r.stdout, stderr: r.stderr.slice(-500) }; }
+    };
+    const on8 = decodeWith("8.0.1"), on9 = decodeWith("9.0.2");
+    check("a lossy WebP FFmpeg 8.0.x cannot decode: decode_failed naming the FFmpeg found, the hint names 9.0 or newer and 7.1 or older",
+      on8.code === "decode_failed" && on8.message?.includes("8.0.1") && /9\.0 or newer/.test(on8.hint ?? "") && /7\.1 or older/.test(on8.hint ?? ""), on8);
+    check("  under another FFmpeg the same failure is the plain decode error", on9.code === "decode_failed" && !on9.message?.includes("9.0.2") && !/7\.1/.test(on9.hint ?? ""), on9);
+    const lut = decodeWith("8.0.1", "[Parsed_lut3d_0 @ 0x1] 3D LUT is empty", false); // the file alone decodes
+    check("  under FFmpeg 8.0.x a failure outside the webp decoder (a filter) is the plain decode error with ffmpeg's message",
+      lut.code === "decode_failed" && lut.message?.includes("3D LUT is empty") && !lut.message.includes("8.0.1") && !/7\.1/.test(lut.hint ?? ""), lut);
   }
   const { r: res, f: ff1 } = await shot("shape.png", { start: 0.25 });
   check("result: exactly output/t/width/height/alpha/bytes, bytes = file size, no sheet", JSON.stringify(Object.keys(res).sort()) === JSON.stringify(["alpha", "bytes", "height", "output", "t", "width"])
