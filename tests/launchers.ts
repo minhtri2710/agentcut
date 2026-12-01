@@ -3,10 +3,10 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { check, failures, removeTmp } from "./harness.ts";
@@ -225,6 +225,85 @@ check(`package.json scripts: every bun command passes --no-install${bareBun.leng
     check("docs script from a tree without node_modules: AGENTS.md is in sync with GUIDE", readFileSync(join(copy, "AGENTS.md"), "utf8") === readFileSync(join(root, "AGENTS.md"), "utf8"));
   }
   registry.close();
+}
+
+console.log("test runner deadline");
+// running: signal 0 reaches it and, on POSIX, it is not a zombie (a killed process its parent has not reaped yet)
+const alive = (pid: number) => { try { process.kill(pid, 0); } catch { return false; }
+  return process.platform === "win32" || !spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().startsWith("Z"); };
+{ // a suite that hangs is cut at its deadline: it fails by name with the deadline, it and every process under it are killed, and the next suite still runs
+  const d = join(tmp, "runner"), pids = join(d, "pids"), hang = join(d, "hang.ts"), ok = join(d, "ok.ts");
+  mkdirSync(d, { recursive: true });
+  writeFileSync(hang, `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+writeFileSync(${JSON.stringify(pids)}, process.pid + " " + c.pid);
+setInterval(() => {}, 1000);
+`);
+  writeFileSync(ok, `console.log("ok suite ran");\n`);
+  const t0 = performance.now();
+  const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang, ok], { encoding: "utf8", timeout: 30_000 });
+  const secs = (performance.now() - t0) / 1000;
+  const listed = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  let left = listed.filter(alive);
+  for (let i = 0; i < 60 && left.length; i++) { await new Promise((res) => setTimeout(res, 50)); left = listed.filter(alive); }
+  for (const p of left) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
+    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
+    { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
+  // a kill that is refused (not a process already gone) is reported by pid, not counted as done: a preload makes every SIGKILL after the suite's own one fail with EPERM
+  // refuser(k): a preload under which every SIGKILL from the k-th one on (0: the first) throws EPERM
+  const refuser = (k: number) => { const f = join(d, `refuse-${k}.ts`); writeFileSync(f, `const kill = process.kill.bind(process); let n = 0;
+process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" && n++ >= ${k}) throw Object.assign(new Error("refused"), { code: "EPERM" }); return kill(pid, sig); }) as typeof process.kill;
+`); return f; };
+  const refuse = refuser(1);
+  rmSync(pids, { force: true });
+  const rr = spawnSync(process.execPath, ["--no-install", "--preload", refuse, resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000 });
+  const two = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  let suiteUp = two.length === 2 && alive(two[0]);
+  for (let i = 0; i < 60 && suiteUp; i++) { await new Promise((res) => setTimeout(res, 50)); suiteUp = alive(two[0]); }
+  const childUp = two.length === 2 && alive(two[1]);
+  for (const p of two) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite whose child refuses the kill: the suite is killed, and the failure names the child that could not be killed instead of claiming it was",
+    rr.status === 1 && two.length === 2 && !suiteUp && childUp && rr.stderr.includes(`could not be killed: ${two[1]} (EPERM)`) && !rr.stderr.includes("child processes were killed"),
+    { status: rr.status, two, suiteUp, childUp, err: rr.stderr.slice(-400) });
+  // the suite itself refuses the kill: it stays up and never closes, so the runner must not wait for it; it fails by pid and the next suite runs.
+  // Output goes to files: a pipe would stay open as long as the refusing suite, which holds it
+  // the next suite reports whether the refused one is still up while it runs (on Windows it may go when the runner exits)
+  rmSync(pids, { force: true });
+  const next = join(d, "next.ts");
+  writeFileSync(next, `const pid = Number(require("node:fs").readFileSync(${JSON.stringify(pids)}, "utf8").split(" ")[0]);
+const { spawnSync } = require("node:child_process"), alive = ${alive.toString()};
+console.log("refused suite up: " + alive(pid));
+`);
+  const so = join(d, "stuck.out"), se = join(d, "stuck.err"), [fo, fe] = [openSync(so, "w"), openSync(se, "w")], t1 = performance.now();
+  const rs = spawnSync(process.execPath, ["--no-install", "--preload", refuser(0), resolve(root, "scripts/test.ts"), "--timeout", "2", hang, next], { stdio: ["ignore", fo, fe], timeout: 30_000 });
+  const secs1 = (performance.now() - t1) / 1000;
+  closeSync(fo); closeSync(fe);
+  const sOut = readFileSync(so, "utf8"), sErr = readFileSync(se, "utf8");
+  const stuck = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  for (const p of stuck) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite that refuses its own kill: the runner fails it at the deadline naming its pid, and the next suite runs while it is still up",
+    rs.status === 1 && secs1 < 20 && stuck.length === 2 && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("refused suite up: true"),
+    { status: rs.status, signal: rs.signal, secs1, stuck, err: sErr.slice(-400), out: sOut.slice(-200) });
+  // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
+  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
+  check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
+    usage.every((u) => u.status === 2 && !u.stdout.includes("ok suite ran") && u.stderr.includes("--timeout takes")), usage.map((u) => ({ status: u.status, out: u.stdout.slice(-120), err: u.stderr.slice(-160) })));
+}
+if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
+  const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "ps"), "#!/bin/sh\nexec sleep 3600\n", { mode: 0o755 });
+  writeFileSync(hang, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(pids)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`);
+  const t0 = performance.now();
+  const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+  const secs = (performance.now() - t0) / 1000, pid = existsSync(pids) ? Number(readFileSync(pids, "utf8")) : 0;
+  let up = pid > 0 && alive(pid);
+  for (let i = 0; i < 60 && up; i++) { await new Promise((res) => setTimeout(res, 50)); up = alive(pid); }
+  if (up) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite whose process table cannot be read (ps hangs) still fails at its deadline and is killed, within the lookup's bound, and says its child processes were not listed",
+    r.status === 1 && secs < 40 && pid > 0 && !up && r.stderr.includes("timed out after 2s") && r.stderr.includes("could not be listed"), { status: r.status, signal: r.signal, secs, pid, up, err: r.stderr.slice(-400) });
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"}  (${tmp})`);
