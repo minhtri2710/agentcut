@@ -416,6 +416,8 @@ export class FrameSource {
   w: number; h: number; view: [number, number];
   private vf: string[];
   private proc: ChildProcess | null = null;
+  private running = new Set<ChildProcess>(); // every decoder this source started that has not exited: close() waits for all of them
+  private closed = false; // close() was called: no decoder starts after it (a read still in flight fails instead), so the ones close() waits for are all there will be
   private stream: FrameStream | null = null;
   private pos = -1;
   private tip: Buffer | null = null; // the newest frame the running stream produced: the frame at `pos` (null: the stream has produced none since it was spawned)
@@ -533,7 +535,7 @@ export class FrameSource {
   private tailIn(end: number) { return Math.max(0, Math.min(this.o.srcIn ?? 0, end - 2 / this.o.rate)); }
 
   private spawnAt(k: number) {
-    this.close();
+    this.stop();
     this.passEnd = Infinity; this.dry = false; this.hold = null;
     let unsought = false;
     if (this.wraps) { // a stream that starts at a pass's first slot may carry on through the later passes by itself; any other reads its own pass only
@@ -541,7 +543,7 @@ export class FrameSource {
       unsought = k === this.passStart(n) && this.fillsPass();
       if (!unsought) this.passEnd = this.passStart(n + 1) - 1;
     }
-    this.proc = spawn("ffmpeg", this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought), { stdio: ["ignore", "pipe", "pipe"] });
+    this.proc = this.ffmpeg(this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought));
     const proc = this.proc;
     if (!this.lengthCheck) { this.lengthCheck = this.checkLoopLength(); this.lengthCheck.catch(() => {}); } // awaited by readAt; this keeps a read that fails first from leaving it unhandled
     // Decoder text printed before the first frame is out belongs to the frames decoded ahead of the first slot (after a seek into a format whose seek can land mid-GOP, they miss their references)
@@ -572,25 +574,30 @@ export class FrameSource {
     const a = o.kind === "image" ? ["-v", "error", "-nostdin", ...this.input, "-frames:v", "1", "-vf", this.vf.join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"] : this.args(0, mode, at);
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
-    const r = await new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
-      const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+    const r = await this.exec(a);
+    if (endOk && r.status === 0 && !r.out.length) return null;
+    if (r.status !== 0 || r.out.length < n) {
+      // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can. It is that bug only when the file alone does
+      // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
+      const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
+      if (v?.[0] === 8 && v[1] === 0 && (await this.exec(["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
+        throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
+          "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
+      throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
+    }
+    return r.out.subarray(0, n);
+  }
+
+  /** One ffmpeg run to its end through ffmpeg() (close() waits for it): its exit status, stdout and the start of its stderr. */
+  private exec(a: string[]) {
+    return new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
+      const p = this.ffmpeg(a);
       const chunks: Buffer[] = []; let err = "";
       p.stdout!.on("data", (d: Buffer) => chunks.push(d));
       p.stderr!.on("data", (d) => { if (err.length < 2000) err += d; });
       p.on("error", (e) => res({ status: -1, out: Buffer.alloc(0), err: String(e) }));
       p.on("close", (status) => res({ status, out: Buffer.concat(chunks), err }));
     });
-    if (endOk && r.status === 0 && !r.out.length) return null;
-    if (r.status !== 0 || r.out.length < n) {
-      // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can. It is that bug only when the file alone does
-      // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
-      const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
-      if (v?.[0] === 8 && v[1] === 0 && (await run("ffmpeg", ["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
-        throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
-          "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
-      throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
-    }
-    return r.out.subarray(0, n);
   }
 
   /** The last frame of the clip's own stream (null: none), the one a clip that plays to the end of the picture holds: the clip's command started two slots before the end, keeping the final frame. */
@@ -603,7 +610,7 @@ export class FrameSource {
     // a source with no known length has no slot to start from: its last second, whichever frame the grid starts at
     const a = end ? this.args(Math.max(0, Math.floor((end - this.tailIn(end)) * o.rate) - 2), "tail")
       : ["-v", "error", "-nostdin", "-sseof", "-1", ...this.input, "-an", "-sn", "-vf", [`fps=${o.rate}:${FPS_END}`, ...this.vf].join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"];
-    const p = spawn("ffmpeg", a, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = this.ffmpeg(a);
     p.stderr!.resume();
     const fs = new FrameStream(p, this.w * this.h * 4);
     let out: Buffer | null = null;
@@ -711,8 +718,26 @@ export class FrameSource {
     return this.tip!;
   }
 
-  close() {
-    if (this.proc) { try { this.proc.stdout?.destroy(); this.proc.kill("SIGKILL"); } catch { /* ignore */ } }
+  private ffmpeg(args: string[]) {
+    if (this.closed) throw new Error(`decoder for ${this.o.path} started after its source was closed`);
+    const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.running.add(p);
+    const done = () => this.running.delete(p);
+    p.once("exit", done); p.once("error", done);
+    return p;
+  }
+
+  private stop() {
+    const p = this.proc;
     this.proc = null; this.stream = null;
+    if (p) try { p.stdout?.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
+  }
+
+  /** Stops the decoder for good: a read still in flight (a sibling layer's, when another failed) starts no new one, it fails. Resolves once every decoder this source started
+   *  has exited (also those a seek or an earlier close stopped): until then one may hold the source open, and Windows refuses to delete an open file. */
+  close(): Promise<void> {
+    this.closed = true;
+    this.stop();
+    return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {});
   }
 }
