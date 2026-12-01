@@ -386,9 +386,10 @@ try {
   { // per-sentence synthesis: a fake piper that records each call and speaks 0.5 s per word without any pause (a sentence with a comma has a clause pause and a silent tail)
     const binS = join(tmp, "bin-sentences"); mkdirSync(binS);
     writeFileSync(join(binS, "piper"), `#!/bin/sh
-until mkdir "${tmp}/ps.lock" 2>/dev/null; do sleep 0.01; done
+# the shell's noclobber redirect is an O_EXCL create; mkdir is no lock where it is not exclusive (uutils mkdir on Ubuntu 26.04)
+until (set -C; : > "${tmp}/ps.lock") 2>/dev/null; do sleep 0.01; done
 n=$(cat "${tmp}/ps.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${tmp}/ps.n"
-rmdir "${tmp}/ps.lock"
+rm -f "${tmp}/ps.lock"
 cat > "${tmp}/ps.in.$n"
 printf '%s' "$ORT_DISABLE_TELEMETRY" > "${tmp}/ps.ort.$n"
 [ "$(cat "${tmp}/ps.fail" 2>/dev/null)" = "$n" ] && { echo "boom" >&2; exit 1; }

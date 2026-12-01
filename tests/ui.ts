@@ -109,6 +109,30 @@ for (const t of frameSequence) {
   frameIdentity.push({ t, status: cached.status, same: cached.body.equals(fresh.data), bytes: cached.body.length, expected: fresh.data.length });
 }
 check("reused /api/frame bytes match fresh renderers across ascending, descending, and jump seeks", frameIdentity.every((x) => x.status === 200 && x.same), frameIdentity);
+{ // a hand-edited invalid project.json: a reused frame reports the invalid timeline, even for a time past its end
+  const file = join(dir, "project.json"), good = readFileSync(file, "utf8"), bad = JSON.parse(good);
+  bad.tracks.find((t: any) => t.id === "main").clips[0].not_a_field = 1;
+  writeFileSync(file, JSON.stringify(bad));
+  const r = await raw("/api/frame?t=999&scale=0.25");
+  writeFileSync(file, good);
+  const e = r.type === "application/json" ? JSON.parse(r.body.toString()).error : undefined;
+  check("/api/frame of an invalid timeline is 422 invalid_timeline, not a time error", r.status === 422 && e?.code === "invalid_timeline", { status: r.status, error: e });
+}
+{ // a request queued on a cached Renderer that then fails starts over from the project as it is now (here shrunk from 4 s to 1 s), and its answer is that timeline's
+  const { renderCachedFrame } = await import("../src/frame-cache.ts");
+  const tlOf = (revision: number, duration: number) => ({ revision, settings: { fps: 30, duration }, tracks: [], assets: {} }) as any;
+  let current = tlOf(1, 4), made = 0;
+  const p: any = { root: join(tmp, "retry-fake"), load: () => current, requireValid: () => {}, absolutized: (x: any) => x };
+  const renderMod: any = async () => ({
+    encodeStill: (b: Buffer) => b,
+    Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2, 1); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
+  });
+  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
+  const [a, b, c]: any[] = await Promise.all([ask(0.5), ask(0.5), ask(2)]);
+  const shown = (x: any) => x instanceof Error ? { error: String(x), code: (x as any).code } : { ...x, data: String(x.data) };
+  check("requests queued on a failing cached Renderer are answered from the reloaded project: its revision, and a time past its new end is refused",
+    a instanceof Error && b.revision === 2 && b.t === 0.5 && String(b.data) === "made by renderer 2" && c?.code === "bad_value", { a: shown(a), b: shown(b), c: shown(c) });
+}
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });
   await api.apply(layersDir, Array.from({ length: 3 }, () => ({ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2.5 })), { revision: madeLayers.revision });
