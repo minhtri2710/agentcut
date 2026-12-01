@@ -158,8 +158,10 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
   // starts inside that span and ends where it ends there. That is the speech segment's start or end when the voice pauses at that side of the sentence,
   // the span's own when it runs on (a voice may pause only after a sentence, as Linh on macOS does: then only the ends tell a caption placed over speech from one spread over the span).
   const spans = (await AN.tts(text, join(tmp, "tts-spans.wav"), "Linh")).sentences;
-  const onset = (s: { start: number; end: number }) => { const g = segs.find(([, y]) => y > s.start + 0.05); return g ? Math.max(g[0], s.start) : NaN; };
-  const offset = (s: { start: number; end: number }) => { const g = segs.findLast(([x]) => x < s.end - 0.05); return g ? Math.min(g[1], s.end) : NaN; };
+  // the speech inside a sentence's span (more than 0.05 s of it); a sentence with none starts and ends at its span's own edges
+  const inside = (s: { start: number; end: number }) => segs.map(([x, y]) => [Math.max(x, s.start), Math.min(y, s.end)]).filter(([x, y]) => y - x > 0.05);
+  const onset = (s: { start: number; end: number }) => inside(s)[0]?.[0] ?? s.start;
+  const offset = (s: { start: number; end: number }) => inside(s).at(-1)?.[1] ?? s.end;
   const lasts = cap.words.filter((w: any, i: number) => i === cap.words.length - 1 || /[.!?]$/.test(w.text));
   check(`voiceover ${r.duration.toFixed(2)} s: 3 sentences whose spans add up to it`, r.duration > 3 && spans.length === 3 && Math.abs(spans[2].end - r.duration) < 1 / 30, { spans, duration: r.duration });
   check("each sentence's caption starts where its speech starts and ends where it ends (not inside a pause)",
