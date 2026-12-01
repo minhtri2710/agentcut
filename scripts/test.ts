@@ -12,10 +12,11 @@ const SUITES = ["ffmpeg-version", "smoke", "mcp", "edit-ops", "compound", "codec
 let timeoutS = 1200;
 const args: string[] = [];
 for (let i = 2; i < process.argv.length; i++) {
-  if (process.argv[i] === "--timeout" && process.argv[i + 1]) timeoutS = Number(process.argv[++i]);
+  if (process.argv[i] === "--timeout") timeoutS = Number(process.argv[++i]); // no value: NaN, refused below
   else args.push(process.argv[i]);
 }
-if (!(timeoutS > 0)) { console.error("--timeout takes a number of seconds above 0"); process.exit(2); }
+// a timer holds at most 2^31-1 ms: a longer deadline would fire at once
+if (!(timeoutS > 0 && timeoutS * 1000 <= 2 ** 31 - 1)) { console.error("--timeout takes a number of seconds above 0 and at most 2147483.647"); process.exit(2); }
 const suites = args.length ? args : SUITES;
 
 // the process table is read within this time: a lookup that hangs (ps, PowerShell) must not hold the deadline up, the suite is then killed without its tree
@@ -28,22 +29,25 @@ function procTable(): number[][] | undefined {
     : spawnSync("ps", ["-A", "-o", "pid=,ppid="], opts);
   return r.status === 0 ? r.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((row) => row.length === 2 && row.every((n) => n > 0)) : undefined;
 }
-/** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented). False when the tree could not be listed: only `pid` was killed. */
-function killTree(pid: number): boolean {
-  const t = procTable(), all = [pid];
+/** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
+ *  listed: false when the tree could not be listed (only `pid` was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
+function killTree(pid: number): { listed: boolean; failed: string[] } {
+  const t = procTable(), all = [pid], failed: string[] = [];
   for (let i = 0; i < all.length; i++) for (const [c, p] of t ?? []) if (p === all[i] && !all.includes(c)) all.push(c);
-  for (const p of all) try { process.kill(p, "SIGKILL"); } catch { /* already gone */ }
-  return t !== undefined;
+  for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
+  return { listed: t !== undefined, failed };
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
   const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
-  let timedOut = false, tree = true;
-  const timer = setTimeout(() => { timedOut = true; if (ch.pid !== undefined) tree = killTree(ch.pid); }, timeoutS * 1000);
+  let timedOut = false, killed = { listed: true, failed: [] as string[] };
+  const timer = setTimeout(() => { timedOut = true; if (ch.pid !== undefined) killed = killTree(ch.pid); }, timeoutS * 1000);
   const end = (fail?: string) => { clearTimeout(timer); done(fail); };
   ch.once("error", (e) => end(`${s} (${e.message})`));
-  ch.once("close", (status, signal) => end(timedOut ? `${s} (timed out after ${timeoutS}s: ${tree ? "it and its child processes were killed" : "it was killed; its child processes could not be listed, so any left running were not"})`
+  const how = () => killed.failed.length ? `these could not be killed: ${killed.failed.join(", ")}${killed.listed ? "" : "; its child processes could not be listed either"}`
+    : killed.listed ? "it and its child processes were killed" : "it was killed; its child processes could not be listed, so any left running were not";
+  ch.once("close", (status, signal) => end(timedOut ? `${s} (timed out after ${timeoutS}s: ${how()})`
     : status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined));
 });
 

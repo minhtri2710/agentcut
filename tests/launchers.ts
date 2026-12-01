@@ -251,6 +251,25 @@ setInterval(() => {}, 1000);
   check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
     r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
     { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
+  // a kill that is refused (not a process already gone) is reported by pid, not counted as done: a preload makes every SIGKILL after the suite's own one fail with EPERM
+  const refuse = join(d, "refuse.ts");
+  writeFileSync(refuse, `const kill = process.kill.bind(process); let n = 0;
+process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" && n++ > 0) throw Object.assign(new Error("refused"), { code: "EPERM" }); return kill(pid, sig); }) as typeof process.kill;
+`);
+  rmSync(pids, { force: true });
+  const rr = spawnSync(process.execPath, ["--no-install", "--preload", refuse, resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000 });
+  const two = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  let suiteUp = two.length === 2 && alive(two[0]);
+  for (let i = 0; i < 60 && suiteUp; i++) { await new Promise((res) => setTimeout(res, 50)); suiteUp = alive(two[0]); }
+  const childUp = two.length === 2 && alive(two[1]);
+  for (const p of two) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite whose child refuses the kill: the suite is killed, and the failure names the child that could not be killed instead of claiming it was",
+    rr.status === 1 && two.length === 2 && !suiteUp && childUp && rr.stderr.includes(`could not be killed: ${two[1]} (EPERM)`) && !rr.stderr.includes("child processes were killed"),
+    { status: rr.status, two, suiteUp, childUp, err: rr.stderr.slice(-400) });
+  // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
+  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
+  check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
+    usage.every((u) => u.status === 2 && !u.stdout.includes("ok suite ran") && u.stderr.includes("--timeout takes")), usage.map((u) => ({ status: u.status, out: u.stdout.slice(-120), err: u.stderr.slice(-160) })));
 }
 if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
   const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
