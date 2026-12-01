@@ -19,3 +19,15 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Throwing progress callback, 2 workers, 30 renders
         run: bun --no-install --preload ./diag/rm-hook.ts diag/ebusy.ts
+      - name: Same, with a process snapshot when the removal begins (adds ~1 s before it)
+        run: bun --no-install --preload ./diag/rm-hook.ts diag/ebusy.ts
+        env:
+          SNAP: "1"
+      - name: Defender status
+        run: Get-MpComputerStatus | Select-Object AMServiceEnabled,RealTimeProtectionEnabled,OnAccessProtectionEnabled | Format-List
+      - name: Same 30 renders with the temp dir excluded from Defender
+        run: |
+          Add-MpPreference -ExclusionPath $env:TEMP
+          Add-MpPreference -ExclusionPath (Resolve-Path $env:TEMP).Path
+          (Get-MpPreference).ExclusionPath
+          bun --no-install --preload ./diag/rm-hook.ts diag/ebusy.ts

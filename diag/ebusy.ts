@@ -27,6 +27,6 @@ for (let i = 0; i < 30; i++) {
   try { await renderVideo(tl(), p.root, join(P, "renders", `pg${i}.mp4`), { workers: 2, end: 1, progress: () => { throw new Error("progress boom"); } }); }
   catch (e: any) { msg = e.code === "EBUSY" ? "EBUSY" : e.message; }
   tally[msg] = (tally[msg] ?? 0) + 1;
-  if (msg === "EBUSY") { await new Promise((r) => setTimeout(r, 2000)); console.log(`  run ${i}: 2 s after the EBUSY, procs:\n${procs()}`); }
+
 }
-console.log("rmSync hook calls:", (globalThis as any).__rmCalls, "tally:", JSON.stringify(tally));
+console.log("rmSync hook calls:", (globalThis as any).__rmCalls, "tally:", JSON.stringify(tally), "ms until a retry removed it:", JSON.stringify((globalThis as any).__waits));
