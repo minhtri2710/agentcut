@@ -1045,10 +1045,12 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
 `);
         writeFileSync(join(bin, "devin"), `#!/bin/sh\nexec "${process.execPath}" "${acpJs}" "$@"\n`, { mode: 0o755 });
         const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
+        const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
         const na = events.length;
         await jget("/api/chat/reset", { method: "POST", body: {} });
         await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
-        const done1 = await idle(), l1 = logged(), first1 = since(na);
+        const done1 = await settled(na), l1 = logged(), first1 = since(na);
         const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
         const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
         check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
@@ -1063,7 +1065,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         writeFileSync(acpLog, "");
         const nb = events.length;
         await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
-        const done2 = await idle(), l2 = logged(), second = since(nb);
+        const done2 = await settled(nb), l2 = logged(), second = since(nb);
         check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
           done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
           && l2.find((x) => x.method === "session/prompt")?.params?.prompt?.[0]?.text === "and again" && !second.some((e) => e.kind === "text" && /OLD REPLAY/.test(e.text)), { l2, second });
@@ -1071,7 +1073,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         await jget("/api/chat/reset", { method: "POST", body: {} });
         const nn = events.length;
         await jget("/api/chat", { method: "POST", body: { message: "no code mode", cli: "devin" } });
-        const done3 = await idle(), third = since(nn), last = third.at(-1);
+        const done3 = await settled(nn), third = since(nn), last = third.at(-1);
         check("  an agent that will not switch to Code mode is never prompted: the message ends with an error",
           done3 && last?.kind === "done" && /accept-edits/.test(last.error ?? "") && !logged().some((x) => x.method === "session/prompt"), { third, log: logged() });
       }
