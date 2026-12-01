@@ -273,8 +273,8 @@ process.kill = ((pid: number, sig?: string | number) => { if (sig === "SIGKILL" 
   rmSync(pids, { force: true });
   const next = join(d, "next.ts");
   writeFileSync(next, `const pid = Number(require("node:fs").readFileSync(${JSON.stringify(pids)}, "utf8").split(" ")[0]);
-let up = true; try { process.kill(pid, 0); } catch { up = false; }
-console.log("refused suite up: " + up);
+const { spawnSync } = require("node:child_process"), alive = ${alive.toString()};
+console.log("refused suite up: " + alive(pid));
 `);
   const so = join(d, "stuck.out"), se = join(d, "stuck.err"), [fo, fe] = [openSync(so, "w"), openSync(se, "w")], t1 = performance.now();
   const rs = spawnSync(process.execPath, ["--no-install", "--preload", refuser(0), resolve(root, "scripts/test.ts"), "--timeout", "2", hang, next], { stdio: ["ignore", fo, fe], timeout: 30_000 });
