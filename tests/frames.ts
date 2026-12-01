@@ -241,7 +241,7 @@ const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null)
   // that waited only for the current decoder would answer within microtasks, before the stopped one's exit can be seen
   const before = (b as any).proc, PATH = process.env.PATH;
   (b as any).hw = true; // the failed start then asks for the software retry, which a read still in flight would start after the close
-  process.env.PATH = "";
+  process.env.PATH = join(tmp, "no-such-dir"); // a missing folder only: with an empty PATH, ubuntu CI still started ffmpeg
   const reading = b.readAt(2 / 30).catch(() => null);
   process.env.PATH = PATH;
   const after = (b as any).proc;
