@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, ls
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { EditError } from "../src/model.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-writes-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -737,6 +737,16 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
   const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
   check("removeTemp retries a temp that is busy twice: removed on the third try after the 50 and 100 ms waits, with nothing on stderr",
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // settled (tests/harness.ts), which every suite's final removeTmp goes through: a busy error is retried, any other one is thrown at once
+  const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
+  let busy = 0, other = 0, always = 0;
+  const got = await settled(() => ++busy <= 2 ? fail("EBUSY") : "ok");
+  const enoent = await settled(() => { other++; return fail("ENOENT"); }).catch((e) => e.code);
+  const t0 = performance.now(), last = await settled(() => { always++; return fail("EPERM"); }).catch((e) => e.code), ms = performance.now() - t0;
+  check("settled: busy twice is returned on the third try; ENOENT is thrown on the first; EPERM on every try is thrown after 41 tries (about 2 s)",
+    got === "ok" && busy === 3 && enoent === "ENOENT" && other === 1 && last === "EPERM" && always === 41 && ms >= 1900, { busy, other, always, ms });
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
