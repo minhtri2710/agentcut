@@ -382,6 +382,11 @@ function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
     call: async (name: string, args: Record<string, unknown> = {}) => JSON.parse((await rpc("tools/call", { name, arguments: args })).result.content.find((c: any) => c.type === "text").text),
   };
 }
+// The server's stop. Windows has no signal a process can catch: process.kill(pid, "SIGTERM") there is TerminateProcess (exit code 1, no handler
+// runs), so there the stop rows use the server's other stop, stdin EOF, which runs the same shutdown and exits 0.
+const win = process.platform === "win32";
+const STOP = win ? "stdin EOF" : "SIGTERM", STOP_CODE = win ? 0 : 143;
+const stopServer = (srv: ReturnType<typeof mcpProc>) => { if (win) srv.child.stdin.end(); else process.kill(srv.pid, "SIGTERM"); };
 /** what a render left in <project>/.agentcut/tmp */
 const renderTmpLeft = (proj: string) => (existsSync(join(proj, ".agentcut", "tmp")) ? readdirSync(join(proj, ".agentcut", "tmp")) : []);
 const partsIn = (d: string) => (existsSync(d) ? readdirSync(d).filter((f) => f.includes(".part-")) : []);
@@ -410,7 +415,7 @@ console.log("render output is atomic");
     check(`${name}: output is complete and no part file is left`, r.output === f && statSync(f).size === r.size_bytes && r.size_bytes > 0 && !partsIn(dir).length, { r: r.output, files: readdirSync(dir) });
   }
 
-  // R1b: the server is stopped (SIGTERM) while a one-worker render runs: nothing is left at the output path, no part file, no render temp
+  // R1b: the server is stopped (SIGTERM; stdin EOF on Windows) while a one-worker render runs: nothing is left at the output path, no part file, no render temp
   const big = join(m, "big.mp4"), killed = join(tmp, "killed-out"), ko = join(killed, "out.mp4"), P5 = join(tmp, "proj-term");
   ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=6", "-pix_fmt", "yuv420p", big);
   const srv = mcpProc({ AGENTCUT_UV: fake });
@@ -419,10 +424,10 @@ console.log("render output is atomic");
   await srv.call("apply_ops", { revision: made5.revision, ops: [{ op: "add_clip", track: "main", src: big, at: 0, duration: 5.9 }] });
   const job = await srv.call("render", { output: ko, wait_seconds: 0 });
   const sawPart = await until(() => partsIn(killed).length > 0, 30_000);
-  process.kill(srv.pid, "SIGTERM");
+  stopServer(srv);
   await until(() => srv.exit, 10_000);
   await sleep(700);
-  check("R1b: SIGTERM mid-render: a part file was in progress; afterwards no output, no part file, no render temp", job.ok && sawPart && !existsSync(ko) && !partsIn(killed).length && !renderTmpLeft(P5).length, { job, sawPart, out: existsSync(killed) ? readdirSync(killed) : null, tmp: renderTmpLeft(P5), exit: srv.exit });
+  check(`R1b: ${STOP} mid-render: a part file was in progress; afterwards no output, no part file, no render temp`, job.ok && sawPart && !existsSync(ko) && !partsIn(killed).length && !renderTmpLeft(P5).length, { job, sawPart, out: existsSync(killed) ? readdirSync(killed) : null, tmp: renderTmpLeft(P5), exit: srv.exit });
 }
 
 // ---------------------------------------------------------------- undo / redo history
@@ -547,7 +552,7 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
-  if (how === "term") process.kill(srv.pid, "SIGTERM"); else srv.child.stdin.end();
+  if (how === "term") stopServer(srv); else srv.child.stdin.end();
   const exited = await until(() => srv.exit, 10_000);
   const exitMs = srv.exit ? srv.exit.at - t0 : Infinity;
   const gone = await until(() => procs.every((p) => !isAlive(p)), Math.max(0, 3000 - (performance.now() - t0)));
@@ -559,21 +564,21 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
 const clean = (r: Awaited<ReturnType<typeof stopDuring>>) => !r.parts.length && !r.tmpLeft.length && !r.outLeft.length && !r.osTmpLeft.length;
 const sec = (r: { exitMs: number }) => `${(r.exitMs / 1000).toFixed(2)}s`;
 for (const [kind, how, workers, name] of [
-  ["prepare", "term", 2, "R2: SIGTERM during a slow prepare"],
-  ["render", "term", 2, "R2: SIGTERM during a multi-worker render"],
+  ["prepare", "term", 2, `R2: ${STOP} during a slow prepare`],
+  ["render", "term", 2, `R2: ${STOP} during a multi-worker render`],
   ["prepare", "eof", 2, "R6: stdin EOF during a slow prepare"],
   ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
   ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
   const r = await stopDuring(kind, how, "silent", workers);
-  const want = how === "term" ? 143 : 0;
+  const want = how === "term" ? STOP_CODE : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
     r.working && r.exited && r.exitMs < 3000 && r.code === want && r.gone && clean(r), r);
 }
 for (const mode of ["silent", "stubborn", "deaf"]) {
   const r = await stopDuring("prepare", "term", mode);
-  check(`R3: SIGTERM, helper '${mode}' (${{ silent: "dies on SIGTERM", stubborn: "ignores SIGTERM, leaves on stdin EOF", deaf: "ignores both: SIGKILL" }[mode]}): the helper and its ffmpeg children (${r.procs.length} processes) are dead, server exited in ${sec(r)}`,
-    r.working && r.procs.length >= 3 && r.exited && r.exitMs < 3000 && r.code === 143 && r.gone && clean(r), r);
+  check(`R3: ${STOP}, helper '${mode}' (${{ silent: "dies on SIGTERM", stubborn: "ignores SIGTERM, leaves on stdin EOF", deaf: "ignores both: SIGKILL" }[mode]}): the helper and its ffmpeg children (${r.procs.length} processes) are dead, server exited in ${sec(r)}`,
+    r.working && r.procs.length >= 3 && r.exited && r.exitMs < 3000 && r.code === STOP_CODE && r.gone && clean(r), r);
 }
 
 // DL-02 / DL-07: a tool call the server has accepted around the stop always gets its reply before the server exits (exit code unchanged).
@@ -584,8 +589,8 @@ for (const mode of ["silent", "stubborn", "deaf"]) {
 // `.term` line), which the server writes after it began its stop: a signal and a stdin line a few ms apart have no order. A request sent
 // 2 ms before the signal may be read before it (then it starts a helper the stop aborts: 1 or 2, by whether that helper logged before it was signalled) or after (1).
 for (const [shift, own, name] of [
-  [-30, false, "a second prepare on the running job's project, sent 30 ms before SIGTERM, is answered `aborted` before the server exits (143)"],
-  [-2, true, "a prepare on another project, sent 2 ms before SIGTERM, is answered `aborted` before the server exits (143), at most 2 helpers"],
+  [-30, false, `a second prepare on the running job's project, sent 30 ms before ${STOP}, is answered \`aborted\` before the server exits (${STOP_CODE})`],
+  [-2, true, `a prepare on another project, sent 2 ms before ${STOP}, is answered \`aborted\` before the server exits (${STOP_CODE}), at most 2 helpers`],
   [null, true, "a prepare on another project, sent once the helper has been told to stop, is answered `aborted` before the server exits (143) and starts no helper"],
 ] as const) {
   const tag = shift ?? "stopped", proj = join(tmp, `proj-late${tag}`), proj2 = join(tmp, `proj-late${tag}-b`);
@@ -608,14 +613,14 @@ for (const [shift, own, name] of [
     process.kill(srv.pid, "SIGTERM");
     termSeen = await until(() => existsSync(`${uvLog}.term`), 1000); // the deaf helper is killed 1.5 s after the abort
     if (termSeen) { sent = send(); srv.call("cancel_job", { job_id: first.job_id }).then((r) => { cancelled = r; }); } // inside the shutdown window, on a job the shutdown has aborted
-  } else { sent = send(); await sleep(-shift); process.kill(srv.pid, "SIGTERM"); }
+  } else { sent = send(); await sleep(-shift); stopServer(srv); }
   await until(() => srv.exit, 10_000);
   await Promise.race([sent, sleep(200)]); // a reply written before the exit is already in the pipe
   const exitMs = srv.exit ? Math.round(srv.exit.at - t0) : null;
   const logLines = readFileSync(uvLog, "utf8").trim().split("\n"), helpers = logLines.length;
   for (const p of new Set([...procs, ...logLines.join(" ").split(/\s+/).filter(Boolean).map(Number)])) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // the log again: a helper the server started later outlives it
   check(`DL-02/DL-07: ${name}`,
-    working && (shift === null ? termSeen : true) && late?.status === "failed" && late.error?.code === "aborted" && srv.exit?.code === 143 && (shift === -2 ? helpers <= 2 : helpers === 1), { late, helpers, exitMs, lateMs, termSeen, exit: srv.exit });
+    working && (shift === null ? termSeen : true) && late?.status === "failed" && late.error?.code === "aborted" && srv.exit?.code === (shift === null ? 143 : STOP_CODE) && (shift === -2 ? helpers <= 2 : helpers === 1), { late, helpers, exitMs, lateMs, termSeen, exit: srv.exit });
   if (shift === null) check("DL-02: a cancel_job sent once the helper has been told to stop leaves the job failed with code aborted, not cancelled", termSeen && cancelled?.status === "failed" && cancelled.ok === false && cancelled.error?.code === "aborted", { termSeen, cancelled });
 }
 {
@@ -623,8 +628,8 @@ for (const [shift, own, name] of [
   check("jobs stopped by a server shutdown (failed, code aborted) are not logged as job errors", logged.some((e) => e.type === "call") && !logged.some((e) => e.type === "job"), logged.filter((e) => e.type === "job"));
 }
 
-// DM-01: a reply bigger than the pipe buffer, read late by a client that is paused when SIGTERM arrives, still arrives whole (the shutdown waits
-// for stdout to take it); the exit code stays 143. DM-02: a reader that went away does not change the exit code.
+// DM-01: a reply bigger than the pipe buffer, read late by a client that is paused when the stop arrives, still arrives whole (the shutdown waits
+// for stdout to take it); the exit code stays the stop's. DM-02: a reader that went away does not change the exit code.
 {
   const big = join(tmp, "big.png");
   ff("-f", "lavfi", "-i", "nullsrc=s=1200x1000,geq=r='random(1)*255':g='random(2)*255':b='random(3)*255'", "-frames:v", "1", big);
@@ -635,7 +640,7 @@ for (const [shift, own, name] of [
   const reply = srv.rpc("tools/call", { name: "view_image", arguments: { path: big } });
   await sleep(500); // the server has written what the pipe takes and is waiting for the rest to drain
   const t0 = performance.now();
-  process.kill(srv.pid, "SIGTERM");
+  stopServer(srv);
   await sleep(400);
   const aliveBeforeRead = !srv.exit;
   const exited = () => srv.exit; // read after the awaits: the getter is not narrowed by the check above
@@ -643,8 +648,8 @@ for (const [shift, own, name] of [
   const msg: any = await Promise.race([reply, sleep(10_000).then(() => null)]);
   await until(() => srv.exit, 10_000);
   const got = msg?.result?.content?.[0]?.data?.length ?? 0;
-  check(`DM-01: a ${(bytes / 1e6).toFixed(1)} MB image reply, client paused at SIGTERM and reading 400 ms later, arrives whole; exit 143`,
-    aliveBeforeRead && got === Math.ceil(bytes / 3) * 4 && exited()?.code === 143, { bytes, got, aliveBeforeRead, exit: exited(), exitMs: exited() ? Math.round(exited()!.at - t0) : null });
+  check(`DM-01: a ${(bytes / 1e6).toFixed(1)} MB image reply, client paused at ${STOP} and reading 400 ms later, arrives whole; exit ${STOP_CODE}`,
+    aliveBeforeRead && got === Math.ceil(bytes / 3) * 4 && exited()?.code === STOP_CODE, { bytes, got, aliveBeforeRead, exit: exited(), exitMs: exited() ? Math.round(exited()!.at - t0) : null });
 }
 {
   const srv = mcpProc({});
@@ -653,9 +658,9 @@ for (const [shift, own, name] of [
   srv.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "guide", arguments: {} } }) + "\n");
   await sleep(500);
   const diedEarly = !!srv.exit;
-  if (!diedEarly) process.kill(srv.pid, "SIGTERM");
+  if (!diedEarly) stopServer(srv);
   await until(() => srv.exit, 10_000);
-  check("DM-02: stdout closed by the reader (EPIPE on a reply), then SIGTERM: the server stays up until the stop and exits 143", !diedEarly && (srv.exit as typeof srv.exit)?.code === 143, { diedEarly, exit: srv.exit });
+  check(`DM-02: stdout closed by the reader (EPIPE on a reply), then ${STOP}: the server stays up until the stop and exits ${STOP_CODE}`, !diedEarly && (srv.exit as typeof srv.exit)?.code === STOP_CODE, { diedEarly, exit: srv.exit });
 }
 
 // cancel_job and the client's own cancel: a job stops on request, its part file, temp files and reserved output name are gone when cancel_job replies,
@@ -669,6 +674,7 @@ console.log("cancel a render or prepare job");
   await srv.init();
   const tc = (name: string, args: Record<string, unknown>) => srv.call(name, args).catch((e) => ({ ok: false, error: { code: "call_failed", message: String(e) } })) as Promise<any>;
   const stray = (d: string) => (existsSync(d) ? readdirSync(d) : []);
+  const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
 
   // a default-named render holds a 0-byte file under its final name while it runs
   {
@@ -754,7 +760,6 @@ ${passThrough(realBin("ffmpeg"))}`);
     const tone = join(m, "with-audio.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const mkAudio = async (name: string) => { const P = join(tmp, name); api.create(P, { preset: "720p" }); await applyLatest(P, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]); return P; };
-    const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
 
     // MCP: cancel_job while the loudness pass runs
     {
@@ -779,7 +784,14 @@ ${passThrough(realBin("ffmpeg"))}`);
       process.kill(r.pid, "SIGTERM");
       await until(() => r.exit, 20_000);
       const j = (() => { try { return JSON.parse(r.out); } catch { return null; } })();
-      check("SIGTERM to a CLI render after its output was written: the ok:true result with the skip marks, the file stays, the process ends by SIGTERM", held && j?.ok === true && /skipped/.test(j.loudness_error ?? "") && existsSync(j.output) && statSync(j.output).size > 0 && stray(D).filter((f) => f.endsWith(".mp4")).length === 1 && r.exit?.signal === "SIGTERM" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
+      // Windows: the kill is TerminateProcess, so the CLI prints nothing; what it had already written must stay whole
+      if (win) {
+        const done = stray(D).filter((f) => !f.includes(".part-"));
+        check("CLI render killed after its output was written (Windows: TerminateProcess): the output stays whole, with its picture and sound; no part file",
+          held && done.length === 1 && streams(join(D, done[0])) === "audio,video" && !stray(D).some((f) => f.includes(".part-")), { held, files: stray(D), exit: r.exit });
+      } else {
+        check("SIGTERM to a CLI render after its output was written: the ok:true result with the skip marks, the file stays, the process ends by SIGTERM", held && j?.ok === true && /skipped/.test(j.loudness_error ?? "") && existsSync(j.output) && statSync(j.output).size > 0 && stray(D).filter((f) => f.endsWith(".mp4")).length === 1 && r.exit?.signal === "SIGTERM" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
+      }
     }
     // a second signal during a CLI render, while the first one is still stopping it (the stand-in holds the audio mix and ignores signals): one JSON object, the
     // process ends by the second signal at once and cleans nothing, so the render's temp dir stays; `cache prune` removes it once the process is gone
@@ -828,7 +840,22 @@ ${passThrough(realBin("ffmpeg"))}`);
     process.kill(r.pid, "SIGTERM");
     await until(() => r.exit, 20_000);
     const lines = r.out.trim().split("\n"), j = (() => { try { return lines.length === 1 ? JSON.parse(lines[0]) : null; } catch { return null; } })();
-    check("SIGTERM to a CLI render: one JSON object with code aborted, the process ends by SIGTERM, renders/ is empty and no render temp is left", sawPart && j?.ok === false && j.error.code === "aborted" && r.exit?.signal === "SIGTERM" && r.exit.code === null && !stray(R).length && !renderTmpLeft(P).length, { sawPart, out: r.out, exit: r.exit, left: stray(R), tmp: renderTmpLeft(P) });
+    if (win) {
+      // Windows: the kill is TerminateProcess, so the CLI cleans nothing up. The final name holds no partial picture (only the 0-byte name the render
+      // reserved), and the next render to that name removes what the dead one left: its part file (sweepParts) and its render temp (sweepStale)
+      const left = stray(R), reserved = left.find((f) => !f.includes(".part-"));
+      check("CLI render killed mid-render (Windows: TerminateProcess): the output name holds only the 0-byte reservation; its part file and render temp remain",
+        sawPart && !!reserved && statSync(join(R, reserved)).size === 0 && left.some((f) => f.includes(".part-")) && renderTmpLeft(P).length === 1, { sawPart, exit: r.exit, left, tmp: renderTmpLeft(P) });
+      if (reserved) {
+        const again = cli(P, ["render", "--no-sheet", "--quiet", "--draft", "-o", join(R, reserved)]);
+        await until(() => again.exit, 180_000);
+        const j2 = (() => { try { return JSON.parse(again.out); } catch { return null; } })();
+        check("  the next render to that name removes the dead render's part file and render temp, and writes the whole output",
+          j2?.ok === true && statSync(join(R, reserved)).size > 0 && streams(join(R, reserved)) === "video" && stray(R).join() === reserved && !renderTmpLeft(P).length, { j2, left: stray(R), tmp: renderTmpLeft(P) });
+      }
+    } else {
+      check("SIGTERM to a CLI render: one JSON object with code aborted, the process ends by SIGTERM, renders/ is empty and no render temp is left", sawPart && j?.ok === false && j.error.code === "aborted" && r.exit?.signal === "SIGTERM" && r.exit.code === null && !stray(R).length && !renderTmpLeft(P).length, { sawPart, out: r.out, exit: r.exit, left: stray(R), tmp: renderTmpLeft(P) });
+    }
     const gone = await until(() => procs.every((p) => !isAlive(p)), 3000); // a SIGKILLed decoder answers kill(pid, 0) until it is reaped
     check("  and its render workers are gone", procs.length > 0 && gone, procs.filter(isAlive));
     for (const p of procs) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
@@ -847,10 +874,11 @@ else {
 }`);
     const r = cli(P, ["frame", "1"], { PATH: `${bin}${delimiter}${process.env.PATH}` }, true);
     const decoding = await until(() => existsSync(mark), 60_000);
-    process.kill(-r.pid, "SIGINT");
+    try { process.kill(-r.pid, "SIGINT"); } catch { /* no process group to signal (Windows): the row fails below */ }
     await until(() => r.exit, 20_000);
     const j = (() => { try { return JSON.parse(r.out); } catch { return null; } })();
     check("SIGINT to the process group of a CLI frame whose decoder fails: one JSON object with code aborted, the process ends by SIGINT", decoding && j?.ok === false && j.error.code === "aborted" && r.exit?.signal === "SIGINT" && r.exit.code === null, { decoding, out: r.out.slice(0, 300), exit: r.exit });
+    if (!r.exit) r.child.kill("SIGKILL"); // a signal that did not arrive must not leave the CLI running
   }
   // a command that does not end after the first signal is reported after a bound; a second signal prints the one JSON object and exits at once
   {
