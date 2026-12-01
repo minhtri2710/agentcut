@@ -1,6 +1,6 @@
 // `bun run test`: every suite one at a time, in order; a failing suite does not hide the later ones. Exit 1 if any failed, and name them at the end.
 // Suite files may be given as arguments (paths) instead of the default list. Each suite's own output is passed through unchanged.
-// `--timeout S`: a suite's deadline in seconds.
+// `--timeout S` or `--timeout=S`: a suite's deadline in seconds.
 import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ let timeoutS = 1200;
 const args: string[] = [];
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--timeout") timeoutS = Number(process.argv[++i]); // no value: NaN, refused below
+  else if (process.argv[i].startsWith("--timeout=")) timeoutS = Number(process.argv[i].slice(10)); // "--timeout=": 0, refused below
   else args.push(process.argv[i]);
 }
 // a timer holds at most 2^31-1 ms: a longer deadline would fire at once
@@ -21,19 +22,26 @@ const suites = args.length ? args : SUITES;
 
 // the process table is read within this time: a lookup that hangs (ps, PowerShell) must not hold the deadline up, the suite is then killed without its tree
 const LOOKUP_MS = 20_000;
-/** [pid, parent pid] of every process, read once; undefined when the lookup failed to start, failed or timed out */
+/** [pid, parent pid, start time in ms] of every process, read once; undefined when the lookup failed to start, failed or timed out.
+ *  Windows gives the start to the ms, ps (lstart, in the C locale) to the second; a process with no start time (the system's own) gets 0 */
 function procTable(): number[][] | undefined {
-  const opts = { encoding: "utf8" as const, timeout: LOOKUP_MS, killSignal: "SIGKILL" as const };
-  const r = process.platform === "win32"
-    ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], opts)
-    : spawnSync("ps", ["-A", "-o", "pid=,ppid="], opts);
-  return r.status === 0 ? r.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((row) => row.length === 2 && row.every((n) => n > 0)) : undefined;
+  const win = process.platform === "win32", opts = { encoding: "utf8" as const, timeout: LOOKUP_MS, killSignal: "SIGKILL" as const, env: { ...process.env, LC_ALL: "C" } };
+  const r = win
+    ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 })\" }"], opts)
+    : spawnSync("ps", ["-A", "-o", "pid=,ppid=,lstart="], opts);
+  if (r.status !== 0) return undefined;
+  return r.stdout.split(/\r?\n/).map((l) => { const [pid, ppid, ...at] = l.trim().split(/\s+/); return [Number(pid), Number(ppid), win ? Number(at[0]) : Date.parse(at.join(" "))]; })
+    .filter(([pid, ppid, at]) => pid > 0 && ppid > 0 && Number.isFinite(at));
 }
 /** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
+ *  A process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and that pid
+ *  may since belong to a suite (measured, diag #87), so its old children would be killed with it.
+ *  shortcut: the tree is read once, before the first kill, so a child started after that read survives; upgrade (read again until no new child) if a
+ *  suite is seen leaving one.
  *  listed: false when the tree could not be listed (only `pid` was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
 function killTree(pid: number): { listed: boolean; failed: string[] } {
-  const t = procTable(), all = [pid], failed: string[] = [];
-  for (let i = 0; i < all.length; i++) for (const [c, p] of t ?? []) if (p === all[i] && !all.includes(c)) all.push(c);
+  const t = procTable(), all = [pid], failed: string[] = [], start = new Map(t?.map(([p, , at]) => [p, at]));
+  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t ?? []) if (p === all[i] && !all.includes(c) && at >= (start.get(p) ?? 0)) all.push(c);
   for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
   return { listed: t !== undefined, failed };
 }

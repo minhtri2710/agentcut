@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ARGS, fakeBin } from "./fake-bin.ts";
 import { check, failures } from "./harness.ts";
 
 const root = resolve(import.meta.dir, "..");
@@ -249,7 +250,7 @@ setInterval(() => {}, 1000);
   for (let i = 0; i < 60 && left.length; i++) { await new Promise((res) => setTimeout(res, 50)); left = listed.filter(alive); }
   for (const p of left) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
   check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
-    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
+    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("timed out after 2s") && r.stdout.includes("ok suite ran"),
     { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
   // a kill that is refused (not a process already gone) is reported by pid, not counted as done: a preload makes every SIGKILL after the suite's own one fail with EPERM
   // refuser(k): a preload under which every SIGKILL from the k-th one on (0: the first) throws EPERM
@@ -287,9 +288,31 @@ console.log("refused suite up: " + alive(pid));
     rs.status === 1 && secs1 < 20 && stuck.length === 2 && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("refused suite up: true"),
     { status: rs.status, signal: rs.signal, secs1, stuck, err: sErr.slice(-400), out: sOut.slice(-200) });
   // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
-  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
-  check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
+  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok], ["--timeout=", ok], ["--timeout=1e10", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
+  check("--timeout with no value (--timeout, --timeout=), or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
     usage.every((u) => u.status === 2 && !u.stdout.includes("ok suite ran") && u.stderr.includes("--timeout takes")), usage.map((u) => ({ status: u.status, out: u.stdout.slice(-120), err: u.stderr.slice(-160) })));
+  // --timeout=N is the deadline, not a suite path
+  const eq = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout=30", ok], { encoding: "utf8", timeout: 30_000 });
+  check("--timeout=30 sets the deadline: the one suite given runs and passes", eq.status === 0 && eq.stdout.includes("ok suite ran") && /all 1 suites passed/.test(eq.stdout), { status: eq.status, out: eq.stdout.slice(-200), err: eq.stderr.slice(-200) });
+  // a process that started before the suite but names the suite's pid as its parent is not the suite's child: on Windows ParentProcessId keeps an exited
+  // parent's pid, which a later process may get (diag #87). A stand-in for the process table lists such a decoy, and the suite's real child, under the suite
+  const bin = join(d, "table-bin"), decoyF = join(d, "decoy");
+  const decoy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  writeFileSync(decoyF, String(decoy.pid));
+  rmSync(pids, { force: true });
+  fakeBin(bin, process.platform === "win32" ? "powershell" : "ps", `${ARGS}const [suite, child] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), decoy = Number(fs.readFileSync(${JSON.stringify(decoyF)}, "utf8"));
+const D = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const at = (ms) => { if (${process.platform === "win32"}) return String(ms); const t = new Date(ms); return D[t.getDay()] + " " + M[t.getMonth()] + " " + String(t.getDate()).padStart(2) + " " + t.toTimeString().slice(0, 8) + " " + t.getFullYear(); };
+const now = Date.now();
+console.log([[suite, 1, now - 5000], [child, suite, now - 4000], [decoy, suite, now - 60000]].map(([p, pp, t]) => p + " " + pp + " " + at(t)).join("\\n"));`);
+  const rd = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+  const sc = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+  let scUp = sc.filter(alive);
+  for (let i = 0; i < 60 && scUp.length; i++) { await new Promise((res) => setTimeout(res, 50)); scUp = sc.filter(alive); }
+  const decoyUp = alive(decoy.pid!);
+  for (const p of [...sc, decoy.pid!]) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  check("a hung suite is killed with its real child, but not a process that started before it and names its pid as parent (a reused pid)",
+    rd.status === 1 && sc.length === 2 && !scUp.length && decoyUp && rd.stderr.includes("timed out after 2s"), { status: rd.status, sc, scUp, decoyUp, err: rd.stderr.slice(-400) });
 }
 if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
   const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
