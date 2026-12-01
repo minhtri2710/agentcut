@@ -574,7 +574,23 @@ export class FrameSource {
     const a = o.kind === "image" ? ["-v", "error", "-nostdin", ...this.input, "-frames:v", "1", "-vf", this.vf.join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"] : this.args(0, mode, at);
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
-    const r = await new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
+    const r = await this.exec(a);
+    if (endOk && r.status === 0 && !r.out.length) return null;
+    if (r.status !== 0 || r.out.length < n) {
+      // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can. It is that bug only when the file alone does
+      // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
+      const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
+      if (v?.[0] === 8 && v[1] === 0 && (await this.exec(["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
+        throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
+          "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
+      throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
+    }
+    return r.out.subarray(0, n);
+  }
+
+  /** One ffmpeg run to its end through ffmpeg() (close() waits for it): its exit status, stdout and the start of its stderr. */
+  private exec(a: string[]) {
+    return new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
       const p = this.ffmpeg(a);
       const chunks: Buffer[] = []; let err = "";
       p.stdout!.on("data", (d: Buffer) => chunks.push(d));
@@ -582,17 +598,6 @@ export class FrameSource {
       p.on("error", (e) => res({ status: -1, out: Buffer.alloc(0), err: String(e) }));
       p.on("close", (status) => res({ status, out: Buffer.concat(chunks), err }));
     });
-    if (endOk && r.status === 0 && !r.out.length) return null;
-    if (r.status !== 0 || r.out.length < n) {
-      // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can. It is that bug only when the file alone does
-      // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
-      const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
-      if (v?.[0] === 8 && v[1] === 0 && (await run("ffmpeg", ["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
-        throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
-          "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
-      throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
-    }
-    return r.out.subarray(0, n);
   }
 
   /** The last frame of the clip's own stream (null: none), the one a clip that plays to the end of the picture holds: the clip's command started two slots before the end, keeping the final frame. */
