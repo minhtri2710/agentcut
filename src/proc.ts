@@ -3,7 +3,7 @@
 // ends, however it ends, and a child that is itself a libuv process does the same for its own; a grandchild started by another program (python
 // under uv) is in no job and stops on its stdin's end (vision-py.ts). A detached child is in no job, so on Windows none is ever started detached.
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
-// Imports node: and leaf modules only (parse.ts, home.ts, reaper.ts), so any module may run a tool without an import cycle.
+// Imports node: and leaf modules only (parse.ts, home.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { home } from "./home.ts";
 import { EditError } from "./parse.ts";
 import { listName, sweepLists } from "./reaper.ts";
+import { notice } from "./notice.ts";
 
 /** How to launch a sibling AgentCut entry point (e.g. mcp, segment-worker): the compiled binary re-invokes itself with `compiledArgs`;
  *  otherwise runs `<moduleName><ext>` beside `importUrl`, under Bun with the launchers' isolation flags. */
@@ -85,8 +86,7 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
 function listFailed(r: Reaper, e: unknown) {
   if (r.lost) return;
   r.lost = true;
-  // a synchronous write: a failed stderr (a full disk, a closed fd) throws here, where it is caught, never as a stream error event later
-  try { writeSync(2, `agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started\n`); } catch { /* stderr unwritable */ }
+  notice(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started`);
 }
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`

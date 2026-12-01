@@ -3,7 +3,7 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1026,8 +1026,9 @@ console.log(JSON.stringify({ pid, code, hint }));
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
-  writeFileSync(script, `import { closeSync, fstatSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
+  writeFileSync(script, `import { closeSync, fstatSync, openSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { notice } from ${JSON.stringify(resolve(import.meta.dir, "../src/notice.ts"))};
 import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const a = spawnChild("sleep", ["30"], { stdio: "ignore" });
 const dir = join(process.env.AGENTCUT_HOME, "children"), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
@@ -1040,7 +1041,7 @@ const next = () => { try { spawnChild("sleep", ["31.25"], { stdio: "ignore" }); 
 if (process.argv[2] !== "exit") next(); // "exit": only the exit handler's write fails, the next start is refused after it
 a.kill("SIGKILL");
 await new Promise((r) => a.once("exit", r));
-if (process.argv[2] === "exit") { try { writeSync(2, "first child exited\\n"); } catch { /* stderr unwritable */ } next(); } // a note before this line is the exit handler's own
+if (process.argv[2] === "exit") { notice("first child exited"); next(); } // a note before this line is the exit handler's own (one stream: in order)
 console.log(JSON.stringify({ code }));
 `);
   const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 10_000 });
@@ -1065,6 +1066,25 @@ console.log(JSON.stringify({ code }));
     plain.status === 0 && plain.code === "reaper_lost" && /child list could not be written[\s\S]*first child exited/.test(plain.err), plain);
   check("  the same with stderr unwritable (a read-only fd): the process does not crash on the note, refuses the next child and exits 0",
     closed.status === 0 && closed.code === "reaper_lost", closed);
+  // stderr a full pipe nobody reads (a client that ignores stderr): a FIFO filled through a non-blocking fd of its own, then handed to the child as a
+  // blocking one, so a write that waits for room would hang. The note must not hold the process up: its result reaches stdout. The row ends on that
+  // line (the buffered note may keep the child's stderr busy) or after 10 s
+  const fifo = join(tmp, "reaper-stderr");
+  spawnSync("mkfifo", [fifo]);
+  const rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK), fill = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+  for (;;) try { writeSync(fill, Buffer.alloc(4096, 120)); } catch { break; }
+  const errFd = openSync(fifo, constants.O_WRONLY);
+  const full = await new Promise<{ code: string | null; out: string }>((done) => {
+    const ch = spawn(process.execPath, ["--no-install", script, "exit"], { stdio: ["ignore", "pipe", errFd] });
+    let out = "";
+    const end = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.stdout!.on("data", (d) => { out += d; if (out.includes("\n")) ch.kill("SIGKILL"); });
+    ch.on("close", () => { clearTimeout(end); done({ code: (() => { try { return JSON.parse(out).code; } catch { return null; } })(), out }); });
+  });
+  for (const f of [errFd, fill, rfd]) closeSync(f);
+  spawnSync("pkill", ["-9", "-f", "sleep 31.25"]);
+  check("  the same with stderr a full pipe nobody reads: the note does not block the process, which refuses the next child (reaper_lost)",
+    full.code === "reaper_lost", full);
 }
 
 { // the child lists live in AgentCut's state dir, not the model cache: a read-only AGENTCUT_CACHE still runs ffprobe
