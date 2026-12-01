@@ -853,6 +853,23 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       } finally { delete process.env.AGENTCUT_UPLOAD_MAX_MB; }
       await until("first listed", atRev(load().revision));
     }
+    { // two files in one drop: each is imported, the second at the revision the first one's import returned. The page's stream is closed for the drop,
+      // so its own state stays at the revision from before the first import (as it does until the 150 ms poll delivers): the row never depends on that race
+      await until("current before the drop", atRev(load().revision));
+      await js(`window.__es.forEach(function (e) { e.close(); })`);
+      const revTwo = load().revision;
+      await js(`(async function(){
+        var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();
+        dt.items.add(new File([b], "two-a.jpg", { type: "image/jpeg" })); dt.items.add(new File([b], "two-b.jpg", { type: "image/jpeg" }));
+        $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      })()`);
+      const paths = (tl: any) => Object.values(tl.assets).map((a: any) => String(a.path));
+      check("  a drop of two files imports both, one step each, also while the page's own state has not caught up", await untilFile((tl) => tl.revision === revTwo + 2 && ["two-a.jpg", "two-b.jpg"].every((n) => paths(tl).some((p) => p.endsWith(n))))
+        && await until("two done", `$("msg").className !== "err"`), { rev: load().revision, revTwo, paths: paths(load()), msg: await js(`$("msg").textContent`) });
+      await js(`location.reload()`); // a new stream: the page follows the project again
+      await until("two listed", `${atRev(load().revision)} && !!$("tab-media")`);
+      await click("#tab-media");
+    }
     await js(`(function(){
       var item = [].filter.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset === ${JSON.stringify(jpgId)}; })[0], dt = new DataTransfer();
       item.dispatchEvent(new DragEvent("dragstart", { dataTransfer: dt, bubbles: true }));
