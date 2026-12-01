@@ -280,6 +280,23 @@ console.log("timeline without an audible clip: no audio track");
     check(`silent .mp4, ${workers} worker(s): no audio stream, has_audio false, warned, no loudness`, kinds(so(`mute${workers}.mp4`)) === "video" && mute(rs), { k: kinds(so(`mute${workers}.mp4`)), rs });
     check(`silent .mp4, ${workers} worker(s): the QA of the written file finds nothing`, rs.qa?.ok === true && rs.qa.issues.length === 0, rs.qa);
   }
+  { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    const durs = [...new Set<number>(j.packets.map((p: any) => +p.duration))];
+    check("silent .mp4, 2 workers: every frame lasts 1/24 s and starts on the frame grid", pts.length === 48 && durs.length === 1 && durs[0] * 24 * num === den && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, durs, pts: pts.slice(0, 6) });
+  }
+  { // two segments that end between milliseconds (73 frames at 24 fps each = 3.041666 s): the join still puts every frame on the grid and keeps all 146.
+    // FFmpeg 5.1 placed each segment after the previous one's millisecond-rounded .mov duration (off the grid here; frames lost over 16 segments)
+    const OP = join(tmp, "odd-split");
+    api.create(OP, { width: W, height: H, fps: 24 });
+    await applyLatest(OP, [{ op: "add_clip", track: "main", type: "color", color: "#336699", duration: 146 / 24 }]);
+    const out = join(OP, "renders", "odd.mp4"), rs: any = await api.render(OP, { out, workers: 2 });
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", out], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    check("2 workers over 146 frames (segments ending between milliseconds): all 146 frames, each starting on the frame grid",
+      rs.frames === 146 && pts.length === 146 && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, n: pts.length, off: pts.filter((p: number, k: number) => p * 24 * num !== k * den).slice(0, 5) });
+  }
   const { outputQa } = await import("../src/analyze.ts");
   const want = { duration: 2, width: W, height: H, fps: 24, has_audio: false };
   const qa = async (w: Partial<typeof want>) => (await outputQa(so("mute1.mp4"), { ...want, ...w }, [], 0)).issues.map((i: any) => i.type).join();
