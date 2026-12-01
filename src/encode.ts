@@ -324,7 +324,10 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       o.signal?.throwIfAborted();
       if (first) throw first;
       const list = join(tmp, "list.txt");
-      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\n`).join(""));
+      // each segment's length from the frame grid (whole microseconds of its cumulative bounds, so no rounding adds up): FFmpeg 5.1 otherwise
+      // places a segment after the previous one's millisecond-rounded .mov duration, which moves the later frames off the grid and can drop the last
+      const us = (i: number) => Math.round((i / fps) * 1e6);
+      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\nduration ${us(j.i1) - us(j.i0)}us\n`).join(""));
       const cc = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", "-f", "concat", "-safe", "0", ...inp(list), ...(audible ? inp(wav) : []),
         "-map", "0:v", ...(audible ? ["-map", "1:a"] : []), "-c:v", "copy", ...mux, ...(audible ? a : ["-an"]), "-t", (n / fps).toFixed(6), target], { signal: o.signal });
       if (cc.status !== 0) throw new EditError(`concat failed: ${cc.stderr.slice(-600)}`, "encode_failed");
