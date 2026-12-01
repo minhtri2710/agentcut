@@ -352,10 +352,19 @@ console.log("prepare vs concurrent edits");
 
 // ---------------------------------------------------------------- the server as a raw child (stdin EOF, signals, exit code)
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); while (performance.now() - t < ms && !cond()) await sleep(25); return !!cond(); };
+// the answer is the last check, not a new one: a check can take long (tree on Windows) and the state can change after it
+const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
-const kids = (pid: number): number[] => spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number);
-const tree = (pid: number): number[] => kids(pid).flatMap((k) => [k, ...tree(k)]);
+// [pid, parent pid] of every process, in one read (PowerShell starts in about a second on Windows, so a query per process let a render end mid-walk)
+const procTable = (): number[][] => (process.platform === "win32"
+  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], { encoding: "utf8" })
+  : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2 && r.every((n) => n > 0));
+/** the descendants of `pid` */
+const tree = (pid: number): number[] => {
+  const t = procTable(), seen = new Set<number>([pid]), out: number[] = [];
+  for (let i = -1; i < out.length; i++) for (const [c, p] of t) if (p === (i < 0 ? pid : out[i]) && !seen.has(c)) { seen.add(c); out.push(c); }
+  return out;
+};
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
 function mcpProc(env: Record<string, string>) {
@@ -464,10 +473,12 @@ console.log("history: damaged project.json, failed saves, clock steps");
     const d = await mk("hist-b", ["e1", "e2", "e3"]);
     await undoLatest(d);
     const h0 = JSON.stringify(api.history(d)), pj = readFileSync(join(d, "project.json"), "utf8");
-    chmodSync(d, 0o500); // no new file can be created beside project.json
+    // no save can replace project.json: on POSIX its folder takes no new file; Windows has no folder write bit, but it does not rename a file over a read-only one
+    const lock = (on: boolean) => (process.platform === "win32" ? chmodSync(join(d, "project.json"), on ? 0o444 : 0o644) : chmodSync(d, on ? 0o500 : 0o700));
+    lock(true);
     const s = await code(() => applyLatest(d, [{ op: "add_marker", t: 9, label: "x" }]));
     const u = await code(() => undoLatest(d));
-    chmodSync(d, 0o700);
+    lock(false);
     check("a save that fails keeps the redo stack and adds no undo entry", s !== "ok" && JSON.stringify(api.history(d)) === h0, { s, h: api.history(d) });
     check("an undo that fails keeps its snapshot and project.json", u !== "ok" && JSON.stringify(api.history(d)) === h0 && readFileSync(join(d, "project.json"), "utf8") === pj, { u, h: api.history(d) });
     const top = join(d, ".agentcut", "history", "undo"), file = readdirSync(top).sort().pop()!;
@@ -790,7 +801,7 @@ ${passThrough(realBin("ffmpeg"))}`);
     const tone = join(m, "with-audio.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const mkAudio = async (name: string) => { const P = join(tmp, name); api.create(P, { preset: "720p" }); await applyLatest(P, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]); return P; };
-    const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).sort().join();
+    const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
 
     // MCP: cancel_job while the loudness pass runs
     {
