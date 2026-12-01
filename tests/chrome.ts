@@ -7,7 +7,7 @@
 // observed to match the real name: the system's sandbox log showed the contained Chrome's lookups of the update service's mach name refused.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, join, posix } from "node:path";
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 // SBPL regexes have no case-insensitive flag, so each letter that varies is a class
@@ -40,12 +40,13 @@ export const accountHome = (): string => {
   if (r.status !== 0 || !home?.startsWith("/")) throw new Error(`cannot read the account's home directory (id -P exit ${r.status})`);
   return home;
 };
+// a macOS Seatbelt profile: its paths are POSIX on any host the text is built on
 export const profileText = (home = accountHome()): string => `(version 1)
 (allow default)
 (deny process-exec ${EXEC_DENY.map((r) => `(regex #"${r}")`).join(" ")})
 (deny mach-lookup (global-name-regex #"${MACH_DENY}"))
 (deny lsopen)
-(deny file-write* (subpath ${q(join(home, "Library/Google"))}) (subpath ${q(join(home, "Library/Application Support/Google/GoogleUpdater"))}) (subpath ${q(join(home, "Library/LaunchAgents"))}) (subpath "/Library/Google") (subpath "/Library/LaunchAgents") (subpath "/Library/LaunchDaemons"))
+(deny file-write* (subpath ${q(posix.join(home, "Library/Google"))}) (subpath ${q(posix.join(home, "Library/Application Support/Google/GoogleUpdater"))}) (subpath ${q(posix.join(home, "Library/LaunchAgents"))}) (subpath "/Library/Google") (subpath "/Library/LaunchAgents") (subpath "/Library/LaunchDaemons"))
 (deny network*)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
