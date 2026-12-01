@@ -301,7 +301,7 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
       commit(tmp, d.file);
     }
     else writeFile(d.file, JSON.stringify(r), baseOf(d));
-  } finally { rmSync(tmp, { force: true }); rmSync(`${tmp}.music`, { force: true }); }
+  } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }
 

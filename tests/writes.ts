@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { EditError } from "../src/model.ts";
 import { applyLatest, check, failures, ff } from "./harness.ts";
 
@@ -666,6 +666,26 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   try { await S.removeTemp(scratch); } catch (e) { thrown = e; } finally { chmodSync(held, 0o700); process.stderr.write = write; }
   check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it for the sweep and names it on stderr",
     thrown === undefined && existsSync(scratch) && said.includes(scratch), { thrown: String(thrown), said });
+  // scopes and embedSubtitles end with that cleanup too: an ffmpeg that writes its temp, makes the folder read-only (as Windows holds a file
+  // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's
+  const realFf = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), lockBin = join(tmp, "lock-bin");
+  mkdirSync(lockBin);
+  writeFileSync(join(lockBin, "ffmpeg"), `#!/bin/sh\n[ "$1" = -version ] && exec ${JSON.stringify(realFf)} "$@"\nfor a; do case "$a" in *.part-*) : > "$a"; d=$(dirname "$a");; esac; done\nchmod 555 "$d"\necho boom >&2\nexit 1\n`);
+  chmodSync(join(lockBin, "ffmpeg"), 0o755);
+  const { scopes } = await import("../src/scopes.ts"), { embedSubtitles } = await import("../src/subtitles.ts");
+  for (const [name, code, run] of [
+    ["scopes", "scopes_failed", (d: string) => scopes(Buffer.from("x"), join(d, "s.png"))],
+    ["embedSubtitles", "encode_failed", (d: string) => { writeFileSync(join(d, "v.mp4"), "x"); return embedSubtitles(join(d, "v.mp4"), [{ start: 0, end: 1, text: "x", clip: "c" }]); }],
+  ] as const) {
+    const d = join(tmp, `lock-${name}`), path0 = process.env.PATH;
+    mkdirSync(d);
+    let err: any, told = "";
+    process.env.PATH = `${lockBin}${delimiter}${path0}`;
+    process.stderr.write = ((s: string) => { told += s; return true; }) as typeof process.stderr.write;
+    try { await run(d); } catch (e) { err = e; } finally { process.env.PATH = path0; process.stderr.write = write; chmodSync(d, 0o700); }
+    check(`${name}: a temp its ffmpeg left that cannot be removed keeps the operation's own error (${code}) and is named on stderr`,
+      err?.code === code && told.includes(d), { code: err?.code, message: err?.message, told });
+  }
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });

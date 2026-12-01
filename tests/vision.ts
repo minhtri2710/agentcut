@@ -499,7 +499,7 @@ console.log("the vision helper always runs from a private per-user dir");
   const log = join(tmp, "helper-runs.jsonl");
   const rec = join(tmp, "recording-uv.mjs");
   writeFileSync(rec, `#!/usr/bin/env node
-import { appendFileSync, chmodSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -510,6 +510,11 @@ appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv, script, sha, mode,
 if (process.env.FAKE_UV_FAIL) { process.stderr.write("boom\\n"); process.exit(3); }
 if (process.env.FAKE_UV_HANG) setInterval(() => {}, 1000), await new Promise(() => {});
 if (process.env.FAKE_UV_LOCK) chmodSync(dirname(script), 0o500); // the run dir can no longer be emptied
+if (process.env.FAKE_UV_LOCK_OUT) { // writes the matte temp, records its folder in the named file, makes that folder read-only and fails
+  const out = JSON.parse(argv.at(-1)).out;
+  writeFileSync(out, "x"); appendFileSync(process.env.FAKE_UV_LOCK_OUT, dirname(out)); chmodSync(dirname(out), 0o500);
+  process.stderr.write("boom\\n"); process.exit(3);
+}
 const r = spawnSync(${JSON.stringify(fake)}, argv, { encoding: "utf8" });
 process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);
 `);
@@ -711,7 +716,22 @@ process.stdout.write(JSON.stringify({ first, mode, loose }));
       if (left) { chmod(dirname(r5.script), 0o700); rmSync(dirname(r5.script), { recursive: true, force: true }); }
       check("a failing cleanup does not mask the result", codeLock === "ok" && left, { codeLock, left });
     }
-  } finally { process.env.AGENTCUT_UV = fake; delete process.env.FAKE_UV_FAIL; delete process.env.FAKE_UV_HANG; delete process.env.FAKE_UV_LOCK; }
+    // the matte temp the helper wrote cannot be removed (its folder read-only, as Windows holds a file a moment after its writer exited):
+    // prepare keeps the helper's own error, and the temp is named on stderr
+    if (posix && process.getuid?.() !== 0) {
+      const lockedLog = join(tmp, "locked-out.txt");
+      process.env.FAKE_UV_LOCK_OUT = lockedLog;
+      await apply(H, [{ op: "remove_background", id: "vid1" }]);
+      let code = "", told = "";
+      const write = process.stderr.write;
+      process.stderr.write = ((s: string) => { told += s; return true; }) as typeof process.stderr.write;
+      try { await api.prepare(H); } catch (e: any) { code = e.code; } finally { process.stderr.write = write; delete process.env.FAKE_UV_LOCK_OUT; }
+      const locked = existsSync(lockedLog) ? readFileSync(lockedLog, "utf8") : "";
+      if (locked) chmod(locked, 0o700);
+      check("a matte temp that cannot be removed keeps the helper's own error (vision_failed) and is named on stderr", code === "vision_failed" && !!locked && told.includes(locked), { code, locked, told });
+      await undoLatest(H);
+    }
+  } finally { process.env.AGENTCUT_UV = fake; delete process.env.FAKE_UV_FAIL; delete process.env.FAKE_UV_HANG; delete process.env.FAKE_UV_LOCK; delete process.env.FAKE_UV_LOCK_OUT; }
 }
 
 // ---------------------------------------------------------------- asset values are typed and validated before they reach ffmpeg
