@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { EditError } from "./model.ts";
 import { selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
-import { writeFile } from "./safe-write.ts";
+import { ensureDir, writeFile } from "./safe-write.ts";
 import { has } from "./tts.ts";
 
 export type ChatEvent = { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
@@ -34,7 +34,7 @@ const mcpServers = (root: string) => ({ mcpServers: { agentcut: { ...mcpCommand(
  *  Each keeps the same rule: the agentcut MCP server is the only tool set it may use to change anything, and the CLI's own config is not touched.
  *  claude: no built-in tools, only this MCP server, its tools allowed without asking. pi: a scratch folder whose .pi/mcp.json names the server (trusted for the run),
  *  tools limited to codemode (a sandboxed script runner that sees only allowed tools) and agentcut's. omp: a scratch folder whose .mcp.json names it, no built-in tools.
- *  devin: ACP on stdio, given the locked server in session/new, smart mode, only agentcut MCP tools granted. */
+ *  devin: ACP on stdio from a scratch folder, given the locked server in session/new, Code mode, only agentcut MCP tools granted. */
 export function chatLaunch(cli: ChatCli, root: string, session?: string): { args: string[]; cwd: string; files: [string, string][]; acp?: boolean } {
   const scratch = join(root, ".agentcut", "chat", cli), servers = JSON.stringify(mcpServers(root));
   if (cli === "claude") return { cwd: root, files: [], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
@@ -43,7 +43,7 @@ export function chatLaunch(cli: ChatCli, root: string, session?: string): { args
     "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", instructions(root), ...(session ? ["--session", session] : [])] };
   if (cli === "omp") return { cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
     "--no-context-files", "--no-lsp", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] };
-  return { cwd: root, files: [], acp: true, args: ["acp", "--process-model", "in-process"] };
+  return { cwd: scratch, files: [], acp: true, args: ["acp", "--process-model", "in-process"] };
 }
 
 const toolName = (n: unknown) => String(n).replace(/^mcp__agentcut_{1,2}/, ""); // claude, pi and devin: mcp__agentcut__<tool>; omp: mcp__agentcut_<tool>
@@ -81,8 +81,11 @@ const ACP_TOOL = /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/;
 /** Whether an ACP permission request is for an agentcut MCP tool (devin names them in toolCall._meta["cognition.ai/permissionRule"], or toolCall.name): only those are allowed, everything else is refused. */
 export const acpAllowed = (toolCall: any) => ACP_TOOL.test(String(toolCall?.name ?? toolCall?._meta?.["cognition.ai/permissionRule"] ?? ""));
 
+const CODE_MODE = "accept-edits";
+
 /** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the locked agentcut MCP server,
- *  select smart mode (devin's ask mode is read-only and blocks non-readOnly MCP tools), answer permission requests, and stream chat events. */
+ *  select Code mode, answer permission requests, and stream chat events. Code mode asks for every shell command and for any write outside its folder (the scratch one);
+ *  smart mode runs what a model judges safe without asking, and ask/plan modes block agentcut's writes. */
 function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void): Promise<{ session?: string; error?: string }> {
   let next = 0, replaying = false, said = "", closed: string | undefined;
   const waits = new Map<number, (m: any) => void>(), shown = new Set<string>();
@@ -116,8 +119,9 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
     if (m.method !== "session/update" || !u || replaying) return;
     if (u.sessionUpdate === "agent_message_chunk") said += u.content?.text ?? "";
     else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
-      if (!shown.has(u.toolCallId)) { shown.add(u.toolCallId); flush(); on({ kind: "tool", name: toolName(u.name ?? u.title ?? u._meta?.["cognition.ai/permissionRule"] ?? u.rawInput?.tool_name ?? "tool"), input: u.rawInput ?? {} }); }
-      if (u.status === "completed" || u.status === "failed") on({ kind: "tool_result", ok: u.status === "completed", text: texts(u.rawOutput ?? u.content?.map?.((c: any) => c.content ?? c)) });
+      // a call is shown from its tool_call (devin sends bare updates first); devin names it in _meta, its title is prose ("Calling apply_ops from agentcut")
+      if (u.sessionUpdate === "tool_call" && !shown.has(u.toolCallId)) { shown.add(u.toolCallId); flush(); on({ kind: "tool", name: toolName(u._meta?.["cognition.ai/toolName"] ?? u.title ?? "tool"), input: u.rawInput ?? {} }); }
+      if (shown.has(u.toolCallId) && (u.status === "completed" || u.status === "failed")) on({ kind: "tool_result", ok: u.status === "completed", text: texts(u.rawOutput ?? u.content?.map?.((c: any) => c.content ?? c)) });
     }
   });
   const fail = (r: any) => r?.error?.message ?? String(r?.error ?? "");
@@ -133,7 +137,10 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
       sid = r.result.sessionId as string; fresh = true; modes = r.result.modes;
       on({ kind: "session", session: sid });
     }
-    if ((modes?.availableModes ?? []).some((x: any) => x.id === "smart") && modes.currentModeId !== "smart") await call("session/set_mode", { sessionId: sid, modeId: "smart" });
+    if (modes?.currentModeId !== CODE_MODE) {
+      const m = await call("session/set_mode", { sessionId: sid, modeId: CODE_MODE });
+      if (m.error) return { session: sid, error: `the agent did not switch to its ${CODE_MODE} mode: ${fail(m)}` };
+    }
     const r = await call("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: fresh ? `${instructions(root)}\n\n${message}` : message }] });
     flush();
     return { session: sid, ...(r.error ? { error: fail(r) } : {}) };
@@ -144,6 +151,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
 export function runChat(cli: ChatCli, root: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal): Promise<void> {
   if (!has(cli)) throw new EditError(`agent CLI '${cli}' not found`, "missing_dependency", INSTALL);
   const L = chatLaunch(cli, root, session);
+  ensureDir(root, L.cwd);
   for (const [f, text] of L.files) writeFile(f, text, root);
   return new Promise((ok) => {
     const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;

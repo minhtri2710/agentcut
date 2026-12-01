@@ -1056,6 +1056,72 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
+      { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
+        const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
+        fakeBin(bin, "devin", `import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+const waits = new Map(); let next = 100;
+log({ cwd: process.cwd() });
+const ask = (method, params) => new Promise((ok) => { const id = ++next; waits.set(id, ok); send({ id, method, params }); });
+const modes = (cur) => ({ currentModeId: cur, availableModes: [{ id: "accept-edits", name: "Code" }, { id: "smart", name: "Smart" }, { id: "ask", name: "Ask" }] });
+const update = (u) => send({ method: "session/update", params: { sessionId: "d1", update: u } });
+createInterface({ input: process.stdin }).on("line", async (l) => {
+  const m = JSON.parse(l);
+  if (m.id !== undefined && !m.method) { log({ answer: m.id, result: m.result, error: m.error }); waits.get(m.id)?.(m); return; }
+  log({ method: m.method, params: m.params });
+  if (m.method === "initialize") return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (m.method === "session/new") return send({ id: m.id, result: { sessionId: "d1", modes: modes("smart") } });
+  if (m.method === "session/load") { update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD REPLAY" } }); return send({ id: m.id, result: { modes: modes("accept-edits") } }); }
+  if (m.method === "session/set_mode") return send(existsSync(${JSON.stringify(noMode)}) ? { id: m.id, error: { code: -32602, message: "no such mode" } } : { id: m.id, result: {} });
+  if (m.method === "session/prompt") {
+    const opts = [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }];
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p1", _meta: { "cognition.ai/permissionRule": "mcp__agentcut__project_info" } }, options: opts });
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p2", title: "mcp__agentcut__project_info", _meta: { "cognition.ai/permissionRule": "read" } }, options: opts });
+    await ask("fs/read_text_file", { sessionId: "d1", path: "/etc/hosts" });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "from devin" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", _meta: {} });
+    update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Calling project_info from agentcut", rawInput: { project: "x" }, _meta: { "cognition.ai/toolName": "mcp__agentcut__project_info" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "rev 3" });
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`);
+        const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
+        const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
+        const na = events.length;
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
+        const done1 = await settled(na), l1 = logged(), first1 = since(na);
+        const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
+        const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
+        check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
+          done1 && JSON.stringify(sent("initialize")?.clientCapabilities) === '{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}'
+          && sent("session/new")?.mcpServers?.length === 1 && srv.name === "agentcut" && env.AGENTCUT_PROJECT === dir && env.AGENTCUT_LOCK_PROJECT === "1"
+          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && started === realpathSync(join(dir, ".agentcut", "chat", "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
+        check("  an agentcut tool's permission is allowed once; another rule is rejected whatever its title says; a file read request is refused with -32601",
+          answer(101)?.result?.outcome?.optionId === "yes" && answer(102)?.result?.outcome?.optionId === "no" && answer(103)?.error?.code === -32601 && !answer(103)?.result, [answer(101), answer(102), answer(103)]);
+        check("  its streamed text, tool call (once, named from its tool_call's _meta, server prefix dropped) and result reach the page, then done with the session",
+          JSON.stringify(first1.map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && first1[2].text === "Hello from devin" && first1[3].name === "project_info"
+          && first1[4].ok === true && first1[4].text === "rev 3" && first1[5].session === "d1" && !first1[5].error, first1);
+        writeFileSync(acpLog, "");
+        const nb = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
+        const done2 = await settled(nb), l2 = logged(), second = since(nb);
+        check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
+          done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
+          && l2.find((x) => x.method === "session/prompt")?.params?.prompt?.[0]?.text === "and again" && !second.some((e) => e.kind === "text" && /OLD REPLAY/.test(e.text)), { l2, second });
+        writeFileSync(acpLog, ""); writeFileSync(noMode, "");
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        const nn = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "no code mode", cli: "devin" } });
+        const done3 = await settled(nn), third = since(nn), last = third.at(-1);
+        check("  an agent that will not switch to Code mode is never prompted: the message ends with an error",
+          done3 && last?.kind === "done" && /accept-edits/.test(last.error ?? "") && !logged().some((x) => x.method === "session/prompt"), { third, log: logged() });
+      }
     } finally { process.env.PATH = PATH; }
   }
 }

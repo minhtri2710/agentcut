@@ -3,8 +3,8 @@
 // and the link's target is unchanged (content, entry list and directory mtimes, so create-then-remove behind a link is caught too);
 // a link at the final name of an output is replaced by a regular file and its target is left alone.
 // Run: bun tests/writes.ts [--keep]          (needs ffmpeg on PATH)
-import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fakeBin } from "./fake-bin.ts";
@@ -657,6 +657,86 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("render -o into folders that do not exist below one without write access: the hint names the one that exists", deep.error?.code === "not_writable" && deep.error.hint.includes(basename(outDir)) && !deep.error.hint.includes("/new"), deep);
   const eperm = S.notWritable({ code: "EPERM", path: join(tmp, "x", "f") }), eacces = S.notWritable({ code: "EACCES", path: join(tmp, "x", "f") });
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
+  // removeTemp in a process of its own (stderr is the process's fd 2): a temp folder whose parent is read-only is left, named on stderr, and
+  // nothing is thrown; with the stderr reader closed (a client that only reads stdout), or with stderr a pipe that is already full and that
+  // nobody reads (a client that ignores stderr: a FIFO filled first and held open), the result still reaches stdout
+  const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x"), rtScript = join(tmp, "remove-temp.ts");
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(rtScript, `import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+for await (const _ of process.stdin) { /* the parent ends stdin once its stderr reader is closed or kept */ }
+let thrown = null;
+try { await removeTemp(process.argv[2]); } catch (e) { thrown = String(e); }
+process.stdout.write(JSON.stringify({ thrown }) + "\\n");
+`);
+  // "full": the row ends when the result line arrives (the buffered note may keep the child's stderr busy) or after 10 s
+  const fifo = join(tmp, "remove-temp-stderr");
+  spawnSync("mkfifo", [fifo]);
+  const runRemove = (errMode: "read" | "closed" | "full") => new Promise<{ status: number | null; signal: string | null; out: string; err: string }>((done) => {
+    let rfd = -1, wfd: number | "pipe" = "pipe";
+    if (errMode === "full") {
+      rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK); wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
+    }
+    const ch = spawn(process.execPath, ["--no-install", rtScript, scratch], { stdio: ["pipe", "pipe", wfd] });
+    if (typeof wfd === "number") closeSync(wfd);
+    let out = "", err = "";
+    const end = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.stdout!.on("data", (d) => { out += d; if (errMode === "full" && out.includes("\n")) ch.kill("SIGKILL"); });
+    if (errMode === "closed") ch.stderr!.destroy(); else if (errMode === "read") ch.stderr!.on("data", (d) => { err += d; });
+    ch.stdin!.end();
+    ch.on("close", (status, signal) => { clearTimeout(end); if (rfd >= 0) closeSync(rfd); done({ status, signal, out, err }); });
+  });
+  chmodSync(held, 0o555);
+  let named, closed, full;
+  try { named = await runRemove("read"); closed = await runRemove("closed"); full = await runRemove("full"); } finally { chmodSync(held, 0o700); }
+  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it and names it on stderr",
+    named.status === 0 && named.out.includes('"thrown":null') && existsSync(scratch) && named.err.includes(scratch), named);
+  check("  with the stderr reader closed, the note does not end the process: the result still reaches stdout and it exits 0",
+    closed.status === 0 && closed.out.includes('"thrown":null'), closed);
+  check("  with stderr a full pipe nobody reads, the note does not block the process: the result still reaches stdout",
+    full.out.includes('"thrown":null'), { ...full, out: full.out.slice(0, 200) });
+  // scopes and embedSubtitles end with that cleanup too: an ffmpeg that writes its temp, makes the folder read-only (as Windows holds a file
+  // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's, and the temp stays
+  const realFf = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), lockBin = join(tmp, "lock-bin");
+  mkdirSync(lockBin);
+  writeFileSync(join(lockBin, "ffmpeg"), `#!/bin/sh\n[ "$1" = -version ] && exec ${JSON.stringify(realFf)} "$@"\nfor a; do case "$a" in *.part-*) : > "$a"; d=$(dirname "$a");; esac; done\nchmod 555 "$d"\necho boom >&2\nexit 1\n`);
+  chmodSync(join(lockBin, "ffmpeg"), 0o755);
+  const { scopes } = await import("../src/scopes.ts"), { embedSubtitles } = await import("../src/subtitles.ts");
+  for (const [name, code, run] of [
+    ["scopes", "scopes_failed", (d: string) => scopes(Buffer.from("x"), join(d, "s.png"))],
+    ["embedSubtitles", "encode_failed", (d: string) => { writeFileSync(join(d, "v.mp4"), "x"); return embedSubtitles(join(d, "v.mp4"), [{ start: 0, end: 1, text: "x", clip: "c" }]); }],
+  ] as const) {
+    const d = join(tmp, `lock-${name}`), path0 = process.env.PATH;
+    mkdirSync(d);
+    let err: any;
+    process.env.PATH = `${lockBin}${delimiter}${path0}`;
+    try { await run(d); } catch (e) { err = e; } finally { process.env.PATH = path0; chmodSync(d, 0o700); }
+    const left = readdirSync(d).filter((f) => f.includes(".part-"));
+    check(`${name}: a temp its ffmpeg left that cannot be removed keeps the operation's own error (${code}); the temp stays`,
+      err?.code === code && left.length > 0, { code: err?.code, message: err?.message, left });
+  }
+}
+
+{ // a temp that is busy for a moment (EBUSY twice, as Windows holds a file after its writer exited) is retried and removed, with no note.
+  // The busy rmSync is put in place by a preload, before any module imports node:fs, so safe-write's own import sees it
+  const busyPre = join(tmp, "busy-preload.ts"), busyMain = join(tmp, "busy-main.ts"), target = join(tmp, "busy-temp");
+  writeFileSync(busyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rm = fs.rmSync, target = process.env.BUSY_TARGET;
+globalThis.busyCalls = 0;
+fs.rmSync = (p, o) => { if (p === target && ++globalThis.busyCalls <= 2) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return rm(p, o); };
+`);
+  writeFileSync(busyMain, `import { existsSync, mkdirSync } from "node:fs";
+import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.BUSY_TARGET;
+mkdirSync(target, { recursive: true });
+const t0 = performance.now();
+await removeTemp(target);
+process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !existsSync(target), ms: Math.round(performance.now() - t0) }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", busyPre, busyMain], { encoding: "utf8", env: { ...process.env, BUSY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("removeTemp retries a temp that is busy twice: removed on the third try after the 50 and 100 ms waits, with nothing on stderr",
+    j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });

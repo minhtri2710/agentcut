@@ -11,6 +11,7 @@ import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, 
 import { hostname } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
+import { notice } from "./notice.ts";
 
 const refuse = (what: string) => new EditError(`${what} is not a plain directory or file here (symlink or link?)`, "unsafe_path",
   "AgentCut never writes through symlinks or hard links: replace it with a real directory (or file)");
@@ -119,6 +120,23 @@ export const HOST_TAG = createHash("sha1").update(hostname()).digest("hex").slic
 export function partSibling(file: string, base?: string): string {
   const p = tmpSibling(file, base), cut = p.length - extname(file).length - 13;
   return `${p.slice(0, cut)}-${HOST_TAG}${p.slice(cut)}`;
+}
+
+/** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
+ *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
+ *  that is retried for about 1.5 s. One it gives up on is named on stderr (notice: never blocks, never ends the process). A project's render and
+ *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, encode.ts sweepParts); others stay where they are. */
+export async function removeTemp(path: string) {
+  for (let wait = 50; ; wait *= 2) {
+    try { rmSync(path, { recursive: true, force: true }); return; }
+    catch (e: any) {
+      if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
 }
 
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */

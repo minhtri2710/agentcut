@@ -1,13 +1,13 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
-import { commit, createFile, tmpSibling } from "./safe-write.ts";
+import { commit, createFile, removeTemp, tmpSibling } from "./safe-write.ts";
 import type { Project } from "./project.ts";
 import { run } from "./proc.ts";
 import { has, httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
@@ -328,7 +328,7 @@ export async function tts(text: string | undefined, outPath: string, voice?: str
     const j = await run("ffmpeg", ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-ar", "48000", "-ac", "2", part], { signal });
     if (j.status !== 0) throw new EditError(`tts join failed: ${j.stderr.slice(0, 300)}`, "tts_failed");
     commit(part, outPath);
-  } finally { rmSync(tmp, { recursive: true, force: true }); rmSync(part, { force: true }); }
+  } finally { await removeTemp(tmp); await removeTemp(part); }
   return { path: outPath, duration: (await probe(outPath)).duration, voice: voice ?? null, provider, sentences };
 }
 
@@ -583,7 +583,7 @@ export async function transcribe(path: string, language?: string, model?: string
     const j = JSON.parse(readFileSync(join(tmp, "a.json"), "utf8"));
     const words = j.segments.flatMap((s: any) => (s.words || []).filter((w: any) => !late(w.start)).map((w: any) => ({ text: String(w.word).trim(), start: at(w.start), end: till(w.end, w.start) })));
     return { source: path, language: j.language, ...spoken(words), skipped_leading: skipped };
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } finally { await removeTemp(tmp); }
 }
 
 // ------------------------------------------------------------------ analyses inside apply_ops
@@ -637,13 +637,13 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
       : await cachedBeats(r.path, signal);
     p.analyses.set(key, { value, tmp });
   } catch (e) {
-    if (!(e instanceof EditError) || signal?.aborted) { if (tmp) rmSync(tmp, { recursive: true, force: true }); throw e; }
+    if (!(e instanceof EditError) || signal?.aborted) { if (tmp) await removeTemp(tmp); throw e; }
     p.analyses.set(key, { error: e, tmp });
   }
 }
 
 /** Forget the memo and delete the temp folders it holds. */
-export function release(p: Project) {
-  for (const { tmp } of p.analyses.values()) if (tmp) rmSync(tmp, { recursive: true, force: true });
+export async function release(p: Project) {
+  for (const { tmp } of p.analyses.values()) if (tmp) await removeTemp(tmp);
   p.analyses.clear();
 }
