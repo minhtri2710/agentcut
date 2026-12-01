@@ -51,17 +51,14 @@ jobs:
       - name: Static, typecheck & invariant gate
         run: bun run check
 
-      - name: Build Node distribution
-        run: bun run build
-
       - name: Run full test suite (macOS)
         if: runner.os == 'macOS'
-        run: bun --no-install scripts/test.ts --parallel
+        run: bun --no-install scripts/test.ts
 
       - name: Run cross-platform test suites (Linux/Windows)
         if: runner.os != 'macOS'
         run: >-
-          bun --no-install scripts/test.ts --parallel
+          bun --no-install scripts/test.ts
           tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
           tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
           tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
