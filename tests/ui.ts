@@ -109,6 +109,30 @@ for (const t of frameSequence) {
   frameIdentity.push({ t, status: cached.status, same: cached.body.equals(fresh.data), bytes: cached.body.length, expected: fresh.data.length });
 }
 check("reused /api/frame bytes match fresh renderers across ascending, descending, and jump seeks", frameIdentity.every((x) => x.status === 200 && x.same), frameIdentity);
+{ // a hand-edited invalid project.json: a reused frame reports the invalid timeline, even for a time past its end
+  const file = join(dir, "project.json"), good = readFileSync(file, "utf8"), bad = JSON.parse(good);
+  bad.tracks.find((t: any) => t.id === "main").clips[0].not_a_field = 1;
+  writeFileSync(file, JSON.stringify(bad));
+  const r = await raw("/api/frame?t=999&scale=0.25");
+  writeFileSync(file, good);
+  const e = r.type === "application/json" ? JSON.parse(r.body.toString()).error : undefined;
+  check("/api/frame of an invalid timeline is 422 invalid_timeline, not a time error", r.status === 422 && e?.code === "invalid_timeline", { status: r.status, error: e });
+}
+{ // a request queued on a cached Renderer that then fails starts over from the project as it is now (here shrunk from 4 s to 1 s), and its answer is that timeline's
+  const { renderCachedFrame } = await import("../src/frame-cache.ts");
+  const tlOf = (revision: number, duration: number) => ({ revision, settings: { fps: 30, duration }, tracks: [], assets: {} }) as any;
+  let current = tlOf(1, 4), made = 0;
+  const p: any = { root: join(tmp, "retry-fake"), load: () => current, requireValid: () => {}, absolutized: (x: any) => x };
+  const renderMod: any = async () => ({
+    encodeStill: (b: Buffer) => b,
+    Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2, 1); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
+  });
+  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
+  const [a, b, c]: any[] = await Promise.all([ask(0.5), ask(0.5), ask(2)]);
+  const shown = (x: any) => x instanceof Error ? { error: String(x), code: (x as any).code } : { ...x, data: String(x.data) };
+  check("requests queued on a failing cached Renderer are answered from the reloaded project: its revision, and a time past its new end is refused",
+    a instanceof Error && b.revision === 2 && b.t === 0.5 && String(b.data) === "made by renderer 2" && c?.code === "bad_value", { a: shown(a), b: shown(b), c: shown(c) });
+}
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });
   await api.apply(layersDir, Array.from({ length: 3 }, () => ({ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2.5 })), { revision: madeLayers.revision });
@@ -183,14 +207,17 @@ check("a frame time at the duration is refused as bad_value", late.status >= 400
 check("every response carries nosniff and a framing restriction", [page, st0, fr].every((r) => r.headers["x-content-type-options"] === "nosniff" && r.headers["x-frame-options"] === "DENY" && String(r.headers["content-security-policy"]).includes("frame-ancestors 'none'")), [page, st0, fr].map((r) => r.headers));
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
+await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
+/** renameSync or rmSync, retried on Windows while the file a just-ended ffmpeg read or wrote is still busy (released a moment after the process exits) */
+const settled = async (f: () => void) => { for (let i = 0; ; i++) { try { return f(); } catch (e: any) { if (i > 40 || !["EBUSY", "EPERM"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); } } };
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   let thumb: Awaited<ReturnType<typeof raw>>;
   try {
     ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=64x64:r=10:d=1", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1", "-map", "0:v", "-map", "1:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-disposition:v:0", "0", "-disposition:v:1", "default", srcAbs);
     thumb = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  } finally { rmSync(srcAbs, { force: true }); renameSync(keep, srcAbs); }
+  } finally { await settled(() => rmSync(srcAbs, { force: true })); await settled(() => renameSync(keep, srcAbs)); }
   const rgb = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: thumb.body }).stdout;
   check("a thumbnail reads the first video stream, not the default stream", thumb.status === 200 && rgb.length === 3 && rgb[0] < 30 && rgb[1] > 200 && rgb[2] < 30, [...rgb]);
 }
@@ -204,21 +231,23 @@ check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] 
 { // the file behind an asset changes (replaced in place): the next thumbnail is the new picture, and none is cached by the browser
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", srcAbs);
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: replaced in place -> a new picture, header no-cache", second.status === 200 && !second.body.equals(first.body) && second.headers["cache-control"] === "no-cache" && first.headers["cache-control"] === "no-cache", [first.status, second.status, first.headers["cache-control"], second.headers["cache-control"]]);
 }
 { // a replacement whose mtime was set back to the old value is still a new picture: the key also holds the size
-  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep", was = statSync(srcAbs);
-  const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
+  const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
+  utimesSync(srcAbs, sec, sec);
+  const was = statSync(srcAbs), first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-pix_fmt", "yuv420p", srcAbs);
-  utimesSync(srcAbs, was.atimeMs / 1000, was.mtimeMs / 1000);
+  utimesSync(srcAbs, sec, sec);
   const sameMtime = statSync(srcAbs).mtimeMs === was.mtimeMs && statSync(srcAbs).size !== was.size;
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: a replacement of another size with the old mtime -> a new picture", sameMtime && second.status === 200 && !second.body.equals(first.body), [sameMtime, first.status, second.status]);
 }
 { // a thumbnail is the picture at its time where an input seek there does not land: near the picture's start of an flv (h264, sound) or an avi (mpeg4, B-frames), and in an mpegts with a keyframe each second (its seek can land after the target)
@@ -885,7 +914,14 @@ hold.close();
 {
   mkdirSync(join(dir, "renders"), { recursive: true });
   writeFileSync(join(dir, "renders", "big.bin"), Buffer.alloc(64 * 1024 * 1024)); // far more than the socket buffers hold, so the stream is mid-read when the client leaves
-  const fds = () => readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+  // open descriptors (Windows: the process's handle count, which a leaked read stream raises by one each, as it does the descriptor count elsewhere)
+  const fds = () => {
+    const n = process.platform === "win32"
+      ? Number(spawnSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`], { encoding: "utf8" }).stdout?.trim() || NaN)
+      : readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+    if (!(n > 0)) throw new Error(`no descriptor count (${n}): the leak row cannot measure`); // an empty reading must not pass as a steady 0
+    return n;
+  };
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
   const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {
@@ -1010,6 +1046,73 @@ console.log("chat");
       const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
+      { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
+        const acpLog = join(tmp, "acp.log"), acpJs = join(tmp, "fake-acp.mjs"), noMode = join(tmp, "acp-no-mode");
+        writeFileSync(acpJs, `import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+const waits = new Map(); let next = 100;
+log({ cwd: process.cwd() });
+const ask = (method, params) => new Promise((ok) => { const id = ++next; waits.set(id, ok); send({ id, method, params }); });
+const modes = (cur) => ({ currentModeId: cur, availableModes: [{ id: "accept-edits", name: "Code" }, { id: "smart", name: "Smart" }, { id: "ask", name: "Ask" }] });
+const update = (u) => send({ method: "session/update", params: { sessionId: "d1", update: u } });
+createInterface({ input: process.stdin }).on("line", async (l) => {
+  const m = JSON.parse(l);
+  if (m.id !== undefined && !m.method) { log({ answer: m.id, result: m.result, error: m.error }); waits.get(m.id)?.(m); return; }
+  log({ method: m.method, params: m.params });
+  if (m.method === "initialize") return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (m.method === "session/new") return send({ id: m.id, result: { sessionId: "d1", modes: modes("smart") } });
+  if (m.method === "session/load") { update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD REPLAY" } }); return send({ id: m.id, result: { modes: modes("accept-edits") } }); }
+  if (m.method === "session/set_mode") return send(existsSync(${JSON.stringify(noMode)}) ? { id: m.id, error: { code: -32602, message: "no such mode" } } : { id: m.id, result: {} });
+  if (m.method === "session/prompt") {
+    const opts = [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }];
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p1", _meta: { "cognition.ai/permissionRule": "mcp__agentcut__project_info" } }, options: opts });
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p2", title: "mcp__agentcut__project_info", _meta: { "cognition.ai/permissionRule": "read" } }, options: opts });
+    await ask("fs/read_text_file", { sessionId: "d1", path: "/etc/hosts" });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "from devin" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", _meta: {} });
+    update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Calling project_info from agentcut", rawInput: { project: "x" }, _meta: { "cognition.ai/toolName": "mcp__agentcut__project_info" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "rev 3" });
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`);
+        writeFileSync(join(bin, "devin"), `#!/bin/sh\nexec "${process.execPath}" "${acpJs}" "$@"\n`, { mode: 0o755 });
+        const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
+        const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
+        const na = events.length;
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
+        const done1 = await settled(na), l1 = logged(), first1 = since(na);
+        const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
+        const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
+        check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
+          done1 && JSON.stringify(sent("initialize")?.clientCapabilities) === '{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}'
+          && sent("session/new")?.mcpServers?.length === 1 && srv.name === "agentcut" && env.AGENTCUT_PROJECT === dir && env.AGENTCUT_LOCK_PROJECT === "1"
+          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && started === realpathSync(join(dir, ".agentcut", "chat", "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
+        check("  an agentcut tool's permission is allowed once; another rule is rejected whatever its title says; a file read request is refused with -32601",
+          answer(101)?.result?.outcome?.optionId === "yes" && answer(102)?.result?.outcome?.optionId === "no" && answer(103)?.error?.code === -32601 && !answer(103)?.result, [answer(101), answer(102), answer(103)]);
+        check("  its streamed text, tool call (once, named from its tool_call's _meta, server prefix dropped) and result reach the page, then done with the session",
+          JSON.stringify(first1.map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && first1[2].text === "Hello from devin" && first1[3].name === "project_info"
+          && first1[4].ok === true && first1[4].text === "rev 3" && first1[5].session === "d1" && !first1[5].error, first1);
+        writeFileSync(acpLog, "");
+        const nb = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
+        const done2 = await settled(nb), l2 = logged(), second = since(nb);
+        check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
+          done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
+          && l2.find((x) => x.method === "session/prompt")?.params?.prompt?.[0]?.text === "and again" && !second.some((e) => e.kind === "text" && /OLD REPLAY/.test(e.text)), { l2, second });
+        writeFileSync(acpLog, ""); writeFileSync(noMode, "");
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        const nn = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "no code mode", cli: "devin" } });
+        const done3 = await settled(nn), third = since(nn), last = third.at(-1);
+        check("  an agent that will not switch to Code mode is never prompted: the message ends with an error",
+          done3 && last?.kind === "done" && /accept-edits/.test(last.error ?? "") && !logged().some((x) => x.method === "session/prompt"), { third, log: logged() });
+      }
     } finally { process.env.PATH = PATH; }
   }
 }
@@ -1043,7 +1146,7 @@ console.log("dashboard");
     check("  an existing name is exists; a path, a dot name or no text is bad_value", JSON.stringify(codes) === '["exists","bad_value","bad_value","bad_value"]', codes);
     const dup = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "alpha", as: "alpha2" } });
     const copy = api.openProject(join(home, "alpha2")).load();
-    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === join("media", "red.png"))
+    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === "media/red.png") /* a project-relative path is stored with / on every OS */
       && (await api.info(join(home, "alpha2"), "json")).errors === 0, copy);
     // media beside project.json (linked by a relative path, not under media/) is copied too; the history, previews and renders are not
     ff("-f", "lavfi", "-i", "color=c=blue:size=64x64", "-frames:v", "1", join(home, "alpha", "beside.png"));
