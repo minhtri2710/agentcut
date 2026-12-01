@@ -438,12 +438,15 @@ if (process.platform !== "win32") {
       closeSync(wfd);
       let code: number | null | undefined;
       const gone = new Promise<void>((ok) => ch.once("exit", (c) => { code = c; ok(); }));
-      await new Promise((r) => setTimeout(r, 1500)); // its own startup, the refusal written into the full pipe
+      const within = async (ms: number) => { let t: ReturnType<typeof setTimeout> | undefined; await Promise.race([gone, new Promise((r) => (t = setTimeout(r, ms)))]); clearTimeout(t); };
+      // nothing is read until the server has exited by itself or 10 s have passed: one that does not wait for its stderr exits right after its
+      // startup (well under a second here), one that waits cannot exit before the pipe is read
+      await within(10_000);
       const early = code !== undefined, buf = Buffer.alloc(65536);
       let text = "";
       const drain = () => { for (;;) { let n = 0; try { n = readSync(rfd, buf); } catch { return; } if (!n) return; text += buf.subarray(0, n).toString(); } };
       const t = setInterval(drain, 20);
-      await Promise.race([gone, new Promise((r) => setTimeout(r, 15_000))]);
+      await within(15_000);
       clearInterval(t); drain(); closeSync(rfd);
       if (code === undefined) ch.kill("SIGKILL");
       check(`AGENTCUT_LOCK_PROJECT=1 with no project and stderr full at startup: ${how} waits for the reason to be read, then exits 2`, !early && code === 2 && /AGENTCUT_PROJECT/.test(text), { early, code, err: text.replace(/x+/g, "").slice(-300) });
