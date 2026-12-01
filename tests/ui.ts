@@ -1057,8 +1057,8 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
       { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
-        const acpLog = join(tmp, "acp.log"), acpJs = join(tmp, "fake-acp.mjs"), noMode = join(tmp, "acp-no-mode");
-        writeFileSync(acpJs, `import { appendFileSync, existsSync } from "node:fs";
+        const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
+        fakeBin(bin, "devin", `import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
 const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
@@ -1089,7 +1089,6 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
   }
 });
 `);
-        writeFileSync(join(bin, "devin"), `#!/bin/sh\nexec "${process.execPath}" "${acpJs}" "$@"\n`, { mode: 0o755 });
         const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
         // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
         const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
