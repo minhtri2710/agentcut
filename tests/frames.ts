@@ -245,7 +245,7 @@ const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null)
   process.env.PATH = PATH;
   const after = (b as any).proc;
   await b.close();
-  check("a source's close() also resolves only after the decoder a seek back stopped has exited", after !== before && after?.pid === undefined && exited(before), { before: before?.pid, after: after?.pid, exit: before?.exitCode, signal: before?.signalCode });
+  check("a source's close() also resolves only after the decoder a seek back stopped has exited", !!after && after !== before && after.pid === undefined && exited(before), { before: before?.pid, after: after && { pid: after.pid }, exit: before?.exitCode, signal: before?.signalCode });
   await reading; await b.close(); // the failed read's software retry may have started a decoder after the close
   const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
   const P = join(tmp, "close-layer"), made = api.create(P, { width: W, height: H, fps: 30 });
