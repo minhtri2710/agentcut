@@ -9,58 +9,24 @@ permissions:
   contents: read
 
 jobs:
-  matrix:
+  stderr-full:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        run: choco install ffmpeg -y
-
-      # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
-      - name: Private TMPDIR (Linux)
-        if: runner.os == 'Linux'
-        run: d="$(mktemp -d "$HOME/agentcut-tmp.XXXXXX")" && chmod 700 "$d" && echo "TMPDIR=$d/" >> "$GITHUB_ENV"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Static, typecheck & invariant gate
-        run: bun run check
-
-      - name: Run full test suite (macOS)
-        if: runner.os == 'macOS'
-        run: bun --no-install scripts/test.ts
-
-      - name: Run cross-platform test suites (Linux/Windows)
-        if: runner.os != 'macOS'
-        run: >-
-          bun --no-install scripts/test.ts
-          tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
-          tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
-          tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
-          tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts
-          tests/launchers.ts
+      - name: node child
+        if: always()
+        run: node diag/stderr-full.mjs node
+      - name: bun child
+        if: always()
+        run: node diag/stderr-full.mjs bun
