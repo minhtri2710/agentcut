@@ -62,6 +62,12 @@ symlinkSync(join(root, "node_modules"), join(built, "node_modules"), "junction")
 const build = spawnSync(process.execPath, ["--no-install", "scripts/build.ts", "--compile"], { cwd: built, encoding: "utf8", timeout: 300_000 });
 if (build.status !== 0) throw new Error(`bun run build -- --compile failed: ${build.stderr.slice(-800)}`);
 const binary = join(built, "bin", process.platform === "win32" ? "agentcut.exe" : "agentcut");
+/** [pid, command line] of every running process whose command line contains `marker` */
+const procsWith = (marker: string): [number, string][] => (process.platform === "win32"
+  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], { encoding: "utf8", maxBuffer: 1 << 26 })
+  : spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 1 << 26 })).stdout.split(/\r?\n/)
+  .map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m): m is RegExpExecArray => !!m && m[2].includes(marker)).map((m) => [Number(m[1]), m[2]]);
+const until = async (cond: () => boolean, ms: number) => { const t = performance.now(); for (;;) { const ok = cond(); if (ok || performance.now() - t >= ms) return ok; await new Promise((r) => setTimeout(r, 100)); } };
 const launchers = [
   { name: "source", cli: source, mcp: mcpOf(root) },
   { name: "node dist", cli: ["node", join(built, "dist", "cli.js")], mcp: ["node", join(built, "dist", "mcp.js")] },
@@ -83,6 +89,20 @@ for (const L of launchers) {
   named("segment workers: bunfig.toml in the working dir is not loaded", !existsSync(marker));
   // the workers resolve fonts and write the font cache under AGENTCUT_CACHE: it lands in the default place, not where the .env points
   named("segment workers: .env in the working dir is not loaded (font cache went to the default place)", existsSync(join(home, ".cache", "agentcut", "font-families.json")) && !existsSync(dotenvCache));
+
+  console.log("hard kill mid-render");
+  { // the CLI killed outright (SIGKILL; TerminateProcess on Windows) while its workers encode: no worker or ffmpeg of that render runs on
+    // (the reaper on POSIX, libuv's job object on Windows; proc.ts), whichever way AgentCut was started
+    const P = join(tmp, `kill-${L.name.replace(/\W+/g, "-")}`);
+    cli(L.cli, ["init", P, "--preset", "square"], tmp);
+    cli(L.cli, ["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "main", type: "color", color: "#204080", duration: 60 }]), "--revision", "0", "-p", P], tmp);
+    const ch = spawn(L.cli[0], [...L.cli.slice(1), "render", "-p", P, "-o", "renders/k.mp4", "--no-sheet", "--quiet", "--workers", "2"], { cwd: tmp, env: env(), stdio: "ignore" });
+    const encoding = await until(() => procsWith(P).some(([, c]) => /ffmpeg/i.test(c)), 30_000);
+    ch.kill("SIGKILL");
+    const gone = await until(() => procsWith(P).length === 0, 5000), left = procsWith(P);
+    for (const [pid] of left) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    named("a CLI killed outright mid-render (2 workers) leaves no worker or ffmpeg of that render running", encoding && gone, { encoding, left });
+  }
 
   console.log(`mcp: ${L.mcp.join(" ")}`);
   reset();
