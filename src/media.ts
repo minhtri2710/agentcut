@@ -417,6 +417,7 @@ export class FrameSource {
   private vf: string[];
   private proc: ChildProcess | null = null;
   private running = new Set<ChildProcess>(); // every decoder this source started that has not exited: close() waits for all of them
+  private closed = false; // close() was called: no decoder starts after it (a read still in flight fails instead), so the ones close() waits for are all there will be
   private stream: FrameStream | null = null;
   private pos = -1;
   private tip: Buffer | null = null; // the newest frame the running stream produced: the frame at `pos` (null: the stream has produced none since it was spawned)
@@ -534,7 +535,7 @@ export class FrameSource {
   private tailIn(end: number) { return Math.max(0, Math.min(this.o.srcIn ?? 0, end - 2 / this.o.rate)); }
 
   private spawnAt(k: number) {
-    this.close();
+    this.stop();
     this.passEnd = Infinity; this.dry = false; this.hold = null;
     let unsought = false;
     if (this.wraps) { // a stream that starts at a pass's first slot may carry on through the later passes by itself; any other reads its own pass only
@@ -713,6 +714,7 @@ export class FrameSource {
   }
 
   private ffmpeg(args: string[]) {
+    if (this.closed) throw new Error(`decoder for ${this.o.path} started after its source was closed`);
     const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
     this.running.add(p);
     const done = () => this.running.delete(p);
@@ -720,12 +722,17 @@ export class FrameSource {
     return p;
   }
 
-  /** Stops the decoder. Resolves once every decoder this source started has exited (also those a seek or an earlier close stopped):
-   *  until then one may hold the source open, and Windows refuses to delete an open file. */
-  close(): Promise<void> {
+  private stop() {
     const p = this.proc;
     this.proc = null; this.stream = null;
     if (p) try { p.stdout?.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
+  }
+
+  /** Stops the decoder for good: a read still in flight (a sibling layer's, when another failed) starts no new one, it fails. Resolves once every decoder this source started
+   *  has exited (also those a seek or an earlier close stopped): until then one may hold the source open, and Windows refuses to delete an open file. */
+  close(): Promise<void> {
+    this.closed = true;
+    this.stop();
     return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {});
   }
 }
