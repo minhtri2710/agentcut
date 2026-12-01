@@ -3,11 +3,11 @@
 // Run: bun tests/frames.ts [--keep]          (needs ffmpeg and ffprobe on PATH)
 import { type Canvas, createCanvas } from "@napi-rs/canvas";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMask, scratch, shapePath } from "../src/effects.ts";
-import { check, failures, ff } from "./harness.ts";
+import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-frames-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the api
@@ -578,5 +578,5 @@ console.log("exports, validation and relinking");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
-if (!process.argv.includes("--keep") && !failures()) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep") && !failures()) removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

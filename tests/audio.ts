@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-audio-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -798,6 +798,6 @@ console.log("inherited names are no eq or compressor presets");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all audio checks passed in ${el}s`);
