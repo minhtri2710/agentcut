@@ -717,18 +717,17 @@ process.stdout.write(JSON.stringify({ first, mode, loose }));
       check("a failing cleanup does not mask the result", codeLock === "ok" && left, { codeLock, left });
     }
     // the matte temp the helper wrote cannot be removed (its folder read-only, as Windows holds a file a moment after its writer exited):
-    // prepare keeps the helper's own error, and the temp is named on stderr
+    // prepare keeps the helper's own error, and the temp stays
     if (posix && process.getuid?.() !== 0) {
       const lockedLog = join(tmp, "locked-out.txt");
       process.env.FAKE_UV_LOCK_OUT = lockedLog;
       await apply(H, [{ op: "remove_background", id: "vid1" }]);
-      let code = "", told = "";
-      const write = process.stderr.write;
-      process.stderr.write = ((s: string) => { told += s; return true; }) as typeof process.stderr.write;
-      try { await api.prepare(H); } catch (e: any) { code = e.code; } finally { process.stderr.write = write; delete process.env.FAKE_UV_LOCK_OUT; }
+      let code = "";
+      try { await api.prepare(H); } catch (e: any) { code = e.code; } finally { delete process.env.FAKE_UV_LOCK_OUT; }
       const locked = existsSync(lockedLog) ? readFileSync(lockedLog, "utf8") : "";
       if (locked) chmod(locked, 0o700);
-      check("a matte temp that cannot be removed keeps the helper's own error (vision_failed) and is named on stderr", code === "vision_failed" && !!locked && told.includes(locked), { code, locked, told });
+      const left = locked ? readdirSync(locked).filter((f) => f.includes(".part-")) : [];
+      check("a matte temp that cannot be removed keeps the helper's own error (vision_failed); the temp stays", code === "vision_failed" && left.length > 0, { code, locked, left });
       await undoLatest(H);
     }
   } finally { process.env.AGENTCUT_UV = fake; delete process.env.FAKE_UV_FAIL; delete process.env.FAKE_UV_HANG; delete process.env.FAKE_UV_LOCK; delete process.env.FAKE_UV_LOCK_OUT; }
@@ -1333,6 +1332,15 @@ console.log("the face model: descriptor, job, gate, download");
         const sentinel = new Error("callback stop"), C = fresh("download-callback");
         const thrown = await inCache(C, () => caught(() => V.downloadModel(desc("test_model_cb", "/slow"), undefined, 400, (b) => { if (b > 0) throw sentinel; })));
         check("downloadModel: an error thrown by onBytes passes through unchanged, not as model_download_failed, and no model or temp file is left", thrown === sentinel && left(C).length === 0, { thrown: String(thrown?.message ?? thrown), left: left(C) });
+        if (process.platform !== "win32" && process.getuid?.() !== 0) { // its part file cannot be removed (the folder made read-only mid-download, as Windows holds
+          // a file a moment after its writer exited): the download's own error stays, not the cleanup's, and the part file stays
+          const R = fresh("download-locked"), dir = join(R, "models", "test_model_lock");
+          const e = await inCache(R, () => caught(() => V.downloadModel(desc("test_model_lock", "/other"), undefined, 400, (b) => { if (b > 0 && existsSync(dir)) chmodSync(dir, 0o500); })));
+          if (existsSync(dir)) chmodSync(dir, 0o700);
+          const parts = existsSync(dir) ? readdirSync(dir).filter((f) => f.includes(".part-")) : [];
+          check("downloadModel: a part file that cannot be removed keeps the download's own error (model_download_failed, sha256 differs); the part file stays",
+            e?.code === "model_download_failed" && /sha256/.test(e.message) && parts.length > 0, { code: e?.code, message: e?.message, parts });
+        }
       }
       { // a killed download leaves its part file; the next download of that model removes only a dead process's exact part names
         const Z = fresh("download-parts"), dir = join(Z, "models", "test_model_ok");

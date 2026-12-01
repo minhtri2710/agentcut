@@ -3,7 +3,7 @@
 // and the link's target is unchanged (content, entry list and directory mtimes, so create-then-remove behind a link is caught too);
 // a link at the final name of an output is replaced by a regular file and its target is left alone.
 // Run: bun tests/writes.ts [--keep]          (needs ffmpeg on PATH)
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
@@ -657,17 +657,33 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("render -o into folders that do not exist below one without write access: the hint names the one that exists", deep.error?.code === "not_writable" && deep.error.hint.includes(basename(outDir)) && !deep.error.hint.includes("/new"), deep);
   const eperm = S.notWritable({ code: "EPERM", path: join(tmp, "x", "f") }), eacces = S.notWritable({ code: "EACCES", path: join(tmp, "x", "f") });
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
-  const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x");
+  // removeTemp in a process of its own (its note is a synchronous write to fd 2): a temp folder whose parent is read-only is left, named on
+  // stderr, and nothing is thrown; with the stderr reader closed (a client that only reads stdout) the result still reaches stdout
+  const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x"), rtScript = join(tmp, "remove-temp.ts");
   mkdirSync(scratch, { recursive: true });
-  let thrown: unknown, said = "";
-  const write = process.stderr.write;
-  process.stderr.write = ((s: string) => { said += s; return true; }) as typeof process.stderr.write;
+  writeFileSync(rtScript, `import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+for await (const _ of process.stdin) { /* the parent ends stdin once its stderr reader is closed or kept */ }
+let thrown = null;
+try { await removeTemp(process.argv[2]); } catch (e) { thrown = String(e); }
+process.stdout.write(JSON.stringify({ thrown }) + "\\n");
+`);
+  const runRemove = (closeErr: boolean) => new Promise<{ status: number | null; signal: string | null; out: string; err: string }>((done) => {
+    const ch = spawn(process.execPath, ["--no-install", rtScript, scratch], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "", err = "";
+    ch.stdout!.on("data", (d) => { out += d; });
+    if (closeErr) ch.stderr!.destroy(); else ch.stderr!.on("data", (d) => { err += d; });
+    ch.stdin!.end();
+    ch.on("close", (status, signal) => done({ status, signal, out, err }));
+  });
   chmodSync(held, 0o555);
-  try { await S.removeTemp(scratch); } catch (e) { thrown = e; } finally { chmodSync(held, 0o700); process.stderr.write = write; }
-  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it for the sweep and names it on stderr",
-    thrown === undefined && existsSync(scratch) && said.includes(scratch), { thrown: String(thrown), said });
+  let named, closed;
+  try { named = await runRemove(false); closed = await runRemove(true); } finally { chmodSync(held, 0o700); }
+  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it and names it on stderr",
+    named.status === 0 && named.out.includes('"thrown":null') && existsSync(scratch) && named.err.includes(scratch), named);
+  check("  with the stderr reader closed, the note does not end the process: the result still reaches stdout and it exits 0",
+    closed.status === 0 && closed.out.includes('"thrown":null'), closed);
   // scopes and embedSubtitles end with that cleanup too: an ffmpeg that writes its temp, makes the folder read-only (as Windows holds a file
-  // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's
+  // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's, and the temp stays
   const realFf = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), lockBin = join(tmp, "lock-bin");
   mkdirSync(lockBin);
   writeFileSync(join(lockBin, "ffmpeg"), `#!/bin/sh\n[ "$1" = -version ] && exec ${JSON.stringify(realFf)} "$@"\nfor a; do case "$a" in *.part-*) : > "$a"; d=$(dirname "$a");; esac; done\nchmod 555 "$d"\necho boom >&2\nexit 1\n`);
@@ -679,13 +695,35 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   ] as const) {
     const d = join(tmp, `lock-${name}`), path0 = process.env.PATH;
     mkdirSync(d);
-    let err: any, told = "";
+    let err: any;
     process.env.PATH = `${lockBin}${delimiter}${path0}`;
-    process.stderr.write = ((s: string) => { told += s; return true; }) as typeof process.stderr.write;
-    try { await run(d); } catch (e) { err = e; } finally { process.env.PATH = path0; process.stderr.write = write; chmodSync(d, 0o700); }
-    check(`${name}: a temp its ffmpeg left that cannot be removed keeps the operation's own error (${code}) and is named on stderr`,
-      err?.code === code && told.includes(d), { code: err?.code, message: err?.message, told });
+    try { await run(d); } catch (e) { err = e; } finally { process.env.PATH = path0; chmodSync(d, 0o700); }
+    const left = readdirSync(d).filter((f) => f.includes(".part-"));
+    check(`${name}: a temp its ffmpeg left that cannot be removed keeps the operation's own error (${code}); the temp stays`,
+      err?.code === code && left.length > 0, { code: err?.code, message: err?.message, left });
   }
+}
+
+{ // a temp that is busy for a moment (EBUSY twice, as Windows holds a file after its writer exited) is retried and removed, with no note.
+  // The busy rmSync is put in place by a preload, before any module imports node:fs, so safe-write's own import sees it
+  const busyPre = join(tmp, "busy-preload.ts"), busyMain = join(tmp, "busy-main.ts"), target = join(tmp, "busy-temp");
+  writeFileSync(busyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rm = fs.rmSync, target = process.env.BUSY_TARGET;
+globalThis.busyCalls = 0;
+fs.rmSync = (p, o) => { if (p === target && ++globalThis.busyCalls <= 2) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return rm(p, o); };
+`);
+  writeFileSync(busyMain, `import { existsSync, mkdirSync } from "node:fs";
+import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.BUSY_TARGET;
+mkdirSync(target, { recursive: true });
+const t0 = performance.now();
+await removeTemp(target);
+process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !existsSync(target), ms: Math.round(performance.now() - t0) }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", busyPre, busyMain], { encoding: "utf8", env: { ...process.env, BUSY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("removeTemp retries a temp that is busy twice: removed on the third try after the 50 and 100 ms waits, with nothing on stderr",
+    j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
@@ -643,7 +643,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
 }
 
 /** Forget the memo and delete the temp folders it holds. */
-export function release(p: Project) {
-  for (const { tmp } of p.analyses.values()) if (tmp) rmSync(tmp, { recursive: true, force: true });
+export async function release(p: Project) {
+  for (const { tmp } of p.analyses.values()) if (tmp) await removeTemp(tmp);
   p.analyses.clear();
 }

@@ -116,7 +116,7 @@ export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = 
   } finally {
     clearTimeout(timer); signal?.removeEventListener("abort", stop);
     if (fd !== undefined) closeSync(fd);
-    if (tmp) rmSync(tmp, { force: true });
+    if (tmp) await removeTemp(tmp);
   }
 }
 export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cache") : join(userCache(), "vision"));
