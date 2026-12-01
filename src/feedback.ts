@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
+import { home } from "./home.ts";
 import { EditError, similarity } from "./model.ts";
 import { own } from "./own.ts";
 import { withLock } from "./project.ts";
@@ -24,7 +25,6 @@ const RENDER_FLOOR_S = 1;
 const SLOW_MS: Record<string, number> = { apply: 1500, apply_ops: 1500, op: 1500, add: 1500, set: 1500, info: 500, project_info: 500,
   validate: 500, frame: 1500, preview_frame: 1500, sheet: 5000, contact_sheet: 5000, undo: 500, redo: 500, probe: 1500, probe_media: 1500 };
 
-export const home = () => process.env.AGENTCUT_HOME ?? join(homedir(), ".agentcut");
 const dir = () => ensureDir(home(), join(home(), "feedback"));
 const notesFile = () => join(dir(), "notes.json");
 const eventsFile = () => join(dir(), "events.jsonl");

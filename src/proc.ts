@@ -3,13 +3,13 @@
 // ends, however it ends, and a child that is itself a libuv process does the same for its own; a grandchild started by another program (python
 // under uv) is in no job and stops on its stdin's end (vision-py.ts). A detached child is in no job, so on Windows none is ever started detached.
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
-// Imports node: and parse.ts only, so any module may run a tool without an import cycle.
+// Imports node: and leaf modules only (parse.ts, home.ts, reaper.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import { home } from "./home.ts";
 import { EditError } from "./parse.ts";
 import { listName, sweepLists } from "./reaper.ts";
 
@@ -30,13 +30,14 @@ let reaper: Reaper | undefined;
 const lostError = () => new EditError("this AgentCut process's reaper (which stops its child processes if it is killed) has exited, so it starts no more of them",
   "reaper_lost", "restart AgentCut (the MCP server, the UI or the command); a running child is still stopped when it ends or is cancelled");
 
-/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in the user cache. */
+/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in AgentCut's state dir
+ *  (process-control state, not cache: a read-only model cache must not stop ffprobe). */
 function guard() {
   if (reaper) {
     if (reaper.lost || reaper.ch.exitCode !== null || reaper.ch.signalCode !== null) { reaper.lost = true; throw lostError(); }
     return reaper;
   }
-  const dir = join(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"), "children"), token = randomBytes(4).toString("hex");
+  const dir = join(home(), "children"), token = randomBytes(4).toString("hex");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   sweepLists(dir); // lists left by a parent killed together with its reaper
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
@@ -84,7 +85,8 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
 function listFailed(r: Reaper, e: unknown) {
   if (r.lost) return;
   r.lost = true;
-  try { process.stderr.write(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started\n`); } catch { /* stderr closed */ }
+  // a synchronous write: a failed stderr (a full disk, a closed fd) throws here, where it is caught, never as a stream error event later
+  try { writeSync(2, `agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started\n`); } catch { /* stderr unwritable */ }
 }
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`

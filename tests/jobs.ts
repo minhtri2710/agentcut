@@ -3,7 +3,7 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1007,19 +1007,21 @@ console.log(JSON.stringify({ pid, code, hint }));
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
-  writeFileSync(script, `import { closeSync, fstatSync, openSync, readdirSync, statSync } from "node:fs";
+  writeFileSync(script, `import { closeSync, fstatSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const a = spawnChild("sleep", ["30"], { stdio: "ignore" });
-const dir = join(process.env.AGENTCUT_CACHE, "children"), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
+const dir = join(process.env.AGENTCUT_HOME, "children"), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
 let fd = -1;
 for (let i = 3; i < 1024 && fd < 0; i++) try { if (fstatSync(i).ino === ino) fd = i; } catch { /* not open */ }
 closeSync(fd);
 for (let n = openSync("/dev/null", "r"); n !== fd; n = openSync("/dev/null", "r")) if (n > fd) throw new Error("the list's fd was taken");
 let code = "started";
-try { spawnChild("sleep", ["31.25"], { stdio: "ignore" }); } catch (e) { code = e.code; }
+const next = () => { try { spawnChild("sleep", ["31.25"], { stdio: "ignore" }); } catch (e) { code = e.code; } };
+if (process.argv[2] !== "exit") next(); // "exit": only the exit handler's write fails, the next start is refused after it
 a.kill("SIGKILL");
 await new Promise((r) => a.once("exit", r));
+if (process.argv[2] === "exit") { try { writeSync(2, "first child exited\\n"); } catch { /* stderr unwritable */ } next(); } // a note before this line is the exit handler's own
 console.log(JSON.stringify({ code }));
 `);
   const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 10_000 });
@@ -1029,10 +1031,40 @@ console.log(JSON.stringify({ code }));
   check("a list write that fails: the child being started is killed and refused (reaper_lost), the exit handler's failure is noted on stderr, and the process exits 0 by itself",
     r.status === 0 && j?.code === "reaper_lost" && gone && r.stderr.trim().length > 0, { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-400), gone });
 }
+{ // only the exit handler's write fails (the start's succeeded): that failure alone is noted on stderr and refuses the next child; with stderr itself
+  // unwritable too (a full disk under both) the note is dropped and the process still runs on and exits 0
+  const script = join(tmp, "list-unwritable.ts"), ro = join(tmp, "stderr-ro");
+  writeFileSync(ro, "");
+  const exitOnly = (err: "pipe" | number) => {
+    const r = spawnSync(process.execPath, ["--no-install", script, "exit"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", err] });
+    return { status: r.status, signal: r.signal, code: (() => { try { return JSON.parse(r.stdout).code; } catch { return null; } })(), err: r.stderr ?? "" };
+  };
+  const plain = exitOnly("pipe"), fd = openSync(ro, "r"), closed = exitOnly(fd);
+  closeSync(fd);
+  spawnSync("pkill", ["-9", "-f", "sleep 31.25"]);
+  check("a list write that fails only in the exit handler: noted on stderr by that handler (before the next start), the next child is refused (reaper_lost), the process exits 0",
+    plain.status === 0 && plain.code === "reaper_lost" && /child list could not be written[\s\S]*first child exited/.test(plain.err), plain);
+  check("  the same with stderr unwritable (a read-only fd): the process does not crash on the note, refuses the next child and exits 0",
+    closed.status === 0 && closed.code === "reaper_lost", closed);
+}
+
+{ // the child lists live in AgentCut's state dir, not the model cache: a read-only AGENTCUT_CACHE still runs ffprobe
+  const roCache = join(tmp, "ro-cache"), script = join(tmp, "ro-cache-probe.ts");
+  mkdirSync(roCache, { recursive: true, mode: 0o500 });
+  chmodSync(roCache, 0o500);
+  writeFileSync(script, `import { run } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+try { const r = await run("ffprobe", ["-version"]); console.log(JSON.stringify({ status: r.status })); } catch (e) { console.log(JSON.stringify({ error: e.code ?? e.message })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 10_000, env: { ...process.env, AGENTCUT_CACHE: roCache } });
+  chmodSync(roCache, 0o700);
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("a read-only AGENTCUT_CACHE (a mount of preinstalled models): ffprobe still runs, as the child list is kept in AGENTCUT_HOME",
+    r.status === 0 && j?.status === 0, { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
 
 { // the list file of each parent and its reaper: the reaper deletes it when its parent has ended; one left by a parent killed together with its
   // reaper is deleted by the next process that starts a reaper, and never one whose parent or reaper is still running
-  const kids = join(tmp, "cache", "children"), one = join(tmp, "one-child.ts");
+  const kids = join(tmp, "home", "children"), one = join(tmp, "one-child.ts");
   mkdirSync(kids, { recursive: true });
   writeFileSync(one, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const c = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
