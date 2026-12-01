@@ -570,6 +570,7 @@ for (const [kind, how, workers, name] of [
   ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
   ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
+  if (win && how === "term") continue; // on Windows STOP is stdin EOF: the R2 rows would repeat the R6 rows below exactly
   const r = await stopDuring(kind, how, "silent", workers);
   const want = how === "term" ? STOP_CODE : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
