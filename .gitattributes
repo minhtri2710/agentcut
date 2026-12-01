@@ -1,0 +1,2 @@
+# Windows checkouts default to CRLF; the generated page and AGENTS.md are compared byte for byte with a fresh LF build
+* text=auto eol=lf
