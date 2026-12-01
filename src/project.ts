@@ -428,7 +428,8 @@ export class Project {
   }
 
   // ---------------------------------------------------------------- paths
-  rel(p: string) { const a = presolve(p); const r = relative(this.root, a); return r.startsWith("..") || isAbsolute(r) ? a : r; }
+  /** A path to store in project.json: inside the project, relative with "/" on every platform (the file opens the same on any OS); outside it, absolute. */
+  rel(p: string) { const a = presolve(p); const r = relative(this.root, a); return r.startsWith("..") || isAbsolute(r) ? a : r.split(sep).join("/"); }
   abs(p: string) { return isAbsolute(p) ? p : join(this.root, p); }
   absolutized(tl: Timeline): Timeline {
     const t = clone(tl);
