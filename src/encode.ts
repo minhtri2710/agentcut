@@ -281,8 +281,9 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       await mix(o.signal);
       await encodeFrames(new Renderer(structuredClone(rtl), root, scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else {
-      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly
-      const segExt = ext === ".mov" ? ".mov" : ext === ".webm" ? ".webm" : ".mkv";
+      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly; .mov keeps the encoder's
+      // time base, where Matroska's millisecond timestamps would round each frame and leave a joined .mp4 a few ms short of n / fps
+      const segExt = ext === ".webm" || ext === ".mkv" ? ext : ".mov";
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
@@ -322,7 +323,10 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       o.signal?.throwIfAborted();
       if (first) throw first;
       const list = join(tmp, "list.txt");
-      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\n`).join(""));
+      // each segment's length from the frame grid (whole microseconds of its cumulative bounds, so no rounding adds up): FFmpeg 5.1 otherwise
+      // places a segment after the previous one's millisecond-rounded .mov duration, which moves the later frames off the grid and can drop the last
+      const us = (i: number) => Math.round((i / fps) * 1e6);
+      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\nduration ${us(j.i1) - us(j.i0)}us\n`).join(""));
       const cc = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", "-f", "concat", "-safe", "0", ...inp(list), ...(audible ? inp(wav) : []),
         "-map", "0:v", ...(audible ? ["-map", "1:a"] : []), "-c:v", "copy", ...mux, ...(audible ? a : ["-an"]), "-t", (n / fps).toFixed(6), target], { signal: o.signal });
       if (cc.status !== 0) throw new EditError(`concat failed: ${cc.stderr.slice(-600)}`, "encode_failed");
