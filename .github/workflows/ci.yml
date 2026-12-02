@@ -19,12 +19,15 @@ jobs:
         with:
           bun-version: "1.4.5"
       - name: DIAG xmllint and python3 as Bun finds them
+        continue-on-error: true
         run: bun --no-install scripts/diag-deps.ts
       - name: DIAG package owning them (Linux)
+        continue-on-error: true
         if: runner.os == 'Linux'
         run: |
           for n in xmllint python3; do p=$(command -v $n) && dpkg -S "$(readlink -f "$p")" || echo "$n: none"; done
       - name: DIAG package owning them (macOS)
+        continue-on-error: true
         if: runner.os == 'macOS'
         run: |
           for n in xmllint python3; do p=$(command -v $n) && ls -l "$p" && readlink -f "$p" || echo "$n: none"; done

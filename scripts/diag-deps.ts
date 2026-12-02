@@ -4,5 +4,5 @@ const where = process.platform === "win32" ? ["where.exe"] : ["sh", "-c", 'for n
 for (const name of ["xmllint", "python3"]) {
   const v = spawnSync(name, [name === "xmllint" ? "--version" : "--version"], { encoding: "utf8" });
   const w = spawnSync(where[0], [...where.slice(1), name], { encoding: "utf8" });
-  console.log(`DIAG ${name}: status=${v.status} error=${v.error?.message ?? "-"} version=${JSON.stringify((v.stdout + v.stderr).trim().split(/\r?\n/)[0])} where=${JSON.stringify(w.stdout.trim().split(/\r?\n/))}`);
+  console.log(`DIAG ${name}: status=${v.status} error=${v.error?.message ?? "-"} version=${JSON.stringify(`${v.stdout ?? ""}${v.stderr ?? ""}`.trim().split(/\r?\n/)[0])} where=${JSON.stringify(`${w.stdout ?? ""}`.trim().split(/\r?\n/))}`);
 }
