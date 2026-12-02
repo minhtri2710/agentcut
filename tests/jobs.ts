@@ -541,8 +541,9 @@ appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
 // deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL.
-// The group's SIGTERM ends the encoder and reaches this process at once, and either event may run first: an encoder killed by a signal is the stop
-enc.on("exit", (code, sig) => { if (mode === "deaf" && sig) stop(); if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
+// The group's SIGTERM ends the encoder and reaches this process at once, and either event may run first: an encoder ended by it is the stop (killed by
+// the signal, or ffmpeg's own exit 255 once it traps it, from about 25 ms after its start; its errors exit with other codes)
+enc.on("exit", (code, sig) => { if (mode === "deaf" && (sig || code === 255)) stop(); if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
 }
 `);
 const m12 = join(m, "long.mp4");
