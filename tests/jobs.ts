@@ -1435,16 +1435,7 @@ console.log("cache containment (symlinks)");
   check("cap evicts previews but not what a symlink points at", intact() && !existsSync(join(prev, "contained-0.bin")), readdirSync(prev));
   delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
   api.cache.prune(P);
-  for (const t0 = performance.now(); ; ) { // DIAG: who holds the cache file, and for how long
-    try { api.cache.prune(P, { maxMb: 0 }); console.log(`DIAG prune ok after ${Math.round(performance.now() - t0)} ms`); break; }
-    catch (e: any) {
-      const ms = Math.round(performance.now() - t0);
-      const ps = win ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CommandLine)\" }"], { encoding: "utf8" }).stdout.split(/\r?\n/).filter((l) => /ffmpeg|ffprobe|python|uv|MsMpEng|SearchProtocol|bun/i.test(l)) : [];
-      console.log(`DIAG prune ${e.code} at ${ms} ms: ${e.message}\n${ps.join("\n")}`);
-      if (ms > 20_000) throw e;
-      await sleep(250);
-    }
-  }
+  api.cache.prune(P, { maxMb: 0 });
   await api.prepare(P); // max_mb=0 also dropped the matte
   check("prune (default and max_mb=0) leaves symlink targets alone", intact() && !existsSync(join(prev, "contained-3.bin")), readdirSync(prev));
   for (const n of ["linkdir", "linkfile.bin"]) rmSync(join(prev, n), { force: true });
