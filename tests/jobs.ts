@@ -3,7 +3,7 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -110,6 +110,30 @@ console.log("project lock (concurrent processes)");
       rmSync(`${L5}.reclaim-${id}`, { force: true });
     }
     rmSync(L5, { force: true });
+  }
+  // a held lock that cannot be read (on Windows: delete pending, EPERM/EACCES) is waited out on Windows, and its deadline says `locked` (retry), not the
+  // read error; elsewhere the read error is thrown at once. The lock is made unreadable for real: mode 0 on POSIX, a deny-read ACL on Windows
+  if (process.getuid?.() === 0) console.log("  - skipped: running as root, a mode-0 file is still readable");
+  else {
+    const D6 = join(tmp, "lock6"), L6 = join(D6, "lock"), user = userInfo().username;
+    mkdirSync(D6);
+    writeFileSync(L6, lockBody(process.pid));
+    const deny = (on: boolean) => process.platform === "win32"
+      ? spawnSync("icacls", [L6, ...(on ? ["/deny", `${user}:(R)`] : ["/remove:d", user])], { encoding: "utf8" })
+      : chmodSync(L6, on ? 0 : 0o644);
+    const attempt = (platform: string) => {
+      const was = Object.getOwnPropertyDescriptor(process, "platform")!, t = performance.now();
+      Object.defineProperty(process, "platform", { value: platform });
+      try { withLock(L6, () => {}, 300); return { code: "acquired", ms: Math.round(performance.now() - t) }; }
+      catch (e: any) { return { code: e.code as string, ms: Math.round(performance.now() - t) }; }
+      finally { Object.defineProperty(process, "platform", was); }
+    };
+    deny(true);
+    const onWin = attempt("win32"), off = attempt("linux");
+    deny(false);
+    check("a held lock that cannot be read: Windows waits it out and its deadline reports `locked`; elsewhere the read error comes at once",
+      onWin.code === "locked" && onWin.ms >= 250 && ["EACCES", "EPERM"].includes(off.code) && off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), { onWin, off });
+    rmSync(D6, { recursive: true, force: true });
   }
 }
 
