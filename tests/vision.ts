@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-vision-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -355,7 +355,8 @@ check("matte: opaque half keeps the clip", isColor(px(after.image, 600, 180), [0
 const mc = nCalls("matte");
 const rend: any = await api.render(B, { out: join(tmp, "bg.mp4"), quality: "draft" });
 check("render reuses the cached matte", nCalls("matte") === mc && rend.frames === 60, { calls: nCalls("matte"), rend });
-rmSync(join(B, ".agentcut", "cache"), { recursive: true });
+await api.closeFrameCache(B); // its cached decoders hold the matte open, and Windows cannot remove an open file
+await settled(() => rmSync(join(B, ".agentcut", "cache"), { recursive: true }));
 const gone: any = await api.frame(B, 1, { scale: 0.5, out: join(tmp, "rb-again.png") }).catch((e) => e);
 check("deleted cache -> preview fails fast, never computes", gone.code === "not_prepared" && nCalls("matte") === mc, gone);
 await api.prepare(B);
@@ -499,7 +500,7 @@ console.log("the vision helper always runs from a private per-user dir");
   const log = join(tmp, "helper-runs.jsonl");
   const rec = join(tmp, "recording-uv.mjs");
   writeFileSync(rec, `#!/usr/bin/env node
-import { appendFileSync, chmodSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -510,6 +511,11 @@ appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv, script, sha, mode,
 if (process.env.FAKE_UV_FAIL) { process.stderr.write("boom\\n"); process.exit(3); }
 if (process.env.FAKE_UV_HANG) setInterval(() => {}, 1000), await new Promise(() => {});
 if (process.env.FAKE_UV_LOCK) chmodSync(dirname(script), 0o500); // the run dir can no longer be emptied
+if (process.env.FAKE_UV_LOCK_OUT) { // writes the matte temp, records its folder in the named file, makes that folder read-only and fails
+  const out = JSON.parse(argv.at(-1)).out;
+  writeFileSync(out, "x"); appendFileSync(process.env.FAKE_UV_LOCK_OUT, dirname(out)); chmodSync(dirname(out), 0o500);
+  process.stderr.write("boom\\n"); process.exit(3);
+}
 const r = spawnSync(${JSON.stringify(fake)}, argv, { encoding: "utf8" });
 process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);
 `);
@@ -711,7 +717,21 @@ process.stdout.write(JSON.stringify({ first, mode, loose }));
       if (left) { chmod(dirname(r5.script), 0o700); rmSync(dirname(r5.script), { recursive: true, force: true }); }
       check("a failing cleanup does not mask the result", codeLock === "ok" && left, { codeLock, left });
     }
-  } finally { process.env.AGENTCUT_UV = fake; delete process.env.FAKE_UV_FAIL; delete process.env.FAKE_UV_HANG; delete process.env.FAKE_UV_LOCK; }
+    // the matte temp the helper wrote cannot be removed (its folder read-only, as Windows holds a file a moment after its writer exited):
+    // prepare keeps the helper's own error, and the temp stays
+    if (posix && process.getuid?.() !== 0) {
+      const lockedLog = join(tmp, "locked-out.txt");
+      process.env.FAKE_UV_LOCK_OUT = lockedLog;
+      await apply(H, [{ op: "remove_background", id: "vid1" }]);
+      let code = "";
+      try { await api.prepare(H); } catch (e: any) { code = e.code; } finally { delete process.env.FAKE_UV_LOCK_OUT; }
+      const locked = existsSync(lockedLog) ? readFileSync(lockedLog, "utf8") : "";
+      if (locked) chmod(locked, 0o700);
+      const left = locked ? readdirSync(locked).filter((f) => f.includes(".part-")) : [];
+      check("a matte temp that cannot be removed keeps the helper's own error (vision_failed); the temp stays", code === "vision_failed" && left.length > 0, { code, locked, left });
+      await undoLatest(H);
+    }
+  } finally { process.env.AGENTCUT_UV = fake; delete process.env.FAKE_UV_FAIL; delete process.env.FAKE_UV_HANG; delete process.env.FAKE_UV_LOCK; delete process.env.FAKE_UV_LOCK_OUT; }
 }
 
 // ---------------------------------------------------------------- asset values are typed and validated before they reach ffmpeg
@@ -1313,6 +1333,15 @@ console.log("the face model: descriptor, job, gate, download");
         const sentinel = new Error("callback stop"), C = fresh("download-callback");
         const thrown = await inCache(C, () => caught(() => V.downloadModel(desc("test_model_cb", "/slow"), undefined, 400, (b) => { if (b > 0) throw sentinel; })));
         check("downloadModel: an error thrown by onBytes passes through unchanged, not as model_download_failed, and no model or temp file is left", thrown === sentinel && left(C).length === 0, { thrown: String(thrown?.message ?? thrown), left: left(C) });
+        if (process.platform !== "win32" && process.getuid?.() !== 0) { // its part file cannot be removed (the folder made read-only mid-download, as Windows holds
+          // a file a moment after its writer exited): the download's own error stays, not the cleanup's, and the part file stays
+          const R = fresh("download-locked"), dir = join(R, "models", "test_model_lock");
+          const e = await inCache(R, () => caught(() => V.downloadModel(desc("test_model_lock", "/other"), undefined, 400, (b) => { if (b > 0 && existsSync(dir)) chmodSync(dir, 0o500); })));
+          if (existsSync(dir)) chmodSync(dir, 0o700);
+          const parts = existsSync(dir) ? readdirSync(dir).filter((f) => f.includes(".part-")) : [];
+          check("downloadModel: a part file that cannot be removed keeps the download's own error (model_download_failed, sha256 differs); the part file stays",
+            e?.code === "model_download_failed" && /sha256/.test(e.message) && parts.length > 0, { code: e?.code, message: e?.message, parts });
+        }
       }
       { // a killed download leaves its part file; the next download of that model removes only a dead process's exact part names
         const Z = fresh("download-parts"), dir = join(Z, "models", "test_model_ok");
@@ -1425,11 +1454,12 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
       fetched.length = 0;
       serve(good);
       const ok = await inCache(P, () => go(jobs.matte(), true)), file = join(P, "models", "u2netp", "u2netp.onnx"), modeOf = () => (existsSync(file) ? lstat(file).mode & 0o777 : null);
-      const umask = Number.parseInt(spawnSync("sh", ["-c", "umask"], { encoding: "utf8" }).stdout.trim(), 8);
-      check("a good u2netp download is written once, as the only file, at mode 0644", fetched.join() === U.url && existsSync(file) && readFileSync(file).equals(good)
-        && readdirSync(join(P, "models", "u2netp")).join() === "u2netp.onnx" && modeOf() === (0o644 & ~umask), { fetched, mode: modeOf(), umask });
+      // Windows has no POSIX modes: Node reports a file that is not read-only as 0666 there
+      const want = process.platform === "win32" ? 0o666 : 0o644 & ~Number.parseInt(spawnSync("sh", ["-c", "umask"], { encoding: "utf8" }).stdout.trim(), 8);
+      check("a good u2netp download is written once, as the only file, at mode 0644 (0666 on Windows)", fetched.join() === U.url && existsSync(file) && readFileSync(file).equals(good)
+        && readdirSync(join(P, "models", "u2netp")).join() === "u2netp.onnx" && modeOf() === want, { fetched, mode: modeOf(), want });
       check("the helper is pointed at the verified file: U2NET_HOME is the cache whose models/u2netp/u2netp.onnx holds the checked bytes when the helper starts",
-        ok.runs === 1 && ok.run.home === P && ok.run.model?.sha === sha(good) && ok.run.model.mode === (0o644 & ~umask), ok.run);
+        ok.runs === 1 && ok.run.home === P && ok.run.model?.sha === sha(good) && ok.run.model.mode === want, ok.run);
       fetched.length = 0;
       await inCache(P, () => go(jobs.matte(), true));
       check("a cached u2netp is not fetched again", fetched.length === 0, fetched);
@@ -1667,5 +1697,5 @@ console.log("review text_over_face");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all vision checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

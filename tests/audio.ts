@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-audio-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -539,7 +539,7 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     await abortRun("the render subtitle mux", "-c:s", (signal) => api.render(S, { out: join(tmp, "abort-render-sub.mp4"), workers: 1, sheet: false, subtitles: true, signal }));
     // the video was committed before the mux: it stays, without a subtitle stream, and the mux's own part file and sidecar are gone
     const subOut = join(tmp, "abort-render-sub.mp4");
-    const kinds = existsSync(subOut) ? spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", subOut], { encoding: "utf8" }).stdout.split("\n").filter(Boolean) : [];
+    const kinds = existsSync(subOut) ? spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", subOut], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean) : [];
     const beside = readdirSync(tmp).filter((f) => f.startsWith("abort-render-sub"));
     check("  and the output stays without a subtitle stream, with no part file or sidecar beside it", kinds.includes("video") && !kinds.includes("subtitle") && beside.join() === "abort-render-sub.mp4", { kinds, beside });
     // the output is written before the render's loudness measurement and contact sheet: an abort there stops the measurement's child, skips it with a mark, and the render is done
@@ -798,6 +798,6 @@ console.log("inherited names are no eq or compressor presets");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all audio checks passed in ${el}s`);

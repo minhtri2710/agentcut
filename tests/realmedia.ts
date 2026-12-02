@@ -2,10 +2,10 @@
 // music-like bed: enhance_voice, pitch on speech, soft subtitles in mp4/mov/mkv/webm, add_voiceover -> captions -> render.
 // Skips (exit 0) when `say` or the Linh voice is unavailable (Linux CI). Run: bun tests/realmedia.ts [--keep]
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const voices = spawnSync("say", ["-v", "?"], { encoding: "utf8" });
 if (voices.error || !/^Linh\b/m.test(voices.stdout ?? "")) {
@@ -154,9 +154,19 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
   const vo = join(P, r.path), segs = (await AN.silence(vo, -40, 0.15)).speech;
   const cap = (await api.info(P, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "captions");
   const firsts = cap.words.filter((_: any, i: number) => i === 0 || /[.!?]$/.test(cap.words[i - 1].text));
-  check(`voiceover ${r.duration.toFixed(2)} s, ${segs.length} speech segments for 3 sentences`, r.duration > 3 && segs.length === 3, segs);
-  check("each sentence's caption starts with its speech segment (not inside a pause)",
-    firsts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - segs[i][0]) < 0.05), { firsts, segs });
+  // each sentence is synthesized on its own, so its span in the file is its own length (the same synthesis gives the spans); its caption starts where speech
+  // starts inside that span and ends where it ends there. That is the speech segment's start or end when the voice pauses at that side of the sentence,
+  // the span's own when it runs on (a voice may pause only after a sentence, as Linh on macOS does: then only the ends tell a caption placed over speech from one spread over the span).
+  const spans = (await AN.tts(text, join(tmp, "tts-spans.wav"), "Linh")).sentences;
+  // the speech inside a sentence's span (more than 0.05 s of it). Every sentence has words, so one with no speech there fails the row (NaN)
+  const inside = (s: { start: number; end: number }) => segs.map(([x, y]) => [Math.max(x, s.start), Math.min(y, s.end)]).filter(([x, y]) => y - x > 0.05);
+  const onset = (s: { start: number; end: number }) => inside(s)[0]?.[0] ?? NaN;
+  const offset = (s: { start: number; end: number }) => inside(s).at(-1)?.[1] ?? NaN;
+  const lasts = cap.words.filter((w: any, i: number) => i === cap.words.length - 1 || /[.!?]$/.test(w.text));
+  check(`voiceover ${r.duration.toFixed(2)} s: 3 sentences whose spans add up to it`, r.duration > 3 && spans.length === 3 && Math.abs(spans[2].end - r.duration) < 1 / 30, { spans, duration: r.duration });
+  check("each sentence's caption starts where its speech starts and ends where it ends (not inside a pause)",
+    firsts.length === 3 && lasts.length === 3 && firsts.every((w: any, i: number) => Math.abs(w.start - onset(spans[i])) < 0.05)
+    && lasts.every((w: any, i: number) => Math.abs(w.end - offset(spans[i])) < 0.05), { firsts, lasts, segs, spans });
   check("caption words keep their diacritics", cap.words.map((w: any) => w.text).join(" ") === text);
   await applyLatest(P, [{ op: "add_clip", track: "main", src: video }, { op: "add_clip", track: "music", src: music, at: 0, until_end: true, fade_out: 1 }, { op: "enhance_voice", track: "voice" }]);
   const out = join(tmp, "tts.mp4");
@@ -208,6 +218,6 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }
 console.log(`\nOK - all realmedia checks passed in ${el}s`);

@@ -3,8 +3,8 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { basename, isAbsolute, join } from "node:path";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-review-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -331,7 +331,7 @@ console.log("undo/redo act only on history entries, never on a path named inside
     // (a) a "file" key naming a file outside the project, (b) one naming a sibling inside the project but outside history
     for (const [label, where] of [["outside the project", join(tmp, "outside-victim.txt")], ["a sibling inside the project", "keep.txt"]] as const) {
       const d = await make(`path-${stack}-${label.replace(/\W/g, "")}`, stack);
-      const victim = where.startsWith("/") ? where : join(d, where);
+      const victim = isAbsolute(where) ? where : join(d, where);
       writeFileSync(victim, "keep me");
       const f = join(d, ".agentcut", "history", stack, entries(d, stack).pop()!);
       const snap = JSON.parse(readFileSync(f, "utf8")); snap.file = victim; writeFileSync(f, JSON.stringify(snap));
@@ -805,6 +805,6 @@ console.log("a transition on a free track plays from the clip it starts over, wh
   check("  and validate warns that the transition plays from no clip", (await api.validate(Q)).issues.some((i: any) => i.level === "warning" && /<inc>\.transition$/.test(i.path)), (await api.validate(Q)).issues);
 }
 
-if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall review checks passed");
 process.exit(failures() ? 1 : 0);
