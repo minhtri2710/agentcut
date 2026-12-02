@@ -1273,12 +1273,30 @@ console.log("the face model: descriptor, job, gate, download");
     const good = Buffer.from("not a real model: some bytes for a local download test"), other = Buffer.from(good.toString().replace("some", "SOME"));
     const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
     const hits = new Map<string, number>(); // requests per path
+    let open502 = 0;
+    const openAtRequest: number[] = []; // /open502 responses still open when the next request came
     const server = createServer((req, res) => {
       const send = (code: number, body: Buffer) => { res.writeHead(code, { "content-length": body.length }); res.end(body); };
       const hit = (hits.get(req.url!) ?? 0) + 1;
       hits.set(req.url!, hit);
       if (req.url === "/flaky") return hit <= 2 ? send(502, Buffer.from("bad gateway")) : send(200, good); // fails twice, then serves
       if (req.url === "/down" || req.url === "/down-abort") return send(502, Buffer.from("bad gateway"));
+      if (req.url === "/mixed") return send(hit === 2 ? 503 : 502, Buffer.from("unavailable"));
+      if (req.url === "/open502") { // an error body that never ends: each try must close it before the next request
+        openAtRequest.push(open502);
+        open502++;
+        res.on("close", () => open502--);
+        res.writeHead(502, { "content-length": 1000 });
+        res.write("x");
+        return;
+      }
+      if (req.url === "/cut") { // the first transfer breaks after 10 bytes; the next one is whole
+        if (hit > 1) return send(200, good);
+        res.writeHead(200, { "content-length": good.length });
+        res.write(good.subarray(0, 10));
+        setTimeout(() => res.destroy(), 50);
+        return;
+      }
       if (req.url === "/hold") { res.writeHead(200, { "content-length": good.length }); res.write(good.subarray(0, 5)); return; } // never finishes
       if (req.url === "/slow") { // keeps sending, in small pieces, for longer than the idle limit the rows below use
         res.writeHead(200, { "content-length": good.length });
@@ -1339,6 +1357,17 @@ console.log("the face model: descriptor, job, gate, download");
           down?.code === "model_download_failed" && hits.get("/down") === 3 && /HTTP 502/.test(down.message) && /3 tries/.test(down.message) && /network or the model's host/.test(down.message) && left(G).length === 0,
           { code: down?.code, message: down?.message, hits: hits.get("/down"), left: left(G) });
         check("downloadModel: HTTP 404 is not tried again (1 request)", hits.get("/missing") === 1, { hits: hits.get("/missing") });
+        const mixed = await inCache(fresh("download-mixed"), () => caught(() => V.downloadModel(desc("test_model_mixed", "/mixed"))));
+        check("downloadModel: tries that fail differently are each named, in order", mixed?.code === "model_download_failed" && /HTTP 502, then HTTP 503, then HTTP 502, on 3 tries/.test(mixed.message), { message: mixed?.message });
+        const op = await inCache(fresh("download-open"), () => caught(() => V.downloadModel(desc("test_model_open", "/open502"))));
+        for (let i = 0; i < 40 && open502 > 0; i++) await new Promise((r) => setTimeout(r, 50)); // the last close event may come a moment after the rejection
+        const closed = open502 === 0;
+        check("downloadModel: an error status whose body never ends: each try closes it before the next request, and none is open after the download failed",
+          op?.code === "model_download_failed" && hits.get("/open502") === 3 && JSON.stringify(openAtRequest) === "[0,0,0]" && closed, { message: op?.message, openAtRequest, open502 });
+        const K = fresh("download-cut"), cut = await inCache(K, () => caught(() => V.downloadModel(desc("test_model_cut", "/cut"))));
+        const cutDir = join(K, "models", "test_model_cut");
+        check("downloadModel: a transfer cut off after some bytes is tried again from the start: the whole model is written on the second request, and no part file is left",
+          cut === null && hits.get("/cut") === 2 && readFileSync(join(cutDir, "test_model_cut.onnx")).equals(good) && readdirSync(cutDir).join() === "test_model_cut.onnx", { cut: cut?.message, hits: hits.get("/cut"), files: existsSync(cutDir) && readdirSync(cutDir) });
         const ac2 = new AbortController(), why = new Error("stopped while waiting"), t1 = Date.now();
         setTimeout(() => ac2.abort(why), 1000); // during the 2 s wait after the second try
         const waiting = await inCache(fresh("download-wait-abort"), () => caught(() => V.downloadModel(desc("test_model_wa", "/down-abort"), ac2.signal))), tookW = Date.now() - t1;

@@ -83,11 +83,13 @@ function sweepModelParts(file: string) {
  *  every chunk with the bytes stored so far, so the last call is the pin's size; an error it throws passes through unchanged (the part file is
  *  still removed). */
 export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = DOWNLOAD_IDLE_MS, onBytes?: (done: number) => void) {
+  const whys: string[] = [];
   for (let i = 0; ; i++) {
     try { return await fetchOnce(m, signal, idleMs, onBytes); }
     catch (e) {
       if (!(e instanceof Retryable)) throw e;
-      if (i + 1 === DOWNLOAD_TRIES) throw downloadFailed(m, `${e.message}, on each of ${DOWNLOAD_TRIES} tries: the network or the model's host is failing, not the project`);
+      whys.push(e.message);
+      if (i + 1 === DOWNLOAD_TRIES) throw downloadFailed(m, `${new Set(whys).size === 1 ? `${whys[0]}, on each of` : `${whys.join(", then ")}, on`} ${DOWNLOAD_TRIES} tries: the network or the model's host is failing, not the project`);
       try { await sleep(DOWNLOAD_WAITS_MS[i], undefined, { signal }); } catch { throw signal!.reason; }
     }
   }
@@ -136,6 +138,7 @@ async function fetchOnce(m: ModelPin, signal: AbortSignal | undefined, idleMs: n
     throw e instanceof EditError || e instanceof Retryable ? e : fail(String(e?.message ?? e));
   } finally {
     clearTimeout(timer); signal?.removeEventListener("abort", stop);
+    ctl.abort(); // a body not read to its end (an error status, a failed check) is closed, not left open past this try
     if (fd !== undefined) closeSync(fd);
     if (tmp) await removeTemp(tmp);
   }
