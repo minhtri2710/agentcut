@@ -25,51 +25,59 @@ const suites = args.length ? args : SUITES;
  *  On Windows a process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and
  *  that pid may since belong to a suite (measured, diag #87), so its old children would be killed with it. A process whose start, or whose parent's,
  *  is unknown is left alone and named in `undated`: so are the suite's children if it exited before the table was read (its pid may be another's by
- *  then). POSIX re-parents an orphan, so every process listed there under a pid is its child.
+ *  then). POSIX re-parents an orphan, so every process listed there under a pid is its child; a suite that exited before the table was read has
+ *  none left there, and what ps lists under its pid then is another process's, so nothing is walked.
  *  shortcut: the tree is read once, before the first kill, so a child started after that read survives; upgrade (read again until no new child) if a
- *  suite is seen leaving one.
- *  listed: false when the tree could not be listed (only the suite was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
-async function killTree(ch: ChildProcess): Promise<{ listed: boolean; failed: string[]; undated: number[] }> {
+ *  suite is seen leaving one. On Windows a grandchild whose parent has exited is not reached (its parent's pid is gone from the table), as before.
+ *  listed: false when the tree could not be listed (only the suite was signalled); failed: the processes a kill was refused for, with why (one already
+ *  gone is not one); exited: the suite had ended by itself before the table was read, so it was not killed. */
+async function killTree(ch: ChildProcess): Promise<{ listed: boolean; failed: string[]; undated: number[]; exited: boolean }> {
   const pid = ch.pid!, t = await procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
   // not exited: this process still holds the suite, so its pid is still the suite's (in the table, and for the kill)
   const up = ch.exitCode === null && ch.signalCode === null, start = new Map(t?.rows.map(([p, , at]) => [p, at]));
   if (!up) start.set(pid, NaN);
-  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t?.rows ?? []) {
+  for (let i = 0; i < all.length; i++) for (const [c, p, at] of up || win ? t?.rows ?? [] : []) {
     if (p !== all[i] || all.includes(c) || undated.includes(c)) continue;
     if (!win) { all.push(c); continue; }
     const since = start.get(p) ?? NaN;
-    if (Number.isNaN(at) || Number.isNaN(since)) undated.push(c); // maybe an older process under a reused pid, maybe a child
+    if (!Number.isFinite(at) || !Number.isFinite(since)) undated.push(c); // maybe an older process under a reused pid, maybe a child (a cut-off row has no start)
     else if (at >= since) all.push(c);
   }
   const kill = (p: number) => { try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); } };
   if (up) kill(pid);
   all.slice(1).forEach(kill);
   t?.release(); // after the kills: until then no listed pid can name another process (Windows)
-  return { listed: t !== undefined, failed, undated };
+  return { listed: t !== undefined, failed, undated, exited: !up };
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
   const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
-  let timedOut = false, killed = { listed: true, failed: [] as string[], undated: [] as number[] };
-  const timer = setTimeout(async () => {
+  // killing: the deadline's kill, until it is done; a suite that closes meanwhile is reported after it (the last suite's exit would cut it short)
+  let timedOut = false, killing: Promise<void> | undefined, killed = { listed: true, failed: [] as string[], undated: [] as number[], exited: false };
+  const timer = setTimeout(() => {
     timedOut = true;
     if (ch.pid === undefined) return;
-    killed = await killTree(ch);
-    // the suite itself refused the kill: it may never close, so it fails now and the next suite runs
-    // shortcut: the surviving suite still holds the stdout/stderr it inherited, so a caller reading them through a pipe (the pre-push hook) waits
-    // until that pid, named in the failure, is killed by hand. Upgrade if a suite is ever seen refusing: relay suite output through pipes the runner can close
-    if (killed.failed[0]?.startsWith(`${ch.pid} `)) end(timedOutFail());
+    killing = killTree(ch).then((k) => {
+      killed = k;
+      // the suite itself refused the kill: it may never close, so it fails now and the next suite runs
+      // shortcut: the surviving suite still holds the stdout/stderr it inherited, so a caller reading them through a pipe (the pre-push hook) waits
+      // until that pid, named in the failure, is killed by hand. Upgrade if a suite is ever seen refusing: relay suite output through pipes the runner can close
+      if (killed.failed[0]?.startsWith(`${ch.pid} `)) end(timedOutFail());
+    });
   }, timeoutS * 1000);
   const end = (fail?: string) => { clearTimeout(timer); done(fail); };
   ch.once("error", (e) => end(`${s} (${e.message})`));
   const left = () => killed.undated.length ? `; these could not be dated, so were left running: ${killed.undated.join(", ")}` : "";
-  const how = () => killed.failed.length ? `these could not be killed: ${killed.failed.join(", ")}${killed.listed ? left() : "; its child processes could not be listed either"}`
+  const how = () => killed.exited ? `it ended by itself after the deadline, before its process tree was read, so nothing was killed${left()}`
+    : killed.failed.length ? `these could not be killed: ${killed.failed.join(", ")}${killed.listed ? left() : "; its child processes could not be listed either"}`
     : !killed.listed ? "it was killed; its child processes could not be listed, so any left running were not"
     : killed.undated.length ? `it and its dated child processes were killed${left()}` : "it and its child processes were killed";
   const timedOutFail = () => `${s} (timed out after ${timeoutS}s: ${how()})`;
-  ch.once("close", (status, signal) => end(timedOut ? timedOutFail()
-    : status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined));
+  ch.once("close", (status, signal) => {
+    if (timedOut) void (killing ?? Promise.resolve()).then(() => end(timedOutFail()));
+    else end(status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined);
+  });
 });
 
 const failed: string[] = [];
