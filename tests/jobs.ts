@@ -364,23 +364,10 @@ const procTable = (): number[][] => (process.platform === "win32"
 /** a process running src/reaper.ts (or the binary's __reaper): one per AgentCut process with children, which outlives a cancelled job by design */
 const isReaper = (pid: number) => process.platform !== "win32" && /reaper\.(ts|js)\b|__reaper/.test(spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout);
 /** the descendants of `pid` */
-// DIAG (not for merge): every process tree() returns is a SIGKILL target here. On Windows, name each one and spare (log WOULD KILL) any that is
-// an ancestor of this test process or a GitHub runner process (Runner.Listener / Runner.Worker / Runner.* ): ParentProcessId keeps an exited
-// parent's pid, so a reused pid can make the runner look like a descendant of a test server
-const diagNames = (): Map<number, [number, string]> => new Map(spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)\" }"], { encoding: "utf8" }).stdout
-  .split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((r) => r.length >= 3).map((r) => [Number(r[0]), [Number(r[1]), r.slice(2).join(" ")]] as [number, [number, string]]));
 const tree = (pid: number): number[] => {
   const t = procTable(), seen = new Set<number>([pid]), out: number[] = [];
   for (let i = -1; i < out.length; i++) for (const [c, p] of t) if (p === (i < 0 ? pid : out[i]) && !seen.has(c)) { seen.add(c); out.push(c); }
-  if (process.platform !== "win32" || !out.length) return out;
-  const names = diagNames(), up = new Set<number>();
-  for (let p = process.pid, n = 0; p > 0 && n < 64 && !up.has(p); n++) { up.add(p); p = names.get(p)?.[0] ?? 0; }
-  const kept = out.filter((c) => {
-    const name = names.get(c)?.[1] ?? "?", bad = up.has(c) || /^Runner\.|Runner\.(Worker|Listener)/i.test(name);
-    console.error(`[diag] ${new Date().toISOString()} tree(${pid}) target ${c} ${name} ppid=${names.get(c)?.[0]}${bad ? " WOULD KILL A RUNNER OR AN ANCESTOR: spared" : ""}`);
-    return !bad;
-  });
-  return kept;
+  return out;
 };
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);

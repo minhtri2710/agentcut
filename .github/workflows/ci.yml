@@ -28,19 +28,18 @@ jobs:
           node-version: "22"
       - run: choco install ffmpeg -y
       - run: bun install --frozen-lockfile
-      # each suite start is posted as a commit status: it survives a runner that is lost with its log
-      - name: suites one by one, each start posted as a status
+      # #118's test step as it was (one scripts/test.ts for every suite, 45 min), plus a monitor started in the same step that posts the
+      # machine's state every 30 s as a commit status: the last one survives a runner lost with its log
+      - name: Run cross-platform test suites (Linux/Windows)
         timeout-minutes: 45
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          post() { gh api "repos/${{ github.repository }}/statuses/$SHA" -f state=pending -f context="diag/rep-${{ matrix.rep }}" -f description="$1" >/dev/null || true; }
-          fail=0
-          for s in ffmpeg-version smoke mcp edit-ops compound codecs frames export ui audio color-tts verify writes vision review jobs launchers; do
-            post "$(date -u +%H:%M:%S) start $s"; echo "[diag] $(date -u +%H:%M:%S) start $s"
-            bun --no-install scripts/test.ts tests/$s.ts || fail=1
-          done
-          post "$(date -u +%H:%M:%S) all suites done fail=$fail"
-          exit $fail
+          pwsh -NoProfile -File scripts/diag-mon.ps1 -Repo "${{ github.repository }}" -Sha "$SHA" -Context "diag/mon-${{ matrix.rep }}" > mon.log 2>&1 < /dev/null &
+          bun --no-install scripts/test.ts tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts tests/launchers.ts
+      - name: DIAG monitor log
+        if: always()
+        shell: bash
+        run: tail -200 mon.log || true
