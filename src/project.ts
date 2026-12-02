@@ -8,7 +8,7 @@ import {
   clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
   totalDuration, type Track, validate,
 } from "./model.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, writeFile } from "./safe-write.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -428,8 +428,9 @@ export class Project {
   }
 
   // ---------------------------------------------------------------- paths
-  /** A path to store in project.json: inside the project, relative with "/" on every platform (the file opens the same on any OS); outside it, absolute. */
-  rel(p: string) { const a = presolve(p); const r = relative(this.root, a); return r.startsWith("..") || isAbsolute(r) ? a : r.split(sep).join("/"); }
+  /** A path to store in project.json: inside the project, relative with "/" on every platform (a backslash inside a POSIX file name reads as a separator
+   *  on Windows); outside it, absolute. */
+  rel(p: string) { const a = presolve(p); const r = relative(this.root, a); return outside(r) ? a : r.split(sep).join("/"); }
   abs(p: string) { return isAbsolute(p) ? p : join(this.root, p); }
   absolutized(tl: Timeline): Timeline {
     const t = clone(tl);
