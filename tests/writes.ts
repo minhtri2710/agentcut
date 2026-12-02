@@ -749,6 +749,33 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
     got === "ok" && busy === 3 && enoent === "ENOENT" && other === 1 && last === "EPERM" && always === 41 && ms >= 1900, { busy, other, always, ms });
 }
 
+{ // another process reading the file a write replaces (the UI server, a second agent): Windows refuses a rename onto a file that is open (EPERM)
+  // for as long as it is held, so the replace is retried for a bounded time, then refused with not_writable; POSIX replaces an open file at once.
+  // Either way the old content stays whole until the new one is in place, and no part file is left (ui.ts "6 writers ..." lost an edit to this)
+  const dir = join(tmp, "held"), file = join(dir, "project.json");
+  mkdirSync(dir);
+  const hold = (ms: number) => new Promise<ReturnType<typeof spawn>>((res) => {
+    const p = spawn(process.execPath, ["-e", `const fs = require("node:fs"); const fd = fs.openSync(${JSON.stringify(file)}, "r"); process.stdout.write("held"); setTimeout(() => fs.closeSync(fd), ${ms});`], { stdio: ["ignore", "pipe", "inherit"] });
+    p.stdout!.once("data", () => res(p));
+  });
+  const win = process.platform === "win32", only = () => readdirSync(dir).join() === "project.json";
+  writeFileSync(file, "old");
+  const short = await hold(500);
+  const c1 = await code(() => S.writeFile(file, "new"));
+  const got1 = readFileSync(file, "utf8"), clean1 = only();
+  short.kill();
+  check("a file another process holds open for 0.5 s is replaced once it lets go (retried on Windows, at once elsewhere), no part file left",
+    c1 === "ok" && got1 === "new" && clean1, { c1, got1, left: readdirSync(dir) });
+  writeFileSync(file, "old");
+  const long = await hold(20_000), t0 = performance.now();
+  const c2 = await code(() => S.writeFile(file, "new")), ms = Math.round(performance.now() - t0);
+  const got2 = readFileSync(file, "utf8"), clean2 = only();
+  long.kill();
+  check(win ? "a file held open past the retry time: not_writable after about 5 s, the old content whole, no part file left"
+    : "a file held open: replaced at once, no part file left",
+    win ? c2 === "not_writable" && ms >= 4500 && ms < 9000 && got2 === "old" && clean2 : c2 === "ok" && got2 === "new" && ms < 1000 && clean2, { c2, ms, got2, left: readdirSync(dir) });
+}
+
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);
