@@ -563,14 +563,13 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof", mode 
 }
 const clean = (r: Awaited<ReturnType<typeof stopDuring>>) => !r.parts.length && !r.tmpLeft.length && !r.outLeft.length && !r.osTmpLeft.length;
 const sec = (r: { exitMs: number }) => `${(r.exitMs / 1000).toFixed(2)}s`;
+// R2 (a signal stop) exists only where STOP is a signal: on Windows STOP is stdin EOF, so its rows would be the R6 rows below exactly
 for (const [kind, how, workers, name] of [
-  ["prepare", "term", 2, `R2: ${STOP} during a slow prepare`],
-  ["render", "term", 2, `R2: ${STOP} during a multi-worker render`],
+  ...(win ? [] : [["prepare", "term", 2, `R2: ${STOP} during a slow prepare`], ["render", "term", 2, `R2: ${STOP} during a multi-worker render`]] as const),
   ["prepare", "eof", 2, "R6: stdin EOF during a slow prepare"],
   ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
   ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
-  if (win && how === "term") continue; // on Windows STOP is stdin EOF: the R2 rows would repeat the R6 rows below exactly
   const r = await stopDuring(kind, how, "silent", workers);
   const want = how === "term" ? STOP_CODE : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
@@ -681,7 +680,8 @@ console.log("cancel a render or prepare job");
   const stray = (d: string) => (existsSync(d) ? readdirSync(d) : []);
   const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
   // the stream types survive a cut-off payload (the index sits up front): a whole file also decodes to its end without an error
-  const decodes = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", f, "-f", "null", "-"], { encoding: "utf8" }); return r.status === 0 && r.stderr === ""; };
+  /** "" when FFmpeg decodes all of `f` without a word on stderr, else its exit status and stderr */
+  const decodeErr = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", f, "-f", "null", "-"], { encoding: "utf8" }); return r.status === 0 && r.stderr === "" ? "" : `exit ${r.status}: ${r.stderr.trim().slice(0, 400)}`; };
 
   // a default-named render holds a 0-byte file under its final name while it runs
   {
@@ -761,8 +761,9 @@ console.log("cancel a render or prepare job");
     const again = cli(P, ["render", "--no-sheet", "--quiet", "--draft", "-o", join(R, reserved)]);
     await until(() => again.exit, 180_000);
     const j2 = (() => { try { return JSON.parse(again.out); } catch { return null; } })();
+    let dec: string | undefined;
     check("  the next render to that name removes the dead render's leftovers and writes the whole output",
-      j2?.ok === true && statSync(join(R, reserved)).size > 0 && streams(join(R, reserved)) === want && decodes(join(R, reserved)) && stray(R).join() === reserved && !renderTmpLeft(P).length, { j2, left: stray(R), tmp: renderTmpLeft(P) });
+      j2?.ok === true && statSync(join(R, reserved)).size > 0 && streams(join(R, reserved)) === want && !(dec = decodeErr(join(R, reserved))) && stray(R).join() === reserved && !renderTmpLeft(P).length, { j2, left: stray(R), tmp: renderTmpLeft(P), decode: dec });
   };
   // A cancel takes effect until the output is written, plus the subtitle mux. A stand-in ffmpeg on PATH holds the loudness pass (extras) or the subtitle
   // mux so the cancel lands in that phase; every other call goes to the real one. The cancel is made once the stand-in has started: no sleeps.
@@ -806,9 +807,9 @@ ${passThrough(realBin("ffmpeg"))}`);
       const j = (() => { try { return JSON.parse(r.out); } catch { return null; } })();
       // Windows: the kill is TerminateProcess, so the CLI prints nothing; what it had already written must stay whole
       if (win) {
-        const done = stray(D).filter((f) => !f.includes(".part-"));
+        const done = stray(D).filter((f) => !f.includes(".part-")), dec = done.length === 1 ? decodeErr(join(D, done[0])) : undefined;
         check("CLI render killed after its output was written (Windows: TerminateProcess): the output stays whole, with its picture and sound; no part file",
-          held && done.length === 1 && streams(join(D, done[0])) === "audio,video" && decodes(join(D, done[0])) && !stray(D).some((f) => f.includes(".part-")), { held, files: stray(D), exit: r.exit });
+          held && done.length === 1 && streams(join(D, done[0])) === "audio,video" && dec === "" && !stray(D).some((f) => f.includes(".part-")), { held, files: stray(D), exit: r.exit, decode: dec });
       } else {
         check("SIGTERM to a CLI render after its output was written: the ok:true result with the skip marks, the file stays, the process ends by SIGTERM", held && j?.ok === true && /skipped/.test(j.loudness_error ?? "") && existsSync(j.output) && statSync(j.output).size > 0 && stray(D).filter((f) => f.endsWith(".mp4")).length === 1 && r.exit?.signal === "SIGTERM" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
       }
