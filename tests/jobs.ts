@@ -1395,10 +1395,19 @@ console.log("sweep of a dead process's leftovers");
   if (process.getuid?.() === 0) console.log("  - skipped: running as root, chmod cannot make a directory read-only");
   else {
     plant(gone);
-    chmodSync(gone[2], 0o555); chmodSync(gone[3], 0o555); chmodSync(cacheD, 0o555); // the stale render and upload dirs cannot lose their files, the cache dir cannot lose its .part files
+    // the stale render and upload dirs cannot lose their files, the cache dir cannot lose its .part files: read-only parents on POSIX; on Windows,
+    // where a read-only directory still loses its entries, a process holds the files open without delete sharing (an orphan helper would)
+    let held = "";
+    const holder = win ? spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = $env:AC_HOLD -split \"`n\" | ForEach-Object { [IO.File]::Open($_, 'Open', 'Read', 'None') }; 'ready'; [void][Console]::In.ReadLine()"],
+      { env: { ...process.env, AC_HOLD: [gone[0], gone[1], join(gone[2], "seg000.mkv"), join(gone[3], "seg000.mkv")].join("\n") }, stdio: ["pipe", "pipe", "inherit"] }) : null;
+    holder?.stdout!.on("data", (d) => (held += d));
+    holder?.on("error", (e) => (held += String(e))); // no powershell: the row fails on holding, with the reason
+    const holding = holder ? await until(() => held.includes("ready"), 30_000) : (chmodSync(gone[2], 0o555), chmodSync(gone[3], 0o555), chmodSync(cacheD, 0o555), true);
     const r1: any = await api.prepare(P6).catch((e) => e), r2: any = await api.render(P6, { out: join(tmp, "sweep-out2.mp4"), quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
-    chmodSync(gone[2], 0o755); chmodSync(gone[3], 0o755); chmodSync(cacheD, 0o755);
-    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", r1.ready === true && r2.frames > 0 && gone.every(existsSync), { r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames, left: gone.filter(existsSync) });
+    const left = gone.filter(existsSync);
+    if (holder) { holder.stdin!.end(); await until(() => holder.exitCode !== null, 30_000); }
+    else { chmodSync(gone[2], 0o755); chmodSync(gone[3], 0o755); chmodSync(cacheD, 0o755); }
+    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", holding && r1.ready === true && r2.frames > 0 && left.length === gone.length, { holding, r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames, left });
     await api.prepare(P6);
     check("R5: the next sweep removes them", gone.every((f) => !existsSync(f)));
   }
