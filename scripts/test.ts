@@ -22,16 +22,24 @@ if (!(timeoutS > 0 && timeoutS * 1000 <= 2 ** 31 - 1)) { console.error("--timeou
 const suites = args.length ? args : SUITES;
 
 /** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
- *  A process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and that pid
- *  may since belong to a suite (measured, diag #87), so its old children would be killed with it.
+ *  On Windows a process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and
+ *  that pid may since belong to a suite (measured, diag #87), so its old children would be killed with it. One whose start cannot be read is left
+ *  alone and the tree counts as not listed. POSIX re-parents an orphan, so every process listed there under a pid is its child.
  *  shortcut: the tree is read once, before the first kill, so a child started after that read survives; upgrade (read again until no new child) if a
  *  suite is seen leaving one.
  *  listed: false when the tree could not be listed (only `pid` was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
 function killTree(pid: number): { listed: boolean; failed: string[] } {
-  const t = procTable(), all = [pid], failed: string[] = [], start = new Map(t?.map(([p, , at]) => [p, at]));
-  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t ?? []) if (p === all[i] && !all.includes(c) && at >= (start.get(p) ?? 0)) all.push(c);
+  const t = procTable(), all = [pid], failed: string[] = [], win = process.platform === "win32", start = new Map(t?.map(([p, , at]) => [p, at]));
+  let listed = t !== undefined;
+  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t ?? []) {
+    if (p !== all[i] || all.includes(c)) continue;
+    if (!win) { all.push(c); continue; }
+    const since = start.get(p) ?? NaN;
+    if (Number.isNaN(at) || Number.isNaN(since)) listed = false; // undated: maybe an older process under a reused pid, maybe a child
+    else if (at >= since) all.push(c);
+  }
   for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
-  return { listed: t !== undefined, failed };
+  return { listed, failed };
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
