@@ -179,22 +179,26 @@ for (const L of launchers) {
   }
 }
 
-// the binary copied on its own, with nothing beside it, then asked to draw text (apply's glyph check). On Windows Skia lays out text with the ICU
-// data in icudtl.dat beside the exe: without it the binary refuses with one JSON error that names the file, and saves nothing. Elsewhere Skia
-// needs no file beside the binary
+// the binary copied on its own, with nothing beside it. On Windows Skia lays out text with the ICU data in icudtl.dat beside the exe, which the
+// binary cannot carry: a copy without it refuses every command (a text clip, and info, which draws nothing) with one JSON error that names the
+// file, and saves nothing. Elsewhere Skia needs no file beside the binary
 {
   const lone = join(tmp, "lone"), P = join(tmp, "lone-proj");
   mkdirSync(lone);
   const exe = join(lone, basename(binary));
   copyFileSync(binary, exe);
   cli([binary], ["init", P, "--preset", "square"], tmp);
-  const r = spawnSync(exe, ["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "ệ", at: 0, duration: 1 }]), "--revision", "0", "-p", P], { cwd: tmp, env: env(), encoding: "utf8" });
-  let json: any = null; try { json = JSON.parse(r.stdout); } catch { /* checked below */ }
+  const runLone = (args: string[]) => {
+    const r = spawnSync(exe, [...args, "-p", P], { cwd: tmp, env: env(), encoding: "utf8" });
+    let json: any = null; try { json = JSON.parse(r.stdout); } catch { /* checked below */ }
+    return { status: r.status, json, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) };
+  };
+  const a = runLone(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "ệ", at: 0, duration: 1 }]), "--revision", "0"]), i = runLone(["info"]);
   const revision = JSON.parse(readFileSync(join(P, "project.json"), "utf8")).revision;
-  const info = { status: r.status, out: r.stdout.slice(0, 400), err: r.stderr.slice(-400), revision };
-  if (process.platform === "win32") check("[binary] alone without icudtl.dat: text is refused with exit 1 and one JSON error (missing_dependency) whose hint names icudtl.dat; nothing saved",
-    r.status === 1 && json?.ok === false && json.error?.code === "missing_dependency" && /icudtl\.dat/.test(json.error.hint ?? "") && revision === 0, info);
-  else check("[binary] alone, nothing beside it: text is applied", r.status === 0 && json?.ok === true && revision === 1, info);
+  const refused = (r: typeof a) => r.status === 1 && r.json?.ok === false && r.json.error?.code === "missing_dependency" && /icudtl\.dat/.test(r.json.error.hint ?? "");
+  if (process.platform === "win32") check("[binary] alone without icudtl.dat: a text clip and info are both refused with exit 1 and one JSON error (missing_dependency) whose hint names icudtl.dat; nothing saved",
+    refused(a) && refused(i) && revision === 0, { a, i, revision });
+  else check("[binary] alone, nothing beside it: a text clip is applied and info answers", a.status === 0 && a.json?.ok === true && i.status === 0 && revision === 1, { a, i, revision });
 }
 
 // a failed ffmpeg spawn: the loudness of a finished render is left unknown, the process does not die on an unhandled 'error' event
