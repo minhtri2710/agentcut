@@ -328,11 +328,9 @@ console.log("refused suite up: " + alive(pid));
   // under the suite, with their start times. POSIX re-parents an orphan and the table has no start times, so there every process listed under the
   // suite is its child and is killed, the decoy too.
   const win = process.platform === "win32", bin = join(d, "table-bin"), decoyF = join(d, "decoy"), modeF = join(d, "table-mode");
-  // a POSIX stand-in prints each process's elapsed time as ps's etime does ([[dd-]hh:]mm:ss), from a start time in ms ago
-  const ETIME = '((ms) => { const s = Math.max(0, Math.round(ms / 1000)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); })';
   fakeBin(bin, win ? "powershell" : "ps", `${ARGS}const [suite, child] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), decoy = Number(fs.readFileSync(${JSON.stringify(decoyF)}, "utf8"));
 const undated = fs.readFileSync(${JSON.stringify(modeF)}, "utf8") === "undated", now = Date.now();
-console.log([[suite, 1, now - 10000], [child, suite, undated ? NaN : now], [decoy, suite, now - 3600000]].map(([p, pp, t]) => p + " " + pp + " " + (${win} ? t : ${ETIME}(now - t))).join("\\n") + (${win} ? "\\nend" : ""));`);
+console.log([[suite, 1, now - 10000], [child, suite, undated ? NaN : now], [decoy, suite, now - 3600000]].map(([p, pp, t]) => p + " " + pp + (${win} ? " " + t : "")).join("\\n") + (${win} ? "\\nend" : ""));`);
   const runDecoy = async (mode: "dated" | "undated") => {
     const decoy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     writeFileSync(decoyF, String(decoy.pid)); writeFileSync(modeF, mode);
@@ -364,7 +362,7 @@ console.log([[suite, 1, now - 10000], [child, suite, undated ? NaN : now], [deco
     fakeBin(lateBin, win ? "powershell" : "ps", `${ARGS}await new Promise((r) => setTimeout(r, 1500));
 const [suite, child, runner] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), now = Date.now();
 const other = fs.existsSync(${JSON.stringify(join(d, "other"))});
-console.log([[suite, other ? 1 : runner, now - 10000], [child, suite, now]].map(([p, pp, t]) => p + " " + pp + " " + (${win} ? t : ${ETIME}(now - t))).join("\\n") + (${win} ? "\\nend" : ""));
+console.log([[suite, other ? 1 : runner, now - 10000], [child, suite, now]].map(([p, pp, t]) => p + " " + pp + (${win} ? " " + t : "")).join("\\n") + (${win} ? "\\nend" : ""));
 fs.writeFileSync(${JSON.stringify(looked)}, "");
 ${win ? "setInterval(() => {}, 1000);" : ""}`);
     writeFileSync(late, `import { spawn } from "node:child_process";
@@ -397,8 +395,8 @@ setTimeout(() => process.exit(0), 2500);
   // the real lookup (ps, or PowerShell on Windows): it lists this process under its parent, and on Windows with its start time; a start of 0 or 1970
   // for every process would pass the stand-in rows yet drop the reused-pid guard. The 10 s bound leaves room for a loaded or scanning runner
   const table = await procTable(), self = table?.rows.find(([p]) => p === process.pid), began = performance.timeOrigin;
-  check("the runner's process table lists this process under its parent, with its real start time (POSIX: to the second)",
-    !!self && self[1] === process.ppid && self[2] > began - 10_000 && self[2] <= Date.now() + (win ? 0 : 1000), { self, began, ppid: process.ppid });
+  check(win ? "the runner's process table lists this process under its parent, with its real start time" : "the runner's process table lists this process under its parent",
+    !!self && self[1] === process.ppid && (!win || (self[2] > began - 10_000 && self[2] <= Date.now())), { self, began, ppid: process.ppid });
   if (win) { // Windows reuses a pid once no handle to its process is left: the lookup holds one to every process it listed until release(), so a pid
     // it listed cannot name another process before the runner's kills. Its PowerShell (a child of this process) is still listed by a second lookup,
     // which adds its own; once released, that second one is gone from a third

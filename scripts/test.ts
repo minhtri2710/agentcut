@@ -26,21 +26,22 @@ const suites = args.length ? args : SUITES;
  *  that pid may since belong to a suite (measured, diag #87), so its old children would be killed with it. A process whose start, or whose parent's,
  *  is unknown is left alone and named in `undated`: so are the suite's children if it exited before the table was read (its pid may be another's by
  *  then). POSIX re-parents an orphan, so every process listed there under a pid is its child as ps read it. A suite that exited during the lookup is
- *  walked when the table's row for its pid is the suite's own, started before the deadline (by more than etime's second): ps read the table while it
- *  was there. A row for that pid started later is another process that took the pid, and a suite gone from the table left nothing under its pid,
- *  so then nothing is walked.
+ *  walked when the table lists its pid under this runner: ps read the table while it was there (it was up when the lookup started, so its pid could
+ *  not have gone to the lookup's own ps, the only other process the runner starts). A row for that pid under another parent is another process that
+ *  took the pid, and a suite gone from the table left nothing under its pid, so then nothing is walked. No clock is read: a wall clock stepped
+ *  during the lookup cannot make another process pass for the suite.
  *  shortcut: the tree is read once, before the first kill, so a child started after that read survives; upgrade (read again until no new child) if a
  *  suite is seen leaving one. On Windows a grandchild whose parent has exited is not reached (its parent's pid is gone from the table), as before.
  *  listed: false when the tree could not be listed (only the suite was signalled); failed: the processes a kill was refused for, with why (one already
  *  gone is not one); exited: the suite had ended by itself before the table was read, so it was not killed; children: how many processes listed
  *  under it were killed. */
 async function killTree(ch: ChildProcess): Promise<{ listed: boolean; failed: string[]; undated: number[]; exited: boolean; children: number }> {
-  const pid = ch.pid!, deadline = Date.now(), t = await procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
+  const pid = ch.pid!, before = ch.exitCode === null && ch.signalCode === null, t = await procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
   // not exited: this process still holds the suite, so its pid is still the suite's (in the table, and for the kill)
   const up = ch.exitCode === null && ch.signalCode === null, start = new Map(t?.rows.map(([p, , at]) => [p, at]));
   if (!up) start.set(pid, NaN);
-  // POSIX, the suite gone by now: ps read the table while it was there when its own row started before the deadline (etime is to the second)
-  const suiteRow = t?.rows.find(([p]) => p === pid), walk = up || win || (!!suiteRow && suiteRow[2] < deadline - 1000);
+  // POSIX, the suite gone by now: ps read the table while it was there when it lists the suite's pid under this runner
+  const walk = up || win || (before && !!t?.rows.some(([p, pp]) => p === pid && pp === process.pid));
   for (let i = 0; i < all.length; i++) for (const [c, p, at] of walk ? t?.rows ?? [] : []) {
     if (p !== all[i] || all.includes(c) || undated.includes(c)) continue;
     if (!win) { all.push(c); continue; }
