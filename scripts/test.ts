@@ -35,8 +35,8 @@ function killTree(pid: number): { listed: boolean; failed: string[] } {
     if (p !== all[i] || all.includes(c)) continue;
     if (!win) { all.push(c); continue; }
     const since = start.get(p) ?? NaN;
-    if (Number.isNaN(at) || Number.isNaN(since)) listed = false; // undated: maybe an older process under a reused pid, maybe a child
-    else if (at >= since) all.push(c);
+    if (Number.isNaN(at) || Number.isNaN(since)) continue; // MUTATION: an undated row is dropped silently
+    else all.push(c); // MUTATION: no start-time guard
   }
   for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
   return { listed, failed };
