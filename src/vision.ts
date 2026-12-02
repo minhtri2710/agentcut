@@ -2,12 +2,12 @@
 // so packages are fetched on demand and AgentCut core never needs them. Results are cached per file hash + params and are
 // only computed by `prepare` (prepare.ts), never inside apply_ops.
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { stopOnAbort } from "./proc.ts";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnChild, stopOnAbort } from "./proc.ts";
 import { alive } from "./project.ts";
 import { inputSeek } from "./media.ts";
 import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
@@ -262,7 +262,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
   checkHelper(script);
   const env = { ...process.env, ...ORT_ENV, ...(d.kind === "matte" && { U2NET_HOME: userCache() }) };
   return new Promise((res, rej) => {
-    const ch = spawn(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
     ch.stdin.on("error", () => {});
     stopOnAbort(ch, signal);
