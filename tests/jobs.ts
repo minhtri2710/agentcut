@@ -1304,6 +1304,26 @@ console.log(JSON.stringify({ code, hint, alive: true }));
   check("a reaper that cannot be started: the child is refused with reaper_lost naming the command that could not run, and the process does not crash on the spawn error", r.status === 0 && j?.code === "reaper_lost" && j.hint.includes(join(tmp, "no-such-bun")) && j.alive === true,
     { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
+{ // the reaper cannot be started for want of file handles (EMFILE: its spawn has no pid and no stdin): refused with reaper_lost, and the list
+  // opened for it is closed and removed, so a later attempt (here with the one free handle again) is refused the same way, not with EMFILE
+  const script = join(tmp, "reaper-emfile.ts"), run = join(tmp, "run-emfile");
+  mkdirSync(run);
+  writeFileSync(script, `import { closeSync, openSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const held = [];
+try { for (;;) held.push(openSync("/dev/null", "r")); } catch {}
+closeSync(held.pop()); // one free handle: the list takes it, the reaper's stdin pipe finds none
+const codes = [];
+for (let i = 0; i < 2; i++) try { spawnChild("true", [], { stdio: "ignore" }); codes.push("started"); } catch (e) { codes.push(e.code ?? e.message); }
+for (const f of held) closeSync(f);
+console.log(JSON.stringify({ codes, lists: readdirSync(join(process.env.XDG_RUNTIME_DIR, "agentcut-" + process.getuid())) }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 60_000, env: { ...process.env, XDG_RUNTIME_DIR: run } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("a reaper not started for want of file handles: both attempts are refused with reaper_lost, and no list file or handle is left behind",
+    r.status === 0 && j?.codes?.join() === "reaper_lost,reaper_lost" && j.lists.length === 0, { status: r.status, out: r.stdout.slice(0, 400), err: r.stderr.slice(-300) });
+}
 { // a stop (cancel, abort) of a child started with group reaches its whole group: a process it started is stopped too, even when the child itself
   // leaves on SIGTERM and that process ignores SIGTERM and holds none of the child's pipes (an agent CLI's tool, uv's python), so the child's close
   // comes before the grace ends. The process ignores SIGTERM before it says it is ready, so the stop cannot win that race

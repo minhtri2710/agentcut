@@ -66,21 +66,25 @@ function guard() {
     throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
   }
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
+  const unstarted = () => { closeSync(fd); rmSync(pending, { force: true }); };
+  let ch: ChildProcess;
   // detached: the reaper leads its own process group, so a kill of this process's group (a terminal's, a supervisor's) leaves it to reap
-  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore", fd], windowsHide: true, detached: true });
+  try { ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore", fd], windowsHide: true, detached: true }); }
+  catch (e) { unstarted(); throw e; }
   const r: Reaper = { ch, fd, live: 0, lost: false };
   // before anything can throw: a failed spawn's 'error' event with no listener would end this process
   ch.once("error", () => { r.lost = true; });
   ch.once("exit", () => { r.lost = true; });
-  ch.stdin!.on("error", () => { r.lost = true; });
-  ch.unref(); (ch.stdin as any).unref?.(); // the reaper never keeps this process running
+  // a failed spawn (a missing binary, no file handles left) has no pid and may have no stdin
   if (ch.pid === undefined) {
-    closeSync(fd); rmSync(pending, { force: true });
+    unstarted();
     throw new EditError(`this AgentCut process's reaper could not be started (${c.command}), so it starts no child process`, "reaper_lost",
       `${c.command} could not be run: if AgentCut was moved or upgraded, restart it from where it is now`);
   }
+  ch.stdin!.on("error", () => { r.lost = true; });
+  ch.unref(); (ch.stdin as any).unref?.(); // the reaper never keeps this process running
   try { renameSync(pending, join(dir, listName(process.pid, ch.pid, token))); } catch (e) {
-    ch.kill("SIGKILL"); closeSync(fd); rmSync(pending, { force: true });
+    ch.kill("SIGKILL"); unstarted();
     throw new EditError(`cannot name the child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
   }
   return (reaper = r);
