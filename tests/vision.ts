@@ -1376,15 +1376,16 @@ console.log("the face model: descriptor, job, gate, download");
         mkdirSync(join(mdir, "t_link"), { recursive: true });
         symlink(join(mdir, "t_real", "t_real.onnx"), join(mdir, "t_link", "t_link.onnx")); // the right bytes behind a link
         mkdirSync(join(mdir, "t_dir", "t_dir.onnx"), { recursive: true }); // a directory where the file goes
-        const probs = (() => { try { return modelProblems(mdir, ["t_ok", "t_missing", "t_bad", "t_link", "t_dir"].map((n) => desc(n, "/ok"))); } catch (e) { return String(e); } })();
-        check("modelProblems: a pinned file passes; a missing one, one with other bytes, a link and a directory are each named, and none throws",
-          JSON.stringify(probs) === JSON.stringify(["t_missing: missing", "t_bad: sha256 differs", "t_link: not a regular file", "t_dir: not a regular file"]), probs);
+        writeFileSync(join(mdir, "t_file"), "a file where the model's dir goes"); // lstat under it fails with ENOTDIR on POSIX
+        const probs = (() => { try { return modelProblems(mdir, ["t_ok", "t_missing", "t_bad", "t_link", "t_dir", "t_file"].map((n) => desc(n, "/ok"))); } catch (e) { return String(e); } })();
+        check("modelProblems: a pinned file passes; a missing one, one with other bytes, a link, a directory and a path under a file are each named, and none throws",
+          JSON.stringify(probs) === JSON.stringify(["t_missing: missing", "t_bad: sha256 differs", "t_link: not a regular file", "t_dir: not a regular file", process.platform === "win32" ? "t_file: missing" : "t_file: unreadable (ENOTDIR)"]), probs);
         const failed = await inCache(Q, () => caught(() => fillModels(Q, [{ ...desc("t_bad", "/other"), sha256: sha(Buffer.from("a third body")) }])));
         check("fillModels: a refresh whose download is written but fails its sha256 check keeps the old file as it was", failed?.code === "model_download_failed" && /sha256/.test(failed.message) && existsSync(join(mdir, "t_bad", "t_bad.onnx")) && readFileSync(join(mdir, "t_bad", "t_bad.onnx")).equals(other), { code: failed?.code, message: failed?.message });
-        // its URL answers 404: a download tried first would fail as model_download_failed, not with this error
-        const blocked = await inCache(Q, () => caught(() => fillModels(Q, [desc("t_dir", "/missing")])));
-        check("fillModels: a directory at a model's name is refused before any download, and the error says to remove it",
-          blocked?.code === undefined && /is a directory/.test(blocked?.message ?? "") && /remove it/.test(blocked.message), { code: blocked?.code, blocked: blocked?.message });
+        // t_dir's URL answers 404: a download tried first would fail as model_download_failed, not with this error; t_first, listed before it, would be fetched
+        const blocked = await inCache(Q, () => caught(() => fillModels(Q, [desc("t_first", "/ok"), desc("t_dir", "/missing")])));
+        check("fillModels: a directory at any model's file path is refused before any download, and the error says to remove it",
+          blocked?.code === undefined && /is a directory/.test(blocked?.message ?? "") && /remove it/.test(blocked.message) && !existsSync(join(mdir, "t_first")), { code: blocked?.code, blocked: blocked?.message, first: existsSync(join(mdir, "t_first")) });
         let lines: string[] = [];
         const filled = await inCache(Q, () => caught(async () => { lines = await fillModels(Q, [desc("t_ok", "/ok"), desc("t_bad", "/ok"), desc("t_new", "/ok")]); }));
         check("fillModels: a pinned model is kept, one with other bytes is replaced, a missing one is fetched, and each is reported",
@@ -1520,6 +1521,8 @@ check("core edits still work without uv", (await apply(B, [{ op: "update_clip", 
 // Each row is named here so a run without AGENTCUT_TEST_VISION=1 can list what it skips. The rows share the projects built in `setup`.
 const real = { R: "", Q: "", K: "", I: "", S: "", mainCache: "" };
 let speech = false;
+/** off when AGENTCUT_TEST_VISION_MODELS gives the models: a model the rows load that TEST_MODELS lacks then fails as model_not_cached */
+let realDownload = true;
 /** mono samples (the mean of the channels) of an audio file, at its own rate */
 const pcm = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-af", "pan=mono|c0=0.5*c0+0.5*c1", "-f", "f32le", "-"], { maxBuffer: 1 << 28 }); return [...new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 4)]; };
 const rms = (x: number[]) => Math.sqrt(x.reduce((s, v) => s + v * v, 0) / Math.max(1, x.length));
@@ -1528,7 +1531,7 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
   // the YuNet branch: the helper loads the face model from <cache>/models/<name>/<name>.onnx (the layout the downloader writes and src/vision.ts documents),
   // and the picture holds no face, so every sample falls back to saliency
   ["real: face detector loaded from the models dir; no face in the picture -> saliency, followed left -> right", async () => {
-    const res = (await applyPrep(real.R, [{ op: "auto_reframe", id: "vid1" }], true))[0], kx = (await clip(real.R, "vid1")).keyframes.focus_x;
+    const res = (await applyPrep(real.R, [{ op: "auto_reframe", id: "vid1" }], realDownload))[0], kx = (await clip(real.R, "vid1")).keyframes.focus_x;
     return [res.samples === 18 && res.face_samples === 0 && res.subject === "saliency" && kx[0][1] < 0.2 && kx.at(-1)[1] > 0.7 && existsSync(V.modelFile(V.FACE_MODEL.name)), { res, kx }];
   }],
   ["real: CSRT follows the box (within 25 px)", async () => {
@@ -1541,12 +1544,12 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
   }],
   ["real: video matte produced under the models dir layout and cached", async () => {
     await apply(real.Q, [{ op: "remove_background", id: "vid1" }]);
-    const mt: any = await api.prepare(real.Q, { allowDownload: true }), again = await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, root: real.Q }));
+    const mt: any = await api.prepare(real.Q, { allowDownload: realDownload }), again = await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, root: real.Q }));
     return [existsSync(mt.computed[0].file) && again.cached === true && existsSync(V.modelFile("u2netp")), mt];
   }],
   ["real: image matte is a PNG with an alpha channel and is cached", async () => {
     await apply(real.I, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "remove_background", id: "img1" }]);
-    const mt: any = await api.prepare(real.I, { allowDownload: true }), file: string = mt.computed[0].file;
+    const mt: any = await api.prepare(real.I, { allowDownload: realDownload }), file: string = mt.computed[0].file;
     const pix = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", file], { encoding: "utf8" }).stdout.trim();
     const again = await V.compute(V.matteJob(join(m, "still.png"), { kind: "image", srcW: 640, srcH: 360, root: real.I }));
     return [file.endsWith(".png") && pix === "rgba" && again.cached === true, { file, pix }];
@@ -1556,7 +1559,7 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
     const S = real.S, { attachStems } = await import("../src/ops-vision.ts"), { buildAudio } = await import("../src/audio.ts");
     await apply(S, [{ op: "add_clip", track: "music", src: join(m, "sep.wav"), at: 0, duration: 6 }, { op: "add_clip", track: "music", src: join(m, "sep.wav"), at: 0, duration: 6 },
       { op: "separate_audio", id: "aud1", stem: "voice" }, { op: "separate_audio", id: "aud2", stem: "music" }]);
-    const pr: any = await api.prepare(S, { allowDownload: true }), p = api.openProject(S);
+    const pr: any = await api.prepare(S, { allowDownload: realDownload }), p = api.openProject(S);
     const both: any = attachStems(p.absolutized(p.load()), S), plain: any = structuredClone(both);
     both.settings.loudness = plain.settings.loudness = null;
     plain.tracks.find((t: any) => t.id === "music").clips.splice(1, 1);
@@ -1583,7 +1586,7 @@ const flicker = (mov: string) => {
 };
 realRows.push(["real: RVM video matte is computed through the recurrent path, cached, and the same bytes when computed again", async () => {
   const d = await matteOf(join(m, "mover.mp4"), "rvm_mobilenetv3", real.Q), sha = (f: string) => spawnSync("shasum", ["-a", "256", f], { encoding: "utf8" }).stdout.split(" ")[0];
-  const first = await V.compute(d, undefined, undefined, true), h1 = sha(d.file), again = await V.compute(d);
+  const first = await V.compute(d, undefined, undefined, realDownload), h1 = sha(d.file), again = await V.compute(d);
   rmSync(d.file);
   await V.compute(d);
   const fl = flicker(d.file);
@@ -1593,7 +1596,7 @@ realRows.push(["real: RVM video matte is computed through the recurrent path, ca
 const person = process.env.AGENTCUT_TEST_VISION_PERSON;
 if (person) realRows.push(["real: on AGENTCUT_TEST_VISION_PERSON the RVM matte changes less from frame to frame than u2net_human_seg", async () => {
   const fl: Record<string, any> = {};
-  for (const model of ["rvm_mobilenetv3", "u2net_human_seg"]) { const d = await matteOf(person, model, real.Q); await V.compute(d, undefined, undefined, true); fl[model] = flicker(d.file); }
+  for (const model of ["rvm_mobilenetv3", "u2net_human_seg"]) { const d = await matteOf(person, model, real.Q); await V.compute(d, undefined, undefined, realDownload); fl[model] = flicker(d.file); }
   return [fl.rvm_mobilenetv3.value < fl.u2net_human_seg.value, fl];
 }]);
 // a picture of one real face is not made offline: name one to also assert the face branch finds it
@@ -1615,12 +1618,14 @@ if (process.env.AGENTCUT_TEST_VISION === "1") {
   const modelsDir = process.env.AGENTCUT_TEST_VISION_MODELS;
   let modelsBad: string[] = [];
   if (modelsDir) {
+    realDownload = false;
     const { TEST_MODELS, modelProblems } = await import("../scripts/test-models.ts");
     const need = TEST_MODELS.filter((x) => x.name !== "u2net_human_seg" || person);
     modelsBad = modelProblems(modelsDir, need);
     check(`AGENTCUT_TEST_VISION_MODELS holds every model the real rows load, as pinned (${need.map((x) => x.name).join(", ")})`, !modelsBad.length,
       { dir: modelsDir, problems: modelsBad, fix: "bun scripts/test-models.ts <root>, with the dir <root>/models" });
-    if (!modelsBad.length) cpSync(modelsDir, join(realCache, "models"), { recursive: true });
+    // only the listed models: one the rows load but TEST_MODELS lacks then fails as model_not_cached, whatever else the dir holds
+    if (!modelsBad.length) for (const x of need) cpSync(join(modelsDir, x.name), join(realCache, "models", x.name), { recursive: true });
   }
   if (modelsBad.length) for (const [name] of realRows) check(name, false, "not run: AGENTCUT_TEST_VISION_MODELS lacks a model they load (above), which they would download");
   else try {
