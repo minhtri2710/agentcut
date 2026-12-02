@@ -566,12 +566,21 @@ ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", 
 const cpusPreload = (n: number) => { const f = join(tmp, `cpus-${n}.ts`); writeFileSync(f, `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node:os").availableParallelism = () => ${n};\n`); return f; };
 const preloads = { 1: cpusPreload(2), 2: cpusPreload(4) };
 let caseNo = 0;
+// DIAG (not for merge): the R7 rows (a server killed outright) post each phase as a commit status, which survives a runner lost with its log:
+// the runner losses on 784d2ba (reps 2, 5) came within 15 s after the row before them
+const phase = (what: string) => {
+  const line = `[r7] ${new Date().toISOString().slice(11, 23)} case ${caseNo} ${what}`;
+  console.error(line);
+  if (win && process.env.SHA) spawnSync("gh", ["api", `repos/${process.env.GITHUB_REPOSITORY}/statuses/${process.env.SHA}`, "-f", "state=pending", "-f", `context=diag/r7-${process.env.REP}`, "-f", `description=${line.slice(5, 145)}`], { stdio: "ignore" });
+};
+const named = (pids: number[]) => { if (!win) return pids.join(","); const n = diagNames(); return pids.map((p) => `${p}:${(n.get(p)?.[1] ?? "-").replace(/\.exe$/, "")}`).join(","); };
 /** start `kind` (prepare: a slow matte; render: a render with `workers` workers), wait until it is visibly working, stop the server by `how`, report what is left */
 async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent", workers: 1 | 2 = 2, env: Record<string, string> = {}) {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
   const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog, ...env }, kind === "render" ? ["--preload", preloads[workers]] : []);
   await srv.init();
+  if (how === "kill") phase(`${kind} ${mode} w${workers} started, srv ${srv.pid}`);
   const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
     ? [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), duration: 2 }, { op: "remove_background", id: "vid1" }]
@@ -585,13 +594,17 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kil
     : await until(() => partsIn(outDir).length > 0 && tree(srv.pid).length >= 1 && !segs(), 60_000);
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
+  if (how === "kill") phase(`${kind} ${mode} w${workers} working=${working} srv ${srv.pid} procs ${named(procs)}`);
   const t0 = performance.now();
   if (how === "term") stopServer(srv); else if (how === "kill") process.kill(srv.pid, "SIGKILL"); else srv.child.stdin.end();
+  if (how === "kill") phase("server killed");
   const exited = await until(() => srv.exit, 10_000);
   const exitMs = srv.exit ? srv.exit.at - t0 : Infinity;
   const gone = await until(() => procs.every((p) => !isAlive(p)), Math.max(0, 3000 - (performance.now() - t0)));
   const left = procs.filter(isAlive);
-  for (const p of left) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // a failing test must not leave processes behind
+  if (how === "kill") phase(`exited=${exited} gone=${gone} left ${named(left)}`);
+  for (const p of left) { if (how === "kill") phase(`cleanup kill ${named([p])}`); try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // a failing test must not leave processes behind
+  if (how === "kill") phase("done");
   return { job, working, procs, exited, exitMs, code: srv.exit?.code, signal: srv.exit?.signal, gone, left, parts: partsIn(cacheD), tmpLeft: renderTmpLeft(proj), outLeft: existsSync(outDir) ? readdirSync(outDir) : [],
     osTmpLeft: readdirSync(osTmp).filter((f) => f.startsWith("agentcut")), mattes: existsSync(cacheD) ? readdirSync(cacheD).filter((f) => /^matte-.*\.mov$/.test(f)) : [] };
 }
