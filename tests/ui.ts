@@ -1032,10 +1032,12 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
     } finally { process.env.PATH = PATH; }
     // a start the reaper's guard refuses (here: a runtime dir with mode 0755) is an error of the call, thrown before anything starts, as a missing
     // CLI is: the page gets it as the POST's answer. A rejection after startChat answered `started` would go unhandled and end the editor. Run in a
-    // child presented as linux (the guard is POSIX's), its own uid stubbed where the OS has none, with no reaper started yet
+    // child presented as linux (the guard is POSIX's), its own uid stubbed where the OS has none, with no reaper started yet. As linux, the
+    // CLI lookup takes the name as given (no .exe), so a file named claude stands first on its PATH; the guard refuses before it would start
     {
-      const rt = join(tmp, "chat-rt"), root = join(tmp, "chat-refused"), script = join(tmp, "chat-refused.ts");
-      mkdirSync(rt); mkdirSync(root);
+      const rt = join(tmp, "chat-rt"), root = join(tmp, "chat-refused"), script = join(tmp, "chat-refused.ts"), named = join(tmp, "chat-refused-bin");
+      mkdirSync(rt); mkdirSync(root); mkdirSync(named);
+      writeFileSync(join(named, "claude"), "", { mode: 0o755 });
       writeFileSync(script, `import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 Object.defineProperty(process, "platform", { value: "linux" });
@@ -1050,7 +1052,7 @@ await new Promise((r) => setTimeout(r, 300));
 console.log(JSON.stringify({ thrown, unhandled, events }));
 process.exit(0);
 `);
-      const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${bin}${delimiter}${PATH}` } });
+      const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${named}${delimiter}${bin}${delimiter}${PATH}` } });
       const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-500) }; } })();
       check("a chat start the reaper's guard refuses (unsafe_runtime_dir) throws before anything starts, as a missing CLI does: no rejection left unhandled, no event",
         j.thrown === "unsafe_runtime_dir" && j.unhandled === undefined && j.events === 0, j);
