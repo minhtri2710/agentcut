@@ -8,7 +8,8 @@ import {
   clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
   totalDuration, type Track, validate,
 } from "./model.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, probeLinks, writeFile } from "./safe-write.ts";
+import { notice } from "./notice.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, whileHeld, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -179,7 +180,22 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
-  finally { if (readOr(file) === token) rmSync(file, { force: true }); }
+  finally { release(file, token); }
+}
+
+const HELD = ["EPERM", "EBUSY", "EACCES"];
+/** Remove the lock `file` if it still holds `token`. Never throws: the call it guarded has run, and its result or its own error stands. On Windows
+ *  another process (a scanner without delete sharing) may hold the file: that is waited out (IN_USE_WAIT_MS); a lock still held then is removed by a
+ *  retry every second in the background, which does not keep this process alive (once it exits, its dead pid makes the lock reclaimable). */
+function release(file: string, token: string) {
+  const drop = () => { if (readOr(file) === token) rmSync(file, { force: true }); };
+  try { whileHeld(drop, Date.now() + IN_USE_WAIT_MS, HELD); return; }
+  catch (e: any) { notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); retrying in the background`); }
+  const retry = setInterval(() => {
+    try { drop(); clearInterval(retry); }
+    catch (e: any) { if (!HELD.includes(e?.code)) { clearInterval(retry); notice(`agentcut: gave up removing the lock ${file} (${e?.code ?? e?.message}); delete it once no AgentCut process runs`); } }
+  }, 1000);
+  retry.unref?.();
 }
 
 export function findProject(start?: string): string {
