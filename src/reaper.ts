@@ -3,7 +3,7 @@
 // reaper are both gone (killed together) is deleted by the next reaper setup (sweepLists). The reaper's stdin is a pipe from that process, so it reads EOF however the process ends (an exit, SIGKILL, a crash);
 // it then kills each child still listed and leaves. POSIX only: Windows needs none (proc.ts). A leaf module (node: imports only).
 import { readdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 /** The children `list` names that have not exited: "+<pid>" (" g": the child leads its own process group) adds one, "-<pid>" drops it. */
 export function listed(text: string): Map<number, boolean> {
@@ -49,5 +49,5 @@ export function runReaper(dir: string, parent: string, token: string) {
   process.stdin.resume();
 }
 
-const isMain = process.argv[1] && /reaper\.(ts|js)$/.test(process.argv[1]);
+const isMain = process.argv[1] && /^reaper\.(ts|js)$/.test(basename(process.argv[1])); // this file run by name, not another ending in it
 if (isMain) runReaper(process.argv[2], process.argv[3], process.argv[4]);

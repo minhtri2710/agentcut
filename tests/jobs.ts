@@ -359,6 +359,8 @@ const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } ca
 const procTable = (): number[][] => (process.platform === "win32"
   ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], { encoding: "utf8" })
   : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2 && r.every((n) => n > 0));
+/** a process running src/reaper.ts (or the binary's __reaper): one per AgentCut process with children, which outlives a cancelled job by design */
+const isReaper = (pid: number) => process.platform !== "win32" && /reaper\.(ts|js)\b|__reaper/.test(spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout);
 /** the descendants of `pid` */
 const tree = (pid: number): number[] => {
   const t = procTable(), seen = new Set<number>([pid]), out: number[] = [];
@@ -789,7 +791,8 @@ console.log("cancel a render or prepare job");
     rmSync(uvLog, { force: true });
     const job = await tc("prepare", { project: P, wait_seconds: 0 });
     const working = await until(() => existsSync(uvLog) && partsIn(cacheD).length > 0, 30_000);
-    const procs = readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number); // what the job started: the helper and its two ffmpeg (the server's reaper stays with the server)
+    // every process under the server and every one the fake uv logged, but the server's reaper, which stays with the server
+    const procs = [...new Set([...tree(srv.pid), ...readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number)])].filter((p) => !isReaper(p));
     const c = await tc("cancel_job", { job_id: job.job_id });
     const gone = await until(() => procs.every((p) => !isAlive(p)), 3000);
     for (const p of procs) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
@@ -1196,6 +1199,47 @@ console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
   check("a list whose parent and reaper are both gone is deleted by the next reaper setup; one whose parent or reaper is running is kept",
     !existsSync(join(kids, orphan)) && existsSync(join(kids, parentUp)) && existsSync(join(kids, reaperUp)), readdirSync(kids));
   for (const f of [parentUp, reaperUp]) rmSync(join(kids, f), { force: true });
+}
+
+{ // AGENTCUT_HOME that cannot hold the child list (here under a file; a read-only home is the same): the tool is not started, and the CLI's one
+  // JSON error says so with the dir and the variable, not an internal error
+  const file = join(tmp, "home-is-a-file");
+  writeFileSync(file, "");
+  const r = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTCUT_HOME: join(file, "home") } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("an AGENTCUT_HOME the child list cannot go in: probe fails as not_writable naming the dir and AGENTCUT_HOME, not as internal",
+    j?.ok === false && j.error?.code === "not_writable" && j.error.message.includes(join(file, "home", "children")) && /AGENTCUT_HOME/.test(j.error.hint), { status: r.status, out: r.stdout.slice(0, 400) });
+}
+{ // the reaper itself cannot be started (the binary was removed under a running server): the call is refused with reaper_lost and the process runs on
+  const script = join(tmp, "reaper-unstartable.ts");
+  writeFileSync(script, `import { run } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+Object.defineProperty(process, "execPath", { value: ${JSON.stringify(join(tmp, "no-such-bun"))} });
+let code = "started";
+try { await run("true", []); } catch (e) { code = e.code; }
+await new Promise((r) => setTimeout(r, 300)); // the failed spawn's 'error' event comes after the throw
+console.log(JSON.stringify({ code, alive: true }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("a reaper that cannot be started: the child is refused with reaper_lost and the process does not crash on the spawn error", r.status === 0 && j?.code === "reaper_lost" && j.alive === true,
+    { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
+{ // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
+  // child that leads its own group too (uv under the vision helper), which the group kill did not reach
+  const script = join(tmp, "group-killed.ts");
+  writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", group: true });
+console.log(c.pid);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "ignore"], detached: true });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), child = Number(out.trim());
+  try { process.kill(-p.pid!, "SIGKILL"); } catch { /* gone */ }
+  const gone = started && (await until(() => !isAlive(child), 3000));
+  if (child > 0 && isAlive(child)) try { process.kill(-child, "SIGKILL"); } catch { /* gone */ }
+  check("the process's whole group killed: a child leading its own group still ends within 3 s (the reaper is not in the killed group)", started && gone, { child, out });
 }
 }
 

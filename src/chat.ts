@@ -154,7 +154,8 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
   ensureDir(root, L.cwd);
   for (const [f, text] of L.files) writeFile(f, text, root);
   return new Promise((ok) => {
-    const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
+    // group: the agent CLI starts its own tool processes, which the reaper then stops with it
+    const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
     stopOnAbort(ch, signal);
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
     let err = "", done = false;

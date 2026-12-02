@@ -28,6 +28,9 @@ const onWindows = process.platform === "win32";
 
 interface Reaper { ch: ChildProcess; fd: number; live: number; lost: boolean }
 let reaper: Reaper | undefined;
+/** The children dir cannot be made or written: no child is started (fail closed), with the dir and the variable that moves it named. */
+const unwritable = (dir: string, e: any) => new EditError(`cannot keep the child process list in ${dir} (${e?.code ?? e?.message ?? e}), so no tool (ffmpeg, ffprobe) is started`,
+  "not_writable", "set AGENTCUT_HOME to a directory this user can write (default ~/.agentcut)");
 const lostError = () => new EditError("this AgentCut process's reaper (which stops its child processes if it is killed) has exited, so it starts no more of them",
   "reaper_lost", "restart AgentCut (the MCP server, the UI or the command); a running child is still stopped when it ends or is cancelled");
 
@@ -39,18 +42,23 @@ function guard() {
     return reaper;
   }
   const dir = join(home(), "children"), token = randomBytes(4).toString("hex");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (e) { throw unwritable(dir, e); }
   sweepLists(dir); // lists left by a parent killed together with its reaper
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
-  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
-  if (ch.pid === undefined) throw lostError();
-  const fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600);
-  const r: Reaper = (reaper = { ch, fd, live: 0, lost: false });
-  ch.once("exit", () => { r.lost = true; });
+  // detached: the reaper leads its own process group, so a kill of this process's group (a terminal's, a supervisor's) leaves it to reap
+  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true, detached: true });
+  const r: Reaper = { ch, fd: -1, live: 0, lost: false };
+  // before anything can throw: a failed spawn's 'error' event with no listener would end this process
   ch.once("error", () => { r.lost = true; });
+  ch.once("exit", () => { r.lost = true; });
   ch.stdin!.on("error", () => { r.lost = true; });
   ch.unref(); (ch.stdin as any).unref?.(); // the reaper never keeps this process running
-  return r;
+  if (ch.pid === undefined) throw lostError();
+  try { r.fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600); } catch (e) {
+    ch.kill("SIGKILL"); // no list to tell it about children: this one would only wait for this process to end
+    throw unwritable(dir, e);
+  }
+  return (reaper = r);
 }
 
 /** The pid of this process's reaper (none before its first child, and none on Windows). */
@@ -112,7 +120,8 @@ export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal, graceMs = 15
 interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv }
 export interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
 /** spawnSync without blocking the event loop; `input` is written to stdin, and `env` (default: the process's) is the child's environment. Output past `maxBuffer` bytes on either stream (spawnSync's default, 1 MiB) stops the child (SIGKILL after the grace period, as an abort does) and gives
- *  status null with the output kept so far, as does a failed spawn (the message goes to stderr). An abort stops the child and rejects with signal.reason.
+ *  status null with the output kept so far, as does a spawn that fails to start (the message goes to stderr); a child spawnChild refuses to start
+ *  (reaper_lost, not_writable) rejects with that EditError. An abort stops the child and rejects with signal.reason.
  *  `binary`: stdout is the raw Buffer, not text. */
 export function run(cmd: string, args: string[], o: RunOpts & { binary: true }): Promise<RunResult<Buffer>>;
 export function run(cmd: string, args: string[], o?: RunOpts): Promise<RunResult>;
