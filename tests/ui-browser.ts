@@ -5,10 +5,11 @@
 // Run: bun tests/ui-browser.ts [--keep]   (needs ffmpeg; CHROME=/path/to/chrome is the only binary tried when set)
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
+import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
@@ -682,9 +683,9 @@ try {
   }
 
   console.log("not_prepared");
-  const fake = join(tmp, "fake-uv.mjs"), holdFile = join(tmp, "helper-hold");
+  const fake = fakePath(join(tmp, "fake-uv")), holdFile = join(tmp, "helper-hold");
   // the helper starts only once `holdFile` is gone (a row creates it to look at the page while the helper has not reported a frame)
-  writeFileSync(fake, `#!/usr/bin/env node
+  writeFake(fake, `#!/usr/bin/env node
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 while (existsSync(${JSON.stringify(holdFile)})) await new Promise((r) => setTimeout(r, 20));
@@ -694,7 +695,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-  chmodSync(fake, 0o755);
   process.env.AGENTCUT_UV = fake;
   await applyLatest(dir, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 1, id: "rb1" }, { op: "remove_background", id: "rb1" }]);
   check("viewer shows not_prepared with its hint and a Prepare action", await until("not_prepared", `$("vstat").textContent.indexOf("not prepared") >= 0 && $("vstat").textContent.indexOf("render_status") > 0 && $("prepare").style.display === ""`),
@@ -1007,13 +1007,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   // The chat panel (a stand-in claude): a message shows as sent, then the agent's text and its tool calls as they stream in
   console.log("chat panel");
-  if (process.platform !== "win32") {
-    const bin = join(tmp, "chat-bin");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\necho '{"type":"system","subtype":"init","session_id":"s1"}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"mcp__agentcut__project_info","input":{}}]}}'\n`
-      + `sleep 0.3\necho '{"type":"user","message":{"content":[{"type":"tool_result","content":"rev 1"}]}}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"It is at rev 1."}]}}'\necho '{"type":"result","subtype":"success","session_id":"s1","result":"ok"}'\n`, { mode: 0o755 });
+  {
+    const bin = join(tmp, "chat-bin"), lines = (...o: object[]) => JSON.stringify(o.map((x) => JSON.stringify(x) + "\n").join(""));
+    fakeBin(bin, "claude", `process.stdout.write(${lines({ type: "system", subtype: "init", session_id: "s1" }, { type: "assistant", message: { content: [{ type: "text", text: "Looking." }, { type: "tool_use", name: "mcp__agentcut__project_info", input: {} }] } })});
+await new Promise((r) => setTimeout(r, 300));
+process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_result", content: "rev 1" }] } }, { type: "assistant", message: { content: [{ type: "text", text: "It is at rev 1." }] } }, { type: "result", subtype: "success", session_id: "s1", result: "ok" })});`);
     const PATH = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH}`;
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       await click("#tab-chat");
       await until("chat panel", `!!document.querySelector("#cform2 textarea")`);
@@ -1234,12 +1234,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
   console.log("transcript");
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), talk = join(media, "talk.mp4");
-    mkdirSync(bin, { recursive: true }); writeFileSync(model, "");
-    writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" one","offsets":{"from":200,"to":600}},{"text":" two","offsets":{"from":1000,"to":1400}},{"text":" three","offsets":{"from":2000,"to":2400}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+    writeFileSync(model, "");
+    const asr = (json: string) => fakeBin(bin, "whisper-cli", `${ARGS}if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify(json)});`);
+    asr('{"transcription":[{"text":" one","offsets":{"from":200,"to":600}},{"text":" two","offsets":{"from":1000,"to":1400}},{"text":" three","offsets":{"from":2000,"to":2400}}]}');
     const env = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
-    process.env.PATH = `${bin}:${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
     try {
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
       await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 }]);
@@ -1278,7 +1279,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
-      writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+      asr('{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}');
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=500:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
       const revStale = load().revision;
       await js(`document.querySelectorAll("#words .word")[0].click()`);
