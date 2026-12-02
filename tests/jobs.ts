@@ -1227,6 +1227,30 @@ setTimeout(() => {}, 60000);
   check("a read-only AGENTCUT_HOME: probe runs, and a child of a process killed outright is still stopped by its reaper within 3 s",
     pj?.ok === true && started && gone && readdirSync(ro).length === 0, { probe: pr.stdout.slice(0, 300), err: pr.stderr.slice(-300), child, gone, home: readdirSync(ro) });
 }
+{ // a temp cleaner may delete an idle process's list file: the reaper reads the list through its own descriptor, so a child started after that is
+  // still stopped when the process is killed outright
+  const script = join(tmp, "list-deleted.ts");
+  writeFileSync(script, `import { readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const first = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
+await new Promise((r) => first.once("exit", r));
+const dir = join(process.env.XDG_RUNTIME_DIR, "agentcut-" + process.getuid());
+for (const f of readdirSync(dir)) if (f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)) rmSync(join(dir, f));
+const c = spawnChild("sleep", ["32.5"], { stdio: "ignore" });
+console.log(c.pid);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), child = Number(out.trim());
+  p.kill("SIGKILL");
+  const gone = started && (await until(() => !isAlive(child), 3000));
+  if (child > 0 && isAlive(child)) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+  check("the list file deleted under an idle process (a temp cleaner): a child started after that is still stopped by the reaper within 3 s when the process is killed outright",
+    started && gone, { out, child, gone });
+}
 { // the runtime dir must be a real directory of this user with mode 0700 (anyone who can write there could list a pid for the reaper to kill):
   // a looser mode, a link (even to a private dir) or a file in its place starts no tool, and the error names the dir
   const uid = process.getuid!(), probe = (xdg: string) => {

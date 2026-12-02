@@ -1,8 +1,9 @@
 // The reaper: an AgentCut process starts one with its first child process (proc.ts spawnChild) and lists every child it starts in a file the
 // reaper reads, <parent pid>-<reaper pid>-<token>.list in the children dir; the reaper deletes it when it has reaped, and a file whose parent and
-// reaper are both gone (killed together) is deleted by the next reaper setup (sweepLists). The reaper's stdin is a pipe from that process, so it reads EOF however the process ends (an exit, SIGKILL, a crash);
+// reaper are both gone (killed together) is deleted by the next reaper setup (sweepLists). The reaper reads the list through the descriptor it
+// was given (fd 3), never by its name, so a file deleted under an idle process (a temp cleaner) still names its children. The reaper's stdin is a pipe from that process, so it reads EOF however the process ends (an exit, SIGKILL, a crash);
 // it then kills each child still listed and leaves. POSIX only: Windows needs none (proc.ts). A leaf module (node: imports only).
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { readdirSync, readSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 
 /** The children `list` names that have not exited: "+<pid>" (" g": the child leads its own process group) adds one, "-<pid>" drops it. */
@@ -15,15 +16,28 @@ export function listed(text: string): Map<number, boolean> {
   return live;
 }
 
+/** The list as its parent has written it so far, read from the start of `fd` (the parent's appends move the offset they share). */
+function readList(fd: number) {
+  const parts: Buffer[] = [];
+  for (let at = 0, n = 0; ; at += n) {
+    const b = Buffer.alloc(65536);
+    if (!(n = readSync(fd, b, 0, b.length, at))) return Buffer.concat(parts).toString("utf8");
+    parts.push(b.subarray(0, n));
+  }
+}
+
 function reap(list: string) {
   let text = "";
-  try { text = readFileSync(list, "utf8"); } catch { /* nothing was listed */ }
+  try { text = readList(LIST_FD); } catch { /* nothing was listed */ }
   // shortcut: a child that exited just before its parent died, with its "-" line not yet written, may have had its pid given to an unrelated
   // process by now, which this kills; the window is the gap between a child's exit and its parent's next event-loop turn. Upgrade: list a start time per pid.
   for (const [pid, group] of listed(text)) try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
   rmSync(list, { force: true });
   process.exit(0);
 }
+
+/** The descriptor of the list in the reaper: proc.ts opens the file and passes it as stdio[3], so deleting the path (a temp cleaner) loses nothing. */
+const LIST_FD = 3;
 
 /** The list file of a parent and its reaper. */
 export const listName = (parent: number, reaper: number, token: string) => `${parent}-${reaper}-${token}.list`;

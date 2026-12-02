@@ -5,7 +5,7 @@
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
 // Imports node: and leaf modules only (parse.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { ftruncateSync, lstatSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,7 +49,8 @@ function childrenDir() {
 const lostError = () => new EditError("this AgentCut process's reaper (which stops its child processes if it is killed) has exited, so it starts no more of them",
   "reaper_lost", "restart AgentCut (the MCP server, the UI or the command); a running child is still stopped when it ends or is cancelled");
 
-/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in childrenDir(). */
+/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in childrenDir()
+ *  that it holds open as its fd 3. */
 function guard() {
   if (reaper) {
     if (reaper.lost || reaper.ch.exitCode !== null || reaper.ch.signalCode !== null) { reaper.lost = true; throw lostError(); }
@@ -57,20 +58,30 @@ function guard() {
   }
   const dir = childrenDir(), token = randomBytes(4).toString("hex");
   sweepLists(dir); // lists left by a parent killed together with its reaper
+  // the list is opened before the reaper starts, under a name the sweep treats as this process's alone, and given to the reaper as its fd 3: it
+  // reads the list through that, so a temp cleaner deleting the file of an idle process loses no child
+  const pending = join(dir, listName(process.pid, process.pid, token));
+  let fd: number;
+  try { fd = openSync(pending, "a+", 0o600); } catch (e) {
+    throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
+  }
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
   // detached: the reaper leads its own process group, so a kill of this process's group (a terminal's, a supervisor's) leaves it to reap
-  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true, detached: true });
-  const r: Reaper = { ch, fd: -1, live: 0, lost: false };
+  const ch = spawn(c.command, [...c.args, dir, String(process.pid), token], { stdio: ["pipe", "ignore", "ignore", fd], windowsHide: true, detached: true });
+  const r: Reaper = { ch, fd, live: 0, lost: false };
   // before anything can throw: a failed spawn's 'error' event with no listener would end this process
   ch.once("error", () => { r.lost = true; });
   ch.once("exit", () => { r.lost = true; });
   ch.stdin!.on("error", () => { r.lost = true; });
   ch.unref(); (ch.stdin as any).unref?.(); // the reaper never keeps this process running
-  if (ch.pid === undefined) throw new EditError(`this AgentCut process's reaper could not be started (${c.command}), so it starts no child process`, "reaper_lost",
-    `${c.command} could not be run: if AgentCut was moved or upgraded, restart it from where it is now`);
-  try { r.fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600); } catch (e) {
-    ch.kill("SIGKILL"); // no list to tell it about children: this one would only wait for this process to end
-    throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
+  if (ch.pid === undefined) {
+    closeSync(fd); rmSync(pending, { force: true });
+    throw new EditError(`this AgentCut process's reaper could not be started (${c.command}), so it starts no child process`, "reaper_lost",
+      `${c.command} could not be run: if AgentCut was moved or upgraded, restart it from where it is now`);
+  }
+  try { renameSync(pending, join(dir, listName(process.pid, ch.pid, token))); } catch (e) {
+    ch.kill("SIGKILL"); closeSync(fd); rmSync(pending, { force: true });
+    throw new EditError(`cannot name the child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
   }
   return (reaper = r);
 }
