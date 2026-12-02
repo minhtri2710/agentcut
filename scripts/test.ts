@@ -31,16 +31,30 @@ function procTable(): number[][] | undefined {
 }
 /** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
  *  listed: false when the tree could not be listed (only `pid` was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
+// DIAG (diag-win-hang2): every process with its name and start, to see what killTree targets
+const diagNames = () => {
+  const r = spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)|$(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '?' })\" }"], { encoding: "utf8", timeout: 60_000 });
+  return new Map((r.stdout ?? "").split(/\r?\n/).filter(Boolean).map((l) => { const [pid, ppid, name, at] = l.split("|"); return [Number(pid), { ppid: Number(ppid), name, at }] as const; }));
+};
+const diag = (m: string) => console.error(`[diag] ${new Date().toISOString()} ${m}`);
 function killTree(pid: number): { listed: boolean; failed: string[] } {
   const t = procTable(), all = [pid], failed: string[] = [];
   for (let i = 0; i < all.length; i++) for (const [c, p] of t ?? []) if (p === all[i] && !all.includes(c)) all.push(c);
-  for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
+  const names = diagNames(), mine = new Set<number>();
+  for (let p = process.pid; p > 0 && !mine.has(p); p = names.get(p)?.ppid ?? 0) mine.add(p); // the runner and its ancestors
+  diag(`killTree root=${pid} runner=${process.pid} ancestors=${[...mine].map((p) => `${p}:${names.get(p)?.name}`).join(",")} table=${t?.length ?? "none"}`);
+  for (const p of all) { const n = names.get(p); diag(`  target ${p} ppid=${n?.ppid} name=${n?.name} start=${n?.at}${mine.has(p) || /Runner\.(Worker|Listener)/i.test(n?.name ?? "") ? "  WOULD KILL A RUNNER PROCESS: spared" : ""}`); }
+  for (const p of all.filter((p) => !mine.has(p) && !/Runner\.(Worker|Listener)/i.test(names.get(p)?.name ?? ""))) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
   return { listed: t !== undefined, failed };
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
   const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
+  diag(`start ${s} pid=${ch.pid}`);
+  const beat = setInterval(() => diag(`still running ${s} pid=${ch.pid}`), 60_000);
+  ch.once("exit", (c, sig) => diag(`exit ${s} code=${c} signal=${sig}`));
+  ch.once("close", (c, sig) => { clearInterval(beat); diag(`close ${s} code=${c} signal=${sig}`); });
   let timedOut = false, killed = { listed: true, failed: [] as string[] };
   const timer = setTimeout(() => {
     timedOut = true;

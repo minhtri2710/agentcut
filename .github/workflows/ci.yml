@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [windows-latest]
+        rep: [1, 2, 3, 4, 5, 6]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +58,7 @@ jobs:
 
       - name: Run cross-platform test suites (Linux/Windows)
         if: runner.os != 'macOS'
+        timeout-minutes: 45
         run: >-
           bun --no-install scripts/test.ts
           tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
@@ -64,3 +66,8 @@ jobs:
           tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
           tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts
           tests/launchers.ts
+
+      - name: DIAG process table after the tests
+        if: always()
+        shell: pwsh
+        run: Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CreationDate)" }
