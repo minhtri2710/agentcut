@@ -36,6 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
+          REP: ${{ matrix.rep }}
         run: |
           pwsh -NoProfile -File scripts/diag-mon.ps1 -Repo "${{ github.repository }}" -Sha "$SHA" -Context "diag/mon-${{ matrix.rep }}" > mon.log 2>&1 < /dev/null &
           bun --no-install scripts/test.ts tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts tests/launchers.ts
