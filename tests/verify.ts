@@ -1,12 +1,12 @@
 // Self-check tools: review (editorial lint), audio (waveform image + findings), motion (frame strips), via CLI and MCP.
 // Run: bun tests/verify.ts          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, ff } from "./harness.ts";
+import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-verify-"));
@@ -175,5 +175,5 @@ await client.close();
 while (serverPid && (() => { try { process.kill(serverPid, 0); return true; } catch { return false; } })()) await new Promise((r) => setTimeout(r, 20));
 
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - verify checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true }); else console.log("kept", tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp); else console.log("kept", tmp);
 process.exit(failures() ? 1 : 0);
