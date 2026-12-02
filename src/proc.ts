@@ -101,8 +101,8 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
   if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
   const r = guard();
   const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
-  if (group) groups.add(ch);
   const pid = ch.pid;
+  if (group && pid !== undefined) groups.set(ch, { empty: false, then: [] });
   if (pid === undefined) return ch; // not started: its 'error' event says why
   try { writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`); } catch (e) {
     listFailed(r, e);
@@ -110,13 +110,15 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
     throw lostError();
   }
   r.live++;
-  ch.once("exit", () => {
-    // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
+  // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
+  const unlist = () => {
     try {
       if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over
       else writeSync(r.fd, `-${pid}\n`);
     } catch (e) { listFailed(r, e); }
-  });
+  };
+  // a group stays listed until it is empty: a process its leader started can outlive the leader
+  ch.once("exit", () => (group ? whenEmpty(ch, unlist) : unlist()));
   return ch;
 }
 
@@ -127,28 +129,43 @@ function listFailed(r: Reaper, e: unknown) {
   notice(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started`);
 }
 
-/** The children started with `group` (POSIX): terminate signals their whole process group. */
-const groups = new WeakSet<ChildProcess>();
+/** The children started with `group` (POSIX): terminate signals their whole process group until it has been seen empty. */
+const groups = new WeakMap<ChildProcess, { empty: boolean; then: (() => void)[] }>();
+
+/** Run `then` once the group `ch` leads is empty, which can be after the leader has exited: a probe now and every 50 ms after, one per group,
+ *  stopped once the group is empty and unref'd (it never keeps this process running).
+ *  shortcut: an empty group's id is free; another group taking it before the next probe needs the whole pid space to wrap, so that ~50 ms window stays open */
+function whenEmpty(ch: ChildProcess, then: () => void) {
+  const g = groups.get(ch)!;
+  if (g.empty) return then();
+  if (g.then.push(then) > 1) return; // the probe is running
+  const probe = () => {
+    try { process.kill(-ch.pid!, 0); return false; } catch (e: any) { if (e?.code !== "ESRCH") return false; } // EPERM: a member runs as another user
+    g.empty = true;
+    for (const f of g.then.splice(0)) f();
+    return true;
+  };
+  if (probe()) return;
+  const poll = setInterval(() => { if (probe()) clearInterval(poll); }, 50);
+  poll.unref?.();
+}
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`
  *  if it is still running. A child started with `group` (uv, an agent CLI) is signalled with its whole group, so the processes it started do not
  *  outlive it however it handles the signal; any other child alone. */
 export function terminate(ch: ChildProcess, graceMs = 1500) {
   try { ch.stdin?.end(); } catch { /* already closed */ }
-  if (ch.exitCode !== null || ch.signalCode !== null) return; // reaped: its pid, and an emptied group's id, may be another process's now
+  const g = groups.get(ch);
+  if (g ? g.empty : ch.exitCode !== null || ch.signalCode !== null) return; // reaped: its pid, and an emptied group's id, may be another process's now
   const kill = (sig: NodeJS.Signals) => {
-    if (groups.has(ch) && ch.pid) try { process.kill(-ch.pid, sig); return; } catch { /* the group is gone */ }
+    if (g && !g.empty) try { process.kill(-ch.pid!, sig); return; } catch { /* the group is gone */ }
     ch.kill(sig);
   };
   kill("SIGTERM");
-  let poll: ReturnType<typeof setInterval> | undefined;
-  const t = setTimeout(() => { clearInterval(poll); kill("SIGKILL"); }, graceMs);
+  const t = setTimeout(() => kill("SIGKILL"), graceMs);
   t.unref?.();
-  if (!groups.has(ch)) { ch.once("close", () => clearTimeout(t)); return; }
   // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL, unless it is empty by then
-  // shortcut: an empty group's id is free; another group taking it within one 50 ms poll needs the whole pid space to wrap, so that window stays open
-  poll = setInterval(() => { try { process.kill(-ch.pid!, 0); } catch { clearInterval(poll); clearTimeout(t); } }, 50);
-  poll.unref?.();
+  if (g) whenEmpty(ch, () => clearTimeout(t)); else ch.once("close", () => clearTimeout(t));
 }
 
 /** Stop `ch` with `terminate` when `signal` aborts. */
