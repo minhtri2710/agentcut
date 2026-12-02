@@ -142,22 +142,36 @@ export async function removeTemp(path: string) {
 
 /** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
  *  within 1.1 s under four readers in a tight loop. */
-const RENAME_WAIT_MS = 5000;
+/** How long a file another process holds open is waited for (see whileHeld). */
+export const IN_USE_WAIT_MS = 5000;
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
-/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
- *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
- *  RENAME_WAIT_MS, then refused with not_writable. */
-export function commit(tmp: string, file: string) {
-  for (let wait = 1, t0 = Date.now(); ; wait = Math.min(wait * 2, 50)) {
-    try { renameSync(tmp, file); return; }
+/** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
+ *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */
+export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[]): T {
+  for (let wait = 1; ; wait = Math.min(wait * 2, 50)) {
+    try { return fn(); }
     catch (e: any) {
-      // Windows reports a directory there as EPERM
-      if (e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) throw refuse(file);
-      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() - t0 >= RENAME_WAIT_MS) throw notWritable(e) ?? e;
+      if (process.platform !== "win32" || !codes.includes(e?.code) || Date.now() >= until) throw e;
       Atomics.wait(SLEEP, 0, 0, wait);
     }
   }
+}
+
+/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
+ *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
+ *  IN_USE_WAIT_MS, then refused with not_writable. */
+export function commit(tmp: string, file: string) {
+  try {
+    whileHeld(() => {
+      try { renameSync(tmp, file); }
+      catch (e: any) {
+        // Windows reports a directory there as EPERM
+        if (e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) throw refuse(file);
+        throw e;
+      }
+    }, Date.now() + IN_USE_WAIT_MS, ["EPERM", "EBUSY", "EACCES"]);
+  } catch (e: any) { throw notWritable(e) ?? e; }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */

@@ -8,7 +8,7 @@ import { EditError, STEMS, type Timeline } from "./model.ts";
 import { missingFor } from "./prepare.ts";
 import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
 import { alive, type Project } from "./project.ts";
-import { writeFile } from "./safe-write.ts";
+import { IN_USE_WAIT_MS, whileHeld, writeFile } from "./safe-write.ts";
 import { cacheDir, stemFile } from "./vision.ts";
 
 const MB = 1 << 20;
@@ -125,23 +125,29 @@ export function sweepStale(p: Project) {
 
 /** Delete cache/preview files. Only files older than olderThan (if given) are eligible. Without maxMb: every eligible
  *  unreferenced file. With maxMb: eligible files until the total is <= maxMb - unreferenced first, oldest first, and
- *  referenced ones (rebuilt by prepare) only if that is not enough. */
+ *  referenced ones (rebuilt by prepare) only if that is not enough. A file another process holds open (Windows: its delete fails EBUSY)
+ *  is waited for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. */
 export function prune(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: "cache" | "previews"; keep?: string[] } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
   const es = entries(p, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity;
   const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path)).sort((a, b) => Number(a.referenced) - Number(b.referenced) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
-  const removed: Entry[] = [];
+  const removed: Entry[] = [], held: Entry[] = [], until = Date.now() + IN_USE_WAIT_MS;
   for (const e of eligible) {
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
     if (!contained(e)) continue;
-    rmSync(e.path, { force: true });
+    // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use
+    try { whileHeld(() => rmSync(e.path, { force: true }), until, ["EBUSY"]); }
+    catch (x: any) { if (process.platform === "win32" && x?.code === "EBUSY") { held.push(e); continue; } throw x; }
     total -= e.bytes;
     removed.push(e);
   }
+  const rel = (e: Entry) => relative(p.root, e.path).split(sep).join("/");
+  const hint = [removed.some((e) => e.referenced) && "referenced files were removed: run prepare before the next preview/render",
+    held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
   return { removed: sum(removed), removed_referenced: removed.filter((e) => e.referenced).length,
-    files: removed.slice(0, 50).map((e) => relative(p.root, e.path).split(sep).join("/")), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) },
-    ...(removed.some((e) => e.referenced) ? { hint: "referenced files were removed: run prepare before the next preview/render" } : {}) };
+    files: removed.slice(0, 50).map(rel), in_use: held.map(rel), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) },
+    ...(hint ? { hint } : {}) };
 }
 
 // ------------------------------------------------------------------ darkness memo of the black-frame scan
