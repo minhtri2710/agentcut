@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-colortts-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -77,10 +77,12 @@ console.log("filters");
   await applyLatest(Q, [{ op: "add_clip", track: "main", src: join(m, "grey.mp4"), duration: 2 }]);
   const unknown = await applyLatest(Q, [{ op: "update_clip", id: "vid1", set: { filters: [{ type: "not_a_filter" }] } }]).catch((e) => e);
   check("an unknown filter type is rejected with the filter list", unknown.code === "validation_failed" && unknown.details?.issues?.some((i: any) => i.message.includes("unknown filter") && i.hint.includes("lut")), unknown.details);
-  // every character that is special in a filtergraph, plus a space and "=" , in the directory and file name
-  const dir = join(tmp, "lut q'x:y,z[w]v;u\\t= s");
+  // every character that is special in a filtergraph, plus a space and "=" , in the directory and file name (Windows forbids ":" and "\\"
+  // in a name; there the drive letter's ":" is in the path)
+  const win = process.platform === "win32";
+  const dir = join(tmp, win ? "lut q'x,y[w]v;u= s" : "lut q'x:y,z[w]v;u\\t= s");
   mkdirSync(dir);
-  const cube = join(dir, "red a'b:c,d[e];f.cube");
+  const cube = join(dir, win ? "red a'b,d[e];f.cube" : "red a'b:c,d[e];f.cube");
   const all = (rgb: string) => ["LUT_3D_SIZE 2", ...Array(8).fill(rgb)].join("\n") + "\n";
   writeFileSync(cube, all("1 0 0"));
   const b0 = meanRgb((await api.frame(Q, 1, { out: join(tmp, "nolut.png") })).image);
@@ -94,12 +96,14 @@ console.log("filters");
     finally { Object.defineProperty(process, "platform", platform); }
   }
   check("lut at a path with filtergraph-special characters is applied", Math.abs(b0[0] - b0[1]) < 8 && b1[0] > 200 && b1[1] < 40 && b1[2] < 40, { b0, b1 });
-  {
-    // a file name that ends in a space: ffmpeg must be handed that exact name (the name is not a recognised LUT type, which is what the message shows)
+  { // a file name that ends in a space: ffmpeg must be handed that exact name, space included (an unescaped value loses its trailing space).
+    // Where the file can exist, lut3d opens it, then rejects its type '.cube '; on Windows, which drops a trailing space from a name it creates,
+    // it cannot open it and names the whole path, space included. A name that lost the space is a recognised .cube that opens or is missing as trail.cube:
     const sp = join(dir, "trail.cube ");
     writeFileSync(sp, all("1 0 0"));
     const r = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0x808080:s=16x16:d=0.1", "-vf", filterChain([{ type: "lut", path: sp }])[0], "-frames:v", "1", "-f", "null", "-"], { encoding: "utf8" });
-    check("lut path ending in a space names that exact file", /'\.cube ' file type/.test(r.stderr) && !/No such file/.test(r.stderr), r.stderr);
+    const named = process.platform === "win32" ? r.stderr.includes(`${sp.replace(/\\/g, "/")}: No such file`) : r.stderr.includes("'.cube ' file type");
+    check("lut path ending in a space names that exact file", named, r.stderr);
   }
   // filter parameter values are typed and validated before they enter a filter graph: numbers in range, colours as 0xRRGGBB
   const R = join(tmp, "projr");
@@ -386,9 +390,10 @@ try {
   { // per-sentence synthesis: a fake piper that records each call and speaks 0.5 s per word without any pause (a sentence with a comma has a clause pause and a silent tail)
     const binS = join(tmp, "bin-sentences"); mkdirSync(binS);
     writeFileSync(join(binS, "piper"), `#!/bin/sh
-until mkdir "${tmp}/ps.lock" 2>/dev/null; do sleep 0.01; done
+# the shell's noclobber redirect is an O_EXCL create; mkdir is no lock where it is not exclusive (uutils mkdir on Ubuntu 26.04)
+until (set -C; : > "${tmp}/ps.lock") 2>/dev/null; do sleep 0.01; done
 n=$(cat "${tmp}/ps.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${tmp}/ps.n"
-rmdir "${tmp}/ps.lock"
+rm -f "${tmp}/ps.lock"
 cat > "${tmp}/ps.in.$n"
 printf '%s' "$ORT_DISABLE_TELEMETRY" > "${tmp}/ps.ort.$n"
 [ "$(cat "${tmp}/ps.fail" 2>/dev/null)" = "$n" ] && { echo "boom" >&2; exit 1; }
@@ -1014,6 +1019,6 @@ fi
   check("an hsl range that only the prototype chain holds is refused", gradeIssues({ hsl: { toString: { hue: 10 } } }).some(([k]) => k === "hsl.toString"));
   check("an easing name that only the prototype chain holds eases linearly", ease("constructor", 0.3) === 0.3, ease("constructor", 0.3));
 }
-if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall color/tts checks passed");
 process.exit(failures() ? 1 : 0);

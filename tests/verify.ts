@@ -1,12 +1,12 @@
 // Self-check tools: review (editorial lint), audio (waveform image + findings), motion (frame strips), via CLI and MCP.
 // Run: bun tests/verify.ts          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, ff } from "./harness.ts";
+import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-verify-"));
@@ -157,7 +157,8 @@ check("range strip: evenly spaced times", JSON.stringify(mr.strips[0].times) ===
 
 console.log("mcp");
 const client = new Client({ name: "verify-test", version: "1" });
-await client.connect(new StdioClientTransport({ command: CLI[0], args: [resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_PROJECT: P } }));
+const transport = new StdioClientTransport({ command: CLI[0], args: [resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_PROJECT: P } });
+await client.connect(transport);
 const call = async (name: string, args: Record<string, unknown> = {}) => {
   const r: any = await client.callTool({ name, arguments: args });
   return { json: JSON.parse(r.content.find((c: any) => c.type === "text").text), images: r.content.filter((c: any) => c.type === "image") };
@@ -168,8 +169,11 @@ const mm = await call("motion_strip", { frames: 6 });
 check("motion_strip returns a JPEG per page", mm.json.ok && mm.images.length === 1 && mm.images[0].mimeType === "image/jpeg", mm.json);
 const mv = await call("review", { beats: [0, 1, 2, 3, 4, 5, 6, 7, 8] });
 check("review over MCP", mv.json.ok && typeof mv.json.clean === "boolean" && Array.isArray(mv.json.findings), mv.json);
+const serverPid = transport.pid;
 await client.close();
+// the server holds files in the project open until it has exited, and Windows cannot remove them before
+while (serverPid && (() => { try { process.kill(serverPid, 0); return true; } catch { return false; } })()) await new Promise((r) => setTimeout(r, 20));
 
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - verify checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true }); else console.log("kept", tmp);
+if (!process.argv.includes("--keep")) await removeTmp(tmp); else console.log("kept", tmp);
 process.exit(failures() ? 1 : 0);

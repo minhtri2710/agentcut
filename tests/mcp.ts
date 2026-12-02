@@ -1,12 +1,12 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures } from "./harness.ts";
+import { check, failures, removeTmp } from "./harness.ts";
 
 const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, resolve(import.meta.dir, "../src/mcp.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-mcp-"));
@@ -307,7 +307,7 @@ if (process.platform !== "win32") {
   writeFileSync(join(bin, "whisper-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); while (performance.now() - t < ms && !cond()) await sleep(25); return !!cond(); };
+  const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
   const waitPid = async () => { await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 0, 10_000); return existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) || 0 : 0; };
   // the stand-in sleeps 60 s, so a child gone within 5 s shows the server stopped it
   const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !alive(pid), 5000)); if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); return ok; };
@@ -417,8 +417,53 @@ if (process.platform !== "win32") {
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
   await cLocked.close();
+  for (const project of [undefined, ""]) { // a lock with no project to lock to fails closed: the server does not start
+    const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
+    delete e.AGENTCUT_PROJECT;
+    if (project !== undefined) e.AGENTCUT_PROJECT = project;
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
+      const r = spawnSync(launch[0], launch.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
+      check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: ${how} refuses to start, exit 2, the reason on stderr and stdout (the protocol stream) empty`, r.status === 2 && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
+    }
+  }
+  if (process.platform !== "win32") { // a stderr pipe that is full when the refusal is written (a launcher that reads it late): the reason still arrives before the exit;
+    // one nobody ever reads does not hold the server: it exits 2 after its 20 s wait. A FIFO filled first; POSIX only (mkfifo)
+    const fifo = join(tmp, "lock-stderr");
+    spawnSync("mkfifo", [fifo]);
+    const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
+    delete e.AGENTCUT_PROJECT;
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) for (const reads of [true, false]) {
+      const rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK), wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
+      const ch = spawn(launch[0], launch.slice(1), { stdio: ["pipe", "pipe", wfd], env: e });
+      closeSync(wfd);
+      let code: number | null | undefined;
+      const gone = new Promise<void>((ok) => ch.once("exit", (c) => { code = c; ok(); }));
+      const within = async (ms: number) => { let t: ReturnType<typeof setTimeout> | undefined; await Promise.race([gone, new Promise((r) => (t = setTimeout(r, ms)))]); clearTimeout(t); };
+      // nothing is read until the server has exited by itself or 10 s have passed: one that does not wait for its stderr exits right after its
+      // startup (well under a second here), one that waits cannot exit before the pipe is read
+      if (!reads) { // nothing is ever read: the server must still exit by itself, after its 20 s wait
+        const t0 = performance.now();
+        await within(40_000);
+        const secs = (performance.now() - t0) / 1000;
+        closeSync(rfd);
+        if (code === undefined) ch.kill("SIGKILL");
+        check(`  ${how} with that stderr never read: it does not wait forever, it exits 2 after its 20 s wait`, code === 2 && secs >= 15, { code, secs });
+        continue;
+      }
+      await within(10_000);
+      const early = code !== undefined, buf = Buffer.alloc(65536);
+      let text = "";
+      const drain = () => { for (;;) { let n = 0; try { n = readSync(rfd, buf); } catch { return; } if (!n) return; text += buf.subarray(0, n).toString(); } };
+      const t = setInterval(drain, 20);
+      await within(15_000);
+      clearInterval(t); drain(); closeSync(rfd);
+      if (code === undefined) ch.kill("SIGKILL");
+      check(`AGENTCUT_LOCK_PROJECT=1 with no project and stderr full at startup: ${how} waits for the reason to be read, then exits 2`, !early && code === 2 && /AGENTCUT_PROJECT/.test(text), { early, code, err: text.replace(/x+/g, "").slice(-300) });
+    }
+  }
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-rmSync(tmp, { recursive: true, force: true });
+await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

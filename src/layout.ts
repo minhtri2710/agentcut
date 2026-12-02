@@ -2,7 +2,7 @@
 // free-track draw order, and played-cut mapping for transcription.
 import { blendsFrom, blendStart, playsFrom } from "./pair.ts";
 import { EditError, normAnim, parseTime } from "./parse.ts";
-import { allClips, type Clip, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track, VISUAL_TYPES } from "./schema.ts";
+import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track, VISUAL_TYPES } from "./schema.ts";
 
 export const clipStart = (c: Clip) => parseTime(c.start ?? 0);
 export const clipDur = (c: Clip) => parseTime(c.duration ?? 0);
@@ -167,4 +167,19 @@ export function totalDuration(tl: Timeline): number {
   let end = 0;
   for (const [, , , c] of iterClips(tl)) if (c.enabled !== false) end = Math.max(end, clipEnd(c));
   return round6(end);
+}
+
+/** A timeline with no duration has no frame to show. */
+export const emptyTimeline = (what: string) => new EditError(`the timeline is empty: ${what}`, "empty", "add clips first");
+
+/** A time outside a timeline that has a duration, as the error every frame request gives: the hint names the last frame that exists. */
+export const outsideTimeline = (tl: Timeline, T: number, message: string, name: string) => new EditError(message, "bad_value",
+  `a frame is one point in time: use 0 <= ${name} < ${+T.toFixed(3)} (the duration); the last frame starts at ${+Math.max(0, T - 1 / tl.settings.fps).toFixed(3)}`);
+
+/** The time of a single frame (a preview, scopes or a still): 0 <= t < duration. `name` is the argument the caller gave it as. */
+export function frameTime(tl: Timeline, t: number | string, name: string) {
+  const tt = parseTime(t), T = totalDuration(resolve(clone(tl)));
+  if (!(T > 0)) throw emptyTimeline("there is no frame to show");
+  if (!(tt >= 0 && tt < T)) throw outsideTimeline(tl, T, `${name} ${tt}s is outside the timeline`, name);
+  return tt;
 }
