@@ -6,7 +6,7 @@ import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures } from "./harness.ts";
+import { check, failures, removeTmp } from "./harness.ts";
 
 const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, resolve(import.meta.dir, "../src/mcp.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-mcp-"));
@@ -465,5 +465,5 @@ if (process.platform !== "win32") {
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-rmSync(tmp, { recursive: true, force: true });
+await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
