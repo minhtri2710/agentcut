@@ -5,9 +5,10 @@
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
 // Imports node: and leaf modules only (parse.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
+import type { Writable } from "node:stream";
+import { accessSync, closeSync, constants, ftruncateSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EditError } from "./parse.ts";
@@ -93,14 +94,29 @@ function guard() {
 /** The pid of this process's reaper (none before its first child, and none on Windows). */
 export const reaperPid = () => reaper?.ch.pid;
 
-/** spawn, with the child listed for the reaper before it is returned (a synchronous write). `group`: the child leads its own process group and
- *  the reaper kills the group (a child that starts its own children, as uv does). Fails closed: once the reaper is gone no child is started
- *  (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and `detached` are ignored. */
+/** Whether exec would find `cmd` (an executable file): a path with a slash from `cwd`, a bare name on `env`'s PATH, as spawn looks it up. */
+function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.ProcessEnv | undefined) {
+  const ok = (f: string) => { try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; } };
+  if (cmd.includes("/")) return ok(resolve(String(cwd ?? "."), cmd));
+  return (env ?? process.env).PATH?.split(delimiter).some((d) => ok(resolve(String(cwd ?? "."), d || ".", cmd))) ?? false;
+}
+
+/** spawn, with the child listed for the reaper before it runs. On POSIX the child starts as /bin/sh waiting on a pipe of its own (the fd after the
+ *  caller's stdio): this process lists its pid, then sends "go", and only then does sh close that fd and exec the command with the arguments as
+ *  given ("$@"; the same pid). Killed before the "go", this process leaves sh to read EOF and exit without running anything, so no child ever runs
+ *  unlisted. A command exec could not find is spawned directly instead, so it fails as spawn does ('error', ENOENT or EACCES) and starts nothing.
+ *  `group`: the child leads its own process group and the reaper kills the group (a child that starts its own children, as uv does). Fails closed:
+ *  once the reaper is gone no child is started (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and
+ *  `detached` are ignored, and no gate is needed: the job object holds a child from its start. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
   const { group, ...o } = opts;
   if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
   const r = guard();
-  const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
+  const io = Array.isArray(o.stdio) ? o.stdio : Array(3).fill(o.stdio ?? "pipe"), gate = io.length; // 3 for every caller (sh redirects fds 0-9 only)
+  const gated = findable(cmd, o.cwd, o.env);
+  const ch = gated
+    ? spawn("/bin/sh", ["-c", `read -r _ <&${gate} || exit 1; exec ${gate}<&-; exec "$@"`, "sh", cmd, ...args], { windowsHide: true, ...o, stdio: [...io, "pipe"], ...(group ? { detached: true } : {}) })
+    : spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   if (group) groups.add(ch);
   const pid = ch.pid;
   if (pid === undefined) return ch; // not started: its 'error' event says why
@@ -109,6 +125,7 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
     try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
     throw lostError();
   }
+  if (gated) { const go = ch.stdio[gate] as Writable; go.on("error", () => { /* sh is gone: its exit says why */ }); go.end("\n"); }
   r.live++;
   ch.once("exit", () => {
     // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost

@@ -1209,6 +1209,25 @@ spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGI
   if (child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
   check("a process killed outright after starting a child but before listing it: its reaper still stops that child", started && gone, { started, child, gone });
 }
+{ // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the
+  // command runs; and a command exec cannot find fails as spawn does ('error' with its code), with no child started
+  const { run, spawnChild } = await import("../src/proc.ts");
+  const odd = ["a b", "'single' \"double\"", "$HOME $(echo x) `echo y` ${PATH} \\ * ;|&", ""];
+  const argv = await run(process.execPath, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...odd]);
+  check("a child's arguments reach it unchanged: spaces, quotes, $, backquotes, a backslash, shell operators, an empty one",
+    argv.status === 0 && argv.stdout.trim() === JSON.stringify(odd), argv);
+  const fd = await run("/bin/sh", ["-c", "if (: <&3) 2>/dev/null; then echo open; else echo closed; fi"]);
+  check("the gate's pipe (the fd after the child's stdio, 3 here) is closed before the command runs: the child does not hold it", fd.status === 0 && fd.stdout.trim() === "closed", fd);
+  const noExec = join(tmp, "not-executable");
+  writeFileSync(noExec, "#!/bin/sh\n", { mode: 0o644 });
+  const errOf = (cmd: string) => new Promise<string>((done) => {
+    const ch = spawnChild(cmd, [], { stdio: "ignore" });
+    ch.once("error", (e: any) => done(e.code)); ch.once("exit", (code) => done(`exit ${code}`));
+  });
+  const codes = [await errOf("agentcut-no-such-command"), await errOf(join(tmp, "no-such-file")), await errOf(noExec)];
+  check("a command that cannot be run fails as spawn does, with no child: 'error' ENOENT by name and by path, EACCES for a file that is not executable",
+    codes.join() === "ENOENT,ENOENT,EACCES", codes);
+}
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
