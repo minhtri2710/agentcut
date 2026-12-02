@@ -138,6 +138,27 @@ console.log("project lock (concurrent processes)");
       onWin.code === "locked" && onWin.ms >= 250 && ["EACCES", "EPERM"].includes(off.code) && off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), { onWin, off });
     rmSync(D6, { recursive: true, force: true });
   }
+  // a volume that refuses hard links with EPERM (a share without them), no lock there: on Windows, where that EPERM is also what a delete pending lock
+  // gives, the lock waits it out and then reports the refusal, `unsupported_fs`, not `locked`; creating a project reports it at once, not `exists`
+  {
+    const D7 = join(tmp, "lock7"), script = join(tmp, "link-refused.ts");
+    mkdirSync(D7);
+    writeFileSync(script, `import { createRequire } from "node:module";
+createRequire(import.meta.url)("node:fs").linkSync = () => { throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" }); };
+Object.defineProperty(process, "platform", { value: "win32" });
+const { withLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))});
+const { createExclusive } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/safe-write.ts"))});
+const t = performance.now();
+let lock; try { withLock(${JSON.stringify(join(D7, "lock"))}, () => {}, 300); lock = "acquired"; } catch (e) { lock = e.code; }
+const ms = Math.round(performance.now() - t);
+let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
+console.log(JSON.stringify({ lock, ms, made }));
+`);
+    const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+    check("a volume that refuses hard links (EPERM), no lock there: Windows waits it out and reports unsupported_fs, not `locked`; a new project reports it at once",
+      j?.lock === "unsupported_fs" && j.ms >= 250 && j.made === "unsupported_fs" && !readdirSync(D7).length, j ?? { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+  }
 }
 
 // ---------------------------------------------------------------- media + fake uv
