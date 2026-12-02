@@ -1602,7 +1602,7 @@ if (person) realRows.push(["real: on AGENTCUT_TEST_VISION_PERSON the RVM matte c
 // a picture of one real face is not made offline: name one to also assert the face branch finds it
 const faceFixture = process.env.AGENTCUT_TEST_VISION_FACE;
 if (faceFixture) realRows.push(["real: a face in AGENTCUT_TEST_VISION_FACE is found (subject face)", async () => {
-  const sub: any = await api.analyze.subject(faceFixture, 6, true);
+  const sub: any = await api.analyze.subject(faceFixture, 6, realDownload);
   return [sub.subject === "face" && sub.samples.some((x: any) => x.kind === "face"), { subject: sub.subject, warnings: sub.warnings }];
 }]);
 if (process.env.AGENTCUT_TEST_VISION === "1") {
