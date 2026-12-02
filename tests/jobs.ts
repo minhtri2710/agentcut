@@ -169,6 +169,30 @@ console.log(JSON.stringify({ lock, made }));`);
     check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
       j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
   }
+  // releasing the lock after the guarded call: on Windows another process (a scanner without delete sharing) may hold the lock file, so its delete
+  // fails with EPERM. The call's outcome stands (its result, or its own error); the delete is retried, and a lock still held then is removed by a
+  // retry in the background, not left with this live pid. Presented as win32, the lock's delete refused while `refusing` says so
+  {
+    const D9 = join(tmp, "lock9"), L9 = join(D9, "lock");
+    mkdirSync(D9);
+    const j = child("lock-release-held", `let refusing = 0; const notices = [], write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (s, ...a) => { notices.push(String(s)); return write(s, ...a); };
+fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L9)} && refusing && refusing--) throw ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
+Object.defineProperty(process, "platform", { value: "win32" });`,
+      `const run = (fn) => { const t = performance.now(); let out; try { out = withLock(${JSON.stringify(L9)}, fn, 300); } catch (e) { out = "threw " + (e.message ?? e); } return { out, ms: Math.round(performance.now() - t), left: fs.existsSync(${JSON.stringify(L9)}) }; };
+refusing = 3; const brief = run(() => "done");
+refusing = 3; const failed = run(() => { throw new Error("boom"); });
+refusing = Infinity; const long = run(() => "done");
+const told = notices.some((n) => n.includes(${JSON.stringify(L9)}));
+refusing = 0; const t = performance.now(); while (fs.existsSync(${JSON.stringify(L9)}) && performance.now() - t < 5000) await new Promise((r) => setTimeout(r, 50));
+console.log(JSON.stringify({ brief, failed, long, told, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
+    check("Windows, a lock file held briefly at release: the call's result stands and the lock is removed once free",
+      j.brief?.out === "done" && !j.brief.left, j);
+    check("Windows, the same when the guarded call threw: its own error comes out, not the release's, and the lock is removed",
+      j.failed?.out === "threw boom" && !j.failed.left, j);
+    check("Windows, a lock file held past the wait at release: the call's result stands, a notice names the lock, and a background retry removes it once free",
+      j.long?.out === "done" && j.long.left && j.told && j.later === false, j);
+  }
 }
 
 // ---------------------------------------------------------------- media + fake uv
