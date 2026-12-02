@@ -1,7 +1,7 @@
 // `bun run test`: every suite one at a time, in order; a failing suite does not hide the later ones. Exit 1 if any failed, and name them at the end.
 // Suite files may be given as arguments (paths) instead of the default list. Each suite's own output is passed through unchanged.
 // `--timeout S` or `--timeout=S`: a suite's deadline in seconds.
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { procTable } from "./proc-table.ts";
@@ -21,37 +21,41 @@ for (let i = 2; i < process.argv.length; i++) {
 if (!(timeoutS > 0 && timeoutS * 1000 <= 2 ** 31 - 1)) { console.error("--timeout takes a number of seconds above 0 and at most 2147483.647"); process.exit(2); }
 const suites = args.length ? args : SUITES;
 
-/** SIGKILL `pid` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
+/** SIGKILL suite `ch` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
  *  On Windows a process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and
- *  that pid may since belong to a suite (measured, diag #87), so its old children would be killed with it. `began`: when `pid` was spawned, its start
- *  when the table has none (it has exited, its start cannot be read); a child cannot start before that, less the clock's granularity. A process whose
- *  start cannot be read is left alone and named in `undated`. POSIX re-parents an orphan, so every process listed there under a pid is its child.
+ *  that pid may since belong to a suite (measured, diag #87), so its old children would be killed with it. A process whose start, or whose parent's,
+ *  is unknown is left alone and named in `undated`: so are the suite's children if it exited before the table was read (its pid may be another's by
+ *  then). POSIX re-parents an orphan, so every process listed there under a pid is its child.
  *  shortcut: the tree is read once, before the first kill, so a child started after that read survives; upgrade (read again until no new child) if a
  *  suite is seen leaving one.
- *  listed: false when the tree could not be listed (only `pid` was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
-function killTree(pid: number, began: number): { listed: boolean; failed: string[]; undated: number[] } {
-  const t = procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
-  const start = new Map(t?.map(([p, , at]) => [p, at]));
-  if (!(start.get(pid)! >= 0)) start.set(pid, began - 100);
-  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t ?? []) {
+ *  listed: false when the tree could not be listed (only the suite was signalled); failed: the processes a kill was refused for, with why (one already gone is not one). */
+async function killTree(ch: ChildProcess): Promise<{ listed: boolean; failed: string[]; undated: number[] }> {
+  const pid = ch.pid!, t = await procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
+  // not exited: this process still holds the suite, so its pid is still the suite's (in the table, and for the kill)
+  const up = ch.exitCode === null && ch.signalCode === null, start = new Map(t?.rows.map(([p, , at]) => [p, at]));
+  if (!up) start.set(pid, NaN);
+  for (let i = 0; i < all.length; i++) for (const [c, p, at] of t?.rows ?? []) {
     if (p !== all[i] || all.includes(c) || undated.includes(c)) continue;
     if (!win) { all.push(c); continue; }
     const since = start.get(p) ?? NaN;
     if (Number.isNaN(at) || Number.isNaN(since)) undated.push(c); // maybe an older process under a reused pid, maybe a child
     else if (at >= since) all.push(c);
   }
-  for (const p of all) try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); }
+  const kill = (p: number) => { try { process.kill(p, "SIGKILL"); } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); } };
+  if (up) kill(pid);
+  all.slice(1).forEach(kill);
+  t?.release(); // after the kills: until then no listed pid can name another process (Windows)
   return { listed: t !== undefined, failed, undated };
 }
 
 /** Run suite `s` with its output passed through; one still running after `timeoutS` is a failure, and its whole tree is killed. The failure text, or undefined. */
 const runSuite = (s: string) => new Promise<string | undefined>((done) => {
-  const began = Date.now(), ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
+  const ch = spawn(process.execPath, ["--no-install", s], { cwd: root, stdio: "inherit" });
   let timedOut = false, killed = { listed: true, failed: [] as string[], undated: [] as number[] };
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     timedOut = true;
     if (ch.pid === undefined) return;
-    killed = killTree(ch.pid, began);
+    killed = await killTree(ch);
     // the suite itself refused the kill: it may never close, so it fails now and the next suite runs
     // shortcut: the surviving suite still holds the stdout/stderr it inherited, so a caller reading them through a pipe (the pre-push hook) waits
     // until that pid, named in the failure, is killed by hand. Upgrade if a suite is ever seen refusing: relay suite output through pipes the runner can close
