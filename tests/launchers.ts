@@ -397,8 +397,8 @@ setTimeout(() => process.exit(0), 2500);
   // the real lookup (ps, or PowerShell on Windows): it lists this process under its parent, and on Windows with its start time; a start of 0 or 1970
   // for every process would pass the stand-in rows yet drop the reused-pid guard. The 10 s bound leaves room for a loaded or scanning runner
   const table = await procTable(), self = table?.rows.find(([p]) => p === process.pid), began = performance.timeOrigin;
-  check(win ? "the runner's process table lists this process under its parent, with its real start time" : "the runner's process table lists this process under its parent",
-    !!self && self[1] === process.ppid && (!win || (self[2] > began - 10_000 && self[2] <= Date.now())), { self, began, ppid: process.ppid });
+  check("the runner's process table lists this process under its parent, with its real start time (POSIX: to the second)",
+    !!self && self[1] === process.ppid && self[2] > began - 10_000 && self[2] <= Date.now() + (win ? 0 : 1000), { self, began, ppid: process.ppid });
   if (win) { // Windows reuses a pid once no handle to its process is left: the lookup holds one to every process it listed until release(), so a pid
     // it listed cannot name another process before the runner's kills. Its PowerShell (a child of this process) is still listed by a second lookup,
     // which adds its own; once released, that second one is gone from a third
