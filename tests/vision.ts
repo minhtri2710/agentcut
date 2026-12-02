@@ -1379,8 +1379,12 @@ console.log("the face model: descriptor, job, gate, download");
         const probs = (() => { try { return modelProblems(mdir, ["t_ok", "t_missing", "t_bad", "t_link", "t_dir"].map((n) => desc(n, "/ok"))); } catch (e) { return String(e); } })();
         check("modelProblems: a pinned file passes; a missing one, one with other bytes, a link and a directory are each named, and none throws",
           JSON.stringify(probs) === JSON.stringify(["t_missing: missing", "t_bad: sha256 differs", "t_link: not a regular file", "t_dir: not a regular file"]), probs);
-        const failed = await inCache(Q, () => caught(() => fillModels(Q, [desc("t_bad", "/missing")])));
-        check("fillModels: a refresh whose download fails keeps the old file as it was", failed?.code === "model_download_failed" && existsSync(join(mdir, "t_bad", "t_bad.onnx")) && readFileSync(join(mdir, "t_bad", "t_bad.onnx")).equals(other), { code: failed?.code, message: failed?.message });
+        const failed = await inCache(Q, () => caught(() => fillModels(Q, [{ ...desc("t_bad", "/other"), sha256: sha(Buffer.from("a third body")) }])));
+        check("fillModels: a refresh whose download is written but fails its sha256 check keeps the old file as it was", failed?.code === "model_download_failed" && /sha256/.test(failed.message) && existsSync(join(mdir, "t_bad", "t_bad.onnx")) && readFileSync(join(mdir, "t_bad", "t_bad.onnx")).equals(other), { code: failed?.code, message: failed?.message });
+        // its URL answers 404: a download tried first would fail as model_download_failed, not with this error
+        const blocked = await inCache(Q, () => caught(() => fillModels(Q, [desc("t_dir", "/missing")])));
+        check("fillModels: a directory at a model's name is refused before any download, and the error says to remove it",
+          blocked?.code === undefined && /is a directory/.test(blocked?.message ?? "") && /remove it/.test(blocked.message), { code: blocked?.code, blocked: blocked?.message });
         let lines: string[] = [];
         const filled = await inCache(Q, () => caught(async () => { lines = await fillModels(Q, [desc("t_ok", "/ok"), desc("t_bad", "/ok"), desc("t_new", "/ok")]); }));
         check("fillModels: a pinned model is kept, one with other bytes is replaced, a missing one is fetched, and each is reported",

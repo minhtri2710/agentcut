@@ -20,11 +20,13 @@ export const modelProblems = (dir: string, models: ModelPin[]) => models.flatMap
 });
 
 /** fetch each of `models` that <root>/models does not hold as pinned; AGENTCUT_CACHE must be `root` (downloadModel writes to
- *  <AGENTCUT_CACHE>/models/<name>/<name>.onnx). A model is replaced only by a verified download (renamed over it), so a failed one keeps the old file */
+ *  <AGENTCUT_CACHE>/models/<name>/<name>.onnx). A model is replaced only by a verified download (renamed over it), so a failed one keeps the old file;
+ *  a directory at a model's name cannot be replaced, so it is refused before any download */
 export async function fillModels(root: string, models: ModelPin[]) {
   const lines: string[] = [];
   for (const m of models) {
-    const bad = modelProblems(join(root, "models"), [m])[0];
+    const bad = modelProblems(join(root, "models"), [m])[0], f = join(root, "models", m.name, `${m.name}.onnx`);
+    if (lstatSync(f, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${f} is a directory, where the model file goes: remove it, then run this again`);
     if (bad) await downloadModel(m);
     lines.push(bad ? `${m.name}: fetched (was ${bad.slice(m.name.length + 2)})` : `${m.name}: ok`);
   }
