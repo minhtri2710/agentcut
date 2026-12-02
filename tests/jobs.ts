@@ -530,14 +530,16 @@ if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
   h.on("exit", (code) => process.exit(code ?? 1));
 } else {
 const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
-if (mode === "stubborn" || mode === "deaf") process.on("SIGTERM", () => appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n")); // the server sent it: its stop has begun
+let stopped = false;
+if (mode === "stubborn" || mode === "deaf") process.on("SIGTERM", () => { stopped = true; appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); }); // the server sent it: its stop has begun
 if (mode !== "deaf") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
 const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
 const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
-enc.on("exit", () => { process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
+// deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL
+enc.on("exit", () => { if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
 }
 `);
 const m12 = join(m, "long.mp4");
