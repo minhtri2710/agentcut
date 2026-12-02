@@ -152,9 +152,10 @@ export function reclaim(file: string, held: string, token: string) {
   if (c !== null) reclaim(claim, c, token);
 }
 
-/** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening or
- *  reading that name meanwhile fails with EPERM or EACCES (linking it is createExclusive's). While waiting for the lock that is retried. */
-const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.code);
+/** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening, reading or
+ *  linking that name meanwhile fails with EPERM or EACCES (a link: createExclusive's unsupported_fs, with the EPERM as its cause, which is also what a
+ *  volume without hard links gives). While waiting for the lock that is retried; a lock never seen held then reports what the last try met. */
+const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.cause?.code ?? e?.code);
 
 /** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
