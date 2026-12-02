@@ -156,7 +156,7 @@ ${body}
       `const lock = attempt(${JSON.stringify(join(D7, "lock"))}, "win32");
 let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
 console.log(JSON.stringify({ lock, made }));`);
-    check("a volume that refuses hard links (EPERM): on Windows the lock reports unsupported_fs at once, not `locked`; a new project reports it too",
+    check("a volume that refuses hard links (EPERM): on Windows the lock reports unsupported_fs at once, not `locked`; createExclusive reports it too",
       j.lock?.code === "unsupported_fs" && j.lock.ms < 250 && j.made === "unsupported_fs" && !readdirSync(D7).length, { j, files: readdirSync(D7) });
   }
   // the lock's own name refuses the link with EPERM (on Windows: delete pending, just released by another process) while links work beside it: the lock
@@ -168,6 +168,28 @@ console.log(JSON.stringify({ lock, made }));`);
       `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L8)}, "win32") }));`);
     check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
       j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
+  }
+  // a temp the lock code made is briefly held by another program (a scanner) when it is removed: the removal is retried, so the outcome stands
+  // (here `locked`), nothing is left beside the lock and nothing is reported. The first removal of each temp fails with EBUSY or EPERM
+  const once = (code: string, match: string) => `const tried = new Set();
+fs.rmSync = (f, ...a) => { if (String(f).includes(${JSON.stringify(match)}) && !tried.has(f)) { tried.add(f); throw ${fail(code, "resource busy or locked, unlink")}; } return real.rmSync(f, ...a); };
+let notices = 0; const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (t, ...a) => { if (String(t).includes("could not remove")) notices++; return write(t, ...a); };`;
+  { // the probe a refused lock link makes: its cleanup failing must not escape as the lock's error
+    const D11 = join(tmp, "lock11"), L11 = join(D11, "lock");
+    mkdirSync(D11);
+    const j = child("probe-busy", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L11)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };
+${once("EPERM", "link-probe")}`, `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L11)}, "win32"), notices }));`);
+    check("Windows, a lock name delete pending whose link probe is briefly held on removal: still `locked` at the deadline, no probe file left, no notice",
+      j.lock?.code === "locked" && j.notices === 0 && !readdirSync(D11).length, { j, files: readdirSync(D11) });
+  }
+  { // every try at a held lock makes a temp beside it: each one briefly held on removal must not be left behind, nor reported, try after try
+    const D12 = join(tmp, "lock12"), L12 = join(D12, "lock");
+    mkdirSync(D12);
+    writeFileSync(L12, lockBody(process.pid));
+    const j = child("temp-busy", once("EBUSY", ".part-"), `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L12)}, "linux"), notices }));`);
+    check("a held lock whose temps are briefly held on removal: `locked` at the deadline, only the lock left, no notice",
+      j.lock?.code === "locked" && j.notices === 0 && readdirSync(D12).join() === "lock", { j, files: readdirSync(D12) });
   }
 }
 
