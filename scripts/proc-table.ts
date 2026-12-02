@@ -10,7 +10,7 @@ const ms = (p: string) => `[DateTimeOffset]::new(${p}.StartTime.ToUniversalTime(
 // FILETIME, so ToUniversalTime is exact in the hour a DST fall-back repeats
 const WIN_TABLE = `$ps = [Diagnostics.Process]::GetProcesses(); $s = @{}; foreach ($p in $ps) { try { $null = $p.Handle; $s[$p.Id] = ${ms("$p")} } catch { $s[$p.Id] = 'NaN' } }; ` +
   "Get-CimInstance Win32_Process | ForEach-Object { $t = $s[[int]$_.ProcessId]; if ($null -eq $t) { $t = 'NaN' }; [Console]::Out.WriteLine(\"$($_.ProcessId) $($_.ParentProcessId) $t\") }; " +
-  "[Console]::Out.WriteLine('end'); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
+  "[Console]::Out.WriteLine('end'); [Console]::Out.Flush()";
 
 /** rows: [pid, parent pid] of every process, read once, plus on Windows its start time in ms (NaN if unknown); on Windows every dated pid stays that
  *  process's until release(). undefined when the lookup failed to start, failed or timed out. POSIX needs no start time: an orphan is re-parented, so
