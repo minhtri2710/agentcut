@@ -1,10 +1,10 @@
 // Media probing and decoding through FFmpeg pipes (async, back-pressured, exact-size frame reads).
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { run } from "./proc.ts";
+import { run, spawnChild } from "./proc.ts";
 import { COLOR_SPACES, conversionChain, conversionFor, EditError, FILTER_SPECS, filterParam, matrixFor, missingFacts, NO_LENGTH_HINT, NO_MATRIX, seeksBefore, type VideoFacts } from "./model.ts";
 
 export const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".avif"]);
@@ -720,7 +720,7 @@ export class FrameSource {
 
   private ffmpeg(args: string[]) {
     if (this.closed) throw new Error(`decoder for ${this.o.path} started after its source was closed`);
-    const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawnChild("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
     this.running.add(p);
     const done = () => this.running.delete(p);
     p.once("exit", done); p.once("error", done);

@@ -34,6 +34,7 @@ User's local files (anything the OS user can read/write), the TTS API key, local
 
 ## Out of scope / accepted risk
 - *(user)* Attackers who supply crafted projects or media (see above).
+- Another local user can create `/tmp/agentcut-<uid>` first (the reapers' child-list dir when neither XDG_RUNTIME_DIR nor TMPDIR points elsewhere, as on a shared Linux /tmp) and so stop this user's tools from starting: AgentCut refuses a dir it does not own with mode 0700 (`unsafe_runtime_dir`) instead of using it, so the cost is a denial of service, never a pid it would kill.
 
 ## Open questions
 - Is the local UI (`agentcut ui`) ever opened while browsing untrusted sites? The malicious-web-page attacker stays in scope until answered.
