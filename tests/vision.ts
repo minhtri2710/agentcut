@@ -1,7 +1,8 @@
 // AI vision ops: auto_reframe, remove_background, track_to (+ path smoothing, caching, missing-tool errors).
 // The Python helper is replaced by a fake `uv` (AGENTCUT_UV) returning known tracks and a real alpha matte, so pixel checks
 // are exact and the suite runs offline. AGENTCUT_TEST_VISION=1 also runs the real helper through uv (downloads packages, and the
-// models unless AGENTCUT_TEST_VISION_MODELS names a dir laid out as <name>/<name>.onnx to copy into its own cache); with
+// models unless AGENTCUT_TEST_VISION_MODELS names a dir laid out as <name>/<name>.onnx to copy into its own cache: scripts/test-models.ts
+// fills one, and a model missing there or differing from its pin fails the real rows instead of being downloaded); with
 // AGENTCUT_TEST_VISION_FACE=<image or video with one face> it also checks that the face branch finds it. Without the flag a SKIPPED line lists the rows.
 // Run: bun tests/vision.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
@@ -1588,9 +1589,19 @@ if (process.env.AGENTCUT_TEST_VISION === "1") {
   real.mainCache = process.env.AGENTCUT_CACHE!;
   const realCache = join(tmp, "real-cache");
   mkdirSync(realCache, { recursive: true });
-  if (process.env.AGENTCUT_TEST_VISION_MODELS) cpSync(process.env.AGENTCUT_TEST_VISION_MODELS, join(realCache, "models"), { recursive: true });
-  process.env.AGENTCUT_CACHE = realCache;
-  try {
+  const modelsDir = process.env.AGENTCUT_TEST_VISION_MODELS;
+  let modelsBad: string[] = [];
+  if (modelsDir) {
+    const { TEST_MODELS, modelProblems } = await import("../scripts/test-models.ts");
+    const need = TEST_MODELS.filter((x) => x.name !== "u2net_human_seg" || person);
+    modelsBad = modelProblems(modelsDir, need);
+    check(`AGENTCUT_TEST_VISION_MODELS holds every model the real rows load, as pinned (${need.map((x) => x.name).join(", ")})`, !modelsBad.length,
+      { dir: modelsDir, problems: modelsBad, fix: "bun scripts/test-models.ts <root>, with the dir <root>/models" });
+    if (!modelsBad.length) cpSync(modelsDir, join(realCache, "models"), { recursive: true });
+  }
+  if (modelsBad.length) for (const [name] of realRows) check(name, false, "not run: AGENTCUT_TEST_VISION_MODELS lacks a model they load (above), which they would download");
+  else try {
+    process.env.AGENTCUT_CACHE = realCache;
     real.R = join(tmp, "real");
     api.create(real.R, { preset: "reels" });
     await apply(real.R, [{ op: "add_clip", track: "main", src: join(m, "mover.mp4"), duration: 3 }]);
