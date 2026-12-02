@@ -161,7 +161,7 @@ const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EAC
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  for (let busy = false, probed = false, last: unknown; ;) {
+  for (let busy = false, pending = false, probed = false, last: unknown; ;) {
     try {
       if (createExclusive(file, token)) break;
       busy = true;
@@ -172,10 +172,14 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
       last = e;
       // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
       // made: the lock's name is delete pending, so another process just held it)
-      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); busy = true; }
+      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); pending = true; }
     }
-    // a lock seen held is `locked` (retry), whatever the last try met; only a lock never seen held reports the error every try met
-    if (Date.now() > until) throw busy ? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`) : last;
+    // a lock seen held is `locked` (retry), whatever the last try met; a name only seen delete pending is `locked` too, with no file to delete; only a
+    // lock never seen at all reports the error every try met
+    if (Date.now() > until) {
+      if (busy) throw new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+      throw pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : last;
+    }
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }

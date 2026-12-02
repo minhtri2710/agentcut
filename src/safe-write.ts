@@ -177,13 +177,29 @@ export function linkRefusal(e: { code?: string }): EditError | null {
     "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
 }
 
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+/** Remove a temp the probe or the lock code made, whose outcome (the link's) stands either way. A name another program holds a moment (a
+ *  scanner; Windows) is retried for about 70 ms; a temp that stays is inert, but nothing sweeps it: say so. */
+function dropTemp(path: string) {
+  for (let wait = 10; ; wait *= 2) {
+    try { rmSync(path, { force: true }); return; }
+    catch (e: any) {
+      if (wait > 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
+        return;
+      }
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
+}
+
 /** Prove hard links work in `dir` (a temp file, a link to it, both removed). */
 export function probeLinks(dir: string) {
   const a = nameBeside(join(dir, "link-probe")), b = nameBeside(join(dir, "link-probe"));
   createFile(a, "");
   try { linkSync(a, b); }
   catch (e: any) { throw linkRefusal(e) ?? e; }
-  finally { rmSync(a, { force: true }); rmSync(b, { force: true }); }
+  finally { dropTemp(a); dropTemp(b); }
 }
 
 /** Create `file` only if nothing is there (a dangling symlink counts), with the full content already in place: the content is
@@ -194,8 +210,7 @@ export function createExclusive(file: string, body: string): boolean {
   createFile(tmp, body);
   try { linkSync(tmp, file); return true; }
   catch (e: any) { if (e.code === "EEXIST") return false; throw linkRefusal(e) ?? e; }
-  // a temp left beside the lock is inert (the link's outcome stands), but nothing sweeps it: say so
-  finally { try { rmSync(tmp, { force: true }); } catch (e: any) { notice(`agentcut: could not remove the temp ${tmp} (${e.code ?? e.message}); delete it once nothing uses it`); } }
+  finally { dropTemp(tmp); }
 }
 
 /** Append to `file`, creating it. Not rename-and-replace: concurrent appenders (several AgentCut processes logging events) would lose
