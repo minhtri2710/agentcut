@@ -4,7 +4,7 @@ import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 rmSync("dist", { recursive: true, force: true });
 const res = await Bun.build({
-  entrypoints: ["src/cli.ts", "src/mcp.ts", "src/segment-worker.ts"],
+  entrypoints: ["src/cli.ts", "src/mcp.ts", "src/segment-worker.ts", "src/reaper.ts"],
   outdir: "dist", target: "node", format: "esm", splitting: true, minify: true, sourcemap: "linked",
   external: ["@napi-rs/canvas", "@modelcontextprotocol/sdk", "zod"],
 });
