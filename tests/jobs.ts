@@ -1185,6 +1185,30 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
+{ // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the reaper still stops that
+  // child. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is then
+  // SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does
+  const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
+  writeFileSync(script, `import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
+const cp = createRequire(import.meta.url)("node:child_process"), real = cp.spawn;
+cp.spawn = (cmd, args, o) => {
+  const ch = real(cmd, args, o);
+  if (args?.includes("mid-spawn")) { writeFileSync(${JSON.stringify(at)}, String(ch.pid)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+  return ch;
+};
+const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
+spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
+`);
+  rmSync(at, { force: true });
+  const ch = spawn(process.execPath, ["--no-install", script], { stdio: "ignore" });
+  const started = await until(() => existsSync(at) && readFileSync(at, "utf8").length > 0, 15_000), child = started ? Number(readFileSync(at, "utf8")) : 0;
+  ch.kill("SIGKILL");
+  const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const gone = started && await until(() => !up(child), 5000);
+  if (child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+  check("a process killed outright after starting a child but before listing it: its reaper still stops that child", started && gone, { started, child, gone });
+}
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
