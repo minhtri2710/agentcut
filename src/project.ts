@@ -153,22 +153,22 @@ export function reclaim(file: string, held: string, token: string) {
 }
 
 /** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening or
- *  linking that name meanwhile fails with EPERM or EACCES (a link refusal reports EPERM as unsupported_fs). While waiting for the lock
- *  that means busy; past the deadline the error itself is thrown. */
-const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES", "unsupported_fs"].includes(e?.code);
+ *  reading that name meanwhile fails with EPERM or EACCES (linking it is createExclusive's). While waiting for the lock that is retried. */
+const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.code);
 
 /** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  for (let last: unknown; ;) {
+  for (let busy = false, last: unknown; ;) {
     try {
       if (createExclusive(file, token)) break;
+      busy = true;
       const held = readOr(file);
       if (held !== null) reclaim(file, held, token);
-      last = undefined;
     } catch (e) { if (!deletePending(e)) throw e; last = e; }
-    if (Date.now() > until) throw last ?? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+    // a lock seen held is `locked` (retry), whatever the last try met; only a lock never seen held reports the error every try met
+    if (Date.now() > until) throw busy ? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`) : last;
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
