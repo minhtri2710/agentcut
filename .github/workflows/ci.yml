@@ -2,19 +2,19 @@ name: CI
 
 on:
   push:
-    branches: [diag-events-loss]
+    branches: [diag-events-loss-66]
 
 permissions:
   contents: read
 
-# diag (not for merge): smoke's "two processes appending events while one trims events.jsonl" race on main 3f2907a's code, repeated,
+# diag (not for merge): smoke's "two processes appending events while one trims events.jsonl" race on #66 9eca47e's code, repeated,
 # with every dropped event logged (error code, message, time waited) and every trim timed
 jobs:
   ev:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest]
         rep: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     steps:
