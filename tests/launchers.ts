@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { procTable } from "../scripts/proc-table.ts";
 import { ARGS, fakeBin } from "./fake-bin.ts";
 import { check, failures, removeTmp } from "./harness.ts";
 
@@ -295,7 +296,9 @@ console.log("refused suite up: " + alive(pid));
   const eq = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout=30", ok], { encoding: "utf8", timeout: 30_000 });
   check("--timeout=30 sets the deadline: the one suite given runs and passes", eq.status === 0 && eq.stdout.includes("ok suite ran") && /all 1 suites passed/.test(eq.stdout), { status: eq.status, out: eq.stdout.slice(-200), err: eq.stderr.slice(-200) });
   // a process that started before the suite but names the suite's pid as its parent is not the suite's child: on Windows ParentProcessId keeps an exited
-  // parent's pid, which a later process may get (diag #87). A stand-in for the process table lists such a decoy, and the suite's real child, under the suite
+  // parent's pid, which a later process may get (diag #87). A stand-in for the process table lists such a decoy, and the suite's real child, under the suite.
+  // On POSIX it prints ps's lstart in its own local time, and the runner is run in New York: the suite starts 10 s before the clocks fall back at
+  // 2026-11-01 06:00 UTC and the child 10 s after it, so the child reads 01:00:10 against the suite's 01:59:50 unless the runner asks ps for UTC
   const bin = join(d, "table-bin"), decoyF = join(d, "decoy");
   const decoy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   writeFileSync(decoyF, String(decoy.pid));
@@ -303,16 +306,20 @@ console.log("refused suite up: " + alive(pid));
   fakeBin(bin, process.platform === "win32" ? "powershell" : "ps", `${ARGS}const [suite, child] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), decoy = Number(fs.readFileSync(${JSON.stringify(decoyF)}, "utf8"));
 const D = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const at = (ms) => { if (${process.platform === "win32"}) return String(ms); const t = new Date(ms); return D[t.getDay()] + " " + M[t.getMonth()] + " " + String(t.getDate()).padStart(2) + " " + t.toTimeString().slice(0, 8) + " " + t.getFullYear(); };
-const now = Date.now();
-console.log([[suite, 1, now - 5000], [child, suite, now - 4000], [decoy, suite, now - 60000]].map(([p, pp, t]) => p + " " + pp + " " + at(t)).join("\\n"));`);
-  const rd = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+const fall = Date.UTC(2026, 10, 1, 6);
+console.log([[suite, 1, fall - 10000], [child, suite, fall + 10000], [decoy, suite, fall - 3600000]].map(([p, pp, t]) => p + " " + pp + " " + at(t)).join("\\n"));`);
+  const rd = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000, env: { ...process.env, TZ: "America/New_York", PATH: `${bin}${delimiter}${process.env.PATH}` } });
   const sc = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
   let scUp = sc.filter(alive);
   for (let i = 0; i < 60 && scUp.length; i++) { await new Promise((res) => setTimeout(res, 50)); scUp = sc.filter(alive); }
   const decoyUp = alive(decoy.pid!);
   for (const p of [...sc, decoy.pid!]) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
-  check("a hung suite is killed with its real child, but not a process that started before it and names its pid as parent (a reused pid)",
+  check("a hung suite is killed with its real child, also one started across a clock rollback, but not a process that started before it and names its pid as parent (a reused pid)",
     rd.status === 1 && sc.length === 2 && !scUp.length && decoyUp && rd.stderr.includes("timed out after 2s"), { status: rd.status, sc, scUp, decoyUp, err: rd.stderr.slice(-400) });
+  // the real lookup (ps, or PowerShell on Windows): a start time of 0 for every process would pass the row above's stand-in yet drop the reused-pid guard
+  const self = procTable()?.find(([p]) => p === process.pid), began = performance.timeOrigin;
+  check("the runner's process table lists this process under its parent, with its real start time (to the second)",
+    !!self && self[1] === process.ppid && self[2] > began - 2000 && self[2] <= Date.now(), { self, began, ppid: process.ppid });
 }
 if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
   const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
