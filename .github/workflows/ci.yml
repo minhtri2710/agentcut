@@ -22,10 +22,12 @@ jobs:
         run: bun --no-install scripts/diag-deps.ts
       - name: DIAG package owning them (Linux)
         if: runner.os == 'Linux'
-        run: for n in xmllint python3; do p=$(command -v $n) && dpkg -S "$(readlink -f "$p")" || echo "$n: none"; done
+        run: |
+          for n in xmllint python3; do p=$(command -v $n) && dpkg -S "$(readlink -f "$p")" || echo "$n: none"; done
       - name: DIAG package owning them (macOS)
         if: runner.os == 'macOS'
-        run: for n in xmllint python3; do p=$(command -v $n) && ls -l "$p" && readlink -f "$p" || echo "$n: none"; done
+        run: |
+          for n in xmllint python3; do p=$(command -v $n) && ls -l "$p" && readlink -f "$p" || echo "$n: none"; done
       - name: DIAG Get-Command (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
