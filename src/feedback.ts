@@ -54,16 +54,21 @@ export function extractMisses(err: any): Miss[] {
 
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
+  const t0 = performance.now(), diag = (m: string) => process.stderr.write(`DIAG pid=${process.pid} id=${ev.id} ${m}\n`);
   try {
     const f = eventsFile();
     locked(() => {
+      const got = performance.now() - t0;
+      if (got > 200) diag(`slow-lock wait=${got.toFixed(0)}ms`);
       if (existsSync(f) && statSync(f).size > MAX_EVENTS_BYTES) { // keep the newest half
+        const s0 = performance.now(), before = statSync(f).size;
         const lines = readFileSync(f, "utf8").split("\n");
         writeFile(f, lines.slice(Math.floor(lines.length / 2)).join("\n"), home());
+        diag(`trim wait=${got.toFixed(0)}ms took=${(performance.now() - s0).toFixed(0)}ms before=${before} after=${statSync(f).size} lines=${lines.length}`);
       }
       appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
     }, 1000); // telemetry waits briefly for the lock, then drops the event
-  } catch { /* feedback must never break the tool */ }
+  } catch (e: any) { diag(`DROP after=${(performance.now() - t0).toFixed(0)}ms code=${e?.code} msg=${String(e?.message).slice(0, 300)}`); }
 }
 
 /** Record one CLI/MCP call from its JSON response; type "job" is a background job's own outcome (listed with the errors, not counted as a call). */
