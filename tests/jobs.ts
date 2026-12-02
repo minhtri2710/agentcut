@@ -1381,9 +1381,11 @@ const alive = () => { try { real(tool, 0); return true; } catch { return false; 
 terminate(c, 1000);
 for (const t0 = Date.now(); alive() && Date.now() - t0 < 5000; ) await new Promise((r) => setTimeout(r, 20));
 const gone = !alive(), probes = () => calls.filter(([p, s]) => p === -pid && s === 0).length;
-await new Promise((r) => setTimeout(r, 150)); // the probe that finds the group empty
-const n = probes();
-await new Promise((r) => setTimeout(r, 300)); // six probe periods: none comes once the group is empty
+// the group is empty for real, then the probe count settles (the probe that finds it empty may come one late tick after); from then on none comes
+for (const t0 = Date.now(); Date.now() - t0 < 5000; ) { try { real(-pid, 0); } catch { break; } await new Promise((r) => setTimeout(r, 20)); }
+let n = probes();
+for (const t0 = Date.now(); Date.now() - t0 < 5000; ) { await new Promise((r) => setTimeout(r, 200)); if (probes() === n) break; n = probes(); }
+await new Promise((r) => setTimeout(r, 300)); // six probe periods
 console.log(JSON.stringify({ tool, before, gone, probesAfter: probes() - n }));
 if (!gone) real(tool, "SIGKILL");
 process.exit(0);

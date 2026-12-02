@@ -134,7 +134,8 @@ const groups = new WeakMap<ChildProcess, { empty: boolean; then: (() => void)[] 
 
 /** Run `then` once the group `ch` leads is empty, which can be after the leader has exited: a probe now and every 50 ms after, one per group,
  *  stopped once the group is empty and unref'd (it never keeps this process running).
- *  shortcut: an empty group's id is free; another group taking it before the next probe needs the whole pid space to wrap, so that ~50 ms window stays open */
+ *  shortcut: an empty group's id is free; another group taking it before the next probe needs the whole pid space to wrap (with pids handed out in
+ *  sequence, as on Linux and macOS), so that ~50 ms window stays open. Upgrade (hold the group with a member of its own) on a platform that hands out pids at random */
 function whenEmpty(ch: ChildProcess, then: () => void) {
   const g = groups.get(ch)!;
   if (g.empty) return then();
