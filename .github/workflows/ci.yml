@@ -40,6 +40,11 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y
 
+      # An install can pass without installing (Chocolatey exits 0 on a 503 from its feed): fail here, not in every suite
+      - name: FFmpeg and ffprobe run
+        shell: bash
+        run: ffmpeg -version && ffprobe -version
+
       # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
       - name: Private TMPDIR (Linux)
         if: runner.os == 'Linux'

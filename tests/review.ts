@@ -3,7 +3,8 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, delimiter, isAbsolute, join } from "node:path";
+import { ARGS, fakeBin } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-review-"));
@@ -61,20 +62,18 @@ const clip = async (id: string) => (await tl()).tracks.flatMap((t: any) => t.cli
 console.log("tts: script text never reaches argv");
 {
   // a fake OS engine records its argv; a script starting with '-' used to be parsed as an option
-  const bin = join(tmp, "bin"); mkdirSync(bin);
-  const exe = process.platform === "darwin" ? "say" : "espeak-ng";
-  const outFlag = process.platform === "darwin" ? "-o" : "-w";
-  writeFileSync(join(bin, exe), `#!/bin/sh\nprintf '%s\\n' "$@" > "${tmp}/tts.args"\n` +
-    `while [ $# -gt 0 ]; do [ "$1" = "-f" ] && cp "$2" "${tmp}/tts.text"; [ "$1" = "${outFlag}" ] && cp "${join(m, "reply.wav")}" "$2"; shift; done\n`);
-  chmodSync(join(bin, exe), 0o755);
+  const bin = join(tmp, "bin");
+  // say and espeak-ng read the script from the file after -f and write after -o / -w; the PowerShell (SAPI) script reads stdin and writes to AGENTCUT_SAPI_OUT
+  const [exe, outFlag] = process.platform === "darwin" ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+  fakeBin(bin, exe, `${ARGS}fs.writeFileSync(${JSON.stringify(join(tmp, "tts.args"))}, args.map((a) => a + "\\n").join(""));
+fs.writeFileSync(${JSON.stringify(join(tmp, "tts.text"))}, after("-f") ? fs.readFileSync(after("-f")) : fs.readFileSync(0));
+fs.copyFileSync(${JSON.stringify(join(m, "reply.wav"))}, process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)}));`);
   const PATH = process.env.PATH;
-  process.env.PATH = `${bin}:${PATH}`;
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
   try {
-    if (process.platform !== "win32") {
-      const r = await AN.tts("-5% off today", join(tmp, "vo.wav"));
-      const args = readFileSync(join(tmp, "tts.args"), "utf8").split("\n");
-      check("dash-leading script is passed as a file", r.duration > 1 && !args.includes("-5% off today") && readFileSync(join(tmp, "tts.text"), "utf8") === "-5% off today", args);
-    }
+    const r = await AN.tts("-5% off today", join(tmp, "vo.wav"));
+    const args = readFileSync(join(tmp, "tts.args"), "utf8").split("\n");
+    check("dash-leading script is passed as a file or on stdin, never as an argument", r.duration > 1 && !args.includes("-5% off today") && readFileSync(join(tmp, "tts.text"), "utf8") === "-5% off today", args);
   } finally { process.env.PATH = PATH; }
   if (process.platform === "darwin") {
     const r = await AN.tts("-5% off today", join(tmp, "say.wav"));
