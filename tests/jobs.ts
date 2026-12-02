@@ -1227,29 +1227,33 @@ setTimeout(() => {}, 60000);
   check("a read-only AGENTCUT_HOME: probe runs, and a child of a process killed outright is still stopped by its reaper within 3 s",
     pj?.ok === true && started && gone && readdirSync(ro).length === 0, { probe: pr.stdout.slice(0, 300), err: pr.stderr.slice(-300), child, gone, home: readdirSync(ro) });
 }
-{ // a temp cleaner may delete an idle process's list file: the reaper reads the list through its own descriptor, so a child started after that is
-  // still stopped when the process is killed outright
+{ // a temp cleaner may delete an idle process's runtime dir with its list: the process writes and the reaper reads the list through the descriptor
+  // opened at the first child, never by name, so a child started after that is still stopped when the process is killed outright
   const script = join(tmp, "list-deleted.ts");
-  writeFileSync(script, `import { readdirSync, rmSync } from "node:fs";
+  writeFileSync(script, `import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const first = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
 await new Promise((r) => first.once("exit", r));
 const dir = join(process.env.XDG_RUNTIME_DIR, "agentcut-" + process.getuid());
-for (const f of readdirSync(dir)) if (f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)) rmSync(join(dir, f));
+const listed = readdirSync(dir).some((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`));
+rmSync(dir, { recursive: true });
 const c = spawnChild("sleep", ["32.5"], { stdio: "ignore" });
-console.log(c.pid);
+console.log(JSON.stringify({ child: c.pid, listed, recreated: existsSync(dir) }));
 setTimeout(() => {}, 60000);
 `);
-  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "inherit"] });
+  const run = join(tmp, "run-cleaned"); // its own runtime dir: the one of this suite holds the lists of other processes
+  mkdirSync(run);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: run } });
   let out = "";
   p.stdout.on("data", (d) => (out += d));
-  const started = await until(() => Number(out.trim()) > 0, 30_000), child = Number(out.trim());
+  const j = () => { try { return JSON.parse(out); } catch { return null; } };
+  const started = await until(() => j()?.child > 0, 30_000), { child, listed, recreated } = j() ?? {};
   p.kill("SIGKILL");
   const gone = started && (await until(() => !isAlive(child), 3000));
   if (child > 0 && isAlive(child)) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
-  check("the list file deleted under an idle process (a temp cleaner): a child started after that is still stopped by the reaper within 3 s when the process is killed outright",
-    started && gone, { out, child, gone });
+  check("the runtime dir and its list deleted under an idle process (a temp cleaner): a child started after that is still stopped by the reaper within 3 s when the process is killed outright, and the dir is not made again",
+    started && listed === true && recreated === false && gone, { out, gone });
 }
 { // the runtime dir must be a real directory of this user with mode 0700 (anyone who can write there could list a pid for the reaper to kill):
   // a looser mode, a link (even to a private dir) or a file in its place starts no tool, and the error names the dir
