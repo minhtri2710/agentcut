@@ -55,24 +55,14 @@ jobs:
         if: runner.os == 'macOS'
         run: bun --no-install scripts/test.ts
 
-      - name: Start process sampler (diag #89)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force diag | Out-Null
-          Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',@'
-          while ($true) {
-            $t = Get-Date -Format o
-            $os = Get-CimInstance Win32_OperatingSystem
-            "== $t freeMB=$([int]($os.FreePhysicalMemory/1024)) totalMB=$([int]($os.TotalVisibleMemorySize/1024)) procs=$((Get-Process).Count)" | Add-Content diag/samples.txt
-            Get-CimInstance Win32_Process | Sort-Object WorkingSetSize -Descending | Select-Object -First 40 | ForEach-Object { "{0} {1} ppid={2} wsMB={3} handles={4} {5}" -f $_.Name, $_.ProcessId, $_.ParentProcessId, [int]($_.WorkingSetSize/1MB), $_.HandleCount, ($_.CommandLine -replace '\s+',' ').Substring(0, [Math]::Min(160, ($_.CommandLine + '').Length)) } | Add-Content diag/samples.txt
-            Start-Sleep -Seconds 5
-          }
-          '@
-
       - name: Run cross-platform test suites (Linux/Windows)
         if: runner.os != 'macOS'
         timeout-minutes: 25
+        shell: pwsh
+        # the sampler runs inside this step: the runner ends a step's background processes when the step ends
         run: >-
+          New-Item -ItemType Directory -Force diag | Out-Null;
+          Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-File','.github/diag-sampler.ps1';
           bun --no-install scripts/test.ts
           tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
           tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
