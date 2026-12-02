@@ -1342,6 +1342,29 @@ c.once("exit", () => setTimeout(() => process.exit(0), 2500)); // past terminate
   if (grand > 0 && isAlive(grand)) try { process.kill(grand, "SIGKILL"); } catch { /* gone */ }
   check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM and that process ignores it", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
 }
+{ // a group that is empty before the grace ends is not sent the SIGKILL, and a terminate of a child that has exited sends nothing: an empty group's
+  // id is free for another process to take. The script records every process.kill it makes
+  const script = join(tmp, "group-empty.ts");
+  writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const calls: [number, string | number][] = [], real = process.kill.bind(process);
+process.kill = ((pid: number, sig?: string | number) => { calls.push([pid, sig ?? "SIGTERM"]); return real(pid, sig); }) as typeof process.kill;
+const grace = 3000, c = spawnChild("sleep", ["30.5"], { stdio: "ignore", group: true }), pid = c.pid!;
+terminate(c, grace);
+const deadline = new Promise((r) => setTimeout(r, grace)); // set after terminate's SIGKILL timer, with the same delay: it fires after that one
+await new Promise((r) => c.once("close", r));
+await deadline;
+const done = spawnChild("true", [], { stdio: "ignore", group: true });
+await new Promise((r) => done.once("close", r));
+const n = calls.length;
+terminate(done, grace);
+console.log(JSON.stringify({ sent: calls.filter(([p, s]) => p === -pid && s !== 0).map(([, s]) => s), late: calls.slice(n) }));
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("terminate of a child started with group: once the group is empty, the SIGKILL is not sent to its id", j?.sent?.join() === "SIGTERM", { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+  check("terminate of a child started with group that has already exited sends no signal", Array.isArray(j?.late) && j.late.length === 0, j?.late ?? r.stderr.slice(-300));
+}
 { // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
   // child that leads its own group too (uv under the vision helper), which the group kill did not reach
   const script = join(tmp, "group-killed.ts");
