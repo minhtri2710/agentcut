@@ -515,7 +515,8 @@ process.stdout.write(JSON.stringify({ hist, undone }));
 console.log("shutdown while a job runs");
 const slowUv = fakePath(join(tmp, "slow-uv")), uvLog = join(tmp, "slow-uv.log");
 // behaves like vision-py.ts matte(): decoder ffmpeg -> this process -> encoder ffmpeg -> job.out, ~25 s, no progress lines.
-// FAKE_UV_MODE: silent = exits on SIGTERM or stdin EOF; stubborn = ignores SIGTERM, exits on stdin EOF; deaf = ignores both (needs SIGKILL)
+// FAKE_UV_MODE: silent = exits on SIGTERM or stdin EOF; stubborn = ignores SIGTERM, exits on stdin EOF; deaf = ignores both (needs SIGKILL);
+// follow = ignores both, but ends with its result (exit 0) when its encoder ends, as the stop's SIGTERM to its process group makes it on POSIX
 // FAKE_UV_SPLIT: like uv itself, this process only starts the helper (itself again) with its own stdio and waits for it. Measured with the real uv on
 // Windows (diag PR #80, run 46489607063): uv dies with the server's job object, python is in no job of uv's, and the server's death reaches python
 // as its stdin's end through uv. So the helper is started outside uv's job (detached there) and, on stdin EOF, kills its ffmpeg and leaves, as
@@ -531,8 +532,8 @@ if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
 } else {
 const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
 let stopped = false;
-if (mode === "stubborn" || mode === "deaf") process.on("SIGTERM", () => { stopped = true; appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); }); // the server sent it: its stop has begun
-if (mode !== "deaf") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
+if (mode === "stubborn" || mode === "deaf" || mode === "follow") process.on("SIGTERM", () => { stopped = true; appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); }); // the server sent it: its stop has begun
+if (mode !== "deaf" && mode !== "follow") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
 const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
 const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
@@ -576,7 +577,7 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kil
   const left = procs.filter(isAlive);
   for (const p of left) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // a failing test must not leave processes behind
   return { job, working, procs, exited, exitMs, code: srv.exit?.code, signal: srv.exit?.signal, gone, left, parts: partsIn(cacheD), tmpLeft: renderTmpLeft(proj), outLeft: existsSync(outDir) ? readdirSync(outDir) : [],
-    osTmpLeft: readdirSync(osTmp).filter((f) => f.startsWith("agentcut")) };
+    osTmpLeft: readdirSync(osTmp).filter((f) => f.startsWith("agentcut")), mattes: existsSync(cacheD) ? readdirSync(cacheD).filter((f) => /^matte-.*\.mov$/.test(f)) : [] };
 }
 const clean = (r: Awaited<ReturnType<typeof stopDuring>>) => !r.parts.length && !r.tmpLeft.length && !r.outLeft.length && !r.osTmpLeft.length;
 const sec = (r: { exitMs: number }) => `${(r.exitMs / 1000).toFixed(2)}s`;
@@ -636,10 +637,11 @@ console.log(JSON.stringify({ reaper: reaperPid() ?? null }));
   check("with another platform presented, a child still gets the real OS's handling: a reaper on POSIX, none on Windows",
     r.status === 0 && j !== null && (process.platform === "win32" ? j.reaper === null : j.reaper > 0), { status: r.status, out: r.stdout.slice(0, 200), err: r.stderr.slice(-300) });
 }
-for (const mode of ["silent", "stubborn", "deaf"]) {
+// follow: POSIX only, where the stop reaches the helper's process group (Windows has none: there it would be the deaf row)
+for (const mode of ["silent", "stubborn", "deaf", ...(win ? [] : ["follow"])]) {
   const r = await stopDuring("prepare", "term", mode);
-  check(`R3: ${STOP}, helper '${mode}' (${{ silent: "dies on SIGTERM", stubborn: "ignores SIGTERM, leaves on stdin EOF", deaf: "ignores both: SIGKILL" }[mode]}): the helper and its ffmpeg children (${r.procs.length} processes) are dead, server exited in ${sec(r)}`,
-    r.working && r.procs.length >= 3 && r.exited && r.exitMs < 3000 && r.code === STOP_CODE && r.gone && clean(r), r);
+  check(`R3: ${STOP}, helper '${mode}' (${{ silent: "dies on SIGTERM", stubborn: "ignores SIGTERM, leaves on stdin EOF", deaf: "ignores both: SIGKILL", follow: "ignores both, leaves with a result (exit 0) once the stop has ended its ffmpeg" }[mode]}): the helper and its ffmpeg children (${r.procs.length} processes) are dead, server exited in ${sec(r)}, no matte cached`,
+    r.working && r.procs.length >= 3 && r.exited && r.exitMs < 3000 && r.code === STOP_CODE && r.gone && clean(r) && !r.mattes.length, r);
 }
 
 // DL-02 / DL-07: a tool call the server has accepted around the stop always gets its reply before the server exits (exit code unchanged).
