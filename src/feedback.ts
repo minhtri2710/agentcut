@@ -54,16 +54,19 @@ export function extractMisses(err: any): Miss[] {
 
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
+  const t0 = Date.now();
   try {
     const f = eventsFile();
     locked(() => {
       if (existsSync(f) && statSync(f).size > MAX_EVENTS_BYTES) { // keep the newest half
+        const t1 = Date.now();
         const lines = readFileSync(f, "utf8").split("\n");
         writeFile(f, lines.slice(Math.floor(lines.length / 2)).join("\n"), home());
+        if (process.env.AC_DIAG_FB) process.stderr.write(`fb-trim ${process.pid} ${Date.now() - t1}ms\n`);
       }
       appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
     }, 1000); // telemetry waits briefly for the lock, then drops the event
-  } catch { /* feedback must never break the tool */ }
+  } catch (e: any) { if (process.env.AC_DIAG_FB) process.stderr.write(`fb-drop ${process.pid} ${ev.id} code=${e?.code} after=${Date.now() - t0}ms ${String(e?.message).slice(0, 160)}\n`); }
 }
 
 /** Record one CLI/MCP call from its JSON response; type "job" is a background job's own outcome (listed with the errors, not counted as a call). */
