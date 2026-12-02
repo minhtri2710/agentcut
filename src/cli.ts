@@ -3,6 +3,7 @@
 // Exit codes: 0 ok · 1 edit/validation error · 2 usage error · 3 internal error.
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { recordCall } from "./feedback.ts";
 import { EditError, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -190,7 +191,7 @@ function num(v: any, name: string): number | undefined {
 /** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
  *  and without it the first text aborts the process (exit 3, no JSON). A copy without it refuses every command, naming the file. */
 function installComplete() {
-  const here = import.meta.url;
+  const here = fileURLToPath(import.meta.url); // as proc.ts selfCommand: the raw URL did not match in the Windows binary (run 46953605843)
   if (process.platform !== "win32" || !(here.includes("$bunfs") || here.includes("~BUN"))) return;
   const dir = dirname(process.execPath);
   if (!existsSync(join(dir, "icudtl.dat"))) throw new EditError(`icudtl.dat is missing beside ${process.execPath}: Skia needs it to lay out text`, "missing_dependency",
