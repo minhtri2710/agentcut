@@ -2,7 +2,7 @@
 // prepare as an MCP background job with progress (render_status), not_prepared fail-fast, cache info/prune, previews cap.
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -287,6 +287,32 @@ const week = Date.now() / 1000 - 8 * 86400;
 utimesSync(oldF, week, week);
 const pr3: any = api.cache.prune(P, { olderThan: "7d" });
 check("older_than=7d removes only old unreferenced files", !existsSync(oldF) && existsSync(newF) && existsSync(join(cache, matte)) && pr3.removed.files === 1, pr3);
+
+// files another process holds open. Windows refuses their delete while they are held (EBUSY): prune waits, and a file still held when the
+// wait is over stays and is listed in in_use. POSIX deletes an open file at once.
+{
+  const brief = join(prev, "held-brief.bin"), long = join(prev, "held-long.bin");
+  writeFileSync(brief, "x"); writeFileSync(long, "x");
+  if (process.platform === "win32") {
+    const hold = (f: string, then: string) => {
+      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", `$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', 'None'); 'ready'; ${then}`], { env: { ...process.env, AC_HOLD: f }, stdio: ["pipe", "pipe", "inherit"] });
+      const ready = new Promise<string>((r) => { let out = ""; h.stdout!.on("data", (d) => { out += d; if (out.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
+      return { h, ready };
+    };
+    // prune blocks this process while it waits, so the brief holder lets go on its own clock; it starts last so its 500 ms are not spent waiting for the other
+    const l = hold(long, "[void][Console]::In.ReadLine()"), lr = await l.ready, b = hold(brief, "Start-Sleep -Milliseconds 500"), br = await b.ready;
+    const r: any = (() => { try { return api.cache.prune(P); } catch (e) { return e; } })();
+    l.h.stdin!.end(); await new Promise((res) => (l.h.exitCode !== null ? res(0) : l.h.once("exit", res)));
+    check("Windows: prune waits for a file held open briefly and deletes it; one still held when the wait is over stays, listed in in_use",
+      lr === "ready" && br === "ready" && r.files?.includes("previews/held-brief.bin") && !existsSync(brief) && existsSync(long) && JSON.stringify(r.in_use) === JSON.stringify(["previews/held-long.bin"]),
+      { lr, br, code: r.code, message: r.message, files: r.files, in_use: r.in_use });
+  } else {
+    const fds = [openSync(brief, "r"), openSync(long, "r")], r: any = api.cache.prune(P);
+    fds.forEach((fd) => closeSync(fd));
+    check("POSIX: prune deletes files held open at once; in_use is empty", !existsSync(brief) && !existsSync(long) && Array.isArray(r.in_use) && r.in_use.length === 0, r);
+  }
+  rmSync(long, { force: true });
+}
 
 // automatic previews cap: the newest preview stays, oldest go first; outputs outside previews/ are untouched
 process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.3";
