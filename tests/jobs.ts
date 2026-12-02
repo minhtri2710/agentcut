@@ -1365,6 +1365,50 @@ process.exit(0);
   check("terminate of a child started with group: once the group is empty, the SIGKILL is not sent to its id", j?.sent?.join() === "SIGTERM", { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
   check("terminate of a child started with group that has already exited sends no signal", Array.isArray(j?.late) && j.late.length === 0, j?.late ?? r.stderr.slice(-300));
 }
+// a group outlives its leader while a process the leader started runs on (an agent CLI's tool with its own stdio): a terminate after the leader
+// exited still stops it, and so does the reaper when this process is killed
+const leaveTool = `const c = spawnChild("sh", ["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"], { stdio: ["ignore", "pipe", "ignore"], group: true }), pid = c.pid!;
+let out = ""; c.stdout!.on("data", (d) => (out += d));
+await new Promise((r) => c.once("close", r));
+const tool = Number(out.trim());`;
+{
+  const script = join(tmp, "group-left.ts");
+  writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const calls: [number, string | number][] = [], real = process.kill.bind(process);
+process.kill = ((pid: number, sig?: string | number) => { calls.push([pid, sig ?? "SIGTERM"]); return real(pid, sig); }) as typeof process.kill;
+${leaveTool}
+const alive = () => { try { real(tool, 0); return true; } catch { return false; } }, before = alive();
+terminate(c, 1000);
+for (const t0 = Date.now(); alive() && Date.now() - t0 < 5000; ) await new Promise((r) => setTimeout(r, 20));
+const gone = !alive(), probes = () => calls.filter(([p, s]) => p === -pid && s === 0).length;
+await new Promise((r) => setTimeout(r, 150)); // the probe that finds the group empty
+const n = probes();
+await new Promise((r) => setTimeout(r, 300)); // six probe periods: none comes once the group is empty
+console.log(JSON.stringify({ tool, before, gone, probesAfter: probes() - n }));
+if (!gone) real(tool, "SIGKILL");
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("terminate of a child started with group, after it exited while a process it started runs on: that process is stopped, and the probe of the group ends once it is empty",
+    j?.tool > 0 && j.before === true && j.gone === true && j.probesAfter === 0, j ?? { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
+{
+  const script = join(tmp, "group-left-reaper.ts");
+  writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+${leaveTool}
+console.log(tool);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), tool = Number(out.trim());
+  p.kill("SIGKILL");
+  const gone = started && (await until(() => !isAlive(tool), 3000));
+  if (tool > 0 && isAlive(tool)) try { process.kill(tool, "SIGKILL"); } catch { /* gone */ }
+  check("a group whose leader has exited stays listed for the reaper: the process the leader started ends within 3 s of this process being killed", started && gone, { tool, out });
+}
 { // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
   // child that leads its own group too (uv under the vision helper), which the group kill did not reach
   const script = join(tmp, "group-killed.ts");
