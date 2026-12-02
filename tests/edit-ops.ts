@@ -2135,6 +2135,10 @@ console.log("relink_asset");
   check("a refused batch leaves no copy in media/", rej.code === "bad_type" && JSON.stringify(listing()) === JSON.stringify(kept), { code: rej.code, files: listing() });
   const rej2 = await code([{ op: "relink_asset", id: "ip", path: join(m, "short.mp4"), copy: true }, { op: "remove_clip", id: "nope" }]);
   check("a batch that fails later leaves no copy in media/", rej2 !== "none" && JSON.stringify(listing()) === JSON.stringify(kept), { code: rej2.code, files: listing() });
+  // a file inside the project whose name starts with ".." is inside it: stored relative like any other, not as an absolute path
+  copyFileSync(join(m, "silent.mp4"), join(R, "..intro.mp4"));
+  await ra([{ op: "relink_asset", id: "ip", path: join(R, "..intro.mp4") }]);
+  check("a file in the project named ..intro.mp4 is stored as ..intro.mp4, relative like any file inside it", (await rtl()).assets.ip.path === "..intro.mp4", (await rtl()).assets.ip.path);
 
   console.log("  recheck list");
   await ra([
