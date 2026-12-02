@@ -2,7 +2,7 @@
 tzutil /s "Eastern Standard Time"
 [TimeZoneInfo]::ClearCachedData()
 "tz: " + [TimeZoneInfo]::Local.Id
-foreach ($u in @([DateTime]::new(2026, 11, 1, 5, 59, 50, 'Utc'), [DateTime]::new(2026, 11, 1, 6, 0, 10, 'Utc'))) {
+foreach ($u in @([DateTime]::new(2026, 11, 1, 5, 59, 50, [DateTimeKind]::Utc), [DateTime]::new(2026, 11, 1, 6, 0, 10, [DateTimeKind]::Utc))) {
   $local = [DateTime]::FromFileTime($u.ToFileTimeUtc())   # how Process.StartTime is built
   $new = [DateTimeOffset]::new($local.ToUniversalTime()).ToUnixTimeMilliseconds()
   $old = ([DateTimeOffset]$local).ToUnixTimeMilliseconds()
