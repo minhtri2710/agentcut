@@ -2,11 +2,10 @@
 // `agentcut` CLI. Prints exactly one JSON object on stdout; progress goes to stderr.
 // Exit codes: 0 ok · 1 edit/validation error · 2 usage error · 3 internal error.
 import { existsSync, readFileSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { recordCall } from "./feedback.ts";
 import { EditError, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
+import { installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
 const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
@@ -188,16 +187,6 @@ function num(v: any, name: string): number | undefined {
   return n;
 }
 
-/** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
- *  and without it the first text aborts the process (exit 3, no JSON). A copy without it refuses every command, naming the file. */
-function installComplete() {
-  const here = fileURLToPath(import.meta.url); // as proc.ts selfCommand: the raw URL did not match in the Windows binary (run 46953605843)
-  if (process.platform !== "win32" || !(here.includes("$bunfs") || here.includes("~BUN"))) return;
-  const dir = dirname(process.execPath);
-  if (!existsSync(join(dir, "icudtl.dat"))) throw new EditError(`icudtl.dat is missing beside ${process.execPath}: Skia needs it to lay out text`, "missing_dependency",
-    `put the icudtl.dat that came with agentcut.exe in ${dir}, beside it`);
-}
-
 export async function main(argv = process.argv.slice(2)) {
   if (argv[0] === "__reaper") { const { runReaper } = await import("./reaper.ts"); runReaper(argv[1], argv[2], argv[3]); return; }
   if (argv[0] === "__segment") { const { runSegmentMain } = await import("./segment-worker.ts"); await runSegmentMain(argv[1]); return; }
@@ -214,8 +203,8 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(body);
     return;
   }
-  installComplete();
   if (cmd === "mcp") { const { startMcp } = await import("./mcp.ts"); await startMcp(); return; }
+  installComplete();
   const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
