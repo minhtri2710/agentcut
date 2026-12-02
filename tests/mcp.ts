@@ -1,12 +1,13 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures } from "./harness.ts";
+import { check, failures, removeTmp } from "./harness.ts";
 
 const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, resolve(import.meta.dir, "../src/mcp.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-mcp-"));
@@ -124,12 +125,11 @@ for (const [label, v] of [["version+1", V + 1], ["no version", undefined]] as co
 // that records any run: the gate and the download come before the helper, so it never runs, and the rows do not depend on a uv on the host.
 if (process.env.AGENTCUT_MCP) console.log("  - allow_download pass-through skipped: a compiled server takes no --preload");
 else {
-  const { chmodSync, existsSync } = await import("node:fs");
+  const { existsSync } = await import("node:fs");
   const { FACE_MODEL } = await import("../src/vision.ts");
-  const fetchLog = join(tmp, "mcp-fetch.log"), stub = join(tmp, "mcp-fetch-stub.ts"), uv2 = join(tmp, "mcp-uv-unused.sh"), uv2Ran = join(tmp, "mcp-uv-unused.ran");
+  const fetchLog = join(tmp, "mcp-fetch.log"), stub = join(tmp, "mcp-fetch-stub.ts"), uv2 = fakePath(join(tmp, "mcp-uv-unused")), uv2Ran = join(tmp, "mcp-uv-unused.ran");
   writeFileSync(stub, `import { appendFileSync } from "node:fs";\nglobalThis.fetch = (async (u: unknown) => { appendFileSync(${JSON.stringify(fetchLog)}, String(u) + "\\n"); return new Response("no", { status: 404 }); }) as typeof fetch;\n`);
-  writeFileSync(uv2, `#!/bin/sh\n: > ${JSON.stringify(uv2Ran)}\nexit 1\n`);
-  chmodSync(uv2, 0o755);
+  writeFake(uv2, `(await import("node:fs")).writeFileSync(${JSON.stringify(uv2Ran)}, ""); process.exit(1);\n`);
   const fetched = () => { try { return readFileSync(fetchLog, "utf8").split("\n").filter(Boolean); } catch { return []; } };
   const c2 = new Client({ name: "agentcut-test-2", version: "1" });
   await c2.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", stub, resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_UV: uv2 } }));
@@ -149,16 +149,15 @@ else {
 // analyze_subject caches in the project (the project arg, else the one the server remembers) and in the user cache with none; auto_reframe then reuses
 // the project's result. This server runs a stand-in for uv (AGENTCUT_UV) that answers every subject job with a fixed track, so no real helper runs.
 {
-  const { readdirSync, mkdirSync, chmodSync } = await import("node:fs");
+  const { readdirSync, mkdirSync } = await import("node:fs");
   const { FACE_MODEL } = await import("../src/vision.ts");
-  const cache3 = join(tmp, "cache3"), uv = join(tmp, "mcp-fake-uv.mjs"), uvLog = join(tmp, "mcp-fake-uv.log");
-  writeFileSync(uv, `#!/usr/bin/env node
+  const cache3 = join(tmp, "cache3"), uv = fakePath(join(tmp, "mcp-fake-uv")), uvLog = join(tmp, "mcp-fake-uv.log");
+  writeFake(uv, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 const job = JSON.parse(process.argv.at(-1)), n = job.fps ? Math.max(2, Math.round((job.duration ?? 4) * job.fps)) : 1;
 appendFileSync(${JSON.stringify(uvLog)}, job.cmd + "\\n");
 process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) => ({ t: +((job.start ?? 0) + i / (job.fps ?? 6)).toFixed(4), x: 0.5, y: 0.5, kind: "saliency", score: 0.5 })) }));
 `);
-  chmodSync(uv, 0o755);
   mkdirSync(join(cache3, "models", FACE_MODEL.name), { recursive: true });
   writeFileSync(join(cache3, "models", FACE_MODEL.name, `${FACE_MODEL.name}.onnx`), "");
   const env3: Record<string, string | undefined> = { ...env, AGENTCUT_CACHE: cache3, AGENTCUT_UV: uv };
@@ -263,16 +262,18 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
   await c5.close();
 }
 // transcribe model/start/end and the tts tool, against fake engines on PATH (no real ASR or TTS runs)
-if (process.platform !== "win32") {
-  const { chmodSync, existsSync, mkdirSync } = await import("node:fs");
+{
+  const { existsSync } = await import("node:fs");
   const bin = join(tmp, "engine-bin"), model = join(tmp, "fake.bin"), say = process.platform === "darwin";
-  mkdirSync(bin);
   writeFileSync(model, ""); // the engine is a stand-in, but the model path is checked
   spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=5", join(tmp, "talk.wav")]);
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-m" ] && echo "$2" > "${tmp}/asr.model"; [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}' > "$2.json"; shift; done\n`);
-  writeFileSync(join(bin, say ? "say" : "espeak-ng"), `#!/bin/sh\n${say ? `[ "$1" = "-v" ] && [ "$2" = "?" ] && { printf 'Linh                vi_VN    # Xin chào\\n'; exit 0; }\n` : ""}while [ $# -gt 0 ]; do [ "$1" = "${say ? "-o" : "-w"}" ] && cp "${join(tmp, "talk.wav")}" "$2"; shift; done\n`);
-  for (const f of ["whisper-cli", say ? "say" : "espeak-ng"]) chmodSync(join(bin, f), 0o755);
-  const env6: Record<string, string | undefined> = { ...env, PATH: `${bin}:${process.env.PATH}` }; delete env6.AGENTCUT_PROJECT; delete env6.AGENTCUT_WHISPER_MODEL;
+  fakeBin(bin, "whisper-cli", `${ARGS}if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
+  // this platform's speech engine writes talk.wav (say and espeak-ng: after -o / -w; the PowerShell SAPI script: to AGENTCUT_SAPI_OUT)
+  const [speaker, outFlag] = say ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+  fakeBin(bin, speaker, `${ARGS}${say ? `if (args[0] === "-v" && args[1] === "?") { process.stdout.write("Linh                vi_VN    # Xin chào\\n"); process.exit(0); }\n` : ""}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
+if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
+  const env6: Record<string, string | undefined> = { ...env, PATH: `${bin}${delimiter}${process.env.PATH}` }; delete env6.AGENTCUT_PROJECT; delete env6.AGENTCUT_WHISPER_MODEL;
   const c6 = new Client({ name: "agentcut-test-6", version: "1" });
   await c6.connect(new StdioClientTransport({ command: cmd[0], args: cmd.slice(1), env: env6 as Record<string, string> }));
   const call6 = callOn(c6), TP = join(tmp, "tts-proj");
@@ -298,13 +299,14 @@ if (process.platform !== "win32") {
   await c6.close();
 }
 // a client's cancel and the server's stop each end a tool call's ffmpeg child: a stand-in ffmpeg records its pid and waits 60 s
-if (process.platform !== "win32") {
+{
   const bin = join(tmp, "stall-bin"), pidFile = join(tmp, "stall.pid");
-  const real = process.env.PATH!.split(delimiter).map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
-  mkdirSync(bin);
-  const stall = (key: string) => writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n[ "$1" = "-version" ] && exit 0\ncase "$*" in *'${key}'*) echo $$ > '${pidFile}'; exec sleep 60;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const real = realBin("ffmpeg");
+  const stall = (key: string) => fakeBin(bin, "ffmpeg", `${ARGS}if (args[0] === "-version") process.exit(0);
+if (args.join(" ").includes(${JSON.stringify(key)})) await hold(${JSON.stringify(pidFile)});
+${passThrough(real)}`);
   const stallEnv = { ...env, PATH: bin + delimiter + process.env.PATH, AGENTCUT_WHISPER_MODEL: join(tmp, "fake.bin") }; // an engine and a model, so a transcription reaches its extraction (the engine is never started)
-  writeFileSync(join(bin, "whisper-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fakeBin(bin, "whisper-cli", "process.exit(0);");
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
@@ -312,8 +314,9 @@ if (process.platform !== "win32") {
   // the stand-in sleeps 60 s, so a child gone within 5 s shows the server stopped it
   const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !alive(pid), 5000)); if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); return ok; };
   // transcribe, analyze_silence, tts and apply_ops add_captions transcribe= reach ffmpeg first: tts through a stand-in speech engine that writes talk.wav
-  const speaker = process.platform === "darwin" ? "say" : "espeak-ng";
-  writeFileSync(join(bin, speaker), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "${speaker === "say" ? "-o" : "-w"}" ] && cp '${join(tmp, "talk.wav")}' "$2"; shift; done\n`, { mode: 0o755 });
+  const [speaker, outFlag] = process.platform === "darwin" ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
+  fakeBin(bin, speaker, `${ARGS}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
+if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const SP = join(tmp, "stall-proj");
   await call("create_project", { path: SP, preset: "youtube" });
   const SC = join(tmp, "stall-scopes"); // scopes renders a frame, so the timeline needs a duration
@@ -465,5 +468,5 @@ if (process.platform !== "win32") {
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-rmSync(tmp, { recursive: true, force: true });
+await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
