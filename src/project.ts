@@ -164,6 +164,7 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
   for (let busy = false, probed = false, last: unknown; ;) {
     try {
+      if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!HELD.includes(e?.code)) throw e; } // still held: wait as for any lock
       if (createExclusive(file, token)) break;
       busy = true;
       const held = readOr(file);
@@ -184,18 +185,31 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
 }
 
 const HELD = ["EPERM", "EBUSY", "EACCES"];
+/** lock file -> the token of a release in this process that could not remove it */
+const leftover = new Map<string, string>();
 /** Remove the lock `file` if it still holds `token`. Never throws: the call it guarded has run, and its result or its own error stands. On Windows
- *  another process (a scanner without delete sharing) may hold the file: that is waited out (IN_USE_WAIT_MS); a lock still held then is removed by a
- *  retry every second in the background, which does not keep this process alive (once it exits, its dead pid makes the lock reclaimable). */
+ *  another process (a scanner without delete sharing) may hold the file: that is waited out (IN_USE_WAIT_MS); a lock still held then is left in
+ *  `leftover`, and removed by this process's next withLock on it (which waits synchronously, so no timer runs meanwhile) or by a retry every second
+ *  in the background, which does not keep this process alive (once it exits, its dead pid makes the lock reclaimable). */
 function release(file: string, token: string) {
-  const drop = () => { if (readOr(file) === token) rmSync(file, { force: true }); };
-  try { whileHeld(drop, Date.now() + IN_USE_WAIT_MS, HELD); return; }
+  leftover.set(file, token);
+  try { whileHeld(() => dropLeftover(file), Date.now() + IN_USE_WAIT_MS, HELD); return; }
   catch (e: any) { notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); retrying in the background`); }
   const retry = setInterval(() => {
-    try { drop(); clearInterval(retry); }
-    catch (e: any) { if (!HELD.includes(e?.code)) { clearInterval(retry); notice(`agentcut: gave up removing the lock ${file} (${e?.code ?? e?.message}); delete it once no AgentCut process runs`); } }
+    try { dropLeftover(file); clearInterval(retry); }
+    catch (e: any) {
+      if (HELD.includes(e?.code)) return;
+      clearInterval(retry); leftover.delete(file);
+      notice(`agentcut: gave up removing the lock ${file} (${e?.code ?? e?.message}); delete it once no AgentCut process runs`);
+    }
   }, 1000);
   retry.unref?.();
+}
+/** Remove the lock this process left at `file`, if it is still there with the same token; throws what the delete met */
+function dropLeftover(file: string) {
+  const token = leftover.get(file);
+  if (token !== undefined && readOr(file) === token) rmSync(file, { force: true });
+  leftover.delete(file);
 }
 
 export function findProject(start?: string): string {

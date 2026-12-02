@@ -184,14 +184,22 @@ refusing = 3; const brief = run(() => "done");
 refusing = 3; const failed = run(() => { throw new Error("boom"); });
 refusing = Infinity; const long = run(() => "done");
 const told = notices.some((n) => n.includes(${JSON.stringify(L9)}));
+refusing = 0; const next = run(() => "next");
+refusing = Infinity; const again = run(() => "again");
 refusing = 0; const t = performance.now(); while (fs.existsSync(${JSON.stringify(L9)}) && performance.now() - t < 5000) await new Promise((r) => setTimeout(r, 50));
-console.log(JSON.stringify({ brief, failed, long, told, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
+console.log(JSON.stringify({ brief, failed, long, told, next, again, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
     check("Windows, a lock file held briefly at release: the call's result stands and the lock is removed once free",
       j.brief?.out === "done" && !j.brief.left, j);
     check("Windows, the same when the guarded call threw: its own error comes out, not the release's, and the lock is removed",
       j.failed?.out === "threw boom" && !j.failed.left, j);
-    check("Windows, a lock file held past the wait at release: the call's result stands, a notice names the lock, and a background retry removes it once free",
-      j.long?.out === "done" && j.long.left && j.told && j.later === false, j);
+    check("Windows, a lock file held past the wait at release: the call's result stands and a notice names the lock",
+      j.long?.out === "done" && j.long.left && j.told, j);
+    // a long-lived process (the MCP server) does not exit to free its lock: its next call, which waits synchronously so no timer runs meanwhile,
+    // removes the lock it left once the file is free and takes it; a lock left again is removed by the background retry
+    check("Windows, the next call in the same process takes the lock it left, without the process exiting",
+      j.next?.out === "next" && !j.next.left, j);
+    check("Windows, a lock left by a release is removed by the background retry once the file is free",
+      j.again?.out === "again" && j.again.left && j.later === false, j);
   }
 }
 
