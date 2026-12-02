@@ -493,6 +493,31 @@ for (let i = 0; i < Number(n); i++) {
   const ecodes = await race("events", 400);
   const ids = new Set(readFileSync(evFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
   check("two processes appending events while one trims events.jsonl: no event is lost", ecodes.every((c) => c === 0) && ids.size === 800 && statSync(evFile).size < 5 * 1024 * 1024, { ecodes, kept: ids.size, size: statSync(evFile).size });
+  // an event recorded while another process holds the store's lock waits for it like any other write; one that still cannot be written is reported on
+  // stderr (the command's result is already out), never dropped without a word
+  const record = (home: string) => new Promise<{ code: number | null; err: string }>((res) => {
+    const c = spawn(process.execPath, ["--no-install", "-e", `const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); F.recordEvent({ type: "probe", id: "late" });`],
+      { env: { ...process.env, AGENTCUT_HOME: home }, stdio: ["ignore", "ignore", "pipe"] });
+    let err = ""; c.stderr!.on("data", (d) => (err += d)); c.on("close", (code) => res({ code, err }));
+  });
+  const probed = (home: string) => existsSync(join(home, "feedback", "events.jsonl")) && readFileSync(join(home, "feedback", "events.jsonl"), "utf8").includes('"id":"late"');
+  {
+    const H = join(tmp, "held-home");
+    mkdirSync(join(H, "feedback"), { recursive: true });
+    const holder = spawn(process.execPath, ["--no-install", resolve(import.meta.dir, "lock-worker.ts"), "hold", join(H, "feedback", "lock")], { stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise<void>((res) => holder.stdout!.once("data", () => res()));
+    const rec = record(H);
+    await new Promise((res) => setTimeout(res, 1500)); // past the 1 s an event used to wait before it was dropped
+    holder.kill("SIGKILL");
+    const r = await rec;
+    check("an event recorded while another process holds the feedback lock for 1.5 s is written once the lock is free", r.code === 0 && probed(H) && r.err === "", { r, probed: probed(H) });
+  }
+  {
+    const H = join(tmp, "broken-home");
+    mkdirSync(join(H, "feedback", "lock"), { recursive: true }); // a directory where the lock file goes: the lock fails at once, not busy
+    const r = await record(H);
+    check("an event that cannot be recorded is reported on stderr with the cause, and the process still exits 0", r.code === 0 && !probed(H) && /feedback event not recorded/.test(r.err) && /EISDIR/.test(r.err), r);
+  }
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");

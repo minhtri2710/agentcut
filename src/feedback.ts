@@ -8,6 +8,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { EditError, similarity } from "./model.ts";
+import { notice } from "./notice.ts";
 import { own } from "./own.ts";
 import { withLock } from "./project.ts";
 import { appendFile, ensureDir, writeFile } from "./safe-write.ts";
@@ -29,7 +30,7 @@ const dir = () => ensureDir(home(), join(home(), "feedback"));
 const notesFile = () => join(dir(), "notes.json");
 const eventsFile = () => join(dir(), "events.jsonl");
 /** One cross-process lock for the store: the events trim and the notes read-modify-write must not interleave with another process's append or write. */
-const locked = <T>(fn: () => T, waitMs?: number): T => withLock(join(dir(), "lock"), fn, waitMs);
+const locked = <T>(fn: () => T): T => withLock(join(dir(), "lock"), fn);
 const telemetryOn = () => process.env.AGENTCUT_TELEMETRY !== "0";
 
 const HOME = homedir();
@@ -62,8 +63,10 @@ export function recordEvent(ev: Record<string, unknown>) {
         writeFile(f, lines.slice(Math.floor(lines.length / 2)).join("\n"), home());
       }
       appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
-    }, 1000); // telemetry waits briefly for the lock, then drops the event
-  } catch { /* feedback must never break the tool */ }
+    });
+  } catch (e: any) { // the call's own result is already out, so a lost event must not change it; it is still never lost without a word
+    notice(`agentcut: feedback event not recorded (${e?.code ?? "error"}): ${e?.message ?? e}`);
+  }
 }
 
 /** Record one CLI/MCP call from its JSON response; type "job" is a background job's own outcome (listed with the errors, not counted as a call). */
