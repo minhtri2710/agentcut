@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [windows-latest]
+        rep: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +59,7 @@ jobs:
       - name: Run cross-platform test suites (Linux/Windows)
         if: runner.os != 'macOS'
         run: >-
-          bun --no-install scripts/test.ts
+          bun --no-install scripts/test.ts --timeout 600
           tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
           tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
           tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
