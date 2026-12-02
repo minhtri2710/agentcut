@@ -201,8 +201,8 @@ export function copyFile(src: string, file: string, base?: string) {
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */
 export function linkRefusal(e: { code?: string }): EditError | null {
   if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS"].includes(e.code ?? "")) return null;
-  return new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
-    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)");
+  return Object.assign(new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
+    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
 }
 
 /** Prove hard links work in `dir` (a temp file, a link to it, both removed). */
@@ -215,13 +215,15 @@ export function probeLinks(dir: string) {
 }
 
 /** Create `file` only if nothing is there (a dangling symlink counts), with the full content already in place: the content is
- *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists. A volume without hard links gives "unsupported_fs". */
+ *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists.
+ *  A volume without hard links gives "unsupported_fs" (its `cause`: the link's error; on Windows a removed `file` still delete pending gives the same EPERM). */
 export function createExclusive(file: string, body: string): boolean {
   const tmp = nameBeside(file);
   createFile(tmp, body);
   try { linkSync(tmp, file); return true; }
   catch (e: any) { if (e.code === "EEXIST") return false; throw linkRefusal(e) ?? e; }
-  finally { rmSync(tmp, { force: true }); }
+  // a temp left beside the lock is inert (the link's outcome stands), but nothing sweeps it: say so
+  finally { try { rmSync(tmp, { force: true }); } catch (e: any) { notice(`agentcut: could not remove the temp ${tmp} (${e.code ?? e.message}); delete it once nothing uses it`); } }
 }
 
 /** Append to `file`, creating it. Not rename-and-replace: concurrent appenders (several AgentCut processes logging events) would lose
