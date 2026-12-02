@@ -3,13 +3,13 @@
 // ends, however it ends, and a child that is itself a libuv process does the same for its own; a grandchild started by another program (python
 // under uv) is in no job and stops on its stdin's end (vision-py.ts). A detached child is in no job, so on Windows none is ever started detached.
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
-// Imports node: and leaf modules only (parse.ts, home.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
+// Imports node: and leaf modules only (parse.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { ftruncateSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { ftruncateSync, lstatSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { home } from "./home.ts";
 import { EditError } from "./parse.ts";
 import { listName, sweepLists } from "./reaper.ts";
 import { notice } from "./notice.ts";
@@ -28,21 +28,32 @@ const onWindows = process.platform === "win32";
 
 interface Reaper { ch: ChildProcess; fd: number; live: number; lost: boolean }
 let reaper: Reaper | undefined;
-/** The children dir cannot be made or written: no child is started (fail closed), with the dir and the variable that moves it named. */
-const unwritable = (dir: string, e: any) => new EditError(`cannot keep the child process list in ${dir} (${e?.code ?? e?.message ?? e}), so no tool (ffmpeg, ffprobe) is started`,
-  "not_writable", "set AGENTCUT_HOME to a directory this user can write (default ~/.agentcut)");
+/** Where the reaper lists live: they are runtime state of running processes, so $XDG_RUNTIME_DIR, else the temp dir (per user on macOS; a
+ *  sandbox's own TMPDIR), as agentcut-<uid>; never AgentCut's home, which an agent sandbox may keep read-only. The only place: it must be a real
+ *  directory (not a link) owned by this user with mode 0700, created so when missing, as anyone who can write there could list a pid for this
+ *  user's reaper to kill. Anything else starts no child (unsafe_runtime_dir). POSIX only: Windows has no reaper. */
+function childrenDir() {
+  const uid = process.getuid!(), dir = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `agentcut-${uid}`);
+  const refuse = (why: string, fix: string) => new EditError(`the child process list dir ${dir} ${why}, so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", fix);
+  try { mkdirSync(dir, { mode: 0o700 }); } catch (e: any) {
+    if (e?.code !== "EEXIST") throw refuse(`cannot be created (${e?.code ?? e})`, "set XDG_RUNTIME_DIR or TMPDIR to a directory you can write");
+  }
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) throw refuse("is not a directory (a link or a file)", `remove ${dir}; the next run creates it`);
+  if (st.uid !== uid) throw refuse("belongs to another user", `set XDG_RUNTIME_DIR or TMPDIR to a directory of your own, or have its owner remove ${dir}`);
+  if ((st.mode & 0o777) !== 0o700) throw refuse("is not private (mode 0700)", `if it is yours: chmod 700 ${dir}`);
+  return dir;
+}
 const lostError = () => new EditError("this AgentCut process's reaper (which stops its child processes if it is killed) has exited, so it starts no more of them",
   "reaper_lost", "restart AgentCut (the MCP server, the UI or the command); a running child is still stopped when it ends or is cancelled");
 
-/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in AgentCut's state dir
- *  (process-control state, not cache: a read-only model cache must not stop ffprobe). */
+/** The reaper of this process, started with its first child: its stdin is a pipe from here, the children are listed in a private file in childrenDir(). */
 function guard() {
   if (reaper) {
     if (reaper.lost || reaper.ch.exitCode !== null || reaper.ch.signalCode !== null) { reaper.lost = true; throw lostError(); }
     return reaper;
   }
-  const dir = join(home(), "children"), token = randomBytes(4).toString("hex");
-  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (e) { throw unwritable(dir, e); }
+  const dir = childrenDir(), token = randomBytes(4).toString("hex");
   sweepLists(dir); // lists left by a parent killed together with its reaper
   const c = selfCommand("reaper", ["__reaper"], import.meta.url);
   // detached: the reaper leads its own process group, so a kill of this process's group (a terminal's, a supervisor's) leaves it to reap
@@ -56,7 +67,7 @@ function guard() {
   if (ch.pid === undefined) throw lostError();
   try { r.fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600); } catch (e) {
     ch.kill("SIGKILL"); // no list to tell it about children: this one would only wait for this process to end
-    throw unwritable(dir, e);
+    throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "not_writable", "free disk space or file handles, then retry");
   }
   return (reaper = r);
 }
@@ -121,7 +132,7 @@ interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; en
 export interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
 /** spawnSync without blocking the event loop; `input` is written to stdin, and `env` (default: the process's) is the child's environment. Output past `maxBuffer` bytes on either stream (spawnSync's default, 1 MiB) stops the child (SIGKILL after the grace period, as an abort does) and gives
  *  status null with the output kept so far, as does a spawn that fails to start (the message goes to stderr); a child spawnChild refuses to start
- *  (reaper_lost, not_writable) rejects with that EditError. An abort stops the child and rejects with signal.reason.
+ *  (reaper_lost, unsafe_runtime_dir) rejects with that EditError. An abort stops the child and rejects with signal.reason.
  *  `binary`: stdout is the raw Buffer, not text. */
 export function run(cmd: string, args: string[], o: RunOpts & { binary: true }): Promise<RunResult<Buffer>>;
 export function run(cmd: string, args: string[], o?: RunOpts): Promise<RunResult>;

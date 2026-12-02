@@ -3,7 +3,7 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -12,6 +12,8 @@ import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-jobs-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
+process.env.XDG_RUNTIME_DIR = join(tmp, "run"); // the reapers' child lists (proc.ts childrenDir) of every process this suite starts, apart from the host's
+mkdirSync(process.env.XDG_RUNTIME_DIR);
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 mkdirSync(join(tmp, "cache", "models", "u2netp"), { recursive: true }); writeFileSync(join(tmp, "cache", "models", "u2netp", "u2netp.onnx"), ""); // the default matte model is cached
 const t0 = performance.now();
@@ -1110,7 +1112,7 @@ import { join } from "node:path";
 import { notice } from ${JSON.stringify(resolve(import.meta.dir, "../src/notice.ts"))};
 import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const a = spawnChild("sleep", ["30"], { stdio: "ignore" });
-const dir = join(process.env.AGENTCUT_HOME, "children"), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
+const dir = join(process.env.XDG_RUNTIME_DIR, "agentcut-" + process.getuid()), ino = statSync(join(dir, readdirSync(dir).find((f) => f.startsWith(\`\${process.pid}-\${reaperPid()}-\`)))).ino;
 let fd = -1;
 for (let i = 3; i < 1024 && fd < 0; i++) try { if (fstatSync(i).ino === ino) fd = i; } catch { /* not open */ }
 closeSync(fd);
@@ -1166,7 +1168,7 @@ console.log(JSON.stringify({ code }));
     full.code === "reaper_lost", full);
 }
 
-{ // the child lists live in AgentCut's state dir, not the model cache: a read-only AGENTCUT_CACHE still runs ffprobe
+{ // the child lists live in the runtime dir, not the model cache: a read-only AGENTCUT_CACHE still runs ffprobe
   const roCache = join(tmp, "ro-cache"), script = join(tmp, "ro-cache-probe.ts");
   mkdirSync(roCache, { recursive: true, mode: 0o500 });
   chmodSync(roCache, 0o500);
@@ -1176,13 +1178,13 @@ try { const r = await run("ffprobe", ["-version"]); console.log(JSON.stringify({
   const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 10_000, env: { ...process.env, AGENTCUT_CACHE: roCache } });
   chmodSync(roCache, 0o700);
   const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
-  check("a read-only AGENTCUT_CACHE (a mount of preinstalled models): ffprobe still runs, as the child list is kept in AGENTCUT_HOME",
+  check("a read-only AGENTCUT_CACHE (a mount of preinstalled models): ffprobe still runs, as the child list is kept in the runtime dir",
     r.status === 0 && j?.status === 0, { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
 { // the list file of each parent and its reaper: the reaper deletes it when its parent has ended; one left by a parent killed together with its
   // reaper is deleted by the next process that starts a reaper, and never one whose parent or reaper is still running
-  const kids = join(tmp, "home", "children"), one = join(tmp, "one-child.ts");
+  const kids = join(tmp, "run", `agentcut-${process.getuid!()}`), one = join(tmp, "one-child.ts");
   mkdirSync(kids, { recursive: true });
   writeFileSync(one, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const c = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
@@ -1201,14 +1203,64 @@ console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
   for (const f of [parentUp, reaperUp]) rmSync(join(kids, f), { force: true });
 }
 
-{ // AGENTCUT_HOME that cannot hold the child list (here under a file; a read-only home is the same): the tool is not started, and the CLI's one
-  // JSON error says so with the dir and the variable, not an internal error
-  const file = join(tmp, "home-is-a-file");
-  writeFileSync(file, "");
-  const r = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTCUT_HOME: join(file, "home") } });
-  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
-  check("an AGENTCUT_HOME the child list cannot go in: probe fails as not_writable naming the dir and AGENTCUT_HOME, not as internal",
-    j?.ok === false && j.error?.code === "not_writable" && j.error.message.includes(join(file, "home", "children")) && /AGENTCUT_HOME/.test(j.error.hint), { status: r.status, out: r.stdout.slice(0, 400) });
+{ // the child lists are runtime state, never in AgentCut's home: a read-only home (an agent sandbox) still runs probe, and the reaper still stops a
+  // child of a process killed outright
+  const ro = join(tmp, "ro-home"), script = join(tmp, "ro-home-child.ts");
+  mkdirSync(ro, { mode: 0o500 });
+  chmodSync(ro, 0o500);
+  const env = { ...process.env, AGENTCUT_HOME: ro };
+  const pr = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env });
+  const pj = (() => { try { return JSON.parse(pr.stdout); } catch { return null; } })();
+  writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild("sleep", ["30.5"], { stdio: "ignore" });
+console.log(c.pid);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "inherit"], env });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), child = Number(out.trim());
+  p.kill("SIGKILL");
+  const gone = started && (await until(() => !isAlive(child), 3000));
+  if (child > 0 && isAlive(child)) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+  chmodSync(ro, 0o700);
+  check("a read-only AGENTCUT_HOME: probe runs, and a child of a process killed outright is still stopped by its reaper within 3 s",
+    pj?.ok === true && started && gone && readdirSync(ro).length === 0, { probe: pr.stdout.slice(0, 300), err: pr.stderr.slice(-300), child, gone, home: readdirSync(ro) });
+}
+{ // the runtime dir must be a real directory of this user with mode 0700 (anyone who can write there could list a pid for the reaper to kill):
+  // a looser mode, a link (even to a private dir) or a file in its place starts no tool, and the error names the dir
+  const uid = process.getuid!(), probe = (xdg: string) => {
+    const r = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env: { ...process.env, XDG_RUNTIME_DIR: xdg } });
+    return (() => { try { return JSON.parse(r.stdout); } catch { return { out: r.stdout.slice(0, 200), err: r.stderr.slice(-200) }; } })();
+  };
+  const bad: Record<string, (d: string) => void> = {
+    "mode 0755": (d) => { mkdirSync(d); chmodSync(d, 0o755); },
+    "a link to a private dir": (d) => { const t = `${d}-target`; mkdirSync(t, { mode: 0o700 }); symlinkSync(t, d); },
+    "a file": (d) => writeFileSync(d, ""),
+  };
+  const got = Object.fromEntries(Object.entries(bad).map(([k, make]) => {
+    const xdg = join(tmp, `xdg-${k.replace(/\W+/g, "-")}`);
+    mkdirSync(xdg);
+    make(join(xdg, `agentcut-${uid}`));
+    const j = probe(xdg);
+    return [k, { code: j?.error?.code, named: !!j?.error?.message?.includes(join(xdg, `agentcut-${uid}`)) }];
+  }));
+  check("a runtime dir with mode 0755, a link in its place, or a file in its place: no tool is started, unsafe_runtime_dir names the dir",
+    Object.values(got).every((g) => g.code === "unsafe_runtime_dir" && g.named), got);
+}
+{ // with no XDG_RUNTIME_DIR the lists go to the temp dir (TMPDIR), as agentcut-<uid>, created with mode 0700
+  const T = join(tmp, "tmpdir-default"), script = join(tmp, "default-runtime.ts");
+  mkdirSync(T);
+  writeFileSync(script, `import { reaperPid, spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild(process.execPath, ["-e", ""], { stdio: "ignore" });
+await new Promise((r) => c.once("exit", r));
+console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
+`);
+  const { XDG_RUNTIME_DIR: _, ...env } = process.env;
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000, env: { ...env, TMPDIR: T } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })(), d = join(T, `agentcut-${process.getuid!()}`), st = lstatSync(d, { throwIfNoEntry: false });
+  check("no XDG_RUNTIME_DIR: the child list dir is <TMPDIR>/agentcut-<uid>, a real directory with mode 0700",
+    j?.reaper > 0 && !!st?.isDirectory() && (st.mode & 0o777) === 0o700, { j, mode: st && (st.mode & 0o777).toString(8), err: r.stderr.slice(-300) });
 }
 { // the reaper itself cannot be started (the binary was removed under a running server): the call is refused with reaper_lost and the process runs on
   const script = join(tmp, "reaper-unstartable.ts");
