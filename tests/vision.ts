@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-vision-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -356,7 +356,7 @@ const mc = nCalls("matte");
 const rend: any = await api.render(B, { out: join(tmp, "bg.mp4"), quality: "draft" });
 check("render reuses the cached matte", nCalls("matte") === mc && rend.frames === 60, { calls: nCalls("matte"), rend });
 await api.closeFrameCache(B); // its cached decoders hold the matte open, and Windows cannot remove an open file
-rmSync(join(B, ".agentcut", "cache"), { recursive: true });
+await settled(() => rmSync(join(B, ".agentcut", "cache"), { recursive: true }));
 const gone: any = await api.frame(B, 1, { scale: 0.5, out: join(tmp, "rb-again.png") }).catch((e) => e);
 check("deleted cache -> preview fails fast, never computes", gone.code === "not_prepared" && nCalls("matte") === mc, gone);
 await api.prepare(B);
@@ -1693,5 +1693,5 @@ console.log("review text_over_face");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all vision checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

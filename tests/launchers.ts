@@ -10,7 +10,7 @@ import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ARGS, fakeBin } from "./fake-bin.ts";
-import { check, failures } from "./harness.ts";
+import { check, failures, removeTmp } from "./harness.ts";
 
 const root = resolve(import.meta.dir, "..");
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-launchers-"));
@@ -330,5 +330,5 @@ if (process.platform !== "win32") { // the process table cannot be read (a ps th
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"}  (${tmp})`);
-if (!failures()) rmSync(tmp, { recursive: true, force: true });
+if (!failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
