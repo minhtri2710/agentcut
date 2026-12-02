@@ -1,12 +1,13 @@
 // Web UI + project concurrency: revision conflicts across processes, no lost edits under parallel writers, HTTP endpoints,
 // SSE live sync for edits made by another process, path-traversal / host guards.
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
 import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
@@ -463,12 +464,13 @@ check("  and a video with no sound answers decode_failed", mute.status === 422 &
   check("  no scratch project is left in .agentcut/tmp", !readdirSync(join(dir, ".agentcut", "tmp")).some((n) => n.startsWith(`render-${process.pid}-`)));
 }
 // the transcript panel's words: the engine's words of an asset in media seconds, kept in previews/ui/transcripts so the engine runs once per file version
-if (process.platform !== "win32") { // the stand-in engine is a shell script
+{
   const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), runs = join(tmp, "asr.runs");
-  mkdirSync(bin); writeFileSync(model, "");
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\necho run >> "${runs}"\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"en"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}},{"text":" there","offsets":{"from":600,"to":900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+  writeFileSync(model, "");
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.appendFileSync(${JSON.stringify(runs)}, "run\\n");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"en"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}},{"text":" there","offsets":{"from":600,"to":900}}]}')});`);
   const env = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
-  process.env.PATH = `${bin}:${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+  process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
   try {
     const t1 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } }), t2 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } });
     check("/api/transcript: the words of the asset in media seconds; asked again, the saved words without a second engine run",
@@ -527,8 +529,8 @@ check("SSE reported the job", await waitJob(job.id));
 
 // ---------------------------------------------------------------- not_prepared: hint + prepare job
 console.log("prepare");
-const fake = join(tmp, "fake-uv.mjs");
-writeFileSync(fake, `#!/usr/bin/env node
+const fake = fakePath(join(tmp, "fake-uv"));
+writeFake(fake, `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
 const vf = "scale=" + job.w + ":" + job.h + ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,W/2),0,255)'";
@@ -536,7 +538,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-chmodSync(fake, 0o755);
 process.env.AGENTCUT_UV = fake;
 await applyLatest(dir, [{ op: "remove_background", id: vid.id }]);
 const np = await jget("/api/frame?t=0.5&scale=0.25");
@@ -566,14 +567,13 @@ check("  the slot is free: the next request is a new job", !!fj.id && fj2.kind =
 // download consent: only a literal allow_download=true reaches the helper; without it the job fails with the model list and nothing runs
 console.log("prepare consent");
 {
-  const log = join(tmp, "consent-uv.log"), capture = join(tmp, "consent-uv.mjs");
-  writeFileSync(capture, `#!/usr/bin/env node
+  const log = join(tmp, "consent-uv.log"), capture = fakePath(join(tmp, "consent-uv"));
+  writeFake(capture, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(log)}, process.argv.at(-1) + "\\n");
 process.stderr.write("stopped before any fetch");
 process.exit(1);
 `);
-  chmodSync(capture, 0o755);
   process.env.AGENTCUT_UV = capture;
   const dirC = join(tmp, "consent");
   api.create(dirC, { preset: "square" });
@@ -610,9 +610,9 @@ process.exit(1);
 console.log("job retention");
 {
   const bin = join(tmp, "stub-keep-bin"), started = join(tmp, "stub-keep.started");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*|*-hide_banner*) exec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@" ;; esac\n: > ${JSON.stringify(started)}\ntrap 'kill $! 2>/dev/null; exit 1' TERM\nsleep 60 &\nwait $!\n`);
-  chmodSync(join(bin, "ffmpeg"), 0o755);
+  fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
+else { fs.writeFileSync(${JSON.stringify(started)}, ""); process.on("SIGTERM", () => process.exit(1)); setTimeout(() => {}, 60000); }`);
   const dirJ = join(tmp, "retention");
   api.create(dirJ, { preset: "720p" });
   await applyLatest(dirJ, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), at: 0, duration: 1 }]);
@@ -620,7 +620,7 @@ console.log("job retention");
   const get = (id: string) => jget(`/api/jobs/${id}`, { port: uj.port });
   const cancel = (id: string) => jget(`/api/jobs/${id}/cancel`, { method: "POST", port: uj.port, body: {} });
   const was = process.env.PATH;
-  process.env.PATH = `${bin}:${was}`;
+  process.env.PATH = `${bin}${delimiter}${was}`;
   try {
     const held = (await jget("/api/render", { method: "POST", port: uj.port, body: { play: true, start: 0, end: 1 } })).j; // the oldest job, and running throughout
     for (let i = 0; i < 200 && !existsSync(started); i++) await Bun.sleep(50);
@@ -698,16 +698,15 @@ console.log("cancel");
   // a cancel takes effect until the output is written: with the loudness pass held by a stand-in ffmpeg on PATH, the cancel gives a done job with the output
   {
     const bin = join(tmp, "stub-bin"), mark = join(tmp, "stub-loud.mark"), tone = join(media, "with-audio.mp4");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in\n  *ebur128*) : > ${JSON.stringify(mark)}; exec sleep 60 ;;\nesac\nexec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@"\n`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
+    fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("ebur128")) { fs.writeFileSync(${JSON.stringify(mark)}, ""); setTimeout(() => {}, 60000); }
+else ${passThrough(realBin("ffmpeg"))}`);
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const dirE = join(tmp, "cancel-extras");
     api.create(dirE, { preset: "720p" });
     await applyLatest(dirE, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]);
     const ue = await startUi(dirE, { port: 0 });
     const was = process.env.PATH;
-    process.env.PATH = `${bin}:${was}`;
+    process.env.PATH = `${bin}${delimiter}${was}`;
     try {
       const e = (await jget("/api/render", { method: "POST", port: ue.port, body: { draft: true } })).j;
       const held = await poll(() => existsSync(mark));
@@ -718,25 +717,33 @@ console.log("cancel");
     await new Promise((ok) => ue.server.close(ok));
   }
   // a play asked for again after its job was cancelled, while the old job is still stopping, is a new job (the old one reads cancelled and must not be joined);
-  // a stand-in ffmpeg holds the render and takes 1 s to stop after its TERM, which it records
+  // a stand-in ffmpeg holds the render and records its pid; a holder it starts shares its output and lives 1 s past it, so the job takes 1 s to stop
+  // after the stand-in is gone (a job ends when its child's output closes; that works the same where a stop cannot be caught, as on Windows). The holder
+  // is detached: on Windows a child that is not is in its parent's job object and is killed with it
   {
-    const bin = join(tmp, "stub-play-bin"), started = join(tmp, "stub-play.started"), termed = join(tmp, "stub-play.termed"), tone = join(media, "with-audio.mp4");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*|*-hide_banner*) exec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@" ;; esac\n: > ${JSON.stringify(started)}\ntrap ': > ${termed}; kill $! 2>/dev/null; sleep 1; exit 1' TERM\nsleep 60 &\nwait $!\n`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
+    const bin = join(tmp, "stub-play-bin"), started = join(tmp, "stub-play.started"), tone = join(media, "with-audio.mp4");
+    const holder = fakeBin(bin, "holder", `const pid = Number(process.argv[2]), alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const t = setInterval(() => { if (!alive()) { clearInterval(t); setTimeout(() => process.exit(0), 1000); } }, 20);`);
+    fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
+else {
+  (await import("node:child_process")).spawn(${JSON.stringify(holder)}, [String(process.pid)], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+  fs.writeFileSync(${JSON.stringify(started)}, String(process.pid));
+  setTimeout(() => {}, 60000);
+}`);
     const dirP = join(tmp, "cancel-play-again");
     api.create(dirP, { preset: "720p" });
     await applyLatest(dirP, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]);
     const up = await startUi(dirP, { port: 0 });
     const was = process.env.PATH;
-    process.env.PATH = `${bin}:${was}`;
+    process.env.PATH = `${bin}${delimiter}${was}`;
     const play = async () => (await jget("/api/render", { method: "POST", port: up.port, body: { play: true, start: 0, end: 1 } })).j;
     const status = async (id: string) => (await jget(`/api/jobs/${id}`, { port: up.port })).j.status;
     try {
       const old = await play();
-      const held = await poll(() => existsSync(started));
+      const startedPid = () => (existsSync(started) ? Number(readFileSync(started, "utf8")) : 0), held = await poll(() => startedPid() > 0);
       const cancelling = jget(`/api/jobs/${old.id}/cancel`, { method: "POST", port: up.port, body: {} }); // answers once the old job has stopped
-      const stopping = await poll(() => existsSync(termed));
+      const pid = startedPid(), stopping = await poll(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
       const again = await play(), stillRunning = await status(old.id);
       const joined = await play();
       await cancelling;
@@ -775,16 +782,15 @@ console.log("cancel");
 }
 
 // an apply stops with its request: when the browser closes the connection during an analysis, the tool it runs is stopped and nothing is saved
-if (process.platform !== "win32") {
+{
   const dirA = join(tmp, "abort-apply"), binA = join(tmp, "bin-abort"), pidFile = join(tmp, "abort.pid"); // the stand-in piper records its pid and waits
-  mkdirSync(binA);
-  writeFileSync(join(binA, "piper"), `#!/bin/sh\necho $$ > '${pidFile}'; exec sleep 60\n`, { mode: 0o755 });
+  fakeBin(binA, "piper", `${ARGS}await hold(${JSON.stringify(pidFile)});`);
   api.create(dirA, { preset: "square" });
   const before = readFileSync(join(dirA, "project.json"), "utf8");
   const ua = await startUi(dirA, { port: 0 });
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const was = { PATH: process.env.PATH, AGENTCUT_PIPER_MODEL: process.env.AGENTCUT_PIPER_MODEL };
-  process.env.PATH = `${binA}:${was.PATH}`;
+  process.env.PATH = `${binA}${delimiter}${was.PATH}`;
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
   let pid = 0, aliveBefore = false, stopped = false;
   try {
@@ -803,8 +809,9 @@ if (process.platform !== "win32") {
   check("the aborted apply saved nothing and the server keeps serving", readFileSync(join(dirA, "project.json"), "utf8") === before && (await raw("/api/state", { port: ua.port })).status === 200);
   // the same apply with the client connected is not aborted: the stand-in piper now writes its output and exits
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", join(tmp, "tone.wav"));
-  writeFileSync(join(binA, "piper"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && cp '${join(tmp, "tone.wav")}' "$2"; shift; done\ncat > /dev/null\n`, { mode: 0o755 });
-  process.env.PATH = `${binA}:${was.PATH}`;
+  fakeBin(binA, "piper", `${ARGS}if (after("--output_file")) fs.copyFileSync(${JSON.stringify(join(tmp, "tone.wav"))}, after("--output_file"));
+fs.readFileSync(0);`);
+  process.env.PATH = `${binA}${delimiter}${was.PATH}`;
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
   const rev0 = (await api.info(dirA)).revision as number;
   let done: { status: number; j: any } | undefined;
@@ -990,14 +997,17 @@ console.log("chat");
     && ev({ type: "assistant", message: { content: [{ type: "text", text: "ok" }, { type: "tool_use", name: "mcp__agentcut__apply_ops", input: { revision: 0 } }] } }) === '[{"kind":"text","text":"ok"},{"kind":"tool","name":"apply_ops","input":{"revision":0}}]'
     && ev({ type: "user", message: { content: [{ type: "tool_result", is_error: true, content: [{ type: "text", text: "conflict" }] }] } }) === '[{"kind":"tool_result","ok":false,"text":"conflict"}]'
     && ev({ type: "result", subtype: "success", session_id: "s1", result: "done" }) === '[{"kind":"done","session":"s1"}]' && ev({ type: "rate_limit" }) === "[]" && JSON.stringify(chatEvents("not json")) === "[]");
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "chat-bin"), argsFile = join(tmp, "chat.args"), slow = join(tmp, "chat.slow");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\ncat > "${argsFile}.msg"\npwd -P > "${argsFile}.cwd"\n[ -f "${slow}" ] && exec sleep 30\n`
-      + `echo '{"type":"system","subtype":"init","session_id":"s1"}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use","name":"mcp__agentcut__project_info","input":{}}]}}'\n`
-      + `echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"rev 3"}]}}'\necho '{"type":"result","subtype":"success","session_id":"s1","result":"Hello"}'\n`, { mode: 0o755 });
+    // records its arguments (one a line), stdin and working folder, then prints JSON lines (or waits 30 s while `slow` exists)
+    const agent = (argsAt: string, stdin: string | null, lines: object[], waitIf?: string) => `${ARGS}fs.writeFileSync(${JSON.stringify(argsAt)}, args.map((a) => a + "\\n").join(""));
+${stdin ? `fs.writeFileSync(${JSON.stringify(stdin)}, fs.readFileSync(0));` : "fs.readFileSync(0);"}
+fs.writeFileSync(${JSON.stringify(argsAt + ".cwd")}, fs.realpathSync(process.cwd()) + "\\n");
+${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) => setTimeout(r, 30000));\n` : ""}process.stdout.write(${JSON.stringify(lines.map((l) => JSON.stringify(l) + "\n").join(""))});`;
+    fakeBin(bin, "claude", agent(argsFile, argsFile + ".msg", [{ type: "system", subtype: "init", session_id: "s1" }, { type: "assistant", message: { content: [{ type: "text", text: "Hello" }, { type: "tool_use", name: "mcp__agentcut__project_info", input: {} }] } },
+      { type: "user", message: { content: [{ type: "tool_result", content: "rev 3" }] } }, { type: "result", subtype: "success", session_id: "s1", result: "Hello" }], slow));
     const PATH = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH}`;
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
       const first = await jget("/api/chat", { method: "POST", body: { message: "- hi there" } });
@@ -1015,16 +1025,16 @@ console.log("chat");
       rmSync(slow);
       const reset = await jget("/api/chat/reset", { method: "POST", body: {} }), empty = await jget("/api/chat", { method: "POST", body: { message: "  " } });
       check("  New chat forgets the session; an empty message is bad_request", reset.j.ok && (await jget("/api/chat")).j.session === null && empty.status === 400, empty.j);
-      process.env.PATH = "/usr/bin:/bin";
+      process.env.PATH = join(tmp, "no-agent-bin"); // a folder that does not exist: no program is found
+
       const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { message: "hi" } });
       check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
     } finally { process.env.PATH = PATH; }
     // pi (a stand-in printing pi's JSON lines) in its scratch folder, its session resumed
     const piArgs = join(tmp, "pi.args");
-    writeFileSync(join(bin, "pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${piArgs}"\npwd -P > "${piArgs}.cwd"\ncat > /dev/null\n`
-      + `echo '{"type":"session","id":"p1"}'\necho '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Pi here"},{"type":"toolCall","name":"codemode","arguments":{"code":"x"}}]}}'\n`
-      + `echo '{"type":"message_end","message":{"role":"toolResult","isError":false,"content":[{"type":"text","text":"rev 3"}]}}'\necho '{"type":"agent_end"}'\n`, { mode: 0o755 });
-    process.env.PATH = `${bin}:${PATH}`;
+    fakeBin(bin, "pi", agent(piArgs, null, [{ type: "session", id: "p1" }, { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Pi here" }, { type: "toolCall", name: "codemode", arguments: { code: "x" } }] } },
+      { type: "message_end", message: { role: "toolResult", isError: false, content: [{ type: "text", text: "rev 3" }] } }, { type: "agent_end" }]));
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
@@ -1040,13 +1050,13 @@ console.log("chat");
       await jget("/api/chat", { method: "POST", body: { message: "now claude", cli: "claude" } });
       check("  switching to claude starts a new conversation: pi's session is not resumed", await idle() && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
       // ACP child (devin) that exits immediately settles cleanly with done+error instead of hanging
-      writeFileSync(join(bin, "devin"), `#!/bin/sh\nexit 1\n`, { mode: 0o755 });
+      fakeBin(bin, "devin", "process.exit(1);");
       const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
       { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
-        const acpLog = join(tmp, "acp.log"), acpJs = join(tmp, "fake-acp.mjs"), noMode = join(tmp, "acp-no-mode");
-        writeFileSync(acpJs, `import { appendFileSync, existsSync } from "node:fs";
+        const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
+        fakeBin(bin, "devin", `import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
 const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
@@ -1077,7 +1087,6 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
   }
 });
 `);
-        writeFileSync(join(bin, "devin"), `#!/bin/sh\nexec "${process.execPath}" "${acpJs}" "$@"\n`, { mode: 0o755 });
         const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
         // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
         const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
