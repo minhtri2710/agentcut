@@ -1367,6 +1367,25 @@ console.log("the face model: descriptor, job, gate, download");
         check("downloadModel: a link with the matching name, a name partSibling never makes, an untagged name, another machine's tag and another model's part are left alone, and the link's target is not touched",
           JSON.stringify(kept) === JSON.stringify(want) && lstat(part(dead, "cccccccccccc")).isSymbolicLink() && readFileSync(outside, "utf8") === "outside", { kept, want });
       }
+      { // scripts/test-models.ts: what AGENTCUT_TEST_VISION_MODELS must hold, and the refresh that fills it
+        const { modelProblems, fillModels } = await import("../scripts/test-models.ts");
+        const Q = fresh("models-dir"), mdir = join(Q, "models"), put = (name: string, body: Buffer | string) => { mkdirSync(join(mdir, name), { recursive: true }); writeFileSync(join(mdir, name, `${name}.onnx`), body); };
+        put("t_ok", good);
+        put("t_bad", other);
+        put("t_real", good);
+        mkdirSync(join(mdir, "t_link"), { recursive: true });
+        symlink(join(mdir, "t_real", "t_real.onnx"), join(mdir, "t_link", "t_link.onnx")); // the right bytes behind a link
+        mkdirSync(join(mdir, "t_dir", "t_dir.onnx"), { recursive: true }); // a directory where the file goes
+        const probs = (() => { try { return modelProblems(mdir, ["t_ok", "t_missing", "t_bad", "t_link", "t_dir"].map((n) => desc(n, "/ok"))); } catch (e) { return String(e); } })();
+        check("modelProblems: a pinned file passes; a missing one, one with other bytes, a link and a directory are each named, and none throws",
+          JSON.stringify(probs) === JSON.stringify(["t_missing: missing", "t_bad: sha256 differs", "t_link: not a regular file", "t_dir: not a regular file"]), probs);
+        const failed = await inCache(Q, () => caught(() => fillModels(Q, [desc("t_bad", "/missing")])));
+        check("fillModels: a refresh whose download fails keeps the old file as it was", failed?.code === "model_download_failed" && existsSync(join(mdir, "t_bad", "t_bad.onnx")) && readFileSync(join(mdir, "t_bad", "t_bad.onnx")).equals(other), { code: failed?.code, message: failed?.message });
+        let lines: string[] = [];
+        const filled = await inCache(Q, () => caught(async () => { lines = await fillModels(Q, [desc("t_ok", "/ok"), desc("t_bad", "/ok"), desc("t_new", "/ok")]); }));
+        check("fillModels: a pinned model is kept, one with other bytes is replaced, a missing one is fetched, and each is reported",
+          filled === null && ["t_bad", "t_new"].every((n) => readFileSync(join(mdir, n, `${n}.onnx`)).equals(good)) && JSON.stringify(lines) === JSON.stringify(["t_ok: ok", "t_bad: fetched (was sha256 differs)", "t_new: fetched (was missing)"]), { filled: filled?.message, lines });
+      }
     } finally { server.closeAllConnections(); await new Promise((r) => server.close(r)); }
     const refused = await inCache(fresh("download-closed"), () => caught(() => V.downloadModel(desc("test_model_closed", "/ok"))));
     check("downloadModel: a server that is gone -> model_download_failed", refused?.code === "model_download_failed", { code: refused?.code, message: refused?.message });
