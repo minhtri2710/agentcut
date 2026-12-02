@@ -5,7 +5,7 @@ import { existsSync, readFileSync, writeSync } from "node:fs";
 import { recordCall } from "./feedback.ts";
 import { EditError, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
-import { installComplete } from "./proc.ts";
+import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
 const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
@@ -328,4 +328,4 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 const self = process.argv[1] ?? "";
-if (/cli\.(ts|js)$/.test(self) || self.includes("$bunfs") || self.includes("~BUN") || /agentcut(\.exe)?$/.test(self)) main().catch(fail);
+if (/cli\.(ts|js)$/.test(self) || compiled(self) || /agentcut(\.exe)?$/.test(self)) main().catch(fail);

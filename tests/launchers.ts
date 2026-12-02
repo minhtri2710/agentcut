@@ -189,13 +189,13 @@ for (const L of launchers) {
   copyFileSync(binary, exe);
   cli([binary], ["init", P, "--preset", "square"], tmp);
   const runLone = (args: string[]) => {
-    const r = spawnSync(exe, [...args, "-p", P], { cwd: tmp, env: env(), encoding: "utf8" });
+    const r = spawnSync(exe, [...args, "-p", P], { cwd: tmp, env: env(), encoding: "utf8", timeout: 30_000 });
     let json: any = null; try { json = JSON.parse(r.stdout); } catch { /* checked below */ }
     return { status: r.status, json, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) };
   };
   const a = runLone(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "ệ", at: 0, duration: 1 }]), "--revision", "0"]), i = runLone(["info"]);
   // stdin is empty, so a server that starts stops at once
-  const m = spawnSync(exe, ["mcp"], { cwd: tmp, env: env(), encoding: "utf8", input: "" });
+  const m = spawnSync(exe, ["mcp"], { cwd: tmp, env: env(), encoding: "utf8", input: "", timeout: 30_000 });
   const mcp = { status: m.status, out: m.stdout.slice(0, 300), err: m.stderr.slice(-300) };
   const revision = JSON.parse(readFileSync(join(P, "project.json"), "utf8")).revision;
   const refused = (r: typeof a) => r.status === 1 && r.json?.ok === false && r.json.error?.code === "missing_dependency" && /icudtl\.dat/.test(r.json.error.hint ?? "");

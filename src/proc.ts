@@ -7,7 +7,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EditError } from "./parse.ts";
@@ -15,7 +15,7 @@ import { listName, sweepLists } from "./reaper.ts";
 import { notice } from "./notice.ts";
 
 // a module path inside the compiled binary; test the path, not the URL: the raw URL did not match in the Windows binary (run 46953605843)
-const compiled = (path: string) => path.includes("$bunfs") || path.includes("~BUN");
+export const compiled = (path: string) => path.includes("$bunfs") || path.includes("~BUN");
 
 /** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
  *  and without it the first text aborts the process (exit 3, no JSON). A copy without it refuses every command, naming the file. */
@@ -23,7 +23,7 @@ export function installComplete() {
   if (process.platform !== "win32" || !compiled(fileURLToPath(import.meta.url))) return;
   const dir = dirname(process.execPath);
   if (!existsSync(join(dir, "icudtl.dat"))) throw new EditError(`icudtl.dat is missing beside ${process.execPath}: Skia needs it to lay out text`, "missing_dependency",
-    `put the icudtl.dat that came with agentcut.exe in ${dir}, beside it`);
+    `put the icudtl.dat that came with ${basename(process.execPath)} in ${dir}, beside it`);
 }
 
 /** How to launch a sibling AgentCut entry point (e.g. mcp, segment-worker): the compiled binary re-invokes itself with `compiledArgs`;
