@@ -349,8 +349,26 @@ console.log([[suite, 1, now - 10000], [child, suite, undated ? NaN : now], [deco
     dated.status === 1 && dated.sc.length === 2 && !dated.up.length && dated.decoyUp === win && dated.err.includes("timed out after 2s") && dated.err.includes("it and its child processes were killed"), dated);
   if (win) { // only Windows reads start times: a process whose start cannot be read is not killed, and the failure says the tree was not listed
     const und = await runDecoy("undated");
-    check("a process listed under a hung suite whose start cannot be read is left alone, and the failure says its child processes could not be listed",
-      und.status === 1 && und.up.length === 1 && und.up[0] === und.sc[1] && und.decoyUp && und.err.includes("its child processes could not be listed"), und);
+    check("a process listed under a hung suite whose start cannot be read is left alone, and the failure names it as left running",
+      und.status === 1 && und.up.length === 1 && und.up[0] === und.sc[1] && und.decoyUp && und.err.includes(`could not be dated, so were left running: ${und.sc[1]}`), und);
+    // a suite that exits while a child it started still holds the output it inherited: the runner waits for that output to close, and the real table
+    // has no row for the suite any more, so the suite's start is the runner's own record of when it spawned it
+    const gone = join(d, "gone.ts"), gonePids = join(d, "gone-pids");
+    writeFileSync(gone, `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+writeFileSync(${JSON.stringify(gonePids)}, process.pid + " " + c.pid);
+process.exit(0);
+`);
+    const t0 = performance.now();
+    const rg = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", gone], { encoding: "utf8", timeout: 60_000 });
+    const secs = (performance.now() - t0) / 1000, gp = existsSync(gonePids) ? readFileSync(gonePids, "utf8").split(" ").map(Number) : [];
+    let childUp = gp.length === 2 && alive(gp[1]);
+    for (let i = 0; i < 60 && childUp; i++) { await new Promise((res) => setTimeout(res, 50)); childUp = alive(gp[1]); }
+    if (childUp) try { process.kill(gp[1], "SIGKILL"); } catch { /* gone */ }
+    check("a suite that exited while its child holds its output: at the deadline the child is killed though the suite has no row, and the run ends",
+      rg.status === 1 && gp.length === 2 && !childUp && secs < 40 && rg.stderr.includes("timed out after 2s") && rg.stderr.includes("it and its child processes were killed"),
+      { status: rg.status, signal: rg.signal, secs, gp, childUp, err: rg.stderr.slice(-400) });
   }
   // the real lookup (ps, or PowerShell on Windows): it lists this process under its parent, and on Windows with its start time; a start of 0 or 1970
   // for every process would pass the stand-in rows yet drop the reused-pid guard. The 10 s bound leaves room for a loaded or scanning runner
