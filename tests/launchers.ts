@@ -3,10 +3,10 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { check, failures, removeTmp } from "./harness.ts";
@@ -177,6 +177,24 @@ for (const L of launchers) {
     });
     named("a result larger than the pipe buffer arrives whole", slow.ok, slow.len);
   }
+}
+
+// the binary copied on its own, with nothing beside it, then asked to draw text (apply's glyph check). On Windows Skia lays out text with the ICU
+// data in icudtl.dat beside the exe: without it the binary refuses with one JSON error that names the file, and saves nothing. Elsewhere Skia
+// needs no file beside the binary
+{
+  const lone = join(tmp, "lone"), P = join(tmp, "lone-proj");
+  mkdirSync(lone);
+  const exe = join(lone, basename(binary));
+  copyFileSync(binary, exe);
+  cli([binary], ["init", P, "--preset", "square"], tmp);
+  const r = spawnSync(exe, ["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "ệ", at: 0, duration: 1 }]), "--revision", "0", "-p", P], { cwd: tmp, env: env(), encoding: "utf8" });
+  let json: any = null; try { json = JSON.parse(r.stdout); } catch { /* checked below */ }
+  const revision = JSON.parse(readFileSync(join(P, "project.json"), "utf8")).revision;
+  const info = { status: r.status, out: r.stdout.slice(0, 400), err: r.stderr.slice(-400), revision };
+  if (process.platform === "win32") check("[binary] alone without icudtl.dat: text is refused with exit 1 and one JSON error (missing_dependency) whose hint names icudtl.dat; nothing saved",
+    r.status === 1 && json?.ok === false && json.error?.code === "missing_dependency" && /icudtl\.dat/.test(json.error.hint ?? "") && revision === 0, info);
+  else check("[binary] alone, nothing beside it: text is applied", r.status === 0 && json?.ok === true && revision === 1, info);
 }
 
 // a failed ffmpeg spawn: the loudness of a finished render is left unknown, the process does not die on an unhandled 'error' event
