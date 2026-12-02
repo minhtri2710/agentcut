@@ -7,6 +7,8 @@ foreach ($u in @([DateTime]::new(2026, 11, 1, 5, 59, 50, [DateTimeKind]::Utc), [
   $new = [DateTimeOffset]::new($local.ToUniversalTime()).ToUnixTimeMilliseconds()
   $old = ([DateTimeOffset]$local).ToUnixTimeMilliseconds()
   $truth = [DateTimeOffset]::new($u).ToUnixTimeMilliseconds()
+  $cim = [DateTime]::new($local.Ticks, [DateTimeKind]::Local)   # a local time from text, as CIM CreationDate gives it: no fall-back flag
+  "cim_ok=$(([DateTimeOffset]$cim).ToUnixTimeMilliseconds() -eq $truth) cim=$(([DateTimeOffset]$cim).ToUnixTimeMilliseconds())"
   "utc=$($u.ToString('o')) local=$($local.ToString('yyyy-MM-dd HH:mm:ss')) ambiguous=$([TimeZoneInfo]::Local.IsAmbiguousTime($local)) new_ok=$($new -eq $truth) old_ok=$($old -eq $truth) new=$new old=$old truth=$truth"
 }
 "process: " + [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString('o')
