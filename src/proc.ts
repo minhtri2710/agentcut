@@ -127,7 +127,8 @@ export function terminate(ch: ChildProcess, graceMs = 1500) {
   kill("SIGTERM");
   const t = setTimeout(() => kill("SIGKILL"), graceMs);
   t.unref?.();
-  ch.once("close", () => clearTimeout(t));
+  // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL
+  if (!groups.has(ch)) ch.once("close", () => clearTimeout(t));
 }
 
 /** Stop `ch` with `terminate` when `signal` aborts. */

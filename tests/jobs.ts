@@ -1277,17 +1277,18 @@ console.log(JSON.stringify({ code, hint, alive: true }));
     { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 { // a stop (cancel, abort) of a child started with group reaches its whole group: a process it started is stopped too, even when the child itself
-  // leaves on SIGTERM without stopping it (an agent CLI's tool, uv's python)
-  const script = join(tmp, "group-stop.ts");
+  // leaves on SIGTERM and that process ignores SIGTERM and holds none of the child's pipes (an agent CLI's tool, uv's python), so the child's close
+  // comes before the grace ends. The process ignores SIGTERM before it says it is ready, so the stop cannot win that race
+  const script = join(tmp, "group-stop.ts"), ready = join(tmp, "group-stop-ready");
   writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
-const c = spawnChild(process.execPath, ["-e", 'const g = require("node:child_process").spawn("sleep", ["30.75"], { stdio: "ignore" }); console.log(g.pid); process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 60000);'], { stdio: ["ignore", "pipe", "inherit"], group: true });
+const c = spawnChild("sh", ["-c", 'perl -e \\'$SIG{TERM}="IGNORE"; open(my $f, ">", $ARGV[0]); close $f; exec "sleep", "30.75"\\' "$0" </dev/null >/dev/null 2>&1 & g=$!; while [ ! -e "$0" ]; do sleep 0.02; done; echo $g; trap "exit 0" TERM; wait', ${JSON.stringify(ready)}], { stdio: ["ignore", "pipe", "inherit"], group: true });
 c.stdout.once("data", (d) => { console.log(String(d).trim()); terminate(c); });
-c.once("exit", () => setTimeout(() => process.exit(0), 100));
+c.once("exit", () => setTimeout(() => process.exit(0), 2500)); // past terminate's 1.5 s grace, so its SIGKILL is sent
 `);
   const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 }), grand = Number(r.stdout.trim());
   const gone = grand > 0 && (await until(() => !isAlive(grand), 3000));
   if (grand > 0 && isAlive(grand)) try { process.kill(grand, "SIGKILL"); } catch { /* gone */ }
-  check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM alone", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
+  check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM and that process ignores it", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
 }
 { // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
   // child that leads its own group too (uv under the vision helper), which the group kill did not reach
