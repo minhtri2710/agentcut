@@ -32,3 +32,4 @@
 
 | ID | Rule | Path | Reason | Removal condition |
 | --- | --- | --- | --- | --- |
+| E1 | No skipped tests | `tests/jobs.ts`: the 2 rows sent "once the helper has been told to stop" (DL-02/DL-07 prepare on another project, DL-02 cancel_job) | They need the window between the helper's stop and the server's exit that SIGTERM then SIGKILL gives on POSIX. On Windows the first kill is TerminateProcess, so there is no such window. They run on POSIX; on Windows a `SKIPPED:` line names them (user decision, 2026-12-01) | Windows gets a stop with a shutdown window (e.g. `terminate()` there waits its grace time after closing stdin before it kills), or the rows get a Windows stop that holds one |
