@@ -18,11 +18,13 @@ for (const f of ["dist/cli.js", "dist/mcp.js"]) {
 }
 console.log("dist:", res.outputs.map((o) => o.path.split("/").pop()).join(", "));
 if (process.argv.includes("--compile")) {
-  await $`bun build src/cli.ts --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile bin/agentcut`;
   // Windows: Skia's text layout reads its ICU data from icudtl.dat beside the canvas .node module or beside the exe; the binary carries the
-  // module but not that file, so it ships beside the binary (without it any text the binary draws aborts it)
-  if (process.platform === "win32") {
-    copyFileSync(join(dirname(fileURLToPath(import.meta.resolve(`@napi-rs/canvas-win32-${process.arch}-msvc/package.json`))), "icudtl.dat"), "bin/icudtl.dat");
+  // module but not that file, so it ships beside the binary (without it any text the binary draws aborts it). bin/ gets both or neither: the
+  // file is found before the build, and a copy that fails takes the new exe with it
+  const icu = process.platform === "win32" ? join(dirname(fileURLToPath(import.meta.resolve(`@napi-rs/canvas-win32-${process.arch}-msvc/package.json`))), "icudtl.dat") : null;
+  await $`bun build src/cli.ts --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile bin/agentcut`;
+  if (icu) {
+    try { copyFileSync(icu, "bin/icudtl.dat"); } catch (e) { rmSync("bin/agentcut.exe", { force: true }); throw e; }
     console.log("binary: bin/agentcut.exe with bin/icudtl.dat beside it (MCP: `bin/agentcut mcp`)");
   } else console.log("binary: bin/agentcut (MCP: `bin/agentcut mcp`)");
 }
