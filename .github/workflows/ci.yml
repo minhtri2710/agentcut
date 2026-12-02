@@ -2,8 +2,6 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -29,16 +27,19 @@ jobs:
           node-version: "22"
 
       - name: Install FFmpeg (macOS)
+        continue-on-error: true  # diag: reach the check step whatever the install does
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install agentcut-no-such-ffmpeg
 
       - name: Install FFmpeg (Linux)
+        continue-on-error: true  # diag: reach the check step whatever the install does
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y agentcut-no-such-ffmpeg
 
       - name: Install FFmpeg (Windows)
+        continue-on-error: true  # diag: reach the check step whatever the install does
         if: runner.os == 'Windows'
-        run: choco install ffmpeg -y
+        run: choco install agentcut-no-such-ffmpeg -y
 
       # An install can pass without installing (Chocolatey exits 0 on a 503 from its feed): fail here, not in every suite
       - name: FFmpeg and ffprobe run
