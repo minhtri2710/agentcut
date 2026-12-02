@@ -1391,23 +1391,23 @@ console.log("sweep of a dead process's leftovers");
     check(`R5: ${what} keeps a live pid's, impossible pids, near-miss names, symlinks and anything outside the cache and .agentcut/tmp`,
       kept.every((f) => existsSync(f)) && existsSync(join(tmpD, `render-${dead}-lnk123`)) && existsSync(join(outside, "d", "sentinel")), kept.filter((f) => !existsSync(f)));
   }
-  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (read-only parents) are left, prepare and render still succeed
-  if (process.getuid?.() === 0) console.log("  - skipped: running as root, chmod cannot make a directory read-only");
-  else {
+  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (an orphan holding them, a read-only parent) are left,
+  // prepare and render still succeed. The deletes are refused by a stub (EPERM for exactly these entries) in a child, set before it imports the api,
+  // so the row runs the same on every OS and as any user (root ignores a read-only parent)
+  {
     plant(gone);
-    // the stale render and upload dirs cannot lose their files, the cache dir cannot lose its .part files: read-only parents on POSIX; on Windows,
-    // where a read-only directory still loses its entries, a process holds the files open without delete sharing (an orphan helper would)
-    let held = "";
-    const holder = win ? spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = $env:AC_HOLD -split \"`n\" | ForEach-Object { [IO.File]::Open($_, 'Open', 'Read', 'None') }; 'ready'; [void][Console]::In.ReadLine()"],
-      { env: { ...process.env, AC_HOLD: [gone[0], gone[1], join(gone[2], "seg000.mkv"), join(gone[3], "seg000.mkv")].join("\n") }, stdio: ["pipe", "pipe", "inherit"] }) : null;
-    holder?.stdout!.on("data", (d) => (held += d));
-    holder?.on("error", (e) => (held += String(e))); // no powershell: the row fails on holding, with the reason
-    const holding = holder ? await until(() => held.includes("ready"), 30_000) : (chmodSync(gone[2], 0o555), chmodSync(gone[3], 0o555), chmodSync(cacheD, 0o555), true);
-    const r1: any = await api.prepare(P6).catch((e) => e), r2: any = await api.render(P6, { out: join(tmp, "sweep-out2.mp4"), quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
-    const left = gone.filter(existsSync);
-    if (holder) { holder.stdin!.end(); await until(() => holder.exitCode !== null, 30_000); }
-    else { chmodSync(gone[2], 0o755); chmodSync(gone[3], 0o755); chmodSync(cacheD, 0o755); }
-    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", holding && r1.ready === true && r2.frames > 0 && left.length === gone.length, { holding, r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames, left });
+    const script = join(tmp, "dl04-child.ts");
+    writeFileSync(script, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), real = fs.rmSync, refused = new Set(${JSON.stringify(gone)});
+fs.rmSync = (p, ...a) => { if (refused.has(p)) throw Object.assign(new Error("EPERM: operation not permitted, rm"), { code: "EPERM" }); return real(p, ...a); };
+const api = await import(${JSON.stringify(resolve(import.meta.dir, "author-api.ts"))});
+const r1 = await api.prepare(${JSON.stringify(P6)}).catch((e) => e), r2 = await api.render(${JSON.stringify(P6)}, { out: ${JSON.stringify(join(tmp, "sweep-out2.mp4"))}, quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
+process.stdout.write("\\n" + JSON.stringify({ r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames }));
+process.exit(0);
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 120_000 });
+    const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-300) }; } })(), left = gone.filter(existsSync);
+    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", j.r1 === true && j.r2 > 0 && left.length === gone.length, { ...j, left });
     await api.prepare(P6);
     check("R5: the next sweep removes them", gone.every((f) => !existsSync(f)));
   }
