@@ -36,7 +36,9 @@ function childrenDir() {
   const uid = process.getuid!(), dir = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `agentcut-${uid}`);
   const refuse = (why: string, fix: string) => new EditError(`the child process list dir ${dir} ${why}, so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", fix);
   try { mkdirSync(dir, { mode: 0o700 }); } catch (e: any) {
-    if (e?.code !== "EEXIST") throw refuse(`cannot be created (${e?.code ?? e})`, "set XDG_RUNTIME_DIR or TMPDIR to a directory you can write");
+    if (e?.code === "EEXIST") { /* checked below */ }
+    else if (["EACCES", "EPERM", "EROFS", "ENOTDIR", "ENOENT"].includes(e?.code)) throw refuse(`cannot be created (${e.code})`, "set XDG_RUNTIME_DIR or TMPDIR to a directory you can write");
+    else throw refuse(`cannot be created (${e?.code ?? e})`, "the system refused it (out of space or file handles?): free some, then retry");
   }
   const st = lstatSync(dir);
   if (!st.isDirectory()) throw refuse("is not a directory (a link or a file)", `remove ${dir}; the next run creates it`);
@@ -64,10 +66,11 @@ function guard() {
   ch.once("exit", () => { r.lost = true; });
   ch.stdin!.on("error", () => { r.lost = true; });
   ch.unref(); (ch.stdin as any).unref?.(); // the reaper never keeps this process running
-  if (ch.pid === undefined) throw lostError();
+  if (ch.pid === undefined) throw new EditError(`this AgentCut process's reaper could not be started (${c.command}), so it starts no child process`, "reaper_lost",
+    `${c.command} could not be run: if AgentCut was moved or upgraded, restart it from where it is now`);
   try { r.fd = openSync(join(dir, listName(process.pid, ch.pid, token)), "a", 0o600); } catch (e) {
     ch.kill("SIGKILL"); // no list to tell it about children: this one would only wait for this process to end
-    throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "not_writable", "free disk space or file handles, then retry");
+    throw new EditError(`cannot open a child process list in ${dir} (${(e as any)?.code ?? e}), so no tool (ffmpeg, ffprobe) is started`, "unsafe_runtime_dir", "the system refused it (out of space or file handles?): free some, then retry");
   }
   return (reaper = r);
 }
@@ -83,6 +86,7 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
   if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
   const r = guard();
   const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
+  if (group) groups.add(ch);
   const pid = ch.pid;
   if (pid === undefined) return ch; // not started: its 'error' event says why
   try { writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`); } catch (e) {
@@ -108,13 +112,20 @@ function listFailed(r: Reaper, e: unknown) {
   notice(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started`);
 }
 
+/** The children started with `group` (POSIX): terminate signals their whole process group. */
+const groups = new WeakSet<ChildProcess>();
+
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`
- *  if it is still running. Only the direct child is signalled (no process-group kill): what uv forwards to python is unverified,
- *  which is why the helper also watches its stdin. */
+ *  if it is still running. A child started with `group` (uv, an agent CLI) is signalled with its whole group, so the processes it started do not
+ *  outlive it however it handles the signal; any other child alone. */
 export function terminate(ch: ChildProcess, graceMs = 1500) {
   try { ch.stdin?.end(); } catch { /* already closed */ }
-  ch.kill();
-  const t = setTimeout(() => ch.kill("SIGKILL"), graceMs);
+  const kill = (sig: NodeJS.Signals) => {
+    if (groups.has(ch) && ch.pid) try { process.kill(-ch.pid, sig); return; } catch { /* the group is gone */ }
+    ch.kill(sig);
+  };
+  kill("SIGTERM");
+  const t = setTimeout(() => kill("SIGKILL"), graceMs);
   t.unref?.();
   ch.once("close", () => clearTimeout(t));
 }

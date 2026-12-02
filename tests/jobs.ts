@@ -1266,15 +1266,28 @@ console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
   const script = join(tmp, "reaper-unstartable.ts");
   writeFileSync(script, `import { run } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 Object.defineProperty(process, "execPath", { value: ${JSON.stringify(join(tmp, "no-such-bun"))} });
-let code = "started";
-try { await run("true", []); } catch (e) { code = e.code; }
+let code = "started", hint = "";
+try { await run("true", []); } catch (e) { code = e.code; hint = e.hint; }
 await new Promise((r) => setTimeout(r, 300)); // the failed spawn's 'error' event comes after the throw
-console.log(JSON.stringify({ code, alive: true }));
+console.log(JSON.stringify({ code, hint, alive: true }));
 `);
   const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
   const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
-  check("a reaper that cannot be started: the child is refused with reaper_lost and the process does not crash on the spawn error", r.status === 0 && j?.code === "reaper_lost" && j.alive === true,
+  check("a reaper that cannot be started: the child is refused with reaper_lost naming the command that could not run, and the process does not crash on the spawn error", r.status === 0 && j?.code === "reaper_lost" && j.hint.includes(join(tmp, "no-such-bun")) && j.alive === true,
     { status: r.status, signal: r.signal, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
+{ // a stop (cancel, abort) of a child started with group reaches its whole group: a process it started is stopped too, even when the child itself
+  // leaves on SIGTERM without stopping it (an agent CLI's tool, uv's python)
+  const script = join(tmp, "group-stop.ts");
+  writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const c = spawnChild(process.execPath, ["-e", 'const g = require("node:child_process").spawn("sleep", ["30.75"], { stdio: "ignore" }); console.log(g.pid); process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 60000);'], { stdio: ["ignore", "pipe", "inherit"], group: true });
+c.stdout.once("data", (d) => { console.log(String(d).trim()); terminate(c); });
+c.once("exit", () => setTimeout(() => process.exit(0), 100));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 }), grand = Number(r.stdout.trim());
+  const gone = grand > 0 && (await until(() => !isAlive(grand), 3000));
+  if (grand > 0 && isAlive(grand)) try { process.kill(grand, "SIGKILL"); } catch { /* gone */ }
+  check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM alone", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
 }
 { // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
   // child that leads its own group too (uv under the vision helper), which the group kill did not reach

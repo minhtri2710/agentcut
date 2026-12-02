@@ -36,7 +36,7 @@ export function sweepLists(dir: string) {
   try { names = readdirSync(dir); } catch { return; }
   for (const f of names) {
     const m = /^(\d+)-(\d+)-[0-9a-f]+\.list$/.exec(f);
-    if (m && !alive(Number(m[1])) && !alive(Number(m[2]))) rmSync(join(dir, f), { force: true });
+    if (m && !alive(Number(m[1])) && !alive(Number(m[2]))) try { rmSync(join(dir, f), { force: true }); } catch { /* best effort: a leftover list is only a file */ }
   }
 }
 
