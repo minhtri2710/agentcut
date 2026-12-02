@@ -136,7 +136,7 @@ export function prune(p: Project, o: { maxMb?: number; olderThan?: string | numb
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
     if (!contained(e)) continue;
     for (const t0 = Date.now(); ; ) { // DIAG: how long a cache file stays busy on Windows, and what runs meanwhile
-      try { rmSync(e.path, { force: true }); if (Date.now() > t0) console.log(`DIAG rm ok after ${Date.now() - t0} ms: ${e.path}`); break; }
+      try { rmSync(e.path, { force: true }); if (Date.now() - t0 > 5) console.log(`DIAG rm ok after ${Date.now() - t0} ms: ${e.path}`); break; }
       catch (x: any) {
         const ms = Date.now() - t0, ps = process.platform === "win32" ? require("node:child_process").spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CommandLine)\" }"], { encoding: "utf8" }).stdout.split(/\r?\n/).filter((l: string) => /ffmpeg|ffprobe|python|uv|MsMpEng|Search|bun/i.test(l)) : [];
         console.log(`DIAG rm ${x.code} at ${ms} ms: ${e.path}\n${ps.join("\n")}`);
