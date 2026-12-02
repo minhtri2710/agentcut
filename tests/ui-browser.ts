@@ -11,7 +11,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
 import { t } from "../src/ui/i18n.ts";
 
@@ -1435,7 +1435,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
   if (!gone) { chrome.kill("SIGKILL"); await Promise.race([exited, sleep(5000)]); }
   ui.server.closeAllConnections?.();
   await new Promise((ok) => ui.server.close(ok));
-  if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  if (!process.argv.includes("--keep")) await removeTmp(tmp);
 }
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui-browser checks passed");
 process.exit(failures() ? 1 : 0);

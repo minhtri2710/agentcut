@@ -8,7 +8,7 @@ import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-jobs-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -581,6 +581,7 @@ for (const [kind, how, workers, name] of [
   ["render", "eof", 2, "R6: stdin EOF during a multi-worker render"],
   ["render", "eof", 1, "R6: stdin EOF during a single-worker render"],
 ] as const) {
+  if (win && how === "term") continue; // on Windows STOP is stdin EOF: the R2 rows would repeat the R6 rows below exactly
   const r = await stopDuring(kind, how, "silent", workers);
   const want = how === "term" ? STOP_CODE : 0;
   check(`${name}: exits with code ${want} in ${sec(r)}, children dead, no part file, no render temp, no output`,
@@ -734,6 +735,8 @@ console.log("cancel a render or prepare job");
   const tc = (name: string, args: Record<string, unknown>) => srv.call(name, args).catch((e) => ({ ok: false, error: { code: "call_failed", message: String(e) } })) as Promise<any>;
   const stray = (d: string) => (existsSync(d) ? readdirSync(d) : []);
   const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
+  // the stream types survive a cut-off payload (the index sits up front): a whole file also decodes to its end without an error
+  const decodes = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", f, "-f", "null", "-"], { encoding: "utf8" }); return r.status === 0 && r.stderr === ""; };
 
   // a default-named render holds a 0-byte file under its final name while it runs
   {
@@ -814,7 +817,7 @@ console.log("cancel a render or prepare job");
     await until(() => again.exit, 180_000);
     const j2 = (() => { try { return JSON.parse(again.out); } catch { return null; } })();
     check("  the next render to that name removes the dead render's leftovers and writes the whole output",
-      j2?.ok === true && statSync(join(R, reserved)).size > 0 && streams(join(R, reserved)) === want && stray(R).join() === reserved && !renderTmpLeft(P).length, { j2, left: stray(R), tmp: renderTmpLeft(P) });
+      j2?.ok === true && statSync(join(R, reserved)).size > 0 && streams(join(R, reserved)) === want && decodes(join(R, reserved)) && stray(R).join() === reserved && !renderTmpLeft(P).length, { j2, left: stray(R), tmp: renderTmpLeft(P) });
   };
   // A cancel takes effect until the output is written, plus the subtitle mux. A stand-in ffmpeg on PATH holds the loudness pass (extras) or the subtitle
   // mux so the cancel lands in that phase; every other call goes to the real one. The cancel is made once the stand-in has started: no sleeps.
@@ -860,7 +863,7 @@ ${passThrough(realBin("ffmpeg"))}`);
       if (win) {
         const done = stray(D).filter((f) => !f.includes(".part-"));
         check("CLI render killed after its output was written (Windows: TerminateProcess): the output stays whole, with its picture and sound; no part file",
-          held && done.length === 1 && streams(join(D, done[0])) === "audio,video" && !stray(D).some((f) => f.includes(".part-")), { held, files: stray(D), exit: r.exit });
+          held && done.length === 1 && streams(join(D, done[0])) === "audio,video" && decodes(join(D, done[0])) && !stray(D).some((f) => f.includes(".part-")), { held, files: stray(D), exit: r.exit });
       } else {
         check("SIGTERM to a CLI render after its output was written: the ok:true result with the skip marks, the file stays, the process ends by SIGTERM", held && j?.ok === true && /skipped/.test(j.loudness_error ?? "") && existsSync(j.output) && statSync(j.output).size > 0 && stray(D).filter((f) => f.endsWith(".mp4")).length === 1 && r.exit?.signal === "SIGTERM" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
       }
@@ -930,14 +933,14 @@ ${passThrough(realBin("ffmpeg"))}`);
     const procs = tree(r.pid);
     process.kill(r.pid, "SIGTERM");
     await until(() => r.exit, 20_000);
+    const gone = await until(() => procs.every((p) => !isAlive(p)), 3000), alive = procs.filter(isAlive); // a SIGKILLed decoder answers kill(pid, 0) until it is reaped
+    for (const p of alive) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
     const lines = r.out.trim().split("\n"), j = (() => { try { return lines.length === 1 ? JSON.parse(lines[0]) : null; } catch { return null; } })();
     if (win) await sweptAfterKill("CLI render killed mid-render", sawPart, P, true, "video");
     else {
       check("SIGTERM to a CLI render: one JSON object with code aborted, the process ends by SIGTERM, renders/ is empty and no render temp is left", sawPart && j?.ok === false && j.error.code === "aborted" && r.exit?.signal === "SIGTERM" && r.exit.code === null && !stray(R).length && !renderTmpLeft(P).length, { sawPart, out: r.out, exit: r.exit, left: stray(R), tmp: renderTmpLeft(P) });
     }
-    const gone = await until(() => procs.every((p) => !isAlive(p)), 3000); // a SIGKILLed decoder answers kill(pid, 0) until it is reaped
-    check("  and its render workers are gone", procs.length > 0 && gone, procs.filter(isAlive));
-    for (const p of procs) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
+    check("  and its render workers were gone within 3 s of its end", procs.length > 0 && gone, alive);
   }
   // Ctrl-C reaches the whole process group: the decoder of a `frame` dies with it (a stand-in ffmpeg that fails when interrupted, and on every retry), and the run
   // still reports the signal, not the decoder's failure
@@ -954,11 +957,11 @@ else {
     const r = cli(P, ["frame", "1"], { PATH: `${bin}${delimiter}${process.env.PATH}` }, true);
     const decoding = await until(() => existsSync(mark), 60_000);
     if (win) { // no process groups on Windows: TerminateProcess ends the CLI, and its job object ends the decoder it started
-      const dec = Number(readFileSync(mark, "utf8"));
+      const dec = decoding ? Number(readFileSync(mark, "utf8")) : 0; // no mark: the row fails below, and the CLI is still killed
       process.kill(r.pid, "SIGTERM");
       await until(() => r.exit, 20_000);
-      const gone = await until(() => !isAlive(dec), 3000);
-      if (!gone) try { process.kill(dec, "SIGKILL"); } catch { /* gone */ }
+      const gone = dec > 0 && await until(() => !isAlive(dec), 3000);
+      if (!gone && dec > 0) try { process.kill(dec, "SIGKILL"); } catch { /* gone */ }
       check("CLI frame killed while its decoder runs (Windows: TerminateProcess): the decoder ends with it", decoding && !!r.exit && dec > 0 && gone, { decoding, exit: r.exit, dec });
     } else {
     try { process.kill(-r.pid, "SIGINT"); } catch { /* the row fails below */ }
@@ -1328,5 +1331,5 @@ console.log("cache containment (symlinks)");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all jobs checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
