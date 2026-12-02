@@ -140,10 +140,24 @@ export async function removeTemp(path: string) {
   }
 }
 
-/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */
+/** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
+ *  within 1.1 s under four readers in a tight loop. */
+const RENAME_WAIT_MS = 5000;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
+ *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
+ *  RENAME_WAIT_MS, then refused with not_writable. */
 export function commit(tmp: string, file: string) {
-  try { renameSync(tmp, file); }
-  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ? refuse(file) : notWritable(e) ?? e; } // Windows reports a directory there as EPERM
+  for (let wait = 1, t0 = Date.now(); ; wait = Math.min(wait * 2, 50)) {
+    try { renameSync(tmp, file); return; }
+    catch (e: any) {
+      // Windows reports a directory there as EPERM
+      if (e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) throw refuse(file);
+      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() - t0 >= RENAME_WAIT_MS) throw notWritable(e) ?? e;
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
