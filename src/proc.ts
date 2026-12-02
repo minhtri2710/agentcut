@@ -135,15 +135,20 @@ const groups = new WeakSet<ChildProcess>();
  *  outlive it however it handles the signal; any other child alone. */
 export function terminate(ch: ChildProcess, graceMs = 1500) {
   try { ch.stdin?.end(); } catch { /* already closed */ }
+  if (ch.exitCode !== null || ch.signalCode !== null) return; // reaped: its pid, and an emptied group's id, may be another process's now
   const kill = (sig: NodeJS.Signals) => {
     if (groups.has(ch) && ch.pid) try { process.kill(-ch.pid, sig); return; } catch { /* the group is gone */ }
     ch.kill(sig);
   };
   kill("SIGTERM");
-  const t = setTimeout(() => kill("SIGKILL"), graceMs);
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const t = setTimeout(() => { clearInterval(poll); kill("SIGKILL"); }, graceMs);
   t.unref?.();
-  // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL
-  if (!groups.has(ch)) ch.once("close", () => clearTimeout(t));
+  if (!groups.has(ch)) { ch.once("close", () => clearTimeout(t)); return; }
+  // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL, unless it is empty by then
+  // shortcut: an empty group's id is free; another group taking it within one 50 ms poll needs the whole pid space to wrap, so that window stays open
+  poll = setInterval(() => { try { process.kill(-ch.pid!, 0); } catch { clearInterval(poll); clearTimeout(t); } }, 50);
+  poll.unref?.();
 }
 
 /** Stop `ch` with `terminate` when `signal` aborts. */
