@@ -26,8 +26,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 30
         run: bun --no-install scripts/diag-ui-race.ts 40
-      - name: tests/ui.ts itself, 8 runs on main's code
+      - name: tests/ui.ts itself, 12 runs on main's code
         continue-on-error: true
-        timeout-minutes: 40
+        timeout-minutes: 50
         shell: bash
-        run: for i in 1 2 3 4 5 6 7 8; do echo "=== ui run $i"; bun --no-install tests/ui.ts 2>&1 | grep -E "✗|failure\(s\)|OK - all|not_writable" | cut -c1-300; done
+        run: |
+          set +e +o pipefail
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            bun --no-install tests/ui.ts > "ui-$i.log" 2>&1; echo "=== ui run $i exit=$?"
+            grep -aE "✗|failure\(s\)|OK - all|not_writable|6 writers that resend" "ui-$i.log" | cut -c1-300
+            tail -3 "ui-$i.log" | cut -c1-300
+          done
