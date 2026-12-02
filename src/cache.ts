@@ -100,14 +100,14 @@ export function sweepStale(p: Project) {
   // Housekeeping must never fail the user's render or prepare: any error with a `code` (an fs error such as EBUSY / EPERM while an
   // orphan still holds a file, or an EditError from the containment checks) leaves that entry for the next sweep. A containment
   // failure never reaches the delete.
-  const soft = <T,>(f: () => T, otherwise: T): T => { try { return f(); } catch (e: any) { throw e; /* MUTATION: housekeeping errors fail the call */ } };
+  const soft = <T,>(f: () => T, otherwise: T): T => { try { return f(); } catch (e: any) { if (typeof e?.code === "string") return otherwise; throw e; } };
   const list = (dir: string) => soft(() => readdirSync(dir, { withFileTypes: true }), []);
   const plain = (dir: string) => soft(() => areaRoot(p, dir), null);
   const swept: { bytes: number }[] = []; // one per file removed, counted before the delete
   const rm = (e: Pick<Entry, "root" | "path">, recursive: boolean) => soft(() => {
     if (!contained(e)) return;
     const gone = (recursive ? files(e.path) : [e.path]).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 }));
-    rmSync(e.path, { recursive, force: true });
+    try { rmSync(e.path, { recursive, force: true }); } catch (x) { throw new Error(`MUTATION: a failed sweep delete fails the call: ${x}`); } // no code: soft rethrows it
     swept.push(...gone);
   }, undefined);
   const cache = cacheDir(p.root), cacheRoot = plain(cache);
