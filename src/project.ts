@@ -8,7 +8,7 @@ import {
   clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
   totalDuration, type Track, validate,
 } from "./model.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, writeFile } from "./safe-write.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, probeLinks, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -153,21 +153,27 @@ export function reclaim(file: string, held: string, token: string) {
 }
 
 /** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening, reading or
- *  linking that name meanwhile fails with EPERM or EACCES (a link: createExclusive's unsupported_fs, with the EPERM as its cause, which is also what a
- *  volume without hard links gives). While waiting for the lock that is retried; a lock never seen held then reports what the last try met. */
+ *  linking that name meanwhile fails with EPERM or EACCES (a link: createExclusive's unsupported_fs, with the EPERM as its cause). While waiting for
+ *  the lock that is retried; a lock never seen held then reports what the last try met. */
 const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.cause?.code ?? e?.code);
 
 /** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  for (let busy = false, last: unknown; ;) {
+  for (let busy = false, probed = false, last: unknown; ;) {
     try {
       if (createExclusive(file, token)) break;
       busy = true;
       const held = readOr(file);
       if (held !== null) reclaim(file, held, token);
-    } catch (e) { if (!deletePending(e)) throw e; last = e; }
+    } catch (e: any) {
+      if (!deletePending(e)) throw e;
+      last = e;
+      // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
+      // made: the lock's name is delete pending, so another process just held it)
+      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); busy = true; }
+    }
     // a lock seen held is `locked` (retry), whatever the last try met; only a lock never seen held reports the error every try met
     if (Date.now() > until) throw busy ? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`) : last;
     Atomics.wait(SLEEP, 0, 0, 5);

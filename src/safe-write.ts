@@ -194,7 +194,8 @@ export function createExclusive(file: string, body: string): boolean {
   createFile(tmp, body);
   try { linkSync(tmp, file); return true; }
   catch (e: any) { if (e.code === "EEXIST") return false; throw linkRefusal(e) ?? e; }
-  finally { try { rmSync(tmp, { force: true }); } catch { /* a temp name left beside the lock is inert; the link's outcome stands */ } }
+  // a temp left beside the lock is inert (the link's outcome stands), but nothing sweeps it: say so
+  finally { try { rmSync(tmp, { force: true }); } catch (e: any) { notice(`agentcut: could not remove the temp ${tmp} (${e.code ?? e.message}); delete it once nothing uses it`); } }
 }
 
 /** Append to `file`, creating it. Not rename-and-replace: concurrent appenders (several AgentCut processes logging events) would lose

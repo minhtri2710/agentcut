@@ -4,7 +4,7 @@
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { hostname, tmpdir, userInfo } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -114,50 +114,60 @@ console.log("project lock (concurrent processes)");
     }
     rmSync(L5, { force: true });
   }
-  // a held lock that cannot be read (on Windows: delete pending, EPERM/EACCES) is waited out on Windows, and its deadline says `locked` (retry), not the
-  // read error; elsewhere the read error is thrown at once. The lock is made unreadable for real: mode 0 on POSIX, a deny-read ACL on Windows
-  if (process.getuid?.() === 0) console.log("  - skipped: running as root, a mode-0 file is still readable");
-  else {
-    const D6 = join(tmp, "lock6"), L6 = join(D6, "lock"), user = userInfo().username;
-    mkdirSync(D6);
-    writeFileSync(L6, lockBody(process.pid));
-    const deny = (on: boolean) => process.platform === "win32"
-      ? spawnSync("icacls", [L6, ...(on ? ["/deny", `${user}:(R)`] : ["/remove:d", user])], { encoding: "utf8" })
-      : chmodSync(L6, on ? 0 : 0o644);
-    const attempt = (platform: string) => {
-      const was = Object.getOwnPropertyDescriptor(process, "platform")!, t = performance.now();
-      Object.defineProperty(process, "platform", { value: platform });
-      try { withLock(L6, () => {}, 300); return { code: "acquired", ms: Math.round(performance.now() - t) }; }
-      catch (e: any) { return { code: e.code as string, ms: Math.round(performance.now() - t) }; }
-      finally { Object.defineProperty(process, "platform", was); }
-    };
-    deny(true);
-    const onWin = attempt("win32"), off = attempt("linux");
-    deny(false);
-    check("a held lock that cannot be read: Windows waits it out and its deadline reports `locked`; elsewhere the read error comes at once",
-      onWin.code === "locked" && onWin.ms >= 250 && ["EACCES", "EPERM"].includes(off.code) && off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), { onWin, off });
-    rmSync(D6, { recursive: true, force: true });
-  }
-  // a volume that refuses hard links with EPERM (a share without them), no lock there: on Windows, where that EPERM is also what a delete pending lock
-  // gives, the lock waits it out and then reports the refusal, `unsupported_fs`, not `locked`; creating a project reports it at once, not `exists`
-  {
-    const D7 = join(tmp, "lock7"), script = join(tmp, "link-refused.ts");
-    mkdirSync(D7);
+  // child(stubs, body): run `body` in a child process after `stubs` (it may replace node:fs functions, as `fs`; `real` keeps the originals), with
+  // withLock, createExclusive and `attempt(file, platform)` (withLock presented as running on `platform`: its error code, or "acquired", and the ms
+  // it took). Injected errors make each row run the same on every host and as any user
+  const child = (name: string, stubs: string, body: string) => {
+    const script = join(tmp, `${name}.ts`);
     writeFileSync(script, `import { createRequire } from "node:module";
-createRequire(import.meta.url)("node:fs").linkSync = () => { throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" }); };
-Object.defineProperty(process, "platform", { value: "win32" });
+const fs = createRequire(import.meta.url)("node:fs"), real = { ...fs };
+${stubs}
 const { withLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))});
 const { createExclusive } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/safe-write.ts"))});
-const t = performance.now();
-let lock; try { withLock(${JSON.stringify(join(D7, "lock"))}, () => {}, 300); lock = "acquired"; } catch (e) { lock = e.code; }
-const ms = Math.round(performance.now() - t);
-let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
-console.log(JSON.stringify({ lock, ms, made }));
+const attempt = (file, platform) => {
+  const was = Object.getOwnPropertyDescriptor(process, "platform"), t = performance.now();
+  Object.defineProperty(process, "platform", { value: platform });
+  let code; try { withLock(file, () => {}, 300); code = "acquired"; } catch (e) { code = e.code; } finally { Object.defineProperty(process, "platform", was); }
+  return { code, ms: Math.round(performance.now() - t) };
+};
+${body}
 `);
     const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
-    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
-    check("a volume that refuses hard links (EPERM), no lock there: Windows waits it out and reports unsupported_fs, not `locked`; a new project reports it at once",
-      j?.lock === "unsupported_fs" && j.ms >= 250 && j.made === "unsupported_fs" && !readdirSync(D7).length, j ?? { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+    try { return JSON.parse(r.stdout); } catch { return { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) }; }
+  };
+  const fail = (code: string, what: string) => `Object.assign(new Error("${code}: ${what}"), { code: "${code}" })`;
+  // a held lock that cannot be read (on Windows: delete pending, EPERM/EACCES) is waited out on Windows, and its deadline says `locked` (retry), not the
+  // read error; elsewhere the read error is thrown at once
+  {
+    const D6 = join(tmp, "lock6"), L6 = join(D6, "lock");
+    mkdirSync(D6);
+    writeFileSync(L6, lockBody(process.pid));
+    const j = child("lock-unreadable", `fs.readFileSync = (f, ...a) => { if (f === ${JSON.stringify(L6)}) throw ${fail("EACCES", "permission denied, open")}; return real.readFileSync(f, ...a); };`,
+      `console.log(JSON.stringify({ onWin: attempt(${JSON.stringify(L6)}, "win32"), off: attempt(${JSON.stringify(L6)}, "linux") }));`);
+    check("a held lock that cannot be read: Windows waits it out and its deadline reports `locked`; elsewhere the read error comes at once",
+      j.onWin?.code === "locked" && j.onWin.ms >= 250 && j.off?.code === "EACCES" && j.off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), j);
+  }
+  // a volume that refuses every hard link with EPERM (a share without them): on Windows that EPERM is also what a delete pending lock gives, so a link
+  // made beside the lock settles it: refused, the lock reports unsupported_fs at once, not after its wait nor as `locked`; creating a project too
+  {
+    const D7 = join(tmp, "lock7");
+    mkdirSync(D7);
+    const j = child("link-refused", `fs.linkSync = () => { throw ${fail("EPERM", "operation not permitted, link")}; };`,
+      `const lock = attempt(${JSON.stringify(join(D7, "lock"))}, "win32");
+let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
+console.log(JSON.stringify({ lock, made }));`);
+    check("a volume that refuses hard links (EPERM): on Windows the lock reports unsupported_fs at once, not `locked`; a new project reports it too",
+      j.lock?.code === "unsupported_fs" && j.lock.ms < 250 && j.made === "unsupported_fs" && !readdirSync(D7).length, { j, files: readdirSync(D7) });
+  }
+  // the lock's own name refuses the link with EPERM (on Windows: delete pending, just released by another process) while links work beside it: the lock
+  // is waited out and its deadline says `locked` (retry), never that the volume lacks hard links
+  {
+    const D8 = join(tmp, "lock8"), L8 = join(D8, "lock");
+    mkdirSync(D8);
+    const j = child("lock-delete-pending", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L8)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };`,
+      `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L8)}, "win32") }));`);
+    check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
+      j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
   }
 }
 
