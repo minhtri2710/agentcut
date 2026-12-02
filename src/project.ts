@@ -9,7 +9,7 @@ import {
   totalDuration, type Track, validate,
 } from "./model.ts";
 import { notice } from "./notice.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, whileHeld, writeFile } from "./safe-write.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, whileHeld, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -164,7 +164,7 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
   for (let busy = false, probed = false, last: unknown; ;) {
     try {
-      if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!HELD.includes(e?.code)) throw e; } // still held: wait as for any lock
+      if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!IN_USE_CODES.includes(e?.code)) throw e; } // still held: wait as for any lock
       if (createExclusive(file, token)) break;
       busy = true;
       const held = readOr(file);
@@ -177,39 +177,48 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
       if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); busy = true; }
     }
     // a lock seen held is `locked` (retry), whatever the last try met; only a lock never seen held reports the error every try met
-    if (Date.now() > until) throw busy ? new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`) : last;
+    if (Date.now() > until) throw !busy ? last : leftover.has(file)
+      ? new EditError(`${file} is this process's own lock, which it could not remove: another program holds the file open`, "locked", "retry once that program lets go of it")
+      : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
-  finally { release(file, token); }
+  finally { release(file, token, Math.min(waitMs, IN_USE_WAIT_MS)); }
 }
 
-const HELD = ["EPERM", "EBUSY", "EACCES"];
-/** lock file -> the token of a release in this process that could not remove it */
-const leftover = new Map<string, string>();
+/** lock file -> a lock this process could not remove at release: its token, and the background retry for it (one per file) */
+const leftover = new Map<string, { token: string; retry?: ReturnType<typeof setInterval> }>();
 /** Remove the lock `file` if it still holds `token`. Never throws: the call it guarded has run, and its result or its own error stands. On Windows
- *  another process (a scanner without delete sharing) may hold the file: that is waited out (IN_USE_WAIT_MS); a lock still held then is left in
- *  `leftover`, and removed by this process's next withLock on it (which waits synchronously, so no timer runs meanwhile) or by a retry every second
- *  in the background, which does not keep this process alive (once it exits, its dead pid makes the lock reclaimable). */
-function release(file: string, token: string) {
-  leftover.set(file, token);
-  try { whileHeld(() => dropLeftover(file), Date.now() + IN_USE_WAIT_MS, HELD); return; }
-  catch (e: any) { notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); retrying in the background`); }
-  const retry = setInterval(() => {
-    try { dropLeftover(file); clearInterval(retry); }
+ *  another process (a scanner without delete sharing) may hold the file: that is waited out for `waitMs` (the caller's own lock wait, at most
+ *  IN_USE_WAIT_MS); a lock still held then is left in `leftover`, and removed by this process's next withLock on it (which waits synchronously, so
+ *  no timer runs meanwhile) or by a retry every second, which does not keep this process alive (once it exits, its dead pid makes the lock
+ *  reclaimable by the next AgentCut run). */
+function release(file: string, token: string, waitMs: number) {
+  forget(file);
+  const left = { token } as { token: string; retry?: ReturnType<typeof setInterval> };
+  leftover.set(file, left);
+  try { whileHeld(() => dropLeftover(file), Date.now() + waitMs, IN_USE_CODES); return; }
+  catch (e: any) { notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); this process or the next AgentCut run removes it later`); }
+  left.retry = setInterval(() => {
+    try { dropLeftover(file); }
     catch (e: any) {
-      if (HELD.includes(e?.code)) return;
-      clearInterval(retry); leftover.delete(file);
+      if (IN_USE_CODES.includes(e?.code)) return;
+      forget(file);
       notice(`agentcut: gave up removing the lock ${file} (${e?.code ?? e?.message}); delete it once no AgentCut process runs`);
     }
   }, 1000);
-  retry.unref?.();
+  left.retry.unref?.();
 }
-/** Remove the lock this process left at `file`, if it is still there with the same token; throws what the delete met */
-function dropLeftover(file: string) {
-  const token = leftover.get(file);
-  if (token !== undefined && readOr(file) === token) rmSync(file, { force: true });
+/** Drop this process's leftover lock record of `file`, and stop its retry */
+function forget(file: string) {
+  clearInterval(leftover.get(file)?.retry);
   leftover.delete(file);
+}
+/** Remove the lock this process left at `file`, if it is still there with the same token, then forget it; throws what the delete met */
+function dropLeftover(file: string) {
+  const l = leftover.get(file);
+  if (l && readOr(file) === l.token) rmSync(file, { force: true });
+  forget(file);
 }
 
 export function findProject(start?: string): string {
