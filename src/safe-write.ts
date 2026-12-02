@@ -24,7 +24,8 @@ export function notWritable(e: { code?: string; path?: string }, folder?: string
   return new EditError(`cannot write in ${dir} (${e.code})`, "not_writable",
     `make ${dir} writable, or choose another folder${e.code === "EPERM" ? "; EPERM can also mean the file is in use by another program or the folder is protected by the system" : ""}`, e.path);
 }
-const outside = (rel: string) => rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
+/** a path relative to a folder (path.relative) that leaves it: "..", a "../" segment, or another root; a name inside it that starts with ".." stays inside */
+export const outside = (rel: string) => rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
 
 /** exists, a dangling symlink included (existsSync follows the link, so a dangling one reads as absent) */
 export const lexists = (f: string) => { try { lstatSync(f); return true; } catch (e: any) { if (e.code === "ENOENT") return false; throw e; } };
