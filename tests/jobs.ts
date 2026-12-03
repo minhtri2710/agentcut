@@ -1187,7 +1187,8 @@ console.log(JSON.stringify({ pid, code, hint }));
 
 { // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the reaper still stops that
   // child. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is then
-  // SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does
+  // SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does. "nopath": a bare name started with no
+  // PATH in its environment, which spawn finds on the system's default path, as an ffmpeg started that way is
   const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
   writeFileSync(script, `import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
@@ -1198,16 +1199,20 @@ cp.spawn = (cmd, args, o) => {
   return ch;
 };
 const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
-spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
+if (process.argv[2] === "nopath") spawnChild("sh", ["-c", "trap '' TERM HUP INT PIPE; while :; do sleep 1; done", "mid-spawn"], { stdio: "ignore", env: {} });
+else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
 `);
-  rmSync(at, { force: true });
-  const ch = spawn(process.execPath, ["--no-install", script], { stdio: "ignore" });
-  const started = await until(() => existsSync(at) && readFileSync(at, "utf8").length > 0, 15_000), child = started ? Number(readFileSync(at, "utf8")) : 0;
-  ch.kill("SIGKILL");
   const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const gone = started && await until(() => !up(child), 5000);
-  if (child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
-  check("a process killed outright after starting a child but before listing it: its reaper still stops that child", started && gone, { started, child, gone });
+  for (const mode of ["path", "nopath"]) {
+    rmSync(at, { force: true });
+    const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
+    const started = await until(() => existsSync(at) && readFileSync(at, "utf8").length > 0, 15_000), child = started ? Number(readFileSync(at, "utf8")) : 0;
+    ch.kill("SIGKILL");
+    const gone = started && await until(() => !up(child), 5000);
+    if (child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+    check(mode === "path" ? "a process killed outright after starting a child but before listing it: its reaper still stops that child"
+      : "  the same for a bare name started with no PATH in its environment (found on the system's default path)", started && gone, { started, child, gone });
+  }
 }
 { // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the
   // command runs; and a command exec cannot find fails as spawn does ('error' with its code), with no child started
@@ -1224,9 +1229,11 @@ spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGI
     const ch = spawnChild(cmd, [], { stdio: "ignore" });
     ch.once("error", (e: any) => done(e.code)); ch.once("exit", (code) => done(`exit ${code}`));
   });
-  const codes = [await errOf("agentcut-no-such-command"), await errOf(join(tmp, "no-such-file")), await errOf(noExec)];
-  check("a command that cannot be run fails as spawn does, with no child: 'error' ENOENT by name and by path, EACCES for a file that is not executable",
-    codes.join() === "ENOENT,ENOENT,EACCES", codes);
+  const noInterp = join(tmp, "no-interpreter");
+  writeFileSync(noInterp, "#!/nonexistent/interpreter\n", { mode: 0o755 });
+  const codes = [await errOf("agentcut-no-such-command"), await errOf(join(tmp, "no-such-file")), await errOf(noExec), await errOf(noInterp)];
+  check("a command that cannot be run fails as spawn does, with no child: 'error' ENOENT by name and by path, EACCES for a file that is not executable, ENOENT for a script whose #! interpreter is missing",
+    codes.join() === "ENOENT,ENOENT,EACCES,ENOENT", codes);
 }
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
