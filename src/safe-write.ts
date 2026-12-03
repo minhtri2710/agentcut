@@ -154,7 +154,14 @@ export function commit(tmp: string, file: string) {
     catch (e: any) {
       // Windows reports a directory there as EPERM
       if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
-      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() - t0 >= RENAME_WAIT_MS) throw notWritable(e) ?? e;
+      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() - t0 >= RENAME_WAIT_MS) {
+        if (process.platform === "win32" && e.code === "EBUSY") {
+          const dir = dirname(resolve(file));
+          throw new EditError(`cannot write in ${dir} (EBUSY)`, "not_writable",
+            `close any program using ${file}, then retry`, file);
+        }
+        throw notWritable(e) ?? e;
+      }
       Atomics.wait(SLEEP, 0, 0, wait);
     }
   }
