@@ -1196,36 +1196,41 @@ console.log(JSON.stringify({ pid, code, hint }));
   // "urlcwd": a relative executable with a file: URL cwd (SpawnOptions.cwd), which findable() resolves via fileURLToPath.
   const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
   const utf8Dir = join(tmp, "andré"), utf8Sh = join(utf8Dir, "sh"), utf8Script = join(tmp, "utf8-shebang");
+  const relScript = join(tmp, "rel-shebang");
   mkdirSync(utf8Dir, { recursive: true });
   symlinkSync("/bin/sh", utf8Sh);
   writeFileSync(utf8Script, `#!${utf8Sh}\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  writeFileSync(relScript, `#!./andré/sh\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
   writeFileSync(script, `import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 const cp = createRequire(import.meta.url)("node:child_process"), real = cp.spawn;
 cp.spawn = (cmd, args, o) => {
   const ch = real(cmd, args, o);
-  if (args?.includes("mid-spawn")) { writeFileSync(${JSON.stringify(at)}, String(ch.pid)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+  if (args?.includes("mid-spawn") && typeof ch.pid === "number" && ch.pid > 0) { writeFileSync(${JSON.stringify(at)}, String(ch.pid)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
   return ch;
 };
 const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
 if (process.argv[2] === "nopath") spawnChild("sh", ["-c", "trap '' TERM HUP INT PIPE; while :; do sleep 1; done", "mid-spawn"], { stdio: "ignore", env: {} });
 else if (process.argv[2] === "utf8") spawnChild(${JSON.stringify(utf8Script)}, ["mid-spawn"], { stdio: "ignore" });
 else if (process.argv[2] === "urlcwd") spawnChild("./utf8-shebang", ["mid-spawn"], { stdio: "ignore", cwd: pathToFileURL(${JSON.stringify(tmp)}) });
+else if (process.argv[2] === "relinterp") spawnChild("./rel-shebang", ["mid-spawn"], { stdio: "ignore", cwd: ${JSON.stringify(tmp)} });
 else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
 `);
   const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  for (const mode of ["path", "nopath", "utf8", "urlcwd"]) {
+  const readPid = () => { const n = existsSync(at) ? Number(readFileSync(at, "utf8").trim()) : 0; return Number.isInteger(n) && n > 0 ? n : 0; };
+  for (const mode of ["path", "nopath", "utf8", "urlcwd", "relinterp"]) {
     rmSync(at, { force: true });
     const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
-    const started = await until(() => existsSync(at) && readFileSync(at, "utf8").length > 0, 15_000), child = started ? Number(readFileSync(at, "utf8")) : 0;
+    const started = await until(() => readPid() > 0, 15_000), child = started ? readPid() : 0;
     ch.kill("SIGKILL");
-    const gone = started && await until(() => !up(child), 5000);
+    const gone = started && child > 0 && await until(() => !up(child), 5000);
     if (!gone && child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
     check(mode === "path" ? "a process killed outright after starting a child but before listing it: the gate stops it before it runs"
       : mode === "nopath" ? "  the same for a bare name started with no PATH in its environment (found on the system's default path)"
       : mode === "utf8" ? "  the same for a #! script whose interpreter path has non-ASCII UTF-8 characters"
-      : "  the same for a relative executable with a file: URL cwd", started && gone, { started, child, gone });
+      : mode === "urlcwd" ? "  the same for a relative executable with a file: URL cwd"
+      : "  the same for a #! script whose relative interpreter is resolved from the child's cwd", started && gone, { started, child, gone });
   }
 }
 { // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the

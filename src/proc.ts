@@ -125,8 +125,16 @@ function shebang(f: string): Buffer | null {
 /** Whether spawn would start `cmd`, as exec looks it up: a path with a slash from `cwd` (string or file: URL), a bare name on `env`'s PATH
  *  (unset: the system's default, /usr/bin:/bin); an executable file, and for a script its #! interpreter too (exec fails with ENOENT when that is missing). */
 function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.ProcessEnv | undefined) {
-  const runnable = (f: string) => { if (!exe(f)) return false; const interp = shebang(f); return !interp || exe(interp); };
   const dir = cwd instanceof URL ? fileURLToPath(cwd) : (cwd ?? ".");
+  const base = Buffer.from(resolve(dir));
+  const runnable = (f: string) => {
+    if (!exe(f)) return false;
+    const interp = shebang(f);
+    if (!interp) return true;
+    // Resolve a relative #! interpreter against the child's cwd (matching kernel execve), keeping raw bytes intact
+    const target = interp[0] === 0x2f ? interp : Buffer.concat([base, Buffer.from("/"), interp]);
+    return exe(target);
+  };
   if (cmd.includes("/")) return runnable(resolve(dir, cmd));
   return ((env ?? process.env).PATH ?? "/usr/bin:/bin").split(delimiter).some((d) => runnable(resolve(dir, d || ".", cmd)));
 }
