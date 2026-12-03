@@ -140,10 +140,31 @@ export async function removeTemp(path: string) {
   }
 }
 
-/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */
+/** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
+ *  within 1.1 s under four readers in a tight loop. */
+const RENAME_WAIT_MS = 5000;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
+ *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
+ *  RENAME_WAIT_MS, then refused with not_writable. */
 export function commit(tmp: string, file: string) {
-  try { renameSync(tmp, file); }
-  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file) ? refuse(file) : notWritable(e) ?? e; } // Windows reports a directory there as EPERM
+  for (let wait = 1, t0 = Date.now(); ; wait = Math.min(wait * 2, 50)) {
+    try { renameSync(tmp, file); return; }
+    catch (e: any) {
+      // Windows reports a directory there as EPERM
+      if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
+      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() - t0 >= RENAME_WAIT_MS) {
+        if (process.platform === "win32" && e.code === "EBUSY") {
+          const dir = dirname(resolve(file));
+          throw new EditError(`cannot write in ${dir} (EBUSY)`, "not_writable",
+            `close any program using ${file}, then retry`, file);
+        }
+        throw notWritable(e) ?? e;
+      }
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
 }
 /** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
 function isDirectory(file: string) {
@@ -181,7 +202,6 @@ export function linkRefusal(e: { code?: string }): EditError | null {
     "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
 }
 
-const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 /** Remove a temp the probe or the lock code made, whose outcome (the link's) stands either way. A name another program holds a moment (a
  *  scanner; Windows) is retried for about 70 ms; a temp that stays is inert, but nothing sweeps it: say so. */
 function dropTemp(path: string) {
