@@ -94,16 +94,26 @@ function guard() {
 /** The pid of this process's reaper (none before its first child, and none on Windows). */
 export const reaperPid = () => reaper?.ch.pid;
 
-const exe = (f: string) => { try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; } };
-/** The first bytes of `f` ("" if it cannot be read). */
-function head(f: string) {
+const exe = (f: string | Buffer) => { try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; } };
+/** The #! interpreter path as raw bytes (or null if `f` is not a #! script or cannot be read): raw bytes match the kernel's execve lookup
+ *  even when the path contains non-ASCII UTF-8 (or non-UTF-8) bytes. */
+function shebang(f: string): Buffer | null {
   let fd: number | undefined;
-  try { fd = openSync(f, "r"); const b = Buffer.alloc(256); return b.toString("latin1", 0, readSync(fd, b, 0, 256, 0)); } catch { return ""; } finally { if (fd !== undefined) closeSync(fd); }
+  try {
+    fd = openSync(f, "r");
+    const b = Buffer.alloc(256), n = readSync(fd, b, 0, 256, 0);
+    if (n < 2 || b[0] !== 0x23 || b[1] !== 0x21) return null; // "#!"
+    let i = 2;
+    while (i < n && (b[i] === 0x20 || b[i] === 0x09)) i++; // spaces/tabs
+    let j = i;
+    while (j < n && b[j] !== 0x20 && b[j] !== 0x09 && b[j] !== 0x0a && b[j] !== 0x0d) j++;
+    return j > i ? b.subarray(i, j) : null;
+  } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
 }
 /** Whether spawn would start `cmd`, as exec looks it up: a path with a slash from `cwd`, a bare name on `env`'s PATH (unset: the system's default,
  *  /usr/bin:/bin); an executable file, and for a script its #! interpreter too (exec fails with ENOENT when that is missing). */
 function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.ProcessEnv | undefined) {
-  const runnable = (f: string) => { if (!exe(f)) return false; const m = /^#![ \t]*(\S+)/.exec(head(f)); return !m || exe(m[1]); };
+  const runnable = (f: string) => { if (!exe(f)) return false; const interp = shebang(f); return !interp || exe(interp); };
   const dir = String(cwd ?? ".");
   if (cmd.includes("/")) return runnable(resolve(dir, cmd));
   return ((env ?? process.env).PATH ?? "/usr/bin:/bin").split(delimiter).some((d) => runnable(resolve(dir, d || ".", cmd)));
