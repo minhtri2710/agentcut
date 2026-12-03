@@ -122,11 +122,11 @@ function shebang(f: string): Buffer | null {
     return j > i ? b.subarray(i, j) : null;
   } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
 }
-/** Whether spawn would start `cmd`, as exec looks it up: a path with a slash from `cwd`, a bare name on `env`'s PATH (unset: the system's default,
- *  /usr/bin:/bin); an executable file, and for a script its #! interpreter too (exec fails with ENOENT when that is missing). */
+/** Whether spawn would start `cmd`, as exec looks it up: a path with a slash from `cwd` (string or file: URL), a bare name on `env`'s PATH
+ *  (unset: the system's default, /usr/bin:/bin); an executable file, and for a script its #! interpreter too (exec fails with ENOENT when that is missing). */
 function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.ProcessEnv | undefined) {
   const runnable = (f: string) => { if (!exe(f)) return false; const interp = shebang(f); return !interp || exe(interp); };
-  const dir = String(cwd ?? ".");
+  const dir = cwd instanceof URL ? fileURLToPath(cwd) : (cwd ?? ".");
   if (cmd.includes("/")) return runnable(resolve(dir, cmd));
   return ((env ?? process.env).PATH ?? "/usr/bin:/bin").split(delimiter).some((d) => runnable(resolve(dir, d || ".", cmd)));
 }

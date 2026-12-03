@@ -1188,11 +1188,12 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
-{ // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the reaper still stops that
-  // child. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is then
-  // SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does. "nopath": a bare name started with no
+{ // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the gate's EOF stops it
+  // before it runs. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is
+  // then SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does. "nopath": a bare name started with no
   // PATH in its environment, which spawn finds on the system's default path, as an ffmpeg started that way is. "utf8": a #! script whose
-  // interpreter path has non-ASCII UTF-8 characters (e.g. a whisper console script in a user's venv), which head() must decode as UTF-8
+  // interpreter path has non-ASCII UTF-8 characters (e.g. a whisper console script in a user's venv), which shebang() keeps as raw bytes.
+  // "urlcwd": a relative executable with a file: URL cwd (SpawnOptions.cwd), which findable() resolves via fileURLToPath.
   const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
   const utf8Dir = join(tmp, "andré"), utf8Sh = join(utf8Dir, "sh"), utf8Script = join(tmp, "utf8-shebang");
   mkdirSync(utf8Dir, { recursive: true });
@@ -1200,6 +1201,7 @@ console.log(JSON.stringify({ pid, code, hint }));
   writeFileSync(utf8Script, `#!${utf8Sh}\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
   writeFileSync(script, `import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 const cp = createRequire(import.meta.url)("node:child_process"), real = cp.spawn;
 cp.spawn = (cmd, args, o) => {
   const ch = real(cmd, args, o);
@@ -1209,19 +1211,21 @@ cp.spawn = (cmd, args, o) => {
 const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
 if (process.argv[2] === "nopath") spawnChild("sh", ["-c", "trap '' TERM HUP INT PIPE; while :; do sleep 1; done", "mid-spawn"], { stdio: "ignore", env: {} });
 else if (process.argv[2] === "utf8") spawnChild(${JSON.stringify(utf8Script)}, ["mid-spawn"], { stdio: "ignore" });
+else if (process.argv[2] === "urlcwd") spawnChild("./utf8-shebang", ["mid-spawn"], { stdio: "ignore", cwd: pathToFileURL(${JSON.stringify(tmp)}) });
 else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
 `);
   const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  for (const mode of ["path", "nopath", "utf8"]) {
+  for (const mode of ["path", "nopath", "utf8", "urlcwd"]) {
     rmSync(at, { force: true });
     const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
     const started = await until(() => existsSync(at) && readFileSync(at, "utf8").length > 0, 15_000), child = started ? Number(readFileSync(at, "utf8")) : 0;
     ch.kill("SIGKILL");
     const gone = started && await until(() => !up(child), 5000);
-    if (child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
-    check(mode === "path" ? "a process killed outright after starting a child but before listing it: its reaper still stops that child"
+    if (!gone && child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+    check(mode === "path" ? "a process killed outright after starting a child but before listing it: the gate stops it before it runs"
       : mode === "nopath" ? "  the same for a bare name started with no PATH in its environment (found on the system's default path)"
-      : "  the same for a #! script whose interpreter path has non-ASCII UTF-8 characters", started && gone, { started, child, gone });
+      : mode === "utf8" ? "  the same for a #! script whose interpreter path has non-ASCII UTF-8 characters"
+      : "  the same for a relative executable with a file: URL cwd", started && gone, { started, child, gone });
   }
 }
 { // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the
