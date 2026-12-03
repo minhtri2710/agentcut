@@ -3,10 +3,10 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { check, failures, removeTmp } from "./harness.ts";
@@ -177,6 +177,31 @@ for (const L of launchers) {
     });
     named("a result larger than the pipe buffer arrives whole", slow.ok, slow.len);
   }
+}
+
+// the binary copied on its own, with nothing beside it. On Windows Skia lays out text with the ICU data in icudtl.dat beside the exe, which the
+// binary cannot carry: a copy without it refuses every command (a text clip, and info, which draws nothing) with one JSON error that names the
+// file, and saves nothing; mcp keeps stdout for the protocol and names it on stderr. Elsewhere Skia needs no file beside the binary
+{
+  const lone = join(tmp, "lone"), P = join(tmp, "lone-proj");
+  mkdirSync(lone);
+  const exe = join(lone, basename(binary));
+  copyFileSync(binary, exe);
+  cli([binary], ["init", P, "--preset", "square"], tmp);
+  const runLone = (args: string[]) => {
+    const r = spawnSync(exe, [...args, "-p", P], { cwd: tmp, env: env(), encoding: "utf8", timeout: 30_000 });
+    let json: any = null; try { json = JSON.parse(r.stdout); } catch { /* checked below */ }
+    return { status: r.status, json, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) };
+  };
+  const a = runLone(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", id: "t1", text: "ệ", at: 0, duration: 1 }]), "--revision", "0"]), i = runLone(["info"]);
+  // stdin is empty, so a server that starts stops at once
+  const m = spawnSync(exe, ["mcp"], { cwd: tmp, env: env(), encoding: "utf8", input: "", timeout: 30_000 });
+  const mcp = { status: m.status, out: m.stdout.slice(0, 300), err: m.stderr.slice(-300) };
+  const revision = JSON.parse(readFileSync(join(P, "project.json"), "utf8")).revision;
+  const refused = (r: typeof a) => r.status === 1 && r.json?.ok === false && r.json.error?.code === "missing_dependency" && /icudtl\.dat/.test(r.json.error.hint ?? "");
+  if (process.platform === "win32") check("[binary] alone without icudtl.dat: a text clip and info are both refused with exit 1 and one JSON error (missing_dependency) whose hint names icudtl.dat; mcp exits 1 with stdout empty, naming it on stderr; nothing saved",
+    refused(a) && refused(i) && mcp.status === 1 && mcp.out === "" && /icudtl\.dat/.test(mcp.err) && revision === 0, { a, i, mcp, revision });
+  else check("[binary] alone, nothing beside it: a text clip is applied, info answers and mcp starts", a.status === 0 && a.json?.ok === true && i.status === 0 && mcp.status === 0 && mcp.out === "" && revision === 1, { a, i, mcp, revision });
 }
 
 // a failed ffmpeg spawn: the loudness of a finished render is left unknown, the process does not die on an unhandled 'error' event
