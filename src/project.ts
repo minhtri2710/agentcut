@@ -321,9 +321,14 @@ export class Project {
    *  there would point undo/redo/prune at files outside the history. Same intent as cache.ts areaRoot (:28-35, a realpath check of
    *  a cache area, code unsafe_cache_dir); the two are not merged because that one resolves a path and this one refuses to create through a link. */
   private stack(name: string) { return this.plainDir(".agentcut", "history", name); }
-  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed. */
-  private entries(name: string) {
-    const d = this.stack(name), out: string[] = [];
+  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed.
+   *  When `create` is false (read-only listing such as history()), the stack path is validated with checkDir without creating missing dirs,
+   *  so a concurrent reader never recreates a redo dir that save() moved aside during a write. */
+  private entries(name: string, create = true) {
+    const d = join(this.root, ".agentcut", "history", name);
+    if (create) this.plainDir(".agentcut", "history", name);
+    else { checkDir(this.root, d); if (!existsSync(d)) return []; }
+    const out: string[] = [];
     for (const e of readdirSync(d, { withFileTypes: true })) {
       if (!Project.ENTRY.test(e.name)) continue;
       if (!e.isFile()) throw new EditError(`.agentcut/history/${name}/${e.name} is not a regular file (symlink?)`, "unsafe_path", "AgentCut never reads or deletes history through symlinks: remove it");
@@ -416,7 +421,7 @@ export class Project {
   history() {
     const listed = new Set<string>();
     let beside: Beside | undefined;
-    const list = (n: string) => this.entries(n).slice(-20).map((p): HistoryEntry => {
+    const list = (n: string) => this.entries(n, false).slice(-20).map((p): HistoryEntry => {
       listed.add(p);
       let key: string | undefined;
       try {

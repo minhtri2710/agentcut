@@ -2,7 +2,7 @@
 // Run: bun tests/smoke.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
 import { check, failures, ff, removeTmp } from "./harness.ts";
@@ -494,6 +494,22 @@ for (let i = 0; i < Number(n); i++) {
   const ecodes = await race("events", 400);
   const ids = new Set(readFileSync(evFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
   check("two processes appending events while one trims events.jsonl: no event is lost", ecodes.every((c) => c === 0) && ids.size === 800 && statSync(evFile).size < 5 * 1024 * 1024, { ecodes, kept: ids.size, size: statSync(evFile).size });
+  // an event that cannot be recorded is dropped (feedback never breaks the tool), but never silently: the lock held past the wait (by this live
+  // process), and an append that fails (events.jsonl is a directory) each leave a line on stderr naming the event's type and why
+  const dropHome = join(tmp, "home-drop"), dropFb = join(dropHome, "feedback"), recorder = join(tmp, "record-one.ts");
+  writeFileSync(recorder, `const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); F.recordEvent({ type: "dropme" });`);
+  const record = () => {
+    const r = spawnSync(process.execPath, ["--no-install", recorder], { env: { ...process.env, AGENTCUT_HOME: dropHome }, encoding: "utf8" });
+    return { status: r.status, err: r.stderr.trim() };
+  };
+  mkdirSync(dropFb, { recursive: true });
+  writeFileSync(join(dropFb, "lock"), `${process.pid} ${"0".repeat(16)} ${hostname()}`);
+  const held = record();
+  rmSync(join(dropFb, "lock"));
+  mkdirSync(join(dropFb, "events.jsonl"));
+  const failed = record();
+  const reported = (r: typeof held, code: string) => r.status === 0 && /event 'dropme' was not recorded/.test(r.err) && r.err.includes(code);
+  check("an event that cannot be recorded is reported on stderr with why: a lock held past the wait, and an append that fails", reported(held, "locked") && reported(failed, "unsafe_path"), { held, failed });
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");
