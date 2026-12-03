@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { procTable } from "../scripts/proc-table.ts";
+import { ARGS, fakeBin } from "./fake-bin.ts";
 import { check, failures, removeTmp } from "./harness.ts";
 
 const root = resolve(import.meta.dir, "..");
@@ -307,7 +309,7 @@ setInterval(() => {}, 1000);
   for (let i = 0; i < 60 && left.length; i++) { await new Promise((res) => setTimeout(res, 50)); left = listed.filter(alive); }
   for (const p of left) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
   check("a hung suite fails at its deadline, named with the deadline; it and its child are killed; the next suite still runs",
-    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("2s") && r.stdout.includes("ok suite ran"),
+    r.status === 1 && secs < 20 && listed.length === 2 && !left.length && r.stderr.includes(hang) && r.stderr.includes("timed out after 2s") && r.stdout.includes("ok suite ran"),
     { status: r.status, signal: r.signal, secs, listed, left, err: r.stderr.slice(-400), out: r.stdout.slice(-200) });
   // a kill that is refused (not a process already gone) is reported by pid, not counted as done: a preload makes every SIGKILL after the suite's own one fail with EPERM
   // refuser(k): a preload under which every SIGKILL from the k-th one on (0: the first) throws EPERM
@@ -345,9 +347,98 @@ console.log("refused suite up: " + alive(pid));
     rs.status === 1 && secs1 < 20 && stuck.length === 2 && sErr.includes(`could not be killed: ${stuck[0]} (EPERM)`) && sOut.includes("refused suite up: true"),
     { status: rs.status, signal: rs.signal, secs1, stuck, err: sErr.slice(-400), out: sOut.slice(-200) });
   // --timeout with no value, or a deadline a timer cannot hold (past 2^31-1 ms, which would fire at once), is a usage error and runs nothing
-  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
-  check("--timeout with no value, or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
+  const usage = [[ok, "--timeout"], ["--timeout", "1e10", ok], ["--timeout", "Infinity", ok], ["--timeout=", ok], ["--timeout=1e10", ok]].map((a) => spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), ...a], { encoding: "utf8", timeout: 30_000 }));
+  check("--timeout with no value (--timeout, --timeout=), or past the timer limit (1e10 s, Infinity), is a usage error: exit 2 and no suite runs",
     usage.every((u) => u.status === 2 && !u.stdout.includes("ok suite ran") && u.stderr.includes("--timeout takes")), usage.map((u) => ({ status: u.status, out: u.stdout.slice(-120), err: u.stderr.slice(-160) })));
+  // --timeout=N is the deadline, not a suite path
+  const eq = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout=30", ok], { encoding: "utf8", timeout: 30_000 });
+  check("--timeout=30 sets the deadline: the one suite given runs and passes", eq.status === 0 && eq.stdout.includes("ok suite ran") && /all 1 suites passed/.test(eq.stdout), { status: eq.status, out: eq.stdout.slice(-200), err: eq.stderr.slice(-200) });
+  // On Windows a process that started before the suite but names the suite's pid as its parent is not the suite's child: ParentProcessId keeps an
+  // exited parent's pid, which a later process may get (diag #87). A stand-in for the process table lists such a decoy, and the suite's real child,
+  // under the suite, with their start times. POSIX re-parents an orphan and the table has no start times, so there every process listed under the
+  // suite is its child and is killed, the decoy too.
+  const win = process.platform === "win32", bin = join(d, "table-bin"), decoyF = join(d, "decoy"), modeF = join(d, "table-mode");
+  fakeBin(bin, win ? "powershell" : "ps", `${ARGS}const [suite, child] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), decoy = Number(fs.readFileSync(${JSON.stringify(decoyF)}, "utf8"));
+const undated = fs.readFileSync(${JSON.stringify(modeF)}, "utf8") === "undated", now = Date.now();
+console.log([[suite, 1, now - 10000], [child, suite, undated ? NaN : now], [decoy, suite, now - 3600000]].map(([p, pp, t]) => p + " " + pp + (${win} ? " " + t : "")).join("\\n") + (${win} ? "\\nend" : ""));`);
+  const runDecoy = async (mode: "dated" | "undated") => {
+    const decoy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    writeFileSync(decoyF, String(decoy.pid)); writeFileSync(modeF, mode);
+    rmSync(pids, { force: true });
+    const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", hang], { encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+    const sc = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number) : [];
+    let up = sc.filter(alive);
+    for (let i = 0; i < 60 && up.length > (mode === "undated" ? 1 : 0); i++) { await new Promise((res) => setTimeout(res, 50)); up = sc.filter(alive); }
+    const decoyUp = alive(decoy.pid!);
+    for (const p of [...sc, decoy.pid!]) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+    return { status: r.status, sc, up, decoyUp, err: r.stderr.slice(-400) };
+  };
+  const dated = await runDecoy("dated");
+  check(win ? "a hung suite is killed with its real child, but not a process that started before it and names its pid as parent (a reused pid)"
+    : "a hung suite is killed with every process listed under it (POSIX re-parents an orphan, so the decoy is a child there)",
+    dated.status === 1 && dated.sc.length === 2 && !dated.up.length && dated.decoyUp === win && dated.err.includes("timed out after 2s") && dated.err.includes("it and its child processes were killed"), dated);
+  if (win) { // only Windows reads start times: a process whose start cannot be read is not killed, and the failure names it
+    const und = await runDecoy("undated");
+    check("a process listed under a hung suite whose start cannot be read is left alone, and the failure names it as left running",
+      und.status === 1 && und.up.length === 1 && und.up[0] === und.sc[1] && und.decoyUp && und.err.includes(`could not be dated, so were left running: ${und.sc[1]}`), und);
+  }
+  // a suite that ends by itself while the deadline's table lookup still runs: the runner reports only once that kill is done (as the last suite,
+  // it must not exit before). The stand-in table answers 1.5 s late, after the suite has exited, and writes `looked` when done. On POSIX a row for
+  // the suite's pid whose parent is the runner is the suite as ps read it, so its listed child is its child: that child is killed. A row for that pid
+  // under another parent is another process that took the pid: nothing under it is touched, however old it looks (a wall clock stepped back makes a
+  // new process look old). On Windows the exited suite's child is not dated against it, so it is left running and named
+  const lateRun = async (other: boolean) => {
+    const lateBin = join(d, "late-bin"), looked = join(d, "looked"), late = join(d, "late.ts");
+    fakeBin(lateBin, win ? "powershell" : "ps", `${ARGS}await new Promise((r) => setTimeout(r, 1500));
+const [suite, child, runner] = fs.readFileSync(${JSON.stringify(pids)}, "utf8").split(" ").map(Number), now = Date.now();
+const other = fs.existsSync(${JSON.stringify(join(d, "other"))});
+console.log([[suite, other ? 1 : runner, now - 10000], [child, suite, now]].map(([p, pp, t]) => p + " " + pp + (${win} ? " " + t : "")).join("\\n") + (${win} ? "\\nend" : ""));
+fs.writeFileSync(${JSON.stringify(looked)}, "");
+${win ? "setInterval(() => {}, 1000);" : ""}`);
+    writeFileSync(late, `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+writeFileSync(${JSON.stringify(pids)}, process.pid + " " + c.pid + " " + process.ppid);
+setTimeout(() => process.exit(0), 2500);
+`);
+    rmSync(pids, { force: true }); rmSync(looked, { force: true });
+    if (other) writeFileSync(join(d, "other"), ""); else rmSync(join(d, "other"), { force: true });
+    const r = spawnSync(process.execPath, ["--no-install", resolve(root, "scripts/test.ts"), "--timeout", "2", late], { encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: `${lateBin}${delimiter}${process.env.PATH}` } });
+    const doneFirst = existsSync(looked), sc = existsSync(pids) ? readFileSync(pids, "utf8").split(" ").map(Number).slice(0, 2) : [];
+    let childUp = sc.length === 2 && alive(sc[1]);
+    for (let i = 0; i < 60 && childUp && !other && !win; i++) { await new Promise((res) => setTimeout(res, 50)); childUp = alive(sc[1]); }
+    for (const p of sc) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+    return { status: r.status, doneFirst, sc, childUp, err: r.stderr.slice(-400) };
+  };
+  {
+    const l = await lateRun(false);
+    check(win ? "a suite that ends by itself during the deadline's table lookup: the runner reports once the lookup is done, says it ended by itself, and leaves its undated child running, named"
+      : "a suite that ends by itself during the deadline's table lookup: the runner reports once the lookup is done, says it ended by itself, and kills the child the table listed under it",
+      l.status === 1 && l.doneFirst && l.sc.length === 2 && l.err.includes("timed out after 2s") && l.err.includes("ended by itself")
+        && (win ? l.childUp && l.err.includes(`could not be dated, so were left running: ${l.sc[1]}`) : !l.childUp && l.err.includes("listed under it were killed")), l);
+  }
+  if (!win) {
+    const l = await lateRun(true);
+    check("a suite that ends by itself during the lookup, its pid listed under another parent (another process took it) that looks older than the deadline: nothing under that pid is killed, and no kill is claimed",
+      l.status === 1 && l.doneFirst && l.sc.length === 2 && l.childUp && l.err.includes("ended by itself") && !l.err.includes("were killed"), l);
+  }
+  // the real lookup (ps, or PowerShell on Windows): it lists this process under its parent, and on Windows with its start time; a start of 0 or 1970
+  // for every process would pass the stand-in rows yet drop the reused-pid guard. The 10 s bound leaves room for a loaded or scanning runner
+  const table = await procTable(), self = table?.rows.find(([p]) => p === process.pid), began = performance.timeOrigin;
+  check(win ? "the runner's process table lists this process under its parent, with its real start time" : "the runner's process table lists this process under its parent",
+    !!self && self[1] === process.ppid && (!win || (self[2] > began - 10_000 && self[2] <= Date.now())), { self, began, ppid: process.ppid });
+  if (win) { // Windows reuses a pid once no handle to its process is left: the lookup holds one to every process it listed until release(), so a pid
+    // it listed cannot name another process before the runner's kills. Its PowerShell (a child of this process) is still listed by a second lookup,
+    // which adds its own; once released, that second one is gone from a third
+    const mine = (t?: { rows: number[][] }) => t?.rows.filter(([, pp]) => pp === process.pid).map(([p]) => p) ?? [];
+    const during = await procTable(), first = mine(table), second = mine(during).filter((p) => !first.includes(p));
+    during?.release(); table?.release();
+    let after = await procTable();
+    for (let i = 0; i < 10 && mine(after).some((p) => second.includes(p)); i++) { after?.release(); await new Promise((res) => setTimeout(res, 50)); after = await procTable(); }
+    after?.release();
+    check("the Windows process table holds every process it listed until released: its lookup stays up while the table is used and ends on release",
+      first.length > 0 && first.every((p) => mine(during).includes(p)) && second.length === 1 && !mine(after).some((p) => second.includes(p)), { first, during: mine(during), after: mine(after) });
+  } else table?.release();
 }
 if (process.platform !== "win32") { // the process table cannot be read (a ps that never returns): the deadline still kills the suite, after the lookup's 20 s bound. POSIX only: Windows reads it with PowerShell
   const d = join(tmp, "runner-ps"), bin = join(d, "bin"), pids = join(d, "pids"), hang = join(d, "hang.ts");
