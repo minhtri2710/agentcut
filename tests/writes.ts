@@ -833,11 +833,10 @@ catch (e) { process.stdout.write(JSON.stringify({ code: e.code, isEdit: e instan
   const pre = join(tmp, "redo-ro-preload.ts"), main = join(tmp, "redo-ro-main.ts");
   writeFileSync(pre, `import { createRequire } from "node:module";
 const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, projFile = process.env.PROJ_FILE;
-let hooked = false;
+let called = false;
 fs.renameSync = (a, b) => {
-  if (!hooked && b === projFile) {
-    hooked = true;
-    globalThis.onProjectWrite?.();
+  if (b === projFile) {
+    if (!called) { called = true; globalThis.onProjectWrite?.(); }
     throw Object.assign(new Error("EPERM: busy"), { code: "EPERM", path: b });
   }
   return rename(a, b);
