@@ -195,7 +195,6 @@ export function linkRefusal(e: { code?: string }): EditError | null {
     "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
 }
 
-const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 /** Remove a temp the probe or the lock code made, whose outcome (the link's) stands either way. A name another program holds a moment (a
  *  scanner; Windows) is retried for about 70 ms; a temp that stays is inert, but nothing sweeps it: say so. */
 function dropTemp(path: string) {
