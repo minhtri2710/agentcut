@@ -1030,6 +1030,33 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { message: "hi" } });
       check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
     } finally { process.env.PATH = PATH; }
+    // a start the reaper's guard refuses (here: a runtime dir with mode 0755) is an error of the call, thrown before anything starts, as a missing
+    // CLI is: the page gets it as the POST's answer. A rejection after startChat answered `started` would go unhandled and end the editor. Run in a
+    // child presented as linux (the guard is POSIX's), its own uid stubbed where the OS has none, with no reaper started yet. As linux, the
+    // CLI lookup takes the name as given (no .exe), so a file named claude stands first on its PATH; the guard refuses before it would start
+    {
+      const rt = join(tmp, "chat-rt"), root = join(tmp, "chat-refused"), script = join(tmp, "chat-refused.ts"), named = join(tmp, "chat-refused-bin");
+      mkdirSync(rt); mkdirSync(root); mkdirSync(named);
+      writeFileSync(join(named, "claude"), "", { mode: 0o755 });
+      writeFileSync(script, `import { chmodSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+Object.defineProperty(process, "platform", { value: "linux" });
+process.getuid ??= () => 4242;
+const dir = join(${JSON.stringify(rt)}, "agentcut-" + process.getuid()); mkdirSync(dir); chmodSync(dir, 0o755);
+process.env.XDG_RUNTIME_DIR = ${JSON.stringify(rt)};
+let unhandled; process.on("unhandledRejection", (e) => { unhandled = e?.code ?? String(e); });
+const { runChat } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/chat.ts"))});
+let thrown, events = 0;
+try { runChat("claude", ${JSON.stringify(root)}, "hi", undefined, () => events++, new AbortController().signal).finally(() => {}); } catch (e) { thrown = e.code; }
+await new Promise((r) => setTimeout(r, 300));
+console.log(JSON.stringify({ thrown, unhandled, events }));
+process.exit(0);
+`);
+      const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${named}${delimiter}${bin}${delimiter}${PATH}` } });
+      const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-500) }; } })();
+      check("a chat start the reaper's guard refuses (unsafe_runtime_dir) throws before anything starts, as a missing CLI does: no rejection left unhandled, no event",
+        j.thrown === "unsafe_runtime_dir" && j.unhandled === undefined && j.events === 0, j);
+    }
     // pi (a stand-in printing pi's JSON lines) in its scratch folder, its session resumed
     const piArgs = join(tmp, "pi.args");
     fakeBin(bin, "pi", agent(piArgs, null, [{ type: "session", id: "p1" }, { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Pi here" }, { type: "toolCall", name: "codemode", arguments: { code: "x" } }] } },

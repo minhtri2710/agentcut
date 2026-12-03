@@ -12,6 +12,7 @@ import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
 import { own } from "./own.ts";
+import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
 import { VERSION } from "./version.ts";
 
@@ -319,7 +320,7 @@ export function shutdown(code: number) {
 const STDERR_WAIT_MS = 20_000;
 export async function startMcp() {
   let server: ReturnType<typeof buildServer>;
-  try { server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
+  try { installComplete(); server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
     // exits from the write callback (as cli.ts emit): a pipe may take the bytes after write() returns, and process.exit() would cut them; a full
     // pipe nobody reads holds that callback back, so it exits after STDERR_WAIT_MS anyway. Never returns, so `agentcut mcp` goes no further
     // shortcut: on Windows the write itself blocks the process on a full pipe, so the timer cannot fire (diag PR #84, run 46578222751; the

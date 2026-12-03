@@ -609,15 +609,18 @@ if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
 } else {
 const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
 let stopped = false;
-if (mode === "stubborn" || mode === "deaf" || mode === "follow") process.on("SIGTERM", () => { stopped = true; appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); }); // the server sent it: its stop has begun
+const stop = () => { if (!stopped) appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); stopped = true; }; // the server sent it: its stop has begun
+if (mode === "stubborn" || mode === "deaf" || mode === "follow") process.on("SIGTERM", stop);
 if (mode !== "deaf" && mode !== "follow") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
 const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
 const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
-// deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL
-enc.on("exit", () => { if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
+// deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL.
+// The group's SIGTERM ends the encoder and reaches this process at once, and either event may run first: an encoder ended by it is the stop (killed by
+// the signal, or ffmpeg's own exit 255 once it traps it, from about 25 ms after its start; its errors exit with other codes)
+enc.on("exit", (code, sig) => { if (mode === "deaf" && (sig || code === 255)) stop(); if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
 }
 `);
 const m12 = join(m, "long.mp4");
@@ -1468,14 +1471,24 @@ console.log("sweep of a dead process's leftovers");
     check(`R5: ${what} keeps a live pid's, impossible pids, near-miss names, symlinks and anything outside the cache and .agentcut/tmp`,
       kept.every((f) => existsSync(f)) && existsSync(join(tmpD, `render-${dead}-lnk123`)) && existsSync(join(outside, "d", "sentinel")), kept.filter((f) => !existsSync(f)));
   }
-  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (read-only parents) are left, prepare and render still succeed
-  if (process.getuid?.() === 0) console.log("  - skipped: running as root, chmod cannot make a directory read-only");
-  else {
+  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (an orphan holding them, a read-only parent) are left,
+  // prepare and render still succeed. The deletes are refused by a stub (EPERM for exactly these entries) in a child, set before it imports the api,
+  // so the row runs the same on every OS and as any user (root ignores a read-only parent)
+  {
     plant(gone);
-    chmodSync(gone[2], 0o555); chmodSync(gone[3], 0o555); chmodSync(cacheD, 0o555); // the stale render and upload dirs cannot lose their files, the cache dir cannot lose its .part files
-    const r1: any = await api.prepare(P6).catch((e) => e), r2: any = await api.render(P6, { out: join(tmp, "sweep-out2.mp4"), quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
-    chmodSync(gone[2], 0o755); chmodSync(gone[3], 0o755); chmodSync(cacheD, 0o755);
-    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", r1.ready === true && r2.frames > 0 && gone.every(existsSync), { r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames, left: gone.filter(existsSync) });
+    const script = join(tmp, "dl04-child.ts");
+    writeFileSync(script, `import { createRequire } from "node:module";
+const req = createRequire(import.meta.url), fs = req("node:fs"), real = fs.rmSync, refused = new Set(${JSON.stringify(gone)});
+fs.rmSync = (p, ...a) => { if (refused.has(p)) throw Object.assign(new Error("EPERM: operation not permitted, rm"), { code: "EPERM" }); return real(p, ...a); };
+req("node:module").syncBuiltinESMExports?.();
+const api = await import(${JSON.stringify(resolve(import.meta.dir, "author-api.ts"))});
+const r1 = await api.prepare(${JSON.stringify(P6)}).catch((e) => e), r2 = await api.render(${JSON.stringify(P6)}, { out: ${JSON.stringify(join(tmp, "sweep-out2.mp4"))}, quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
+process.stdout.write("\\n" + JSON.stringify({ r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames }));
+process.exit(0);
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 120_000 });
+    const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-300) }; } })(), left = gone.filter(existsSync);
+    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", j.r1 === true && j.r2 > 0 && left.length === gone.length, { ...j, left });
     await api.prepare(P6);
     check("R5: the next sweep removes them", gone.every((f) => !existsSync(f)));
   }
