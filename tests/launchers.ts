@@ -3,7 +3,7 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -62,6 +62,11 @@ symlinkSync(join(root, "node_modules"), join(built, "node_modules"), "junction")
 const build = spawnSync(process.execPath, ["--no-install", "scripts/build.ts", "--compile"], { cwd: built, encoding: "utf8", timeout: 300_000 });
 if (build.status !== 0) throw new Error(`bun run build -- --compile failed: ${build.stderr.slice(-800)}`);
 const binary = join(built, "bin", process.platform === "win32" ? "agentcut.exe" : "agentcut");
+// bin/ holds the binary and, on Windows, Skia's ICU data beside it: the compiled binary cannot carry that file, and without it any text the
+// binary draws (a glyph check in apply, a title in a render) aborts it in Skia's text layout
+const binFiles = readdirSync(join(built, "bin")).sort();
+check(`the build's bin/ holds ${process.platform === "win32" ? "agentcut.exe and the icudtl.dat Skia reads beside it" : "only agentcut"}`,
+  JSON.stringify(binFiles) === JSON.stringify(process.platform === "win32" ? ["agentcut.exe", "icudtl.dat"] : ["agentcut"]), binFiles);
 /** [pid, command line] of every running process whose command line contains `marker` */
 const procsWith = (marker: string): [number, string][] => (process.platform === "win32"
   ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], { encoding: "utf8", maxBuffer: 1 << 26 })
