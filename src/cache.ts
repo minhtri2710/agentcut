@@ -127,18 +127,25 @@ export function sweepStale(p: Project) {
  *  unreferenced file. With maxMb: eligible files until the total is <= maxMb - unreferenced first, oldest first, and
  *  referenced ones (rebuilt by prepare) only if that is not enough. A file another process holds open (Windows: its delete fails EBUSY)
  *  is waited for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. */
-export function prune(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: "cache" | "previews"; keep?: string[] } = {}) {
+export function prune(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: "cache" | "previews"; keep?: string[]; waitMs?: number } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
   const es = entries(p, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity;
   const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path)).sort((a, b) => Number(a.referenced) - Number(b.referenced) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
-  const removed: Entry[] = [], held: Entry[] = [], until = Date.now() + IN_USE_WAIT_MS;
+  const removed: Entry[] = [], held: Entry[] = [], until = Date.now() + (o.waitMs ?? IN_USE_WAIT_MS);
   for (const e of eligible) {
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
-    if (!contained(e)) continue;
-    // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use
-    try { whileHeld(() => rmSync(e.path, { force: true }), until, ["EBUSY"]); }
-    catch (x: any) { if (process.platform === "win32" && x?.code === "EBUSY") { held.push(e); continue; } throw x; }
+    // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use.
+    // Containment is rechecked on every attempt inside whileHeld so a directory swapped for a symlink during a retry wait is refused.
+    let deleted = false;
+    try {
+      whileHeld(() => {
+        if (!contained(e)) return;
+        rmSync(e.path, { force: true });
+        deleted = true;
+      }, until, ["EBUSY"]);
+    } catch (x: any) { if (process.platform === "win32" && x?.code === "EBUSY") { held.push(e); continue; } throw x; }
+    if (!deleted) continue;
     total -= e.bytes;
     removed.push(e);
   }
@@ -186,8 +193,8 @@ export function saveDarkMemo(root: string, key: string, frames: Map<number, numb
 }
 
 /** Automatic bound on previews/ after writing `written` (AGENTCUT_PREVIEWS_MAX_MB, default 200; 0 disables): oldest
- *  previews go first, the files just written stay. Outputs elsewhere (-o) are not touched. */
+ *  previews go first, the files just written stay. Outputs elsewhere (-o) are not touched. Non-blocking on busy files (waitMs: 0). */
 export function capPreviews(p: Project, ...written: string[]) {
   const max = PREVIEWS_MAX_MB(), dir = join(p.root, "previews");
-  if (max > 0 && written.some((w) => w.startsWith(dir + sep))) prune(p, { maxMb: max, area: "previews", keep: written });
+  if (max > 0 && written.some((w) => w.startsWith(dir + sep))) prune(p, { maxMb: max, area: "previews", keep: written, waitMs: 0 });
 }

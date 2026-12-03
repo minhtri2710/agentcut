@@ -1597,6 +1597,81 @@ console.log("cache containment (symlinks)");
   check("dir swapped for a symlink after the walk: prune refuses, the outside file survives", swapped && swapCode === "unsafe_cache_dir" && intact() && existsSync(join(outside, name)) && existsSync(join(swapReal, name)), { swapped, swapCode });
   if (swapped) { unlinkSync(swap); rmSync(swapReal, { recursive: true, force: true }); }
   rmSync(join(outside, name), { force: true });
+
+  // a directory swapped for a symlink AFTER a busy EBUSY retry starts: contained() rechecks on every retry attempt and refuses before rmSync runs again.
+  {
+    const sub = join(prev, "retry-swap"), subReal = sub + ".real", target = join(sub, "old.bin"), outFile = join(outside, "old.bin");
+    mkdirSync(sub);
+    writeFileSync(target, Buffer.alloc(1000));
+    writeFileSync(outFile, "keep");
+    const pre = join(tmp, "retry-swap-pre.ts"), main = join(tmp, "retry-swap-main.ts");
+    writeFileSync(pre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const req = createRequire(import.meta.url), fs = req("node:fs"), realRm = fs.rmSync, target = process.env.TARGET;
+let calls = 0;
+fs.rmSync = (p, o) => {
+  if (p === target) {
+    calls++;
+    if (calls === 1) {
+      fs.renameSync(process.env.SUB, process.env.SUB_REAL);
+      fs.symlinkSync(process.env.OUTSIDE, process.env.SUB);
+      throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    }
+  }
+  return realRm(p, o);
+};
+req("node:module").syncBuiltinESMExports?.();
+globalThis.rmCalls = () => calls;
+`);
+    writeFileSync(main, `import { Project } from ${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))};
+import { prune } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
+let code = "";
+try { prune(new Project(process.env.PROJ)); } catch (e) { code = e.code ?? e.message; }
+process.stdout.write(JSON.stringify({ code, calls: globalThis.rmCalls() }));
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+      encoding: "utf8", env: { ...process.env, PROJ: P, TARGET: target, SUB: sub, SUB_REAL: subReal, OUTSIDE: outside },
+    });
+    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+    check("dir swapped for a symlink during a busy prune retry: refused with unsafe_cache_dir on the next attempt, outside file survives",
+      j?.code === "unsafe_cache_dir" && j.calls === 1 && readFileSync(outFile, "utf8") === "keep", { j, status: r.status, err: r.stderr.slice(-300) });
+    rmSync(sub, { force: true }); rmSync(subReal, { recursive: true, force: true }); rmSync(outFile, { force: true });
+  }
+
+  // automatic capPreviews is non-blocking on a busy Windows preview: skips the held file immediately and still evicts another eligible file.
+  {
+    const busy = join(prev, "cap-busy.bin"), next = join(prev, "cap-next.bin"), kept = join(prev, "cap-kept.bin");
+    writeFileSync(busy, Buffer.alloc(120_000)); utimesSync(busy, week - 20, week - 20);
+    writeFileSync(next, Buffer.alloc(120_000)); utimesSync(next, week - 10, week - 10);
+    writeFileSync(kept, Buffer.alloc(120_000));
+    const pre = join(tmp, "cap-busy-pre.ts"), main = join(tmp, "cap-busy-main.ts");
+    writeFileSync(pre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const req = createRequire(import.meta.url), fs = req("node:fs"), realRm = fs.rmSync, busy = process.env.BUSY_FILE;
+let busyCalls = 0;
+fs.rmSync = (p, o) => {
+  if (p === busy) { busyCalls++; throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); }
+  return realRm(p, o);
+};
+req("node:module").syncBuiltinESMExports?.();
+globalThis.busyCalls = () => busyCalls;
+`);
+    writeFileSync(main, `import { existsSync } from "node:fs";
+import { Project } from ${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))};
+import { capPreviews } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
+const t0 = performance.now();
+capPreviews(new Project(process.env.PROJ), process.env.KEPT_FILE);
+const ms = Math.round(performance.now() - t0);
+process.stdout.write(JSON.stringify({ ms, busyCalls: globalThis.busyCalls(), busyLeft: existsSync(process.env.BUSY_FILE), nextGone: !existsSync(process.env.NEXT_FILE), keptLeft: existsSync(process.env.KEPT_FILE) }));
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+      encoding: "utf8", env: { ...process.env, PROJ: P, AGENTCUT_PREVIEWS_MAX_MB: "0.25", BUSY_FILE: busy, NEXT_FILE: next, KEPT_FILE: kept },
+    });
+    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+    check("capPreviews on a busy file is non-blocking (does not wait 5 s) and still evicts the next eligible preview",
+      j?.busyCalls === 1 && j.ms < 1500 && j.busyLeft && j.nextGone && j.keptLeft, { j, status: r.status, err: r.stderr.slice(-300) });
+    rmSync(busy, { force: true }); rmSync(next, { force: true }); rmSync(kept, { force: true });
+  }
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all jobs checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
