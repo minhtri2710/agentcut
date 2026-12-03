@@ -157,6 +157,10 @@ export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[
     }
   }
 }
+/** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
+function isDirectory(file: string) {
+  try { return lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; }
+}
 
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
  *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
@@ -167,11 +171,18 @@ export function commit(tmp: string, file: string) {
       try { renameSync(tmp, file); }
       catch (e: any) {
         // Windows reports a directory there as EPERM
-        if (e.code === "EISDIR" || e.code === "ENOTDIR" || lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) throw refuse(file);
+        if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
         throw e;
       }
     }, Date.now() + IN_USE_WAIT_MS, ["EPERM", "EBUSY", "EACCES"]);
-  } catch (e: any) { throw notWritable(e) ?? e; }
+  } catch (e: any) {
+    if (process.platform === "win32" && e.code === "EBUSY") {
+      const dir = dirname(resolve(file));
+      throw new EditError(`cannot write in ${dir} (EBUSY)`, "not_writable",
+        `close any program using ${file}, then retry`, file);
+    }
+    throw notWritable(e) ?? e;
+  }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
@@ -201,8 +212,23 @@ export function copyFile(src: string, file: string, base?: string) {
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */
 export function linkRefusal(e: { code?: string }): EditError | null {
   if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS"].includes(e.code ?? "")) return null;
-  return new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
-    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)");
+  return Object.assign(new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
+    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
+}
+
+/** Remove a temp the probe or the lock code made, whose outcome (the link's) stands either way. A name another program holds a moment (a
+ *  scanner; Windows) is retried for about 70 ms; a temp that stays is inert, but nothing sweeps it: say so. */
+function dropTemp(path: string) {
+  for (let wait = 10; ; wait *= 2) {
+    try { rmSync(path, { force: true }); return; }
+    catch (e: any) {
+      if (wait > 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
+        return;
+      }
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
 }
 
 /** Prove hard links work in `dir` (a temp file, a link to it, both removed). */
@@ -211,17 +237,18 @@ export function probeLinks(dir: string) {
   createFile(a, "");
   try { linkSync(a, b); }
   catch (e: any) { throw linkRefusal(e) ?? e; }
-  finally { rmSync(a, { force: true }); rmSync(b, { force: true }); }
+  finally { dropTemp(a); dropTemp(b); }
 }
 
 /** Create `file` only if nothing is there (a dangling symlink counts), with the full content already in place: the content is
- *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists. A volume without hard links gives "unsupported_fs". */
+ *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists.
+ *  A volume without hard links gives "unsupported_fs" (its `cause`: the link's error; on Windows a removed `file` still delete pending gives the same EPERM). */
 export function createExclusive(file: string, body: string): boolean {
   const tmp = nameBeside(file);
   createFile(tmp, body);
   try { linkSync(tmp, file); return true; }
   catch (e: any) { if (e.code === "EEXIST") return false; throw linkRefusal(e) ?? e; }
-  finally { rmSync(tmp, { force: true }); }
+  finally { dropTemp(tmp); }
 }
 
 /** Append to `file`, creating it. Not rename-and-replace: concurrent appenders (several AgentCut processes logging events) would lose
