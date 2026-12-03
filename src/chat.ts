@@ -1,11 +1,11 @@
 // The UI's chat panel: a locally installed agent CLI run on one message, with agentcut's own MCP server for the open project as its tools.
 // No model keys live here: each CLI uses its own login. Its output becomes chat events for the page.
 // claude, pi and omp print JSON lines; devin speaks ACP (Agent Client Protocol) on stdio, and this side answers its permission requests.
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { EditError } from "./model.ts";
-import { selfCommand, stopOnAbort, terminate } from "./proc.ts";
+import { selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
 import { ensureDir, writeFile } from "./safe-write.ts";
 import { has } from "./tts.ts";
 
@@ -153,8 +153,10 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
   const L = chatLaunch(cli, root, session);
   ensureDir(root, L.cwd);
   for (const [f, text] of L.files) writeFile(f, text, root);
+  // group: the agent CLI starts its own tool processes, which the reaper then stops with it. Started here, not in the executor, so a refusal
+  // (reaper_lost, unsafe_runtime_dir) throws to the caller as a missing CLI does
+  const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
   return new Promise((ok) => {
-    const ch = spawn(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"] });
     stopOnAbort(ch, signal);
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
     let err = "", done = false;

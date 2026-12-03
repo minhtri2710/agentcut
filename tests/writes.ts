@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
+import { fakeBin } from "./fake-bin.ts";
 import { EditError } from "../src/model.ts";
 import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
@@ -93,15 +94,15 @@ console.log("a project directory that is a link: refused, the target is unchange
     const c = await code(() => api.create(d, { preset: "reels" }));
     check(".agentcut as a link: init -> unsafe_path, nothing else is created, the target is unchanged", c === "unsafe_path" && readdirSync(d).join() === ".agentcut" && snap(t) === before, { c, entries: readdirSync(d), now: snap(t) });
   }
-  if (process.platform !== "win32") {
+  {
     const { runChat } = await import("../src/chat.ts");
-    const bin = join(tmp, "fake-pi-bin"); mkdirSync(bin);
-    writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const bin = join(tmp, "fake-pi-bin");
+    fakeBin(bin, "pi", "process.exit(0);");
     const p = await project("dir-chat-link"), t = outside("target"), before = snap(t);
     mkdirSync(join(p, ".agentcut"), { recursive: true });
     symlinkSync(t, join(p, ".agentcut", "chat"));
     const prevPath = process.env.PATH;
-    process.env.PATH = `${bin}:${prevPath}`;
+    process.env.PATH = `${bin}${delimiter}${prevPath}`;
     try {
       const c = await code(() => runChat("pi", p, "hi", undefined, () => {}, new AbortController().signal));
       check(".agentcut/chat as a link: runChat pi -> unsafe_path, the target is unchanged", c === "unsafe_path" && snap(t) === before, { c, now: snap(t) });
@@ -621,11 +622,10 @@ console.log("the feedback store and the font cache");
 console.log("subtitle mux part file carries the host tag (the render sweep can remove it after a crash)");
 {
   const bin = join(tmp, "fakebin"), rec = join(tmp, "mux-output.txt");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "ffmpeg"), '#!/bin/sh\nfor a; do last=$a; done\nprintf %s "$last" > "$AGENTCUT_TEST_MUX_REC"\nexit 1\n', { mode: 0o755 });
+  fakeBin(bin, "ffmpeg", '(await import("node:fs")).writeFileSync(process.env.AGENTCUT_TEST_MUX_REC, process.argv.at(-1)); process.exit(1);');
   const { embedSubtitles } = await import("../src/subtitles.ts");
   const path = process.env.PATH;
-  process.env.PATH = `${bin}:${path}`; process.env.AGENTCUT_TEST_MUX_REC = rec;
+  process.env.PATH = `${bin}${delimiter}${path}`; process.env.AGENTCUT_TEST_MUX_REC = rec;
   let c: string;
   try { c = await code(() => embedSubtitles(join(tmp, "out.mp4"), [{ start: 0, end: 1, text: "x", clip: "c" }])); } finally { process.env.PATH = path; delete process.env.AGENTCUT_TEST_MUX_REC; }
   const name = existsSync(rec) ? basename(readFileSync(rec, "utf8")) : "";
@@ -737,6 +737,29 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
   const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
   check("removeTemp retries a temp that is busy twice: removed on the third try after the 50 and 100 ms waits, with nothing on stderr",
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // a refused rename whose target also cannot be inspected (Windows: replacing and reading the attributes of a protected file both EPERM): the
+  // directory probe is best effort, so the rename's own error stays and is reported as not_writable, not lost to the probe's error.
+  // The stubs are put in place by a preload, before safe-write imports node:fs
+  const denyPre = join(tmp, "deny-preload.ts"), denyMain = join(tmp, "deny-main.ts"), target = join(tmp, "deny-target.md");
+  writeFileSync(denyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, lstat = fs.lstatSync, target = process.env.DENY_TARGET;
+const deny = (call, p) => Object.assign(new Error("EPERM: operation not permitted, " + call + " '" + p + "'"), { code: "EPERM", path: p });
+fs.renameSync = (a, b) => { if (b === target) throw deny("rename", b); return rename(a, b); };
+fs.lstatSync = (p, o) => { if (p === target) throw deny("lstat", p); return lstat(p, o); };
+`);
+  writeFileSync(denyMain, `import { writeFileSync } from "node:fs";
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.DENY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, message: e.message })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", denyPre, denyMain], { encoding: "utf8", env: { ...process.env, DENY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: a refused rename onto a target that cannot be inspected either is not_writable, not the probe's error",
+    j?.code === "not_writable" && /cannot write in/.test(j.message ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
 { // settled (tests/harness.ts), which every suite's final removeTmp goes through: a busy error is retried, any other one is thrown at once
