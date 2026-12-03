@@ -1450,7 +1450,8 @@ process.exit(0);
 const leaveTool = `const c = spawnChild("sh", ["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"], { stdio: ["ignore", "pipe", "ignore"], group: true }), pid = c.pid!;
 let out = ""; c.stdout!.on("data", (d) => (out += d));
 await new Promise((r) => c.once("close", r));
-const tool = Number(out.trim());`;
+const tool = Number(out.trim());
+if (!Number.isInteger(tool) || tool <= 0) { console.log(JSON.stringify({ tool, out })); process.exit(1); }`;
 {
   const script = join(tmp, "group-left.ts");
   writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
