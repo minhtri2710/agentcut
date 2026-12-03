@@ -153,9 +153,10 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
   const L = chatLaunch(cli, root, session);
   ensureDir(root, L.cwd);
   for (const [f, text] of L.files) writeFile(f, text, root);
+  // group: the agent CLI starts its own tool processes, which the reaper then stops with it. Started here, not in the executor, so a refusal
+  // (reaper_lost, unsafe_runtime_dir) throws to the caller as a missing CLI does
+  const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
   return new Promise((ok) => {
-    // group: the agent CLI starts its own tool processes, which the reaper then stops with it
-    const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
     stopOnAbort(ch, signal);
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
     let err = "", done = false;

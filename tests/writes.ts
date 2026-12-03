@@ -739,6 +739,29 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
+{ // a refused rename whose target also cannot be inspected (Windows: replacing and reading the attributes of a protected file both EPERM): the
+  // directory probe is best effort, so the rename's own error stays and is reported as not_writable, not lost to the probe's error.
+  // The stubs are put in place by a preload, before safe-write imports node:fs
+  const denyPre = join(tmp, "deny-preload.ts"), denyMain = join(tmp, "deny-main.ts"), target = join(tmp, "deny-target.md");
+  writeFileSync(denyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, lstat = fs.lstatSync, target = process.env.DENY_TARGET;
+const deny = (call, p) => Object.assign(new Error("EPERM: operation not permitted, " + call + " '" + p + "'"), { code: "EPERM", path: p });
+fs.renameSync = (a, b) => { if (b === target) throw deny("rename", b); return rename(a, b); };
+fs.lstatSync = (p, o) => { if (p === target) throw deny("lstat", p); return lstat(p, o); };
+`);
+  writeFileSync(denyMain, `import { writeFileSync } from "node:fs";
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.DENY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, message: e.message })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", denyPre, denyMain], { encoding: "utf8", env: { ...process.env, DENY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: a refused rename onto a target that cannot be inspected either is not_writable, not the probe's error",
+    j?.code === "not_writable" && /cannot write in/.test(j.message ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
 { // settled (tests/harness.ts), which every suite's final removeTmp goes through: a busy error is retried, any other one is thrown at once
   const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
   let busy = 0, other = 0, always = 0;

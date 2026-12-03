@@ -143,7 +143,11 @@ export async function removeTemp(path: string) {
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */
 export function commit(tmp: string, file: string) {
   try { renameSync(tmp, file); }
-  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" ? refuse(file) : notWritable(e) ?? e; }
+  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file) ? refuse(file) : notWritable(e) ?? e; } // Windows reports a directory there as EPERM
+}
+/** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
+function isDirectory(file: string) {
+  try { return lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
