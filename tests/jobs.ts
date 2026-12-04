@@ -3,7 +3,7 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1730,7 +1730,7 @@ function diagRename(from: string, to: string) {
   console.log(`DIAG-HOLDER entries: ${JSON.stringify(walk(from).map((f) => f.slice(from.length)))}`);
   console.log(`DIAG-HOLDER held entries: ${JSON.stringify(held)}`);
   for (const exe of ["handle64", "handle"]) {
-    const h = spawnSync(exe, ["-accepteula", "-nobanner", from], { encoding: "utf8", timeout: 30_000 });
+    const h = spawnSync(exe, ["-accepteula", "-nobanner", realpathSync.native(from)], { encoding: "utf8", timeout: 30_000 }); // the long path: handle prints and matches long names
     if (h.error) { console.log(`DIAG-HOLDER ${exe}: ${h.error.message}`); continue; }
     console.log(`DIAG-HOLDER ${exe} (exit ${h.status}):\n${h.stdout}${h.stderr}`); break;
   }

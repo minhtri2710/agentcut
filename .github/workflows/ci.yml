@@ -8,13 +8,15 @@ on:
 permissions:
   contents: read
 
-# DIAG (do not merge): Windows only, tests/jobs.ts run 8 times, to catch the EPERM rename of .agentcut/cache and its holder
+# DIAG (do not merge): Windows only, tests/jobs.ts run 8 times, to catch the EPERM rename of .agentcut/cache and its holder.
+# av=excluded adds a Microsoft Defender exclusion for the temp dirs first: if the hold is Defender scanning the fresh matte, it goes away there.
 jobs:
   matrix:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest]
+        av: [default, excluded]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +37,18 @@ jobs:
       - name: FFmpeg, ffprobe and handle run
         shell: bash
         run: ffmpeg -version && ffprobe -version && (handle64 -accepteula -nobanner -h || handle -accepteula -nobanner -h || true)
+
+      - name: Defender exclusion for the temp dirs
+        if: matrix.av == 'excluded'
+        shell: pwsh
+        run: |
+          $t = (Get-Item $env:TEMP).FullName
+          Add-MpPreference -ExclusionPath $t, $env:TEMP, $env:RUNNER_TEMP
+          (Get-MpPreference).ExclusionPath
+
+      - name: Defender state
+        shell: pwsh
+        run: Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, IsTamperProtected | Format-List
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
