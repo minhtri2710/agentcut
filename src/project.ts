@@ -8,7 +8,7 @@ import {
   clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
   totalDuration, type Track, validate,
 } from "./model.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, writeFile } from "./safe-write.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, lexists, notWritable, outside, probeLinks, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -152,14 +152,34 @@ export function reclaim(file: string, held: string, token: string) {
   if (c !== null) reclaim(claim, c, token);
 }
 
+/** Windows: a lock or claim file another process just removed stays "delete pending" while any handle to it is open, and opening, reading or
+ *  linking that name meanwhile fails with EPERM or EACCES (a link: createExclusive's unsupported_fs, with the EPERM as its cause). While waiting for
+ *  the lock that is retried; a lock never seen held then reports what the last try met. */
+const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.cause?.code ?? e?.code);
+
 /** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  while (!createExclusive(file, token)) {
-    const held = readOr(file);
-    if (held !== null) reclaim(file, held, token);
-    if (Date.now() > until) throw new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+  for (let busy = false, pending = false, probed = false, last: unknown; ;) {
+    try {
+      if (createExclusive(file, token)) break;
+      busy = true;
+      const held = readOr(file);
+      if (held !== null) reclaim(file, held, token);
+    } catch (e: any) {
+      if (!deletePending(e)) throw e;
+      last = e;
+      // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
+      // made: the lock's name is delete pending, so another process just held it)
+      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); pending = true; }
+    }
+    // a lock seen held is `locked` (retry), whatever the last try met; a name only seen delete pending is `locked` too, with no file to delete; only a
+    // lock never seen at all reports the error every try met
+    if (Date.now() > until) {
+      if (busy) throw new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+      throw pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : last;
+    }
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
@@ -301,9 +321,14 @@ export class Project {
    *  there would point undo/redo/prune at files outside the history. Same intent as cache.ts areaRoot (:28-35, a realpath check of
    *  a cache area, code unsafe_cache_dir); the two are not merged because that one resolves a path and this one refuses to create through a link. */
   private stack(name: string) { return this.plainDir(".agentcut", "history", name); }
-  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed. */
-  private entries(name: string) {
-    const d = this.stack(name), out: string[] = [];
+  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed.
+   *  When `create` is false (read-only listing such as history()), the stack path is validated with checkDir without creating missing dirs,
+   *  so a concurrent reader never recreates a redo dir that save() moved aside during a write. */
+  private entries(name: string, create = true) {
+    const d = join(this.root, ".agentcut", "history", name);
+    if (create) this.plainDir(".agentcut", "history", name);
+    else { checkDir(this.root, d); if (!existsSync(d)) return []; }
+    const out: string[] = [];
     for (const e of readdirSync(d, { withFileTypes: true })) {
       if (!Project.ENTRY.test(e.name)) continue;
       if (!e.isFile()) throw new EditError(`.agentcut/history/${name}/${e.name} is not a regular file (symlink?)`, "unsafe_path", "AgentCut never reads or deletes history through symlinks: remove it");
@@ -396,7 +421,7 @@ export class Project {
   history() {
     const listed = new Set<string>();
     let beside: Beside | undefined;
-    const list = (n: string) => this.entries(n).slice(-20).map((p): HistoryEntry => {
+    const list = (n: string) => this.entries(n, false).slice(-20).map((p): HistoryEntry => {
       listed.add(p);
       let key: string | undefined;
       try {
