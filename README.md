@@ -48,6 +48,7 @@ agentcut guide
 bun install && bun run build -- --compile   # tạo bin/agentcut; MCP: bin/agentcut mcp
 ```
 Muốn binary cho hệ điều hành khác thì build trên chính máy đó, vì Skia là thư viện native.
+Trên Windows, build tạo `bin/agentcut.exe` cùng `bin/icudtl.dat` (dữ liệu ICU mà Skia cần để dàn chữ). Khi chép binary đi nơi khác, chép cả hai file và để chúng cùng một thư mục.
 
 **Cách 3: Bun, chạy thẳng từ source (để phát triển)**
 ```bash

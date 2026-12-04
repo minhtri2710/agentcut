@@ -5,20 +5,33 @@
 // Measured on Windows CI, run 46445140230 (diag PR #79); revisit if Bun or Node stop putting children in libuv's job object.
 // Imports node: and leaf modules only (parse.ts, reaper.ts, notice.ts), so any module may run a tool without an import cycle.
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
+import type { Writable } from "node:stream";
+import { accessSync, closeSync, constants, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EditError } from "./parse.ts";
 import { listName, sweepLists } from "./reaper.ts";
 import { notice } from "./notice.ts";
 
+// a module path inside the compiled binary; test the path, not the URL: the raw URL did not match in the Windows binary (run 46953605843)
+export const compiled = (path: string) => path.includes("$bunfs") || path.includes("~BUN");
+
+/** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
+ *  and without it the first text aborts the process (exit 3, no JSON). A copy without it refuses every command, naming the file. */
+export function installComplete() {
+  if (process.platform !== "win32" || !compiled(fileURLToPath(import.meta.url))) return;
+  const dir = dirname(process.execPath);
+  if (!existsSync(join(dir, "icudtl.dat"))) throw new EditError(`icudtl.dat is missing beside ${process.execPath}: Skia needs it to lay out text`, "missing_dependency",
+    `put the icudtl.dat that came with ${basename(process.execPath)} in ${dir}, beside it`);
+}
+
 /** How to launch a sibling AgentCut entry point (e.g. mcp, segment-worker): the compiled binary re-invokes itself with `compiledArgs`;
  *  otherwise runs `<moduleName><ext>` beside `importUrl`, under Bun with the launchers' isolation flags. */
 export function selfCommand(moduleName: string, compiledArgs: string[], importUrl: string): { command: string; args: string[] } {
   const here = fileURLToPath(importUrl);
-  if (here.includes("$bunfs") || here.includes("~BUN")) return { command: process.execPath, args: [...compiledArgs] };
+  if (compiled(here)) return { command: process.execPath, args: [...compiledArgs] };
   const flags = process.versions.bun ? ["--no-install", "--no-env-file", `--config=${join(dirname(here), "..", "scripts", "bunfig.empty.toml")}`] : [];
   return { command: process.execPath, args: [...flags, join(dirname(here), `${moduleName}${extname(here)}`)] };
 }
@@ -93,30 +106,74 @@ function guard() {
 /** The pid of this process's reaper (none before its first child, and none on Windows). */
 export const reaperPid = () => reaper?.ch.pid;
 
-/** spawn, with the child listed for the reaper before it is returned (a synchronous write). `group`: the child leads its own process group and
- *  the reaper kills the group (a child that starts its own children, as uv does). Fails closed: once the reaper is gone no child is started
- *  (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and `detached` are ignored. */
+const exe = (f: string | Buffer) => { try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; } };
+/** The #! interpreter path as raw bytes (or null if `f` is not a #! script or cannot be read): raw bytes match the kernel's execve lookup
+ *  even when the path contains non-ASCII UTF-8 (or non-UTF-8) bytes. */
+function shebang(f: string): Buffer | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(f, "r");
+    const b = Buffer.alloc(256), n = readSync(fd, b, 0, 256, 0);
+    if (n < 2 || b[0] !== 0x23 || b[1] !== 0x21) return null; // "#!"
+    let i = 2;
+    while (i < n && (b[i] === 0x20 || b[i] === 0x09)) i++; // spaces/tabs
+    let j = i;
+    while (j < n && b[j] !== 0x20 && b[j] !== 0x09 && b[j] !== 0x0a && b[j] !== 0x0d) j++;
+    return j > i ? b.subarray(i, j) : null;
+  } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
+}
+/** Whether spawn would start `cmd`, as exec looks it up: a path with a slash from `cwd` (string or file: URL), a bare name on `env`'s PATH
+ *  (unset: the system's default, /usr/bin:/bin); an executable file, and for a script its #! interpreter too (exec fails with ENOENT when that is missing). */
+function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.ProcessEnv | undefined) {
+  const dir = cwd instanceof URL ? fileURLToPath(cwd) : (cwd ?? ".");
+  const base = Buffer.from(resolve(dir));
+  const runnable = (f: string) => {
+    if (!exe(f)) return false;
+    const interp = shebang(f);
+    if (!interp) return true;
+    // Resolve a relative #! interpreter against the child's cwd (matching kernel execve), keeping raw bytes intact
+    const target = interp[0] === 0x2f ? interp : Buffer.concat([base, Buffer.from("/"), interp]);
+    return exe(target);
+  };
+  if (cmd.includes("/")) return runnable(resolve(dir, cmd));
+  return ((env ?? process.env).PATH ?? "/usr/bin:/bin").split(delimiter).some((d) => runnable(resolve(dir, d || ".", cmd)));
+}
+
+/** spawn, with the child listed for the reaper before it runs. On POSIX the child starts as /bin/sh waiting on a pipe of its own (the fd after the
+ *  caller's stdio): this process lists its pid, then sends "go", and only then does sh close that fd and exec the command with the arguments as
+ *  given ("$@"; the same pid). Killed before the "go", this process leaves sh to read EOF and exit without running anything, so no child ever runs
+ *  unlisted. A command exec could not find is spawned directly instead, so it fails as spawn does ('error', ENOENT or EACCES) and starts nothing.
+ *  `group`: the child leads its own process group and the reaper kills the group (a child that starts its own children, as uv does). Fails closed:
+ *  once the reaper is gone no child is started (reaper_lost). On Windows: a plain spawn, never detached (see the top of this file); `group` and
+ *  `detached` are ignored, and no gate is needed: the job object holds a child from its start. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
   const { group, ...o } = opts;
   if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
   const r = guard();
-  const ch = spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
-  if (group) groups.add(ch);
+  const io = Array.isArray(o.stdio) ? o.stdio : Array(3).fill(o.stdio ?? "pipe"), gate = io.length; // 3 for every caller (sh redirects fds 0-9 only)
+  const gated = findable(cmd, o.cwd, o.env);
+  const ch = gated
+    ? spawn("/bin/sh", ["-c", `read -r _ <&${gate} || exit 1; exec ${gate}<&-; exec "$@"`, "sh", cmd, ...args], { windowsHide: true, ...o, stdio: [...io, "pipe"], ...(group ? { detached: true } : {}) })
+    : spawn(cmd, args, { windowsHide: true, ...o, ...(group ? { detached: true } : {}) });
   const pid = ch.pid;
+  if (group && pid !== undefined) groups.set(ch, { empty: false, then: [] });
   if (pid === undefined) return ch; // not started: its 'error' event says why
   try { writeSync(r.fd, `+${pid}${group ? " g" : ""}\n`); } catch (e) {
     listFailed(r, e);
     try { process.kill(group ? -pid : pid, "SIGKILL"); } catch { /* already gone */ }
     throw lostError();
   }
+  if (gated) { const go = ch.stdio[gate] as Writable; go.on("error", () => { /* sh is gone: its exit says why */ }); go.end("\n"); }
   r.live++;
-  ch.once("exit", () => {
-    // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
+  // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
+  const unlist = () => {
     try {
       if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over
       else writeSync(r.fd, `-${pid}\n`);
     } catch (e) { listFailed(r, e); }
-  });
+  };
+  // a group stays listed until it is empty: a process its leader started can outlive the leader
+  ch.once("exit", () => (group ? whenEmpty(ch, unlist) : unlist()));
   return ch;
 }
 
@@ -127,23 +184,44 @@ function listFailed(r: Reaper, e: unknown) {
   notice(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started`);
 }
 
-/** The children started with `group` (POSIX): terminate signals their whole process group. */
-const groups = new WeakSet<ChildProcess>();
+/** The children started with `group` (POSIX): terminate signals their whole process group until it has been seen empty. */
+const groups = new WeakMap<ChildProcess, { empty: boolean; then: (() => void)[] }>();
+
+/** Run `then` once the group `ch` leads is empty, which can be after the leader has exited: a probe now and every 50 ms after, one per group,
+ *  stopped once the group is empty and unref'd (it never keeps this process running).
+ *  shortcut: an empty group's id is free; another group taking it before the next probe needs the whole pid space to wrap (with pids handed out in
+ *  sequence, as on Linux and macOS), so that ~50 ms window stays open. Upgrade (hold the group with a member of its own) on a platform that hands out pids at random */
+function whenEmpty(ch: ChildProcess, then: () => void) {
+  const g = groups.get(ch)!;
+  if (g.empty) return then();
+  if (g.then.push(then) > 1) return; // the probe is running
+  const probe = () => {
+    try { process.kill(-ch.pid!, 0); return false; } catch (e: any) { if (e?.code !== "ESRCH") return false; } // EPERM: a member runs as another user
+    g.empty = true;
+    for (const f of g.then.splice(0)) f();
+    return true;
+  };
+  if (probe()) return;
+  const poll = setInterval(() => { if (probe()) clearInterval(poll); }, 50);
+  poll.unref?.();
+}
 
 /** Stop `ch`: close its stdin (EOF is the stop request for ffmpeg and the vision helper), SIGTERM it, and SIGKILL it after `graceMs`
  *  if it is still running. A child started with `group` (uv, an agent CLI) is signalled with its whole group, so the processes it started do not
  *  outlive it however it handles the signal; any other child alone. */
 export function terminate(ch: ChildProcess, graceMs = 1500) {
   try { ch.stdin?.end(); } catch { /* already closed */ }
+  const g = groups.get(ch);
+  if (g ? g.empty : ch.exitCode !== null || ch.signalCode !== null) return; // reaped: its pid, and an emptied group's id, may be another process's now
   const kill = (sig: NodeJS.Signals) => {
-    if (groups.has(ch) && ch.pid) try { process.kill(-ch.pid, sig); return; } catch { /* the group is gone */ }
+    if (g && !g.empty) try { process.kill(-ch.pid!, sig); return; } catch { /* the group is gone */ }
     ch.kill(sig);
   };
   kill("SIGTERM");
   const t = setTimeout(() => kill("SIGKILL"), graceMs);
   t.unref?.();
-  // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL
-  if (!groups.has(ch)) ch.once("close", () => clearTimeout(t));
+  // a group's leader may leave on SIGTERM while a process it started ignores it: the group still gets its SIGKILL, unless it is empty by then
+  if (g) whenEmpty(ch, () => clearTimeout(t)); else ch.once("close", () => clearTimeout(t));
 }
 
 /** Stop `ch` with `terminate` when `signal` aborts. */

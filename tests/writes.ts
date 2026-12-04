@@ -739,6 +739,29 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
     j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
+{ // a refused rename whose target also cannot be inspected (Windows: replacing and reading the attributes of a protected file both EPERM): the
+  // directory probe is best effort, so the rename's own error stays and is reported as not_writable, not lost to the probe's error.
+  // The stubs are put in place by a preload, before safe-write imports node:fs
+  const denyPre = join(tmp, "deny-preload.ts"), denyMain = join(tmp, "deny-main.ts"), target = join(tmp, "deny-target.md");
+  writeFileSync(denyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, lstat = fs.lstatSync, target = process.env.DENY_TARGET;
+const deny = (call, p) => Object.assign(new Error("EPERM: operation not permitted, " + call + " '" + p + "'"), { code: "EPERM", path: p });
+fs.renameSync = (a, b) => { if (b === target) throw deny("rename", b); return rename(a, b); };
+fs.lstatSync = (p, o) => { if (p === target) throw deny("lstat", p); return lstat(p, o); };
+`);
+  writeFileSync(denyMain, `import { writeFileSync } from "node:fs";
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.DENY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, message: e.message })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", denyPre, denyMain], { encoding: "utf8", env: { ...process.env, DENY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: a refused rename onto a target that cannot be inspected either is not_writable, not the probe's error",
+    j?.code === "not_writable" && /cannot write in/.test(j.message ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
 { // settled (tests/harness.ts), which every suite's final removeTmp goes through: a busy error is retried, any other one is thrown at once
   const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
   let busy = 0, other = 0, always = 0;
@@ -774,6 +797,75 @@ process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !exists
   check(win ? "a file held open past the retry time: not_writable after about 5 s, the old content whole, no part file left"
     : "a file held open: replaced at once, no part file left",
     win ? c2 === "not_writable" && ms >= 4500 && ms < 9000 && got2 === "old" && clean2 : c2 === "ok" && got2 === "new" && ms < 1000 && clean2, { c2, ms, got2, left: readdirSync(dir) });
+}
+
+{ // commit on win32 when renameSync keeps failing with EBUSY past the retry deadline: mapped to EditError not_writable (never raw EBUSY -> internal).
+  // Verified via preload stubs + Object.defineProperty(process, "platform", { value: "win32" }) so it runs deterministically on every OS.
+  const ebusyPre = join(tmp, "ebusy-preload.ts"), ebusyMain = join(tmp, "ebusy-main.ts"), target = join(tmp, "ebusy-target.json");
+  writeFileSync(ebusyPre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, target = process.env.EBUSY_TARGET;
+globalThis.ebusyCalls = 0;
+fs.renameSync = (a, b) => { if (b === target) { globalThis.ebusyCalls++; throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY", path: b }); } return rename(a, b); };
+`);
+  writeFileSync(ebusyMain, `import { writeFileSync } from "node:fs";
+import { EditError } from ${JSON.stringify(join(import.meta.dir, "../src/model.ts"))};
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.EBUSY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, isEdit: e instanceof EditError, hint: e.hint, calls: globalThis.ebusyCalls })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", ebusyPre, ebusyMain], { encoding: "utf8", env: { ...process.env, EBUSY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: EBUSY past the Windows retry deadline is EditError not_writable (not raw EBUSY)",
+    j?.isEdit === true && j.code === "not_writable" && j.calls > 1 && /close any program/.test(j.hint ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // history() is read-only: calling it while save() has moved .agentcut/history/redo aside does not recreate redo/, so rollback on a failed save
+  // restores the redo entry intact (Devin #102 comment 4768106146).
+  const p = await project("redo-readonly");
+  await applyLatest(p, [{ op: "add_marker", t: 1, label: "m1" }]);
+  const proj = api.openProject(p);
+  const rev = proj.load().revision!;
+  proj.undo(1, rev, "zed");
+  check("redo-readonly setup: one redo entry before save", proj.history().redo.length === 1);
+  const pre = join(tmp, "redo-ro-preload.ts"), main = join(tmp, "redo-ro-main.ts");
+  writeFileSync(pre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, projFile = process.env.PROJ_FILE;
+let called = false;
+fs.renameSync = (a, b) => {
+  if (b === projFile) {
+    if (!called) { called = true; globalThis.onProjectWrite?.(); }
+    throw Object.assign(new Error("EPERM: busy"), { code: "EPERM", path: b });
+  }
+  return rename(a, b);
+};
+`);
+  writeFileSync(main, `import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { Project } from ${JSON.stringify(join(import.meta.dir, "../src/project.ts"))};
+const root = process.env.PROJ_ROOT;
+const proj = new Project(root);
+let redoDirDuringWrite = false;
+globalThis.onProjectWrite = () => {
+  proj.history();
+  redoDirDuringWrite = existsSync(join(root, ".agentcut", "history", "redo"));
+};
+let errCode = "";
+try {
+  const tl = proj.load();
+  proj.save(tl, "blocked", "zed");
+} catch (e) { errCode = e.code ?? e.message; }
+const after = proj.history();
+process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: after.redo.length }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+    encoding: "utf8", env: { ...process.env, PROJ_ROOT: p, PROJ_FILE: join(p, "project.json") },
+  });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("history() during a blocked save does not recreate redo/, so rollback keeps redo entries intact",
+    j?.errCode === "not_writable" && j.redoDirDuringWrite === false && j.redoAfter === 1, { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);

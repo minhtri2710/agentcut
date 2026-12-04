@@ -162,7 +162,7 @@ const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EAC
  *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
 export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  for (let busy = false, probed = false, last: unknown; ;) {
+  for (let busy = false, pending = false, probed = false, last: unknown; ;) {
     try {
       if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!IN_USE_CODES.includes(e?.code)) throw e; } // still held: wait as for any lock
       if (createExclusive(file, token)) break;
@@ -174,12 +174,16 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
       last = e;
       // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
       // made: the lock's name is delete pending, so another process just held it)
-      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); busy = true; }
+      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); pending = true; }
     }
-    // a lock seen held is `locked` (retry), whatever the last try met; only a lock never seen held reports the error every try met
-    if (Date.now() > until) throw !busy ? last : leftover.has(file)
-      ? new EditError(`${file} is this process's own lock, which it could not remove: another program holds the file open`, "locked", "retry once that program lets go of it")
-      : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+    // a lock seen held is `locked` (retry), whatever the last try met; a name only seen delete pending is `locked` too, with no file to delete; only a
+    // lock never seen at all reports the error every try met
+    if (Date.now() > until) {
+      if (busy) throw leftover.has(file)
+        ? new EditError(`${file} is this process's own lock, which it could not remove: another program holds the file open`, "locked", "retry once that program lets go of it")
+        : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+      throw pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : last;
+    }
     Atomics.wait(SLEEP, 0, 0, 5);
   }
   try { return fn(); }
@@ -356,9 +360,14 @@ export class Project {
    *  there would point undo/redo/prune at files outside the history. Same intent as cache.ts areaRoot (:28-35, a realpath check of
    *  a cache area, code unsafe_cache_dir); the two are not merged because that one resolves a path and this one refuses to create through a link. */
   private stack(name: string) { return this.plainDir(".agentcut", "history", name); }
-  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed. */
-  private entries(name: string) {
-    const d = this.stack(name), out: string[] = [];
+  /** Entry paths of a stack, oldest first. An entry that is not a regular file (a symlink, a directory) is refused, never followed.
+   *  When `create` is false (read-only listing such as history()), the stack path is validated with checkDir without creating missing dirs,
+   *  so a concurrent reader never recreates a redo dir that save() moved aside during a write. */
+  private entries(name: string, create = true) {
+    const d = join(this.root, ".agentcut", "history", name);
+    if (create) this.plainDir(".agentcut", "history", name);
+    else { checkDir(this.root, d); if (!existsSync(d)) return []; }
+    const out: string[] = [];
     for (const e of readdirSync(d, { withFileTypes: true })) {
       if (!Project.ENTRY.test(e.name)) continue;
       if (!e.isFile()) throw new EditError(`.agentcut/history/${name}/${e.name} is not a regular file (symlink?)`, "unsafe_path", "AgentCut never reads or deletes history through symlinks: remove it");
@@ -451,7 +460,7 @@ export class Project {
   history() {
     const listed = new Set<string>();
     let beside: Beside | undefined;
-    const list = (n: string) => this.entries(n).slice(-20).map((p): HistoryEntry => {
+    const list = (n: string) => this.entries(n, false).slice(-20).map((p): HistoryEntry => {
       listed.add(p);
       let key: string | undefined;
       try {
