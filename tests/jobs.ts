@@ -169,6 +169,66 @@ console.log(JSON.stringify({ lock, made }));`);
     check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
       j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
   }
+  // releasing the lock after the guarded call: on Windows another process (a scanner without delete sharing) may hold the lock file, so its delete
+  // fails with EPERM. The call's outcome stands (its result, or its own error); the delete is retried, and a lock still held then is removed by a
+  // retry in the background, not left with this live pid. Presented as win32, the lock's delete refused while `refusing` says so
+  {
+    const D9 = join(tmp, "lock9"), L9 = join(D9, "lock");
+    mkdirSync(D9);
+    const j = child("lock-release-held", `let refusing = 0; const notices = [], write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (s, ...a) => { notices.push(String(s)); return write(s, ...a); };
+fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L9)} && refusing && refusing--) throw ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
+Object.defineProperty(process, "platform", { value: "win32" });`,
+      `const run = (fn) => { const t = performance.now(); let out; try { out = withLock(${JSON.stringify(L9)}, fn, 300); } catch (e) { out = "threw " + (e.message ?? e); } return { out, ms: Math.round(performance.now() - t), left: fs.existsSync(${JSON.stringify(L9)}) }; };
+refusing = 3; const brief = run(() => "done");
+refusing = 3; const failed = run(() => { throw new Error("boom"); });
+refusing = Infinity; const long = run(() => "done");
+const told = notices.some((n) => n.includes(${JSON.stringify(L9)}));
+refusing = 0; const next = run(() => "next");
+refusing = Infinity; const again = run(() => "again");
+refusing = 0; const t = performance.now(); while (fs.existsSync(${JSON.stringify(L9)}) && performance.now() - t < 5000) await new Promise((r) => setTimeout(r, 50));
+console.log(JSON.stringify({ brief, failed, long, told, next, again, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
+    check("Windows, a lock file held briefly at release: the call's result stands and the lock is removed once free",
+      j.brief?.out === "done" && !j.brief.left, j);
+    check("Windows, the same when the guarded call threw: its own error comes out, not the release's, and the lock is removed",
+      j.failed?.out === "threw boom" && !j.failed.left, j);
+    check("Windows, a lock file held past the wait at release: the call's result stands and a notice names the lock",
+      j.long?.out === "done" && j.long.left && j.told, j);
+    // a long-lived process (the MCP server) does not exit to free its lock: its next call, which waits synchronously so no timer runs meanwhile,
+    // removes the lock it left once the file is free and takes it; a lock left again is removed by the background retry
+    check("Windows, the next call in the same process takes the lock it left, without the process exiting",
+      j.next?.out === "next" && !j.next.left, j);
+    check("Windows, a lock left by a release is removed by the background retry once the file is free",
+      j.again?.out === "again" && j.again.left && j.later === false, j);
+    check("Windows, the release waits for a held lock file no longer than the call's own lock wait (300 ms here), not the 5 s write wait",
+      j.long?.out === "done" && j.long.ms < 2000, j);
+  }
+  // the background retries, driven by hand (setInterval replaced) so their order is fixed: a retry left from an earlier release must not touch a
+  // later release's lock. Release A cannot remove its lock; the next call takes it back and its own release B is refused too. A's retry, if still
+  // running, then meets an error that is not a held file; B's retry, once the file is free, must still remove B's lock. While this process's own
+  // leftover is held, a call that waits it out is told so, not that another process holds it
+  {
+    const D10 = join(tmp, "lock10"), L10 = join(D10, "lock");
+    mkdirSync(D10);
+    const j = child("lock-release-retries", `let mode = "free"; const timers = [];
+globalThis.setInterval = (cb) => { const t = { cb, cleared: false, unref() { return t; } }; timers.push(t); return t; };
+globalThis.clearInterval = (t) => { if (t) t.cleared = true; };
+process.stderr.write = () => true;
+fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L10)} && mode !== "free") throw mode === "eio" ? ${fail("EIO", "i/o error, unlink")} : ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
+Object.defineProperty(process, "platform", { value: "win32" });`,
+      `const lock = (fn) => { try { return withLock(${JSON.stringify(L10)}, fn, 300); } catch (e) { return { code: e.code, message: e.message }; } };
+mode = "held"; lock(() => "a");
+const waited = lock(() => "never");
+mode = "free"; const b = lock(() => { mode = "held"; return "b"; });
+const [ta, tb] = timers;
+mode = "eio"; if (ta && !ta.cleared) ta.cb();
+mode = "free"; if (tb && !tb.cleared) tb.cb();
+console.log(JSON.stringify({ waited, b, retries: timers.length, aCleared: !!ta?.cleared, left: fs.existsSync(${JSON.stringify(L10)}) }));`);
+    check("Windows, a retry left from an earlier release does not drop a later release's lock: that later retry still removes it once the file is free",
+      j.b === "b" && j.retries === 2 && j.left === false, j);
+    check("Windows, a call that waits out this process's own lock it could not remove is told so, not that another process holds it",
+      j.waited?.code === "locked" && /this process/.test(j.waited.message) && !/another AgentCut process/.test(j.waited.message), j);
+  }
   // a temp the lock code made is briefly held by another program (a scanner) when it is removed: the removal is retried, so the outcome stands
   // (here `locked`), nothing is left beside the lock and nothing is reported. The first removal of each temp fails with EBUSY or EPERM
   const once = (code: string, match: string) => `const tried = new Set();

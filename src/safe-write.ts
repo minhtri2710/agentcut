@@ -144,6 +144,8 @@ export async function removeTemp(path: string) {
  *  within 1.1 s under four readers in a tight loop. */
 /** How long a file another process holds open is waited for (see whileHeld). */
 export const IN_USE_WAIT_MS = 5000;
+/** The errors Windows gives for a file another process holds open without delete sharing. */
+export const IN_USE_CODES: readonly string[] = ["EPERM", "EBUSY", "EACCES"];
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 /** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
@@ -174,7 +176,7 @@ export function commit(tmp: string, file: string) {
         if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
         throw e;
       }
-    }, Date.now() + IN_USE_WAIT_MS, ["EPERM", "EBUSY", "EACCES"]);
+    }, Date.now() + IN_USE_WAIT_MS, IN_USE_CODES);
   } catch (e: any) {
     if (process.platform === "win32" && e.code === "EBUSY") {
       const dir = dirname(resolve(file));
