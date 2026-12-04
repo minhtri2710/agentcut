@@ -1188,6 +1188,72 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
+{ // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the gate's EOF stops it
+  // before it runs. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is
+  // then SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does. "nopath": a bare name started with no
+  // PATH in its environment, which spawn finds on the system's default path, as an ffmpeg started that way is. "utf8": a #! script whose
+  // interpreter path has non-ASCII UTF-8 characters (e.g. a whisper console script in a user's venv), which shebang() keeps as raw bytes.
+  // "urlcwd": a relative executable with a file: URL cwd (SpawnOptions.cwd), which findable() resolves via fileURLToPath.
+  const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
+  const utf8Dir = join(tmp, "andré"), utf8Sh = join(utf8Dir, "sh"), utf8Script = join(tmp, "utf8-shebang");
+  const relScript = join(tmp, "rel-shebang");
+  mkdirSync(utf8Dir, { recursive: true });
+  symlinkSync("/bin/sh", utf8Sh);
+  writeFileSync(utf8Script, `#!${utf8Sh}\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  writeFileSync(relScript, `#!./andré/sh\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  writeFileSync(script, `import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const cp = createRequire(import.meta.url)("node:child_process"), real = cp.spawn;
+cp.spawn = (cmd, args, o) => {
+  const ch = real(cmd, args, o);
+  if (args?.includes("mid-spawn") && typeof ch.pid === "number" && ch.pid > 0) { writeFileSync(${JSON.stringify(at)}, String(ch.pid)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+  return ch;
+};
+const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
+if (process.argv[2] === "nopath") spawnChild("sh", ["-c", "trap '' TERM HUP INT PIPE; while :; do sleep 1; done", "mid-spawn"], { stdio: "ignore", env: {} });
+else if (process.argv[2] === "utf8") spawnChild(${JSON.stringify(utf8Script)}, ["mid-spawn"], { stdio: "ignore" });
+else if (process.argv[2] === "urlcwd") spawnChild("./utf8-shebang", ["mid-spawn"], { stdio: "ignore", cwd: pathToFileURL(${JSON.stringify(tmp)}) });
+else if (process.argv[2] === "relinterp") spawnChild("./rel-shebang", ["mid-spawn"], { stdio: "ignore", cwd: ${JSON.stringify(tmp)} });
+else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
+`);
+  const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const readPid = () => { const n = existsSync(at) ? Number(readFileSync(at, "utf8").trim()) : 0; return Number.isInteger(n) && n > 0 ? n : 0; };
+  for (const mode of ["path", "nopath", "utf8", "urlcwd", "relinterp"]) {
+    rmSync(at, { force: true });
+    const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
+    const started = await until(() => readPid() > 0, 15_000), child = started ? readPid() : 0;
+    ch.kill("SIGKILL");
+    const gone = started && child > 0 && await until(() => !up(child), 5000);
+    if (!gone && child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+    check(mode === "path" ? "a process killed outright after starting a child but before listing it: the gate stops it before it runs"
+      : mode === "nopath" ? "  the same for a bare name started with no PATH in its environment (found on the system's default path)"
+      : mode === "utf8" ? "  the same for a #! script whose interpreter path has non-ASCII UTF-8 characters"
+      : mode === "urlcwd" ? "  the same for a relative executable with a file: URL cwd"
+      : "  the same for a #! script whose relative interpreter is resolved from the child's cwd", started && gone, { started, child, gone });
+  }
+}
+{ // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the
+  // command runs; and a command exec cannot find fails as spawn does ('error' with its code), with no child started
+  const { run, spawnChild } = await import("../src/proc.ts");
+  const odd = ["a b", "'single' \"double\"", "$HOME $(echo x) `echo y` ${PATH} \\ * ;|&", ""];
+  const argv = await run(process.execPath, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...odd]);
+  check("a child's arguments reach it unchanged: spaces, quotes, $, backquotes, a backslash, shell operators, an empty one",
+    argv.status === 0 && argv.stdout.trim() === JSON.stringify(odd), argv);
+  const fd = await run("/bin/sh", ["-c", "if (: <&3) 2>/dev/null; then echo open; else echo closed; fi"]);
+  check("the gate's pipe (the fd after the child's stdio, 3 here) is closed before the command runs: the child does not hold it", fd.status === 0 && fd.stdout.trim() === "closed", fd);
+  const noExec = join(tmp, "not-executable");
+  writeFileSync(noExec, "#!/bin/sh\n", { mode: 0o644 });
+  const errOf = (cmd: string) => new Promise<string>((done) => {
+    const ch = spawnChild(cmd, [], { stdio: "ignore" });
+    ch.once("error", (e: any) => done(e.code)); ch.once("exit", (code) => done(`exit ${code}`));
+  });
+  const noInterp = join(tmp, "no-interpreter");
+  writeFileSync(noInterp, "#!/nonexistent/interpreter\n", { mode: 0o755 });
+  const codes = [await errOf("agentcut-no-such-command"), await errOf(join(tmp, "no-such-file")), await errOf(noExec), await errOf(noInterp)];
+  check("a command that cannot be run fails as spawn does, with no child: 'error' ENOENT by name and by path, EACCES for a file that is not executable, ENOENT for a script whose #! interpreter is missing",
+    codes.join() === "ENOENT,ENOENT,EACCES,ENOENT", codes);
+}
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
