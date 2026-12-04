@@ -1753,10 +1753,14 @@ console.log("cache containment (symlinks)");
   check("cache info/prune do not throw on symlink loops", errCode(() => { api.cache.info(P); api.cache.prune(P); }) === undefined);
   for (const n of ["loop", "loopa", "loopb"]) rmSync(join(prev, n), { force: true });
 
-  // an area that is itself a symlink to somewhere outside: fail closed
+  // an area that is itself a symlink to somewhere outside: fail closed.
+  // Windows can hold a file just written (the matte prepare rebuilt above) for about a second with no process handle on it (diag PR #133),
+  // refusing the rename of its folder: the swap waits that out as AgentCut's own renames do (whileHeld, IN_USE_CODES, IN_USE_WAIT_MS)
+  const { IN_USE_CODES, IN_USE_WAIT_MS, whileHeld } = await import("../src/safe-write.ts");
+  const renameArea = (from: string, to: string) => whileHeld(() => renameSync(from, to), Date.now() + IN_USE_WAIT_MS, IN_USE_CODES);
   for (const [name, real, link] of [["previews", prev + ".real", prev], ["cache", cache + ".real", cache]] as const) {
     plant();
-    renameSync(link, real);
+    renameArea(link, real);
     symlinkSync(outside, link);
     const codes = [errCode(() => api.cache.prune(P)), errCode(() => api.cache.prune(P, { maxMb: 0 })), errCode(() => api.cache.info(P))];
     const hints = [errHint(() => api.cache.prune(P)), errHint(() => api.cache.info(P))];
@@ -1767,7 +1771,7 @@ console.log("cache containment (symlinks)");
       check("preview write into a symlinked previews/: unsafe_path, sentinels survive", wf.code === "unsafe_path" && intact(), { code: wf.code, hint: wf.hint });
     }
     unlinkSync(link);
-    renameSync(real, link);
+    renameArea(real, link);
   }
 
   // a UI play draft in flight (this pid in the .part-<pid>- name) survives a cap and a prune
