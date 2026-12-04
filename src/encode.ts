@@ -161,16 +161,23 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   stopOnAbort(enc, signal);
   let broken = false, failed = true;
   enc.stdin!.on("error", () => { broken = true; });
+  // a frame still being drawn when the abort comes is not waited for (a 4K frame can outlast the MCP server's stop): the loop leaves at once, close()
+  // below stops its decoders, and the abandoned frame's own failure is dropped
+  let onAbort = () => {};
+  const aborted = signal && new Promise<never>((_, rej) => { onAbort = () => rej(signal.reason); signal.addEventListener("abort", onAbort, { once: true }); });
+  aborted?.catch(() => {});
   try {
     for (let i = i0; i < i1 && !broken && enc.exitCode === null; i++) {
       signal?.throwIfAborted();
-      await r.frame(t0 + i / fps);
+      const drawn = r.frame(t0 + i / fps);
+      if (aborted) { drawn.catch(() => {}); await Promise.race([drawn, aborted]); } else await drawn;
       // a stopped or crashed encoder never drains: wake up when it exits
       if (!enc.stdin!.write(r.pixels())) await Promise.race([once(enc.stdin!, "drain").catch(() => {}), exited]);
       onFrame?.(i - i0 + 1);
     }
     failed = false;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     enc.stdin!.end();
     await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again

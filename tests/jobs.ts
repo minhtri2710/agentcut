@@ -595,6 +595,32 @@ console.log("render output is atomic");
   await until(() => srv.exit, 10_000);
   await sleep(700);
   check(`R1b: ${STOP} mid-render: a part file was in progress; afterwards no output, no part file, no render temp`, job.ok && sawPart && !existsSync(ko) && !partsIn(killed).length && !renderTmpLeft(P5).length, { job, sawPart, out: existsSync(killed) ? readdirSync(killed) : null, tmp: renderTmpLeft(P5), exit: srv.exit });
+
+  // R1b, with a seam: a frame still being drawn when the stop comes may outlast the server's bounded stop (SHUTDOWN_MS, 1.9 s; a 4K frame on a
+  // loaded host). A preload holds every frame after the second for 2.5 s: the render must leave on the stop, not after that frame, so its part
+  // file and render temp are gone before the server exits. Counted only when the seam fired (its log has a line)
+  {
+    const seamLog = join(tmp, "r1b-seam.log"), pre = join(tmp, "r1b-seam.ts"), out = join(tmp, "seam-out"), so = join(out, "out.mp4"), P5s = join(tmp, "proj-term-seam");
+    writeFileSync(pre, `import { appendFileSync } from "node:fs";
+const R = await import(${JSON.stringify(resolve(import.meta.dir, "../src/render.ts"))});
+const draw = R.Renderer.prototype.frame;
+let n = 0;
+R.Renderer.prototype.frame = async function (...a) { const v = await draw.apply(this, a); if (++n > 2) { appendFileSync(${JSON.stringify(seamLog)}, "held " + n + "\\n"); await new Promise((r) => setTimeout(r, 2500)); } return v; };
+`);
+    const srv2 = mcpProc({ AGENTCUT_UV: fake }, ["--preload", pre]);
+    await srv2.init();
+    const made = await srv2.call("create_project", { path: P5s, preset: "720p" });
+    await srv2.call("apply_ops", { revision: made.revision, ops: [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), at: 0, duration: 2 }] });
+    const job2 = await srv2.call("render", { output: so, wait_seconds: 0 });
+    const held = await until(() => existsSync(seamLog) && partsIn(out).length > 0, 30_000);
+    const t0 = performance.now();
+    stopServer(srv2);
+    await until(() => srv2.exit, 10_000);
+    await sleep(300);
+    const seen = { job: job2.ok, held, exit: srv2.exit, after_ms: srv2.exit ? Math.round(srv2.exit.at - t0) : null, out: existsSync(out) ? readdirSync(out) : null, tmp: renderTmpLeft(P5s) };
+    check(`R1b: ${STOP} while a frame is still being drawn (seam: held 2.5 s, longer than the server's stop): no output, no part file, no render temp`,
+      job2.ok && held && srv2.exit?.code === STOP_CODE && !existsSync(so) && !partsIn(out).length && !renderTmpLeft(P5s).length, seen);
+  }
 }
 
 // ---------------------------------------------------------------- undo / redo history
