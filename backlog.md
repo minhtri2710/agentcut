@@ -23,6 +23,32 @@
   All tickets shipped in PR #32 (merged 68b8ae3).
 
 ## Queued
+- [ ] ui-fetch-keepalive - tests/ui.ts: fetch() on pooled connections (kind: scout) (noted 2026-12-05)
+  PR #136 gave every node:http request() in tests/ui.ts its own connection (agent: false). Cause: a pooled keep-alive socket sat idle past the UI server's 5 s keepAliveTimeout while a blocking spawnSync ran, then ECONNRESET (main ab7582c, Windows).
+  The 4 fetch() calls are left on Bun's pool. Line numbers are on #136's head:
+  - :299 GET /api/events is the file's first fetch, so it opens a new connection.
+  - :953 POST /api/upload opens a new connection: the SSE stream holds the earlier one.
+  - :961 GET /files/renders/big.bin reuses :953's connection. Only a check() and an env restore run between them.
+  - :1395 POST /api/render goes to a server started just before it, so it opens a new connection.
+  No blocking step runs between a fetch and a pooled connection it could take. Evidence: logs/ui-fetch-conn-7a04e32.log (new connection per fetch) and logs/ui-fetch-hold-7a04e32.log (all ui checks pass with the process held 6 s before every fetch).
+  Bun's fetch does hit the race: a POST after a 6 s hold on a reused socket failed in 2 of 6 runs, and 0 of 6 with keepalive: false (probe ka-fetch-probe.ts).
+  Rule for the next fetch() added after a blocking call: pass keepalive: false.
+- [ ] vt-hang - a hung VideoToolbox hangs renders with no bound (kind: ship) (noted 2026-12-05)
+  When a VideoToolbox call hangs (hwaccel decode of a source 2560x1440 or larger, or a *_videotoolbox encoder), the render, codecs and frames hang with no error and no time limit. On main ab7582c, cancel_job of such a render never returns.
+  Seen on macOS CI (PR #135, run 47352382809 attempt 2). Reproduced on main with a stand-in ffmpeg that hangs on every videotoolbox call: logs/vt-hang-{codecs,frames,jobs}-ab7582c.log.
+  Needs its own PR, red-first with that seam.
+- [ ] r1b-inflight-frame - shutdown during a slow frame leaves the part file (kind: ship) (noted 2026-12-05)
+  The MCP server's stop waits SHUTDOWN_MS (1.9 s), but encodeFrames waited for the frame being drawn. Fix in PR #135, red-first with a seam: logs/r1b-red-89259ae.log.
+- [ ] win-cache-hold - Windows holds a just-written cache file (kind: scout) (noted 2026-12-05)
+  A freshly rebuilt matte-*.mov is refused rename for 0.6-1 s. handle64 found no process handle, no child process was alive, and Defender was off (diag PR #133).
+  #134 waits it out with whileHeld. The holder is still unnamed (Reviewer Info on #134). Evidence: eperm-cache-rename-2026-12-04.md in the project bot's files.
+- [ ] ci-runner-loss - GitHub runners lost or never acquired (kind: scout) (noted 2026-12-05)
+  Windows jobs "lost communication" after about 61 min. macOS jobs "not acquired by Runner even after multiple attempts" (runs 47340861531 and 47352382809).
+  A rerun is justified only with that annotation as evidence, never to turn a red row green.
+- [ ] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (noted 2026-12-05)
+  Reviewer Low on #122: moving forget(file) leaves every row green (mut-122-no-forget-first.log).
+- [ ] pin-real-download-off - no row pins realDownload = false (kind: ship) (noted 2026-12-05)
+  Reviewer Low on #95: setting it to true leaves every row green (mut-95-download-on.log).
 - [x] ui-templates - UI: templates in the Library (kind: ship) (done 2026-11-25)
   Slice. The Library gains a Templates section: pick a template, fill its args (media from the media pool, text fields), apply = one apply_template batch with the revision rule.
   Acceptance: every template in capabilities.templates is listed with its args; applying adds its clips in one undoable step; a missing required arg shows the validation message; ui + ui-browser checks.
