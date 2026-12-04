@@ -8,11 +8,10 @@ import { ops } from "./api.ts";
 import { drag, kfDrag } from "./drag.ts";
 import { dropEdit } from "./edits.ts";
 import { t } from "./i18n.ts";
-import { select } from "./inspector.tsx";
 import { kfTimes, near, pts } from "./keyframes.ts";
 import { applyLib, LIB_DRAG } from "./library.tsx";
 import { ASSET_DRAG } from "./media.tsx";
-import { $, changed, findClip, LABEL, LANE, MAIN_LANE, refreshView, S, st, total, V } from "./state.ts";
+import { $, changed, findClip, LABEL, LANE, MAIN_LANE, openPath, refreshView, S, select, st, total, V } from "./state.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Track } from "./types.ts";
 import { clipOrder, edgeZone, laneRows, PAIR, resolveRef, tickStep } from "./view.ts";
@@ -36,10 +35,6 @@ function syncTabStop() {
   const order = clipOrder(V()), stop = order.find((c) => c.id === (kept || st.sel)) || order[0];
   document.querySelectorAll<HTMLElement>("#lanes .clip").forEach((n) => { n.tabIndex = stop && n.dataset.id === stop.id ? 0 : -1; });
   if (kept && (document.activeElement as HTMLElement | null)?.dataset?.id !== kept) clipNode(kept)?.focus({ preventScroll: true }); // focus() would scroll the timeline back to the clip
-}
-
-export function openPath(p: string[]) {
-  st.path = p; st.sel = null; st.picked = []; refreshView(); select(null);
 }
 
 /** the zoom's range in px per second: the low end fits a 20 minute timeline in about 1,200 px */

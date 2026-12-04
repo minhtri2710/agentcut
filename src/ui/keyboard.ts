@@ -1,6 +1,5 @@
 import { hist } from "./history.ts";
-import { select } from "./inspector.tsx";
-import { $, S, st, V } from "./state.ts";
+import { $, S, select, st, V } from "./state.ts";
 import { clipNode } from "./timeline.tsx";
 import { clipOrder } from "./view.ts";
 import { seek } from "./viewer.tsx";

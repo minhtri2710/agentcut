@@ -3,7 +3,7 @@ import { t } from "./i18n.ts";
 import { droppedNote, fail, show } from "./messages.ts";
 import { $, changed, st } from "./state.ts";
 import type { Dict, Job } from "./types.ts";
-import { requestFrame } from "./viewer.tsx";
+import { requestFrame } from "./frame.ts";
 
 /** newest SSE event per job id: a job can settle before its POST response resolves, and the POST body is only the snapshot at start */
 const lastJob: Record<string, Job> = {};
