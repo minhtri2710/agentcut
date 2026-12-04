@@ -9,6 +9,7 @@
 - No raw `writeFileSync`/`cpSync` inside `src/` outside `src/safe-write.ts`
 - No Bun-only APIs (`Bun.*`) inside `src/` (must run on Node >= 22)
 - This file changes only in a commit of its own
+- The full check before a review or a merge runs `bun run test` with every environment-gated row on, and its output has no line that reports a skipped row (`SKIPPED:` or `- ... skipped`; E1 is the only exception). The environment-gated rows are `AGENTCUT_FCPXML_DTD`, `AGENTCUT_OTIO_PY`, a whisper engine (`whisper-cli` with `AGENTCUT_WHISPER_MODEL`, or openai-whisper), and `AGENTCUT_TEST_VISION=1` with `AGENTCUT_TEST_VISION_FACE` and `AGENTCUT_TEST_VISION_PERSON`. CI may run without them; there each unset one prints its skipped line (user decision, 2026-12-02)
 
 ## Enforced with numbers
 

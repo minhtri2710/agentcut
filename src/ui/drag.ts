@@ -1,7 +1,6 @@
 import { ops } from "./api.ts";
 import { dragEdit, kfMoveBatch, type DragMode } from "./edits.ts";
-import { select } from "./inspector.tsx";
-import { changed, st, V } from "./state.ts";
+import { changed, select, st, V } from "./state.ts";
 import { dur, start } from "./time.ts";
 import type { Clip, Track } from "./types.ts";
 import { seek } from "./viewer.tsx";

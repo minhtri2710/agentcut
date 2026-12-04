@@ -5,11 +5,9 @@ import { CircleCheck, History as HistoryIcon, ListChecks, Redo2, Undo2 } from "l
 import { api } from "./api.ts";
 import { hist } from "./history.ts";
 import { t } from "./i18n.ts";
-import { select } from "./inspector.tsx";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
-import { changed, findClip, st } from "./state.ts";
-import { openPath } from "./timeline.tsx";
+import { changed, findClip, openPath, select, st } from "./state.ts";
 import type { ApiError, Dict, HistoryEntry } from "./types.ts";
 import { seek } from "./viewer.tsx";
 

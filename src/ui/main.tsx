@@ -9,7 +9,7 @@ import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film
 import { hist } from "./history.ts";
 import { getLang, setLang, t, type Lang } from "./i18n.ts";
 import { Frame, ico, LangSwitch } from "./kit.tsx";
-import { select, Side } from "./inspector.tsx";
+import { Side } from "./inspector.tsx";
 import { onJobEvent, startPrepare, startRender, startSheet } from "./jobs.ts";
 import { Chat, onChatEvent } from "./chat.tsx";
 import { Dashboard } from "./dashboard.tsx";
@@ -21,10 +21,11 @@ import { History, Review } from "./review.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
 import { clearStateless, fail } from "./messages.ts";
-import { $, changed, findClip, onChange, refreshView, st } from "./state.ts";
+import { $, changed, findClip, onChange, refreshView, select, st } from "./state.ts";
 import { Timeline } from "./timeline.tsx";
 import type { State } from "./types.ts";
-import { requestFrame, Viewer } from "./viewer.tsx";
+import { requestFrame } from "./frame.ts";
+import { Viewer } from "./viewer.tsx";
 
 function setState(s: State) {
   st.S = s; clearStateless();
