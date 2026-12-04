@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { spawnChild, stopOnAbort } from "./proc.ts";
@@ -75,15 +76,34 @@ function sweepModelParts(file: string) {
 /** Fetch `m` into the models dir. The body is streamed to a temp name beside the target while its size is counted and its sha256 taken; only a body
  *  of exactly `m.bytes` bytes with the pinned sha256 is renamed into place. A failure the process survives leaves no model or temp file (empty
  *  directories may remain); a killed download's part file is removed by the next download of that model.
- *  A bad status, a network failure, a stall (no data for `idleMs`, 60 s) and a mismatch are `model_download_failed`;
- *  an abort rethrows its reason. `idleMs` is for tests; callers leave it. `onBytes(done)` is called with 0 before the request is sent (a slow connect
- *  still shows), then after every chunk with the bytes stored so far, so the last call is the pin's size; an error it throws passes through unchanged
- *  (the part file is still removed). */
+ *  A failure the network or the host may not repeat (HTTP 408, 429 or 5xx, a network error, a stall: no data for `idleMs`, 60 s) is tried again,
+ *  DOWNLOAD_TRIES times in all, after the waits in DOWNLOAD_WAITS_MS, each try from the first byte; the last one's is `model_download_failed`.
+ *  Any other status and a mismatch are `model_download_failed` at once; an abort, also during a wait, rethrows its reason.
+ *  `idleMs` is for tests; callers leave it. `onBytes(done)` is called with 0 before each request is sent (a slow connect still shows), then after
+ *  every chunk with the bytes stored so far, so the last call is the pin's size; an error it throws passes through unchanged (the part file is
+ *  still removed). */
 export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = DOWNLOAD_IDLE_MS, onBytes?: (done: number) => void) {
+  const whys: string[] = [];
+  for (let i = 0; ; i++) {
+    try { return await fetchOnce(m, signal, idleMs, onBytes); }
+    catch (e) {
+      if (!(e instanceof Retryable)) throw e;
+      whys.push(e.message);
+      if (i + 1 === DOWNLOAD_TRIES) throw downloadFailed(m, `${new Set(whys).size === 1 ? `${whys[0]}, on each of` : `${whys.join(", then ")}, on`} ${DOWNLOAD_TRIES} tries: the network or the model's host is failing, not the project`);
+      try { await sleep(DOWNLOAD_WAITS_MS[i], undefined, { signal }); } catch { throw signal!.reason; }
+    }
+  }
+}
+const DOWNLOAD_TRIES = 3, DOWNLOAD_WAITS_MS = [500, 2000];
+/** a try failed in a way the next one may not repeat */
+class Retryable extends Error {}
+const downloadFailed = (m: ModelPin, why: string) => new EditError(`could not download ${m.name}: ${why}`, "model_download_failed",
+  `nothing was written; fetch ${m.url} yourself and put it at ${modelFile(m.name)} (sha256 ${m.sha256}, ${m.bytes} bytes), or retry later`);
+async function fetchOnce(m: ModelPin, signal: AbortSignal | undefined, idleMs: number, onBytes?: (done: number) => void) {
   signal?.throwIfAborted();
   const file = modelFile(m.name), base = userCache();
   sweepModelParts(file);
-  const fail = (why: string) => new EditError(`could not download ${m.name}: ${why}`, "model_download_failed", `nothing was written; fetch ${m.url} yourself and put it at ${file} (sha256 ${m.sha256}, ${m.bytes} bytes), or retry later`);
+  const fail = (why: string) => downloadFailed(m, why);
   // one controller for the idle timer and the caller's signal
   const ctl = new AbortController(), stop = () => ctl.abort(signal?.reason);
   let idle = false, timer: ReturnType<typeof setTimeout> | undefined, tmp: string | undefined, fd: number | undefined, fromCallback: { error: unknown } | undefined;
@@ -93,11 +113,14 @@ export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = 
   try {
     report(0);
     arm();
-    const res = await fetch(m.url, { signal: ctl.signal });
-    if (!res.ok) throw fail(`HTTP ${res.status}`);
+    // only what fetch and the body stream throw is the network's; a failed write below is not tried again
+    const net = (e: any) => new Retryable(idle ? `no data for ${idleMs / 1000} s` : String(e?.message ?? e));
+    const res = await fetch(m.url, { signal: ctl.signal }).catch((e) => { throw net(e); });
+    if (!res.ok) throw [408, 429].includes(res.status) || res.status >= 500 ? new Retryable(`HTTP ${res.status}`) : fail(`HTTP ${res.status}`);
     const hash = createHash("sha256");
     let n = 0;
-    for await (const c of res.body as unknown as AsyncIterable<Uint8Array>) {
+    const body = async function* () { try { yield* res.body as unknown as AsyncIterable<Uint8Array>; } catch (e) { throw net(e); } };
+    for await (const c of body()) {
       arm();
       if ((n += c.length) > m.bytes) throw fail(`the download is larger than the expected ${m.bytes} bytes`);
       hash.update(c);
@@ -112,9 +135,10 @@ export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = 
   } catch (e: any) {
     if (signal?.aborted) throw signal.reason;
     if (fromCallback) throw fromCallback.error;
-    throw e instanceof EditError ? e : fail(idle ? `no data for ${idleMs / 1000} s` : String(e?.message ?? e));
+    throw e instanceof EditError || e instanceof Retryable ? e : fail(String(e?.message ?? e));
   } finally {
     clearTimeout(timer); signal?.removeEventListener("abort", stop);
+    ctl.abort(); // a body not read to its end (an error status, a failed check) is closed, not left open past this try
     if (fd !== undefined) closeSync(fd);
     if (tmp) await removeTemp(tmp);
   }
