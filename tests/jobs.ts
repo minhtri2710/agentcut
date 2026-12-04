@@ -1718,6 +1718,31 @@ process.exit(0);
   check("cache prune (max_mb=0) leaves .agentcut/tmp alone", existsSync(join(tmpD, `render-${me}-abc123`)) && existsSync(join(tmpD, "other")) && existsSync(join(tmpD, `render-${dead}-lnk123`)));
 }
 
+// DIAG (do not merge): on Windows, a refused rename of an area is retried and explained: which file inside is held (a file rename probe),
+// which process holds it (Sysinternals handle), every process running, and how long until the rename went through
+function diagRename(from: string, to: string) {
+  if (process.platform !== "win32") return renameSync(from, to);
+  const t0 = Date.now();
+  try { renameSync(from, to); return; } catch (e: any) { if (e?.code !== "EPERM" && e?.code !== "EBUSY" && e?.code !== "EACCES") throw e; console.log(`DIAG-HOLDER first rename failed: ${e.code}`); }
+  const walk = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap((x) => (x.isDirectory() ? [join(d, x.name), ...walk(join(d, x.name))] : [join(d, x.name)]));
+  const held: string[] = [];
+  for (const f of walk(from)) { try { renameSync(f, f + ".probe"); renameSync(f + ".probe", f); } catch (e: any) { held.push(`${f} (${e?.code})`); } }
+  console.log(`DIAG-HOLDER entries: ${JSON.stringify(walk(from).map((f) => f.slice(from.length)))}`);
+  console.log(`DIAG-HOLDER held entries: ${JSON.stringify(held)}`);
+  for (const exe of ["handle64", "handle"]) {
+    const h = spawnSync(exe, ["-accepteula", "-nobanner", from], { encoding: "utf8", timeout: 30_000 });
+    if (h.error) { console.log(`DIAG-HOLDER ${exe}: ${h.error.message}`); continue; }
+    console.log(`DIAG-HOLDER ${exe} (exit ${h.status}):\n${h.stdout}${h.stderr}`); break;
+  }
+  const ps = spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine }"], { encoding: "utf8", timeout: 60_000 });
+  console.log(`DIAG-HOLDER self pid ${process.pid}; processes:\n${ps.stdout}${ps.stderr}`);
+  for (let i = 1; ; i++) {
+    try { renameSync(from, to); console.log(`DIAG-HOLDER rename went through after ${Date.now() - t0} ms (${i} retries)`); return; }
+    catch (e: any) { if (Date.now() - t0 > 20_000) { console.log(`DIAG-HOLDER still refused after ${Date.now() - t0} ms: ${e?.code}`); throw e; } }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
+
 // containment: symlinks inside or in place of an area are never walked, counted or deleted
 console.log("cache containment (symlinks)");
 {
@@ -1756,7 +1781,7 @@ console.log("cache containment (symlinks)");
   // an area that is itself a symlink to somewhere outside: fail closed
   for (const [name, real, link] of [["previews", prev + ".real", prev], ["cache", cache + ".real", cache]] as const) {
     plant();
-    renameSync(link, real);
+    diagRename(link, real); // DIAG (do not merge): who holds the area open when Windows refuses the rename
     symlinkSync(outside, link);
     const codes = [errCode(() => api.cache.prune(P)), errCode(() => api.cache.prune(P, { maxMb: 0 })), errCode(() => api.cache.info(P))];
     const hints = [errHint(() => api.cache.prune(P)), errHint(() => api.cache.info(P))];
