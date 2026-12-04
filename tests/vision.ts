@@ -1453,6 +1453,10 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
     const ni = await go(jobs.track(), false);
     check("uv found no interpreter: vision_failed, the hint names the range, `uv python install 3.12` and allow_download=true, not network or model advice",
       ni.e?.code === "vision_failed" && ni.e.hint.includes(">=3.12,<3.14") && ni.e.hint.includes("uv python install 3.12") && ni.e.hint.includes("allow_download=true") && !/network|model/.test(ni.e.hint), { code: ni.e?.code, hint: ni.e?.hint });
+    process.env.FAKE_PY_ERR = "could not put the helper in a kill-on-close job object (error 5): its ffmpeg children would outlive a hard kill";
+    const nj = await go(jobs.track(), false);
+    check("the helper could not join its job object (Windows): vision_failed, the message keeps the Windows error code, the hint names the job object, points to the error code, names nested jobs as the likely cause, not network or decode advice",
+      nj.e?.code === "vision_failed" && nj.e.message.includes("(error 5)") && /job object/.test(nj.e.hint) && /error code/.test(nj.e.hint) && /nested jobs/.test(nj.e.hint) && !/network|probe_media/.test(nj.e.hint), { code: nj.e?.code, message: nj.e?.message, hint: nj.e?.hint });
     process.env.FAKE_PY_ERR = "boom";
     const other = await go(jobs.track(), false);
     check("any other helper failure keeps the network and decode hint", other.e?.code === "vision_failed" && /network access/.test(other.e.hint) && !/uv python install/.test(other.e.hint), { hint: other.e?.hint });

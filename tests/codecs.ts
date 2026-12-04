@@ -466,9 +466,11 @@ console.log("alpha in vp8/vp9 webm sources");
   { // a file replaced by one of another size whose mtime was set back to the old value is probed again
     const f = join(m, "swap.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=30:duration=1", "-pix_fmt", "yuv420p", f);
+    const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
+    utimesSync(f, sec, sec);
     const was = statSync(f), old = (await api.probe(f));
     ff("-f", "lavfi", "-i", "testsrc2=size=96x96:rate=30:duration=2", "-pix_fmt", "yuv420p", f);
-    utimesSync(f, was.atimeMs / 1000, was.mtimeMs / 1000);
+    utimesSync(f, sec, sec);
     const now = statSync(f), fresh = (await api.probe(f));
     check("probe: a replacement of another size with the old mtime is probed again", now.mtimeMs === was.mtimeMs && now.size !== was.size && old.width === 64 && fresh.width === 96, { old: old.width, fresh: fresh.width });
   }

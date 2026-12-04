@@ -2,11 +2,11 @@
 // so packages are fetched on demand and AgentCut core never needs them. Results are cached per file hash + params and are
 // only computed by `prepare` (prepare.ts), never inside apply_ops.
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { stopOnAbort } from "./proc.ts";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnChild, stopOnAbort } from "./proc.ts";
 import { alive } from "./project.ts";
 import { inputSeek } from "./media.ts";
 import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
@@ -238,7 +238,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
   checkHelper(script);
   const env = { ...process.env, ...ORT_ENV, ...(d.kind === "matte" && { U2NET_HOME: userCache() }) };
   return new Promise((res, rej) => {
-    const ch = spawn(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
     ch.stdin.on("error", () => {});
     stopOnAbort(ch, signal);
@@ -260,6 +260,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
         const detail = `vision helper failed (${job.cmd}): ${(err + partial).trim().split("\n").slice(-4).join(" | ").slice(0, 500)}`;
         const bad = /does not match its pinned sha256: (.+)/.exec(err + partial)?.[1]?.trim();
         if (model && bad) return rej(new EditError(detail, "vision_failed", `the model file ${bad} is not the pinned file (its sha256 differs): delete it and run with allow_download=true to fetch it again`));
+        if (/kill-on-close job object/.test(err + partial)) return rej(new EditError(detail, "vision_failed", "Windows did not let the vision helper set up the kill-on-close job object it needs so its ffmpeg processes end with it (the Windows error code is in the message); most often AgentCut itself runs inside a job that forbids nested jobs (some sandboxes and service wrappers): run it outside that, and retry"));
         if (/No interpreter found/.test(err + partial)) return rej(new EditError(detail, "vision_failed", `the vision helper needs a Python ${PYTHON}; install one with \`uv python install 3.12\` (or put one on PATH), or run with allow_download=true so uv may fetch one, and retry`));
         return rej(new EditError(detail, "vision_failed",
           "the first run needs network access for uv to download packages; check the media file decodes (probe_media)"
