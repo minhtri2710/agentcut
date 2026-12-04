@@ -9,6 +9,10 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   shipped inside Final Cut Pro) are set; the realmedia transcription round-trip when a whisper engine is found (whisper-cli, whisper-cpp or main with `AGENTCUT_WHISPER_MODEL`:
   ggml-base.bin is what its 80% threshold was measured on; or the `whisper` command of openai-whisper, with its own default model); the real vision rows with `AGENTCUT_TEST_VISION=1` (downloads packages and models), plus `AGENTCUT_TEST_VISION_FACE=<image
   or video with one face>` and `AGENTCUT_TEST_VISION_PERSON=<short clip of a person standing still>`. Set them for the test run only; each one unset prints a skipped line.
+  A full check also sets `AGENTCUT_TEST_VISION_MODELS=<root>/models`, so the real vision rows download no model: fill that dir once, and again after a model pin
+  changes, with `bun scripts/test-models.ts <root>` (it fetches each model missing there or differing from its sha256 pin); the suite fails those rows, without
+  running them, when a model there is missing or differs, and runs them with downloads off, a Python download by uv included: the host then needs a Python 3.12 or 3.13
+  (`uv python install 3.12`). Unset, it prints no skipped line: the real rows then download the models they need.
 - Build: `bun run build` -> `dist/` (Node >= 22 bundles); `bun run build -- --compile` -> `bin/agentcut` (single binary; on Windows `bin/agentcut.exe` with `bin/icudtl.dat` beside it, the ICU data Skia's text layout reads, which the binary cannot carry: ship both). `bun run ui` writes src/ui/page.gen.ts (the page as one string the server serves); `bun run ui --check` exits 1 when that file differs from a fresh build (launchers runs it; the committed file is the build of the pinned Bun).
 - Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>`, `bun scripts/bench-ops.ts`.
 - Deciding what to improve: start from `agentcut feedback summary --md` (ranked backlog from agent notes + auto-logged
