@@ -11,6 +11,7 @@ import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, 
 import { hostname } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
+import { notice } from "./notice.ts";
 
 const refuse = (what: string) => new EditError(`${what} is not a plain directory or file here (symlink or link?)`, "unsafe_path",
   "AgentCut never writes through symlinks or hard links: replace it with a real directory (or file)");
@@ -23,7 +24,8 @@ export function notWritable(e: { code?: string; path?: string }, folder?: string
   return new EditError(`cannot write in ${dir} (${e.code})`, "not_writable",
     `make ${dir} writable, or choose another folder${e.code === "EPERM" ? "; EPERM can also mean the file is in use by another program or the folder is protected by the system" : ""}`, e.path);
 }
-const outside = (rel: string) => rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
+/** a path relative to a folder (path.relative) that leaves it: "..", a "../" segment, or another root; a name inside it that starts with ".." stays inside */
+export const outside = (rel: string) => rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
 
 /** exists, a dangling symlink included (existsSync follows the link, so a dangling one reads as absent) */
 export const lexists = (f: string) => { try { lstatSync(f); return true; } catch (e: any) { if (e.code === "ENOENT") return false; throw e; } };
@@ -121,10 +123,66 @@ export function partSibling(file: string, base?: string): string {
   return `${p.slice(0, cut)}-${HOST_TAG}${p.slice(cut)}`;
 }
 
-/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused. */
+/** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
+ *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
+ *  that is retried for about 1.5 s. One it gives up on is named on stderr (notice: never blocks, never ends the process). A project's render and
+ *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, encode.ts sweepParts); others stay where they are. */
+export async function removeTemp(path: string) {
+  for (let wait = 50; ; wait *= 2) {
+    try { rmSync(path, { recursive: true, force: true }); return; }
+    catch (e: any) {
+      if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
+/** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
+ *  within 1.1 s under four readers in a tight loop. */
+/** How long a file another process holds open is waited for (see whileHeld). */
+export const IN_USE_WAIT_MS = 5000;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+/** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
+ *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */
+export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[]): T {
+  for (let wait = 1; ; wait = Math.min(wait * 2, 50)) {
+    try { return fn(); }
+    catch (e: any) {
+      if (process.platform !== "win32" || !codes.includes(e?.code) || Date.now() >= until) throw e;
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
+}
+/** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
+function isDirectory(file: string) {
+  try { return lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; }
+}
+
+/** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
+ *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
+ *  IN_USE_WAIT_MS, then refused with not_writable. */
 export function commit(tmp: string, file: string) {
-  try { renameSync(tmp, file); }
-  catch (e: any) { throw e.code === "EISDIR" || e.code === "ENOTDIR" ? refuse(file) : notWritable(e) ?? e; }
+  try {
+    whileHeld(() => {
+      try { renameSync(tmp, file); }
+      catch (e: any) {
+        // Windows reports a directory there as EPERM
+        if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
+        throw e;
+      }
+    }, Date.now() + IN_USE_WAIT_MS, ["EPERM", "EBUSY", "EACCES"]);
+  } catch (e: any) {
+    if (process.platform === "win32" && e.code === "EBUSY") {
+      const dir = dirname(resolve(file));
+      throw new EditError(`cannot write in ${dir} (EBUSY)`, "not_writable",
+        `close any program using ${file}, then retry`, file);
+    }
+    throw notWritable(e) ?? e;
+  }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
@@ -154,8 +212,23 @@ export function copyFile(src: string, file: string, base?: string) {
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */
 export function linkRefusal(e: { code?: string }): EditError | null {
   if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS"].includes(e.code ?? "")) return null;
-  return new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
-    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)");
+  return Object.assign(new EditError("this volume does not support hard links, which AgentCut needs for its project and lock files", "unsupported_fs",
+    "put the project directory on an APFS, NTFS or ext4 volume; media files may stay where they are (exFAT and FAT volumes are not supported)"), { cause: e });
+}
+
+/** Remove a temp the probe or the lock code made, whose outcome (the link's) stands either way. A name another program holds a moment (a
+ *  scanner; Windows) is retried for about 70 ms; a temp that stays is inert, but nothing sweeps it: say so. */
+function dropTemp(path: string) {
+  for (let wait = 10; ; wait *= 2) {
+    try { rmSync(path, { force: true }); return; }
+    catch (e: any) {
+      if (wait > 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
+        notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
+        return;
+      }
+      Atomics.wait(SLEEP, 0, 0, wait);
+    }
+  }
 }
 
 /** Prove hard links work in `dir` (a temp file, a link to it, both removed). */
@@ -164,17 +237,18 @@ export function probeLinks(dir: string) {
   createFile(a, "");
   try { linkSync(a, b); }
   catch (e: any) { throw linkRefusal(e) ?? e; }
-  finally { rmSync(a, { force: true }); rmSync(b, { force: true }); }
+  finally { dropTemp(a); dropTemp(b); }
 }
 
 /** Create `file` only if nothing is there (a dangling symlink counts), with the full content already in place: the content is
- *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists. A volume without hard links gives "unsupported_fs". */
+ *  written to a new name and hard-linked to `file`, so readers never see a half-written file. false if `file` exists. The directory exists.
+ *  A volume without hard links gives "unsupported_fs" (its `cause`: the link's error; on Windows a removed `file` still delete pending gives the same EPERM). */
 export function createExclusive(file: string, body: string): boolean {
   const tmp = nameBeside(file);
   createFile(tmp, body);
   try { linkSync(tmp, file); return true; }
   catch (e: any) { if (e.code === "EEXIST") return false; throw linkRefusal(e) ?? e; }
-  finally { rmSync(tmp, { force: true }); }
+  finally { dropTemp(tmp); }
 }
 
 /** Append to `file`, creating it. Not rename-and-replace: concurrent appenders (several AgentCut processes logging events) would lose

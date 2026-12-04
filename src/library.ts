@@ -10,7 +10,7 @@ import { own } from "./own.ts";
 import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
 import { run } from "./proc.ts";
 import type { Project } from "./project.ts";
-import { ensureDir, writeFile } from "./safe-write.ts";
+import { ensureDir, removeTemp, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
 export const LIBRARY: Record<string, string[]> = {
@@ -72,7 +72,7 @@ export async function libraryPreview(root: string, kind: string, name: string): 
       api.create(p, { width: 960, height: 540, fps: 30 });
       await api.apply(p, s.ops, { revision: 0, author: "library", label: "preview" });
       return (await api.frameImage(p, s.t, { scale: 1 / 3, format: "jpeg" })).data;
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally { await removeTemp(dir); }
   });
 }
 

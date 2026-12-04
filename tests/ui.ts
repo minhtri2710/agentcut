@@ -1,14 +1,15 @@
 // Web UI + project concurrency: revision conflicts across processes, no lost edits under parallel writers, HTTP endpoints,
 // SSE live sync for edits made by another process, path-traversal / host guards.
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
@@ -109,6 +110,30 @@ for (const t of frameSequence) {
   frameIdentity.push({ t, status: cached.status, same: cached.body.equals(fresh.data), bytes: cached.body.length, expected: fresh.data.length });
 }
 check("reused /api/frame bytes match fresh renderers across ascending, descending, and jump seeks", frameIdentity.every((x) => x.status === 200 && x.same), frameIdentity);
+{ // a hand-edited invalid project.json: a reused frame reports the invalid timeline, even for a time past its end
+  const file = join(dir, "project.json"), good = readFileSync(file, "utf8"), bad = JSON.parse(good);
+  bad.tracks.find((t: any) => t.id === "main").clips[0].not_a_field = 1;
+  writeFileSync(file, JSON.stringify(bad));
+  const r = await raw("/api/frame?t=999&scale=0.25");
+  writeFileSync(file, good);
+  const e = r.type === "application/json" ? JSON.parse(r.body.toString()).error : undefined;
+  check("/api/frame of an invalid timeline is 422 invalid_timeline, not a time error", r.status === 422 && e?.code === "invalid_timeline", { status: r.status, error: e });
+}
+{ // a request queued on a cached Renderer that then fails starts over from the project as it is now (here shrunk from 4 s to 1 s), and its answer is that timeline's
+  const { renderCachedFrame } = await import("../src/frame-cache.ts");
+  const tlOf = (revision: number, duration: number) => ({ revision, settings: { fps: 30, duration }, tracks: [], assets: {} }) as any;
+  let current = tlOf(1, 4), made = 0;
+  const p: any = { root: join(tmp, "retry-fake"), load: () => current, requireValid: () => {}, absolutized: (x: any) => x };
+  const renderMod: any = async () => ({
+    encodeStill: (b: Buffer) => b,
+    Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2, 1); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
+  });
+  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
+  const [a, b, c]: any[] = await Promise.all([ask(0.5), ask(0.5), ask(2)]);
+  const shown = (x: any) => x instanceof Error ? { error: String(x), code: (x as any).code } : { ...x, data: String(x.data) };
+  check("requests queued on a failing cached Renderer are answered from the reloaded project: its revision, and a time past its new end is refused",
+    a instanceof Error && b.revision === 2 && b.t === 0.5 && String(b.data) === "made by renderer 2" && c?.code === "bad_value", { a: shown(a), b: shown(b), c: shown(c) });
+}
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });
   await api.apply(layersDir, Array.from({ length: 3 }, () => ({ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2.5 })), { revision: madeLayers.revision });
@@ -183,14 +208,15 @@ check("a frame time at the duration is refused as bad_value", late.status >= 400
 check("every response carries nosniff and a framing restriction", [page, st0, fr].every((r) => r.headers["x-content-type-options"] === "nosniff" && r.headers["x-frame-options"] === "DENY" && String(r.headers["content-security-policy"]).includes("frame-ancestors 'none'")), [page, st0, fr].map((r) => r.headers));
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
+await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   let thumb: Awaited<ReturnType<typeof raw>>;
   try {
     ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=64x64:r=10:d=1", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1", "-map", "0:v", "-map", "1:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-disposition:v:0", "0", "-disposition:v:1", "default", srcAbs);
     thumb = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  } finally { rmSync(srcAbs, { force: true }); renameSync(keep, srcAbs); }
+  } finally { await settled(() => rmSync(srcAbs, { force: true })); await settled(() => renameSync(keep, srcAbs)); }
   const rgb = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: thumb.body }).stdout;
   check("a thumbnail reads the first video stream, not the default stream", thumb.status === 200 && rgb.length === 3 && rgb[0] < 30 && rgb[1] > 200 && rgb[2] < 30, [...rgb]);
 }
@@ -204,21 +230,23 @@ check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] 
 { // the file behind an asset changes (replaced in place): the next thumbnail is the new picture, and none is cached by the browser
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
   const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=3", "-pix_fmt", "yuv420p", srcAbs);
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: replaced in place -> a new picture, header no-cache", second.status === 200 && !second.body.equals(first.body) && second.headers["cache-control"] === "no-cache" && first.headers["cache-control"] === "no-cache", [first.status, second.status, first.headers["cache-control"], second.headers["cache-control"]]);
 }
 { // a replacement whose mtime was set back to the old value is still a new picture: the key also holds the size
-  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep", was = statSync(srcAbs);
-  const first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  renameSync(srcAbs, keep);
+  const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
+  const sec = Math.floor(Date.now() / 1000) - 60; // a whole second: every file system stores it exactly, so the replacement gets the very same mtime back
+  utimesSync(srcAbs, sec, sec);
+  const was = statSync(srcAbs), first = await raw(`/api/thumb/${vid.asset}?t=0.5`);
+  await settled(() => renameSync(srcAbs, keep));
   ff("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-pix_fmt", "yuv420p", srcAbs);
-  utimesSync(srcAbs, was.atimeMs / 1000, was.mtimeMs / 1000);
+  utimesSync(srcAbs, sec, sec);
   const sameMtime = statSync(srcAbs).mtimeMs === was.mtimeMs && statSync(srcAbs).size !== was.size;
   const second = await raw(`/api/thumb/${vid.asset}?t=0.5`);
-  rmSync(srcAbs); renameSync(keep, srcAbs);
+  await settled(() => rmSync(srcAbs)); await settled(() => renameSync(keep, srcAbs));
   check("a thumbnail follows the file: a replacement of another size with the old mtime -> a new picture", sameMtime && second.status === 200 && !second.body.equals(first.body), [sameMtime, first.status, second.status]);
 }
 { // a thumbnail is the picture at its time where an input seek there does not land: near the picture's start of an flv (h264, sound) or an avi (mpeg4, B-frames), and in an mpegts with a keyframe each second (its seek can land after the target)
@@ -436,12 +464,13 @@ check("  and a video with no sound answers decode_failed", mute.status === 422 &
   check("  no scratch project is left in .agentcut/tmp", !readdirSync(join(dir, ".agentcut", "tmp")).some((n) => n.startsWith(`render-${process.pid}-`)));
 }
 // the transcript panel's words: the engine's words of an asset in media seconds, kept in previews/ui/transcripts so the engine runs once per file version
-if (process.platform !== "win32") { // the stand-in engine is a shell script
+{
   const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), runs = join(tmp, "asr.runs");
-  mkdirSync(bin); writeFileSync(model, "");
-  writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\necho run >> "${runs}"\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"result":{"language":"en"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}},{"text":" there","offsets":{"from":600,"to":900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+  writeFileSync(model, "");
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.appendFileSync(${JSON.stringify(runs)}, "run\\n");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"en"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}},{"text":" there","offsets":{"from":600,"to":900}}]}')});`);
   const env = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
-  process.env.PATH = `${bin}:${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+  process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
   try {
     const t1 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } }), t2 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } });
     check("/api/transcript: the words of the asset in media seconds; asked again, the saved words without a second engine run",
@@ -500,8 +529,8 @@ check("SSE reported the job", await waitJob(job.id));
 
 // ---------------------------------------------------------------- not_prepared: hint + prepare job
 console.log("prepare");
-const fake = join(tmp, "fake-uv.mjs");
-writeFileSync(fake, `#!/usr/bin/env node
+const fake = fakePath(join(tmp, "fake-uv"));
+writeFake(fake, `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
 const vf = "scale=" + job.w + ":" + job.h + ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,W/2),0,255)'";
@@ -509,7 +538,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-chmodSync(fake, 0o755);
 process.env.AGENTCUT_UV = fake;
 await applyLatest(dir, [{ op: "remove_background", id: vid.id }]);
 const np = await jget("/api/frame?t=0.5&scale=0.25");
@@ -539,14 +567,13 @@ check("  the slot is free: the next request is a new job", !!fj.id && fj2.kind =
 // download consent: only a literal allow_download=true reaches the helper; without it the job fails with the model list and nothing runs
 console.log("prepare consent");
 {
-  const log = join(tmp, "consent-uv.log"), capture = join(tmp, "consent-uv.mjs");
-  writeFileSync(capture, `#!/usr/bin/env node
+  const log = join(tmp, "consent-uv.log"), capture = fakePath(join(tmp, "consent-uv"));
+  writeFake(capture, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(log)}, process.argv.at(-1) + "\\n");
 process.stderr.write("stopped before any fetch");
 process.exit(1);
 `);
-  chmodSync(capture, 0o755);
   process.env.AGENTCUT_UV = capture;
   const dirC = join(tmp, "consent");
   api.create(dirC, { preset: "square" });
@@ -583,9 +610,9 @@ process.exit(1);
 console.log("job retention");
 {
   const bin = join(tmp, "stub-keep-bin"), started = join(tmp, "stub-keep.started");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*|*-hide_banner*) exec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@" ;; esac\n: > ${JSON.stringify(started)}\ntrap 'kill $! 2>/dev/null; exit 1' TERM\nsleep 60 &\nwait $!\n`);
-  chmodSync(join(bin, "ffmpeg"), 0o755);
+  fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
+else { fs.writeFileSync(${JSON.stringify(started)}, ""); process.on("SIGTERM", () => process.exit(1)); setTimeout(() => {}, 60000); }`);
   const dirJ = join(tmp, "retention");
   api.create(dirJ, { preset: "720p" });
   await applyLatest(dirJ, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), at: 0, duration: 1 }]);
@@ -593,7 +620,7 @@ console.log("job retention");
   const get = (id: string) => jget(`/api/jobs/${id}`, { port: uj.port });
   const cancel = (id: string) => jget(`/api/jobs/${id}/cancel`, { method: "POST", port: uj.port, body: {} });
   const was = process.env.PATH;
-  process.env.PATH = `${bin}:${was}`;
+  process.env.PATH = `${bin}${delimiter}${was}`;
   try {
     const held = (await jget("/api/render", { method: "POST", port: uj.port, body: { play: true, start: 0, end: 1 } })).j; // the oldest job, and running throughout
     for (let i = 0; i < 200 && !existsSync(started); i++) await Bun.sleep(50);
@@ -671,16 +698,15 @@ console.log("cancel");
   // a cancel takes effect until the output is written: with the loudness pass held by a stand-in ffmpeg on PATH, the cancel gives a done job with the output
   {
     const bin = join(tmp, "stub-bin"), mark = join(tmp, "stub-loud.mark"), tone = join(media, "with-audio.mp4");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in\n  *ebur128*) : > ${JSON.stringify(mark)}; exec sleep 60 ;;\nesac\nexec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@"\n`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
+    fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("ebur128")) { fs.writeFileSync(${JSON.stringify(mark)}, ""); setTimeout(() => {}, 60000); }
+else ${passThrough(realBin("ffmpeg"))}`);
     ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone);
     const dirE = join(tmp, "cancel-extras");
     api.create(dirE, { preset: "720p" });
     await applyLatest(dirE, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]);
     const ue = await startUi(dirE, { port: 0 });
     const was = process.env.PATH;
-    process.env.PATH = `${bin}:${was}`;
+    process.env.PATH = `${bin}${delimiter}${was}`;
     try {
       const e = (await jget("/api/render", { method: "POST", port: ue.port, body: { draft: true } })).j;
       const held = await poll(() => existsSync(mark));
@@ -691,25 +717,33 @@ console.log("cancel");
     await new Promise((ok) => ue.server.close(ok));
   }
   // a play asked for again after its job was cancelled, while the old job is still stopping, is a new job (the old one reads cancelled and must not be joined);
-  // a stand-in ffmpeg holds the render and takes 1 s to stop after its TERM, which it records
+  // a stand-in ffmpeg holds the render and records its pid; a holder it starts shares its output and lives 1 s past it, so the job takes 1 s to stop
+  // after the stand-in is gone (a job ends when its child's output closes; that works the same where a stop cannot be caught, as on Windows). The holder
+  // is detached: on Windows a child that is not is in its parent's job object and is killed with it
   {
-    const bin = join(tmp, "stub-play-bin"), started = join(tmp, "stub-play.started"), termed = join(tmp, "stub-play.termed"), tone = join(media, "with-audio.mp4");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\ncase "$*" in *-version*|*-hide_banner*) exec ${JSON.stringify(spawnSync("which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim())} "$@" ;; esac\n: > ${JSON.stringify(started)}\ntrap ': > ${termed}; kill $! 2>/dev/null; sleep 1; exit 1' TERM\nsleep 60 &\nwait $!\n`);
-    chmodSync(join(bin, "ffmpeg"), 0o755);
+    const bin = join(tmp, "stub-play-bin"), started = join(tmp, "stub-play.started"), tone = join(media, "with-audio.mp4");
+    const holder = fakeBin(bin, "holder", `const pid = Number(process.argv[2]), alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const t = setInterval(() => { if (!alive()) { clearInterval(t); setTimeout(() => process.exit(0), 1000); } }, 20);`);
+    fakeBin(bin, "ffmpeg", `${ARGS}const line = args.join(" ");
+if (line.includes("-version") || line.includes("-hide_banner")) ${passThrough(realBin("ffmpeg"))}
+else {
+  (await import("node:child_process")).spawn(${JSON.stringify(holder)}, [String(process.pid)], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+  fs.writeFileSync(${JSON.stringify(started)}, String(process.pid));
+  setTimeout(() => {}, 60000);
+}`);
     const dirP = join(tmp, "cancel-play-again");
     api.create(dirP, { preset: "720p" });
     await applyLatest(dirP, [{ op: "add_clip", track: "main", src: tone, at: 0, duration: 2 }]);
     const up = await startUi(dirP, { port: 0 });
     const was = process.env.PATH;
-    process.env.PATH = `${bin}:${was}`;
+    process.env.PATH = `${bin}${delimiter}${was}`;
     const play = async () => (await jget("/api/render", { method: "POST", port: up.port, body: { play: true, start: 0, end: 1 } })).j;
     const status = async (id: string) => (await jget(`/api/jobs/${id}`, { port: up.port })).j.status;
     try {
       const old = await play();
-      const held = await poll(() => existsSync(started));
+      const startedPid = () => (existsSync(started) ? Number(readFileSync(started, "utf8")) : 0), held = await poll(() => startedPid() > 0);
       const cancelling = jget(`/api/jobs/${old.id}/cancel`, { method: "POST", port: up.port, body: {} }); // answers once the old job has stopped
-      const stopping = await poll(() => existsSync(termed));
+      const pid = startedPid(), stopping = await poll(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
       const again = await play(), stillRunning = await status(old.id);
       const joined = await play();
       await cancelling;
@@ -748,16 +782,15 @@ console.log("cancel");
 }
 
 // an apply stops with its request: when the browser closes the connection during an analysis, the tool it runs is stopped and nothing is saved
-if (process.platform !== "win32") {
+{
   const dirA = join(tmp, "abort-apply"), binA = join(tmp, "bin-abort"), pidFile = join(tmp, "abort.pid"); // the stand-in piper records its pid and waits
-  mkdirSync(binA);
-  writeFileSync(join(binA, "piper"), `#!/bin/sh\necho $$ > '${pidFile}'; exec sleep 60\n`, { mode: 0o755 });
+  fakeBin(binA, "piper", `${ARGS}await hold(${JSON.stringify(pidFile)});`);
   api.create(dirA, { preset: "square" });
   const before = readFileSync(join(dirA, "project.json"), "utf8");
   const ua = await startUi(dirA, { port: 0 });
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const was = { PATH: process.env.PATH, AGENTCUT_PIPER_MODEL: process.env.AGENTCUT_PIPER_MODEL };
-  process.env.PATH = `${binA}:${was.PATH}`;
+  process.env.PATH = `${binA}${delimiter}${was.PATH}`;
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
   let pid = 0, aliveBefore = false, stopped = false;
   try {
@@ -776,8 +809,9 @@ if (process.platform !== "win32") {
   check("the aborted apply saved nothing and the server keeps serving", readFileSync(join(dirA, "project.json"), "utf8") === before && (await raw("/api/state", { port: ua.port })).status === 200);
   // the same apply with the client connected is not aborted: the stand-in piper now writes its output and exits
   ff("-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", join(tmp, "tone.wav"));
-  writeFileSync(join(binA, "piper"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && cp '${join(tmp, "tone.wav")}' "$2"; shift; done\ncat > /dev/null\n`, { mode: 0o755 });
-  process.env.PATH = `${binA}:${was.PATH}`;
+  fakeBin(binA, "piper", `${ARGS}if (after("--output_file")) fs.copyFileSync(${JSON.stringify(join(tmp, "tone.wav"))}, after("--output_file"));
+fs.readFileSync(0);`);
+  process.env.PATH = `${binA}${delimiter}${was.PATH}`;
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
   const rev0 = (await api.info(dirA)).revision as number;
   let done: { status: number; j: any } | undefined;
@@ -885,7 +919,14 @@ hold.close();
 {
   mkdirSync(join(dir, "renders"), { recursive: true });
   writeFileSync(join(dir, "renders", "big.bin"), Buffer.alloc(64 * 1024 * 1024)); // far more than the socket buffers hold, so the stream is mid-read when the client leaves
-  const fds = () => readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+  // open descriptors (Windows: the process's handle count, which a leaked read stream raises by one each, as it does the descriptor count elsewhere)
+  const fds = () => {
+    const n = process.platform === "win32"
+      ? Number(spawnSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`], { encoding: "utf8" }).stdout?.trim() || NaN)
+      : readdirSync(existsSync("/proc/self/fd") ? "/proc/self/fd" : "/dev/fd").length;
+    if (!(n > 0)) throw new Error(`no descriptor count (${n}): the leak row cannot measure`); // an empty reading must not pass as a steady 0
+    return n;
+  };
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
   const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {
@@ -956,14 +997,17 @@ console.log("chat");
     && ev({ type: "assistant", message: { content: [{ type: "text", text: "ok" }, { type: "tool_use", name: "mcp__agentcut__apply_ops", input: { revision: 0 } }] } }) === '[{"kind":"text","text":"ok"},{"kind":"tool","name":"apply_ops","input":{"revision":0}}]'
     && ev({ type: "user", message: { content: [{ type: "tool_result", is_error: true, content: [{ type: "text", text: "conflict" }] }] } }) === '[{"kind":"tool_result","ok":false,"text":"conflict"}]'
     && ev({ type: "result", subtype: "success", session_id: "s1", result: "done" }) === '[{"kind":"done","session":"s1"}]' && ev({ type: "rate_limit" }) === "[]" && JSON.stringify(chatEvents("not json")) === "[]");
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "chat-bin"), argsFile = join(tmp, "chat.args"), slow = join(tmp, "chat.slow");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\ncat > "${argsFile}.msg"\npwd -P > "${argsFile}.cwd"\n[ -f "${slow}" ] && exec sleep 30\n`
-      + `echo '{"type":"system","subtype":"init","session_id":"s1"}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use","name":"mcp__agentcut__project_info","input":{}}]}}'\n`
-      + `echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"rev 3"}]}}'\necho '{"type":"result","subtype":"success","session_id":"s1","result":"Hello"}'\n`, { mode: 0o755 });
+    // records its arguments (one a line), stdin and working folder, then prints JSON lines (or waits 30 s while `slow` exists)
+    const agent = (argsAt: string, stdin: string | null, lines: object[], waitIf?: string) => `${ARGS}fs.writeFileSync(${JSON.stringify(argsAt)}, args.map((a) => a + "\\n").join(""));
+${stdin ? `fs.writeFileSync(${JSON.stringify(stdin)}, fs.readFileSync(0));` : "fs.readFileSync(0);"}
+fs.writeFileSync(${JSON.stringify(argsAt + ".cwd")}, fs.realpathSync(process.cwd()) + "\\n");
+${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) => setTimeout(r, 30000));\n` : ""}process.stdout.write(${JSON.stringify(lines.map((l) => JSON.stringify(l) + "\n").join(""))});`;
+    fakeBin(bin, "claude", agent(argsFile, argsFile + ".msg", [{ type: "system", subtype: "init", session_id: "s1" }, { type: "assistant", message: { content: [{ type: "text", text: "Hello" }, { type: "tool_use", name: "mcp__agentcut__project_info", input: {} }] } },
+      { type: "user", message: { content: [{ type: "tool_result", content: "rev 3" }] } }, { type: "result", subtype: "success", session_id: "s1", result: "Hello" }], slow));
     const PATH = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH}`;
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
       const first = await jget("/api/chat", { method: "POST", body: { message: "- hi there" } });
@@ -981,16 +1025,43 @@ console.log("chat");
       rmSync(slow);
       const reset = await jget("/api/chat/reset", { method: "POST", body: {} }), empty = await jget("/api/chat", { method: "POST", body: { message: "  " } });
       check("  New chat forgets the session; an empty message is bad_request", reset.j.ok && (await jget("/api/chat")).j.session === null && empty.status === 400, empty.j);
-      process.env.PATH = "/usr/bin:/bin";
+      process.env.PATH = join(tmp, "no-agent-bin"); // a folder that does not exist: no program is found
+
       const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { message: "hi" } });
       check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
     } finally { process.env.PATH = PATH; }
+    // a start the reaper's guard refuses (here: a runtime dir with mode 0755) is an error of the call, thrown before anything starts, as a missing
+    // CLI is: the page gets it as the POST's answer. A rejection after startChat answered `started` would go unhandled and end the editor. Run in a
+    // child presented as linux (the guard is POSIX's), its own uid stubbed where the OS has none, with no reaper started yet. As linux, the
+    // CLI lookup takes the name as given (no .exe), so a file named claude stands first on its PATH; the guard refuses before it would start
+    {
+      const rt = join(tmp, "chat-rt"), root = join(tmp, "chat-refused"), script = join(tmp, "chat-refused.ts"), named = join(tmp, "chat-refused-bin");
+      mkdirSync(rt); mkdirSync(root); mkdirSync(named);
+      writeFileSync(join(named, "claude"), "", { mode: 0o755 });
+      writeFileSync(script, `import { chmodSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+Object.defineProperty(process, "platform", { value: "linux" });
+process.getuid ??= () => 4242;
+const dir = join(${JSON.stringify(rt)}, "agentcut-" + process.getuid()); mkdirSync(dir); chmodSync(dir, 0o755);
+process.env.XDG_RUNTIME_DIR = ${JSON.stringify(rt)};
+let unhandled; process.on("unhandledRejection", (e) => { unhandled = e?.code ?? String(e); });
+const { runChat } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/chat.ts"))});
+let thrown, events = 0;
+try { runChat("claude", ${JSON.stringify(root)}, "hi", undefined, () => events++, new AbortController().signal).finally(() => {}); } catch (e) { thrown = e.code; }
+await new Promise((r) => setTimeout(r, 300));
+console.log(JSON.stringify({ thrown, unhandled, events }));
+process.exit(0);
+`);
+      const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${named}${delimiter}${bin}${delimiter}${PATH}` } });
+      const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-500) }; } })();
+      check("a chat start the reaper's guard refuses (unsafe_runtime_dir) throws before anything starts, as a missing CLI does: no rejection left unhandled, no event",
+        j.thrown === "unsafe_runtime_dir" && j.unhandled === undefined && j.events === 0, j);
+    }
     // pi (a stand-in printing pi's JSON lines) in its scratch folder, its session resumed
     const piArgs = join(tmp, "pi.args");
-    writeFileSync(join(bin, "pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${piArgs}"\npwd -P > "${piArgs}.cwd"\ncat > /dev/null\n`
-      + `echo '{"type":"session","id":"p1"}'\necho '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Pi here"},{"type":"toolCall","name":"codemode","arguments":{"code":"x"}}]}}'\n`
-      + `echo '{"type":"message_end","message":{"role":"toolResult","isError":false,"content":[{"type":"text","text":"rev 3"}]}}'\necho '{"type":"agent_end"}'\n`, { mode: 0o755 });
-    process.env.PATH = `${bin}:${PATH}`;
+    fakeBin(bin, "pi", agent(piArgs, null, [{ type: "session", id: "p1" }, { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Pi here" }, { type: "toolCall", name: "codemode", arguments: { code: "x" } }] } },
+      { type: "message_end", message: { role: "toolResult", isError: false, content: [{ type: "text", text: "rev 3" }] } }, { type: "agent_end" }]));
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
@@ -1006,10 +1077,76 @@ console.log("chat");
       await jget("/api/chat", { method: "POST", body: { message: "now claude", cli: "claude" } });
       check("  switching to claude starts a new conversation: pi's session is not resumed", await idle() && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
       // ACP child (devin) that exits immediately settles cleanly with done+error instead of hanging
-      writeFileSync(join(bin, "devin"), `#!/bin/sh\nexit 1\n`, { mode: 0o755 });
+      fakeBin(bin, "devin", "process.exit(1);");
       const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
+      { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
+        const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
+        fakeBin(bin, "devin", `import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = (o) => appendFileSync(${JSON.stringify(acpLog)}, JSON.stringify(o) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+const waits = new Map(); let next = 100;
+log({ cwd: process.cwd() });
+const ask = (method, params) => new Promise((ok) => { const id = ++next; waits.set(id, ok); send({ id, method, params }); });
+const modes = (cur) => ({ currentModeId: cur, availableModes: [{ id: "accept-edits", name: "Code" }, { id: "smart", name: "Smart" }, { id: "ask", name: "Ask" }] });
+const update = (u) => send({ method: "session/update", params: { sessionId: "d1", update: u } });
+createInterface({ input: process.stdin }).on("line", async (l) => {
+  const m = JSON.parse(l);
+  if (m.id !== undefined && !m.method) { log({ answer: m.id, result: m.result, error: m.error }); waits.get(m.id)?.(m); return; }
+  log({ method: m.method, params: m.params });
+  if (m.method === "initialize") return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (m.method === "session/new") return send({ id: m.id, result: { sessionId: "d1", modes: modes("smart") } });
+  if (m.method === "session/load") { update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD REPLAY" } }); return send({ id: m.id, result: { modes: modes("accept-edits") } }); }
+  if (m.method === "session/set_mode") return send(existsSync(${JSON.stringify(noMode)}) ? { id: m.id, error: { code: -32602, message: "no such mode" } } : { id: m.id, result: {} });
+  if (m.method === "session/prompt") {
+    const opts = [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }];
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p1", _meta: { "cognition.ai/permissionRule": "mcp__agentcut__project_info" } }, options: opts });
+    await ask("session/request_permission", { sessionId: "d1", toolCall: { toolCallId: "p2", title: "mcp__agentcut__project_info", _meta: { "cognition.ai/permissionRule": "read" } }, options: opts });
+    await ask("fs/read_text_file", { sessionId: "d1", path: "/etc/hosts" });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "from devin" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", _meta: {} });
+    update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Calling project_info from agentcut", rawInput: { project: "x" }, _meta: { "cognition.ai/toolName": "mcp__agentcut__project_info" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "rev 3" });
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`);
+        const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
+        const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
+        const na = events.length;
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
+        const done1 = await settled(na), l1 = logged(), first1 = since(na);
+        const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
+        const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
+        check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
+          done1 && JSON.stringify(sent("initialize")?.clientCapabilities) === '{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}'
+          && sent("session/new")?.mcpServers?.length === 1 && srv.name === "agentcut" && env.AGENTCUT_PROJECT === dir && env.AGENTCUT_LOCK_PROJECT === "1"
+          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && started === realpathSync(join(dir, ".agentcut", "chat", "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
+        check("  an agentcut tool's permission is allowed once; another rule is rejected whatever its title says; a file read request is refused with -32601",
+          answer(101)?.result?.outcome?.optionId === "yes" && answer(102)?.result?.outcome?.optionId === "no" && answer(103)?.error?.code === -32601 && !answer(103)?.result, [answer(101), answer(102), answer(103)]);
+        check("  its streamed text, tool call (once, named from its tool_call's _meta, server prefix dropped) and result reach the page, then done with the session",
+          JSON.stringify(first1.map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && first1[2].text === "Hello from devin" && first1[3].name === "project_info"
+          && first1[4].ok === true && first1[4].text === "rev 3" && first1[5].session === "d1" && !first1[5].error, first1);
+        writeFileSync(acpLog, "");
+        const nb = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
+        const done2 = await settled(nb), l2 = logged(), second = since(nb);
+        check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
+          done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
+          && l2.find((x) => x.method === "session/prompt")?.params?.prompt?.[0]?.text === "and again" && !second.some((e) => e.kind === "text" && /OLD REPLAY/.test(e.text)), { l2, second });
+        writeFileSync(acpLog, ""); writeFileSync(noMode, "");
+        await jget("/api/chat/reset", { method: "POST", body: {} });
+        const nn = events.length;
+        await jget("/api/chat", { method: "POST", body: { message: "no code mode", cli: "devin" } });
+        const done3 = await settled(nn), third = since(nn), last = third.at(-1);
+        check("  an agent that will not switch to Code mode is never prompted: the message ends with an error",
+          done3 && last?.kind === "done" && /accept-edits/.test(last.error ?? "") && !logged().some((x) => x.method === "session/prompt"), { third, log: logged() });
+      }
     } finally { process.env.PATH = PATH; }
   }
 }
@@ -1043,7 +1180,7 @@ console.log("dashboard");
     check("  an existing name is exists; a path, a dot name or no text is bad_value", JSON.stringify(codes) === '["exists","bad_value","bad_value","bad_value"]', codes);
     const dup = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "alpha", as: "alpha2" } });
     const copy = api.openProject(join(home, "alpha2")).load();
-    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === join("media", "red.png"))
+    check("duplicate copies the timeline (renamed) and its media into a new project", dup.j.ok && copy.name === "alpha2" && copy.tracks[0].clips.length === 1 && existsSync(join(home, "alpha2", "media", "red.png")) && Object.values(copy.assets).every((a: any) => a.path === "media/red.png") /* a project-relative path is stored with / on every OS */
       && (await api.info(join(home, "alpha2"), "json")).errors === 0, copy);
     // media beside project.json (linked by a relative path, not under media/) is copied too; the history, previews and renders are not
     ff("-f", "lavfi", "-i", "color=c=blue:size=64x64", "-frames:v", "1", join(home, "alpha", "beside.png"));
@@ -1263,6 +1400,6 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   const filesLeft = existsSync(join(slowDir, "renders")) ? readdirSync(join(slowDir, "renders")) : [];
   check("closing the UI server aborts a running background render and leaves no finished output", started.ok && started.status === "running" && filesLeft.length === 0, { started, filesLeft });
 }
-if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

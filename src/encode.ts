@@ -2,7 +2,6 @@
 // parallel worker processes (one Skia compositor per core pair) and joined losslessly.
 // Output options: codec (h264 | hevc | prores | prores_4444 | vp9 | auto by extension), alpha (transparent video in
 // .mov ProRes 4444 / .webm VP9), and audio-only exports (.wav .mp3 .m4a .aac .flac) that skip video entirely.
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -11,11 +10,11 @@ import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg } from "./media.ts";
-import { run, selfCommand, stopOnAbort } from "./proc.ts";
+import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
-import { commit, createFile, ensureDir, HOST_TAG, partSibling } from "./safe-write.ts";
+import { commit, createFile, ensureDir, HOST_TAG, partSibling, removeTemp } from "./safe-write.ts";
 
 export type VideoCodec = "h264" | "hevc" | "prores" | "prores_4444" | "vp9";
 export type Codec = VideoCodec | "auto";
@@ -155,7 +154,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   const args = ["-v", "error", "-y", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${r.W}x${r.H}`, "-r", String(fps), ...inp("pipe:0")];
   if (audio) args.push(...inp(audio.wav), "-map", "0:v", "-map", "1:a");
   args.push(...v, ...(audio ? audio.a : ["-an"]), "-t", (n / fps).toFixed(6), out);
-  const enc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+  const enc = spawnChild("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
   let err = "";
   enc.stderr!.on("data", (d) => { if (err.length < 4000) err += d; });
   const exited = once(enc, "exit");
@@ -173,7 +172,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
     failed = false;
   } finally {
     enc.stdin!.end();
-    r.close();
+    await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again
     if (failed || signal?.aborted) { enc.kill(); await exited; }
   }
@@ -230,8 +229,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
@@ -282,8 +281,9 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       await mix(o.signal);
       await encodeFrames(new Renderer(structuredClone(rtl), root, scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else {
-      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly
-      const segExt = ext === ".mov" ? ".mov" : ext === ".webm" ? ".webm" : ".mkv";
+      // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly; .mov keeps the encoder's
+      // time base, where Matroska's millisecond timestamps would round each frame and leave a joined .mp4 a few ms short of n / fps
+      const segExt = ext === ".webm" || ext === ".mkv" ? ext : ".mov";
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
@@ -300,7 +300,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       await Promise.allSettled([guarded(mix(stop.signal)), ...jobs.map((job, k) => guarded((async () => {
         const jf = join(tmp, `job${k}.json`);
         createFile(jf, JSON.stringify(job));
-        const p = spawn(cmd[0], [...cmd.slice(1), jf], { stdio: ["ignore", "pipe", "pipe"] });
+        const p = spawnChild(cmd[0], [...cmd.slice(1), jf], { stdio: ["ignore", "pipe", "pipe"] });
         stopOnAbort(p, stop.signal);
         let err = "", buf = "", failure: EditError | undefined;
         p.stderr!.on("data", (d) => { if (err.length < 4000) err += d; });
@@ -323,7 +323,10 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       o.signal?.throwIfAborted();
       if (first) throw first;
       const list = join(tmp, "list.txt");
-      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\n`).join(""));
+      // each segment's length from the frame grid (whole microseconds of its cumulative bounds, so no rounding adds up): FFmpeg 5.1 otherwise
+      // places a segment after the previous one's millisecond-rounded .mov duration, which moves the later frames off the grid and can drop the last
+      const us = (i: number) => Math.round((i / fps) * 1e6);
+      createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\nduration ${us(j.i1) - us(j.i0)}us\n`).join(""));
       const cc = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", "-f", "concat", "-safe", "0", ...inp(list), ...(audible ? inp(wav) : []),
         "-map", "0:v", ...(audible ? ["-map", "1:a"] : []), "-c:v", "copy", ...mux, ...(audible ? a : ["-an"]), "-t", (n / fps).toFixed(6), target], { signal: o.signal });
       if (cc.status !== 0) throw new EditError(`concat failed: ${cc.stderr.slice(-600)}`, "encode_failed");
@@ -335,8 +338,8 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
     }
     commit(part, output);
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(part, { force: true });
+    await removeTemp(tmp);
+    await removeTemp(part);
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {

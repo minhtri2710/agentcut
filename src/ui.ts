@@ -19,7 +19,7 @@ import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDurati
 import { own } from "./own.ts";
 import { run } from "./proc.ts";
 import { Project, UI_AUTHOR } from "./project.ts";
-import { copyFile, ensureDir, linkRefusal, notWritable, writeFile } from "./safe-write.ts";
+import { copyFile, ensureDir, linkRefusal, notWritable, removeTemp, writeFile } from "./safe-write.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
 const MIME: Record<string, string> = {
@@ -256,7 +256,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         try { linkSync(part, dest); return dest; }
         catch (e: any) { if (e.code !== "EEXIST") throw notWritable(e, dir) ?? linkRefusal(e) ?? e; }
       }
-    } finally { rmSync(scratch, { recursive: true, force: true }); }
+    } finally { await removeTemp(scratch); }
   }
 
   /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version and language: whisper takes a while, the page asks again on every open. */

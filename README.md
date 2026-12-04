@@ -48,12 +48,14 @@ agentcut guide
 bun install && bun run build -- --compile   # tạo bin/agentcut; MCP: bin/agentcut mcp
 ```
 Muốn binary cho hệ điều hành khác thì build trên chính máy đó, vì Skia là thư viện native.
+Trên Windows, build tạo `bin/agentcut.exe` cùng `bin/icudtl.dat` (dữ liệu ICU mà Skia cần để dàn chữ). Khi chép binary đi nơi khác, chép cả hai file và để chúng cùng một thư mục.
 
 **Cách 3: Bun, chạy thẳng từ source (để phát triển)**
 ```bash
 bun install
 scripts/ac guide
 ```
+Trên Windows (không chạy được script sh `scripts/ac`): `bun --no-install --no-env-file --config=scripts/bunfig.empty.toml src/cli.ts guide`.
 `scripts/ac` (và lệnh trong [.mcp.json](.mcp.json)) chạy Bun với `--no-install --no-env-file --config=scripts/bunfig.empty.toml`, nên không đọc `bunfig.toml` / `.env` ở thư mục hiện tại và không tự cài package.
 
 Thư mục project phải nằm trên volume có hard link (APFS, NTFS, ext4; không phải exFAT/FAT), nếu không sẽ lỗi `unsupported_fs`. File media thì để ở đâu cũng được.

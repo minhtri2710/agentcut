@@ -5,12 +5,13 @@
 // Run: bun tests/ui-browser.ts [--keep]   (needs ffmpeg; CHROME=/path/to/chrome is the only binary tried when set)
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
+import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
 import { t } from "../src/ui/i18n.ts";
 
@@ -124,8 +125,8 @@ const press = async (key: string, code: string, vk: number, text?: string, modif
   await page("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers });
 };
 const SPACE = () => press(" ", "Space", 32, " "), ENTER = () => press("Enter", "Enter", 13, "\r");
-/** a synthetic keydown on the focused element (never trusted, so the browser runs no Back/Forward for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
-const modArrows = () => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: "ArrowRight", bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
+/** a synthetic keydown of key on the focused element (never trusted, so the browser runs no Back/Forward or delete for it) with each of Alt, Cmd, Ctrl: whether the page cancelled it */
+const modKey = (key: string) => js(`["altKey", "metaKey", "ctrlKey"].map(function (m) { var o = { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }; o[m] = true; var e = new KeyboardEvent("keydown", o); (document.activeElement || document.body).dispatchEvent(e); return [m, e.defaultPrevented]; })`) as Promise<[string, boolean][]>;
 /** Tab until the focused element satisfies the page expression (a bounded number of presses) */
 const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
@@ -617,7 +618,7 @@ try {
     return n.filter(function (x) { return x.tabIndex === 0; }).length === 1 && n.every(function (x) { return x.getAttribute("role") === "button" && x.getAttribute("aria-label").indexOf(x.dataset.id + ", " + type[x.dataset.id] + ", ") === 0; });
   })()`));
   check("Tab reaches the clips at the one tab stop", await tabTo(`e.classList.contains("clip")`) && await js(`document.activeElement.dataset.id`) === order[0], await js(`[document.activeElement.dataset.id, ${JSON.stringify(order)}]`));
-  const t0 = await nowT(), onClip = await modArrows();
+  const t0 = await nowT(), onClip = await modKey("ArrowRight");
   check("Alt/Cmd/Ctrl+Right on a keyboard-focused clip stays the browser's: not cancelled, the focus does not walk, the playhead stays", onClip.every(([, cancelled]) => !cancelled) && await js(`document.activeElement.dataset.id`) === order[0] && await nowT() === t0, [onClip, await js(`document.activeElement.dataset.id`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("Right moves the focus to the next clip in time order and does not move the playhead", await js(`document.activeElement.dataset.id`) === order[1] && await nowT() === t0 && await js(`document.activeElement.tabIndex`) === 0, await js(`[document.activeElement.dataset.id, $("time").textContent]`));
@@ -650,7 +651,7 @@ try {
   await until("top view", atTop);
   await js(`document.activeElement.blur()`);
   await seekTo(1);
-  const onPage = await modArrows();
+  const onPage = await modKey("ArrowRight");
   check("with no clip focused, Alt/Cmd/Ctrl+Right stays the browser's: not cancelled, the playhead stays", onPage.every(([, cancelled]) => !cancelled) && Math.abs(await nowT() - 1) < 1e-3, [onPage, await js(`$("time").textContent`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("with no clip focused, Right still steps the playhead by a frame, and the page cancels the key (the browser does not also scroll the timeline)", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3 && await js(`window.freeArrows`) === 0, await js(`[$("time").textContent, window.freeArrows]`));
@@ -682,9 +683,9 @@ try {
   }
 
   console.log("not_prepared");
-  const fake = join(tmp, "fake-uv.mjs"), holdFile = join(tmp, "helper-hold");
+  const fake = fakePath(join(tmp, "fake-uv")), holdFile = join(tmp, "helper-hold");
   // the helper starts only once `holdFile` is gone (a row creates it to look at the page while the helper has not reported a frame)
-  writeFileSync(fake, `#!/usr/bin/env node
+  writeFake(fake, `#!/usr/bin/env node
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 while (existsSync(${JSON.stringify(holdFile)})) await new Promise((r) => setTimeout(r, 20));
@@ -694,7 +695,6 @@ const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf"
 if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
 process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
 `);
-  chmodSync(fake, 0o755);
   process.env.AGENTCUT_UV = fake;
   await applyLatest(dir, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 1, id: "rb1" }, { op: "remove_background", id: "rb1" }]);
   check("viewer shows not_prepared with its hint and a Prepare action", await until("not_prepared", `$("vstat").textContent.indexOf("not prepared") >= 0 && $("vstat").textContent.indexOf("render_status") > 0 && $("prepare").style.display === ""`),
@@ -853,6 +853,23 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       } finally { delete process.env.AGENTCUT_UPLOAD_MAX_MB; }
       await until("first listed", atRev(load().revision));
     }
+    { // two files in one drop: each is imported, the second at the revision the first one's import returned. The page's stream is closed for the drop,
+      // so its own state stays at the revision from before the first import (as it does until the 150 ms poll delivers): the row never depends on that race
+      await until("current before the drop", atRev(load().revision));
+      await js(`window.__es.forEach(function (e) { e.close(); })`);
+      const revTwo = load().revision;
+      await js(`(async function(){
+        var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();
+        dt.items.add(new File([b], "two-a.jpg", { type: "image/jpeg" })); dt.items.add(new File([b], "two-b.jpg", { type: "image/jpeg" }));
+        $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      })()`);
+      const paths = (tl: any) => Object.values(tl.assets).map((a: any) => String(a.path));
+      check("  a drop of two files imports both, one step each, also while the page's own state has not caught up", await untilFile((tl) => tl.revision === revTwo + 2 && ["two-a.jpg", "two-b.jpg"].every((n) => paths(tl).some((p) => p.endsWith(n))))
+        && await until("two done", `$("msg").className !== "err"`), { rev: load().revision, revTwo, paths: paths(load()), msg: await js(`$("msg").textContent`) });
+      await js(`location.reload()`); // a new stream: the page follows the project again
+      await until("two listed", `${atRev(load().revision)} && !!$("tab-media")`);
+      await click("#tab-media");
+    }
     await js(`(function(){
       var item = [].filter.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset === ${JSON.stringify(jpgId)}; })[0], dt = new DataTransfer();
       item.dispatchEvent(new DragEvent("dragstart", { dataTransfer: dt, bubbles: true }));
@@ -931,6 +948,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await press("ArrowDown", "ArrowDown", 40);
     const second = await js(`document.querySelectorAll("#rail [role=tab]")[1].id`);
     check("the tool rail is a vertical tab list: Down opens the next tool and moves focus to it", await until("rail down", `document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), await js(`document.activeElement.id`));
+    const railMod = await modKey("ArrowDown");
+    check("  Down with Cmd, Ctrl or Alt stays the browser's: not cancelled, the same tool stays open and focused", railMod.every(([, cancelled]) => !cancelled)
+      && await js(`document.activeElement.id === ${JSON.stringify(second)} && document.activeElement.getAttribute("aria-selected") === "true"`), { railMod, at: await js(`document.activeElement.id`) });
     await press("End", "End", 35);
     check("  End the last", await until("rail end", `document.activeElement === document.querySelector("#rail [role=tab]:last-child")`), await js(`document.activeElement.id`));
     check("  the page is still drawn after the rail moved (no exception unmounted it)", await until("still drawn", `!!$("zfit")`), consoleErrors.slice(-5));
@@ -987,13 +1007,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   // The chat panel (a stand-in claude): a message shows as sent, then the agent's text and its tool calls as they stream in
   console.log("chat panel");
-  if (process.platform !== "win32") {
-    const bin = join(tmp, "chat-bin");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\necho '{"type":"system","subtype":"init","session_id":"s1"}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"mcp__agentcut__project_info","input":{}}]}}'\n`
-      + `sleep 0.3\necho '{"type":"user","message":{"content":[{"type":"tool_result","content":"rev 1"}]}}'\necho '{"type":"assistant","message":{"content":[{"type":"text","text":"It is at rev 1."}]}}'\necho '{"type":"result","subtype":"success","session_id":"s1","result":"ok"}'\n`, { mode: 0o755 });
+  {
+    const bin = join(tmp, "chat-bin"), lines = (...o: object[]) => JSON.stringify(o.map((x) => JSON.stringify(x) + "\n").join(""));
+    fakeBin(bin, "claude", `process.stdout.write(${lines({ type: "system", subtype: "init", session_id: "s1" }, { type: "assistant", message: { content: [{ type: "text", text: "Looking." }, { type: "tool_use", name: "mcp__agentcut__project_info", input: {} }] } })});
+await new Promise((r) => setTimeout(r, 300));
+process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_result", content: "rev 1" }] } }, { type: "assistant", message: { content: [{ type: "text", text: "It is at rev 1." }] } }, { type: "result", subtype: "success", session_id: "s1", result: "ok" })});`);
     const PATH = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH}`;
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       await click("#tab-chat");
       await until("chat panel", `!!document.querySelector("#cform2 textarea")`);
@@ -1214,12 +1234,13 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
   console.log("transcript");
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), talk = join(media, "talk.mp4");
-    mkdirSync(bin, { recursive: true }); writeFileSync(model, "");
-    writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" one","offsets":{"from":200,"to":600}},{"text":" two","offsets":{"from":1000,"to":1400}},{"text":" three","offsets":{"from":2000,"to":2400}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+    writeFileSync(model, "");
+    const asr = (json: string) => fakeBin(bin, "whisper-cli", `${ARGS}if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify(json)});`);
+    asr('{"transcription":[{"text":" one","offsets":{"from":200,"to":600}},{"text":" two","offsets":{"from":1000,"to":1400}},{"text":" three","offsets":{"from":2000,"to":2400}}]}');
     const env = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
-    process.env.PATH = `${bin}:${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
     try {
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
       await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 }]);
@@ -1235,6 +1256,10 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       check("  clicking a word seeks to it on the timeline", Math.abs(await nowT() - 21) < 0.02, await nowT());
       await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);
       const revCut = load().revision;
+      await js(`document.querySelectorAll("#words .word")[2].focus()`);
+      const modDel = [...await modKey("Backspace"), ...await modKey("Delete")];
+      await sleep(300); // a cut posts /api/transcript, then /api/ops: the revision half may miss a slow one, defaultPrevented pins it
+      check("  Backspace or Delete with Cmd, Ctrl or Alt on picked words stays the browser's: not cancelled, nothing cut", modDel.every(([, cancelled]) => !cancelled) && load().revision === revCut, { modDel, rev: load().revision, revCut });
       await click("#txcut");
       const parts = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.filter((c: any) => c.asset === talkAsset);
       check("  shift-click picks the run and Cut removes exactly its stretch: the clip plays 0..1 s and 2.4..3 s of its media, back to back", await untilFile((tl) => tl.revision === revCut + 1)
@@ -1243,8 +1268,18 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await click("#undo");
       check("  and undo restores the whole clip", await untilFile((tl) => tl.revision === revCut + 2 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
+      // plain Delete on picked words is the page's: it cuts the same stretch as the button
+      await js(`document.querySelectorAll("#words .word")[1].click()`);
+      await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);
+      const plainDel = await js(`(function(){ var w = document.querySelectorAll("#words .word")[2]; w.focus(); var e = new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }); w.dispatchEvent(e); return e.defaultPrevented; })()`);
+      check("  plain Delete on picked words cuts them, as Cut does", plainDel === true && await untilFile((tl) => tl.revision === revCut + 3)
+        && JSON.stringify(parts(load()).map((c: any) => [c.in ?? 0, c.duration, c.start])) === JSON.stringify([[0, 1, 20], [2.4, 0.6, 21]]), { plainDel, parts: parts(load()) });
+      await until("delete cut seen", atRev(load().revision));
+      await click("#undo");
+      check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
+      await until("undo seen", atRev(load().revision));
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
-      writeFileSync(join(bin, "whisper-cli"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-of" ] && printf '%s' '{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}' > "$2.json"; shift; done\n`, { mode: 0o755 });
+      asr('{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}');
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=500:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
       const revStale = load().revision;
       await js(`document.querySelectorAll("#words .word")[0].click()`);
@@ -1400,7 +1435,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   if (!gone) { chrome.kill("SIGKILL"); await Promise.race([exited, sleep(5000)]); }
   ui.server.closeAllConnections?.();
   await new Promise((ok) => ui.server.close(ok));
-  if (!process.argv.includes("--keep")) rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  if (!process.argv.includes("--keep")) await removeTmp(tmp);
 }
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui-browser checks passed");
 process.exit(failures() ? 1 : 0);

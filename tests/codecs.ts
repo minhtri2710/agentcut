@@ -1,11 +1,12 @@
 // Output codec / alpha / audio-only export tests: calls renderVideo directly on a tiny synthetic project.
 // Run: bun tests/codecs.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
+import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS } from "./video-facts.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-codecs-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -14,6 +15,7 @@ const api = await import("./author-api.ts");
 // this suite's rows are about media and rendering, not concurrency: a write reads the project's revision (info) and applies at it
 const { renderVideo, workerFailure } = await import("../src/encode.ts");
 const { HOST_TAG } = await import("../src/safe-write.ts");
+const { ffmpegVersion, parseFfmpegVersion } = await import("../src/media.ts");
 const { openProject } = api;
 
 const t0 = performance.now();
@@ -183,6 +185,20 @@ console.log("still image (.png / .webp)");
     const { r } = await shot(f, o);
     const i = existsSync(so(f)) ? (await api.probe(so(f))) : null;
     check(`${name}: written, kind image, alpha, canvas size`, i?.kind === "image" && i.alpha === true && i.width === W && i.height === H && r.alpha === true && r.width === W && r.height === H, { r, i });
+    const v = parseFfmpegVersion(ffmpegVersion());
+    // FFmpeg 8.0.x fails on lossy WebP with transparency (7.1 and 9.0 can; ubuntu-latest's apt ffmpeg is 8.0.1 in 2026-11), told as the product tells it:
+    // by the version and by the file failing to decode on its own, so an 8.0.x build with the fix takes the plain path
+    if (chunk === "ALPH" && v?.[0] === 8 && v[1] === 0 && existsSync(so(f)) && spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-i", so(f), "-frames:v", "1", "-f", "null", "-"]).status !== 0) {
+      // this FFmpeg cannot decode the file back: reading it is the named error instead
+      check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk, existsSync(so(f)) && chunks(so(f)));
+      const dir = join(tmp, `still-in-${f}`);
+      api.create(dir, { width: W, height: H, fps: 24 });
+      await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: so(f), at: 0, duration: 1 }]);
+      const e: any = await api.frame(dir, 0.5, { out: join(dir, "previews", "x.png"), scale: 1 }).catch((x) => x);
+      check(`${name}: FFmpeg ${v.join(".")} cannot decode it back: decode_failed naming that FFmpeg, the hint names 9.0 or newer and 7.1 or older`,
+        e?.code === "decode_failed" && e.message.includes(v.join(".")) && /9\.0 or newer/.test(e.hint ?? "") && /7\.1 or older/.test(e.hint ?? ""), e && { code: e.code, message: e.message, hint: e.hint });
+      continue;
+    }
     check(`${name}: transparent corner, opaque centre`, existsSync(so(f)) && corner(so(f))[3] === 0 && red(centre(so(f))), existsSync(so(f)) && { c: corner(so(f)), m: centre(so(f)) });
     if (chunk) check(`${name}: ${chunk} chunk`, existsSync(so(f)) && chunks(so(f)).join() === chunk && (chunk === "VP8L" || !chunks(so(f)).includes("VP8L")), existsSync(so(f)) && chunks(so(f)));
     const dir = join(tmp, `still-in-${f}`);
@@ -191,6 +207,32 @@ console.log("still image (.png / .webp)");
     const pv = join(dir, "previews", "x.png");
     await api.frame(dir, 0.5, { out: pv, scale: 1 }).catch(() => {});
     check(`${name}: re-imported, the transparent corner shows the background`, existsSync(pv) && px(rgbaFrame(pv, 0), 4, 4).join() === "0,255,0,255" && red(px(rgbaFrame(pv, 0), W / 2, H / 2)), existsSync(pv) && px(rgbaFrame(pv, 0), 4, 4));
+  }
+  {
+    // FFmpeg 8.0.x cannot decode a lossy WebP with transparency: the error names the FFmpeg found and the versions that work. Told by
+    // the version and by the file failing on its own, so another build, or a failure elsewhere in the decode, gets the plain error. A stand-in ffmpeg
+    // reports the version and fails the decode, and answers the file's own decode (-f null) itself, never with the FFmpeg installed (an 8.0.x one fails it):
+    // it fails with FAKE_FILE_FAILS set and succeeds without.
+    const real = realBin("ffmpeg"), bin = join(tmp, "ffmpeg8-bin"), D8 = join(tmp, "still-ff8");
+    api.create(D8, { width: W, height: H, fps: 24 });
+    await applyLatest(D8, [{ op: "add_clip", track: "overlay", src: so("lo.webp"), at: 0, duration: 1 }]);
+    fakeBin(bin, "ffmpeg", `const args = process.argv.slice(2), line = args.join(" "), env = process.env, fail = () => { process.stderr.write(env.FAKE_FFMPEG_ERR + "\\n"); process.exitCode = 1; };
+if (line.includes("-version")) console.log("ffmpeg version " + env.FAKE_FFMPEG_VERSION + " Copyright");
+else if (line.includes("-f null")) { if (env.FAKE_FILE_FAILS) fail(); }
+else if (line.includes("lo.webp")) fail();
+else ${passThrough(real)}`);
+    const decodeWith = (version: string, err = "[dec:webp @ 0x1] Decoding error: Invalid data found when processing input", fileFails = true) => {
+      const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "../src/api.ts"))}); try { await api.frame(${JSON.stringify(D8)}, 0.5, { out: ${JSON.stringify(join(tmp, `ff8-${version}.png`))}, scale: 1 }); console.log("{}"); } catch (e) { console.log(JSON.stringify({ code: e.code, message: e.message, hint: e.hint })); }`;
+      const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, FAKE_FFMPEG_VERSION: version, FAKE_FFMPEG_ERR: err, FAKE_FILE_FAILS: fileFails ? "1" : "" } });
+      try { return JSON.parse(r.stdout.trim().split("\n").pop()!); } catch { return { stdout: r.stdout, stderr: r.stderr.slice(-500) }; }
+    };
+    const on8 = decodeWith("8.0.1"), on9 = decodeWith("9.0.2");
+    check("a lossy WebP FFmpeg 8.0.x cannot decode: decode_failed naming the FFmpeg found, the hint names 9.0 or newer and 7.1 or older",
+      on8.code === "decode_failed" && on8.message?.includes("8.0.1") && /9\.0 or newer/.test(on8.hint ?? "") && /7\.1 or older/.test(on8.hint ?? ""), on8);
+    check("  under another FFmpeg the same failure is the plain decode error", on9.code === "decode_failed" && !on9.message?.includes("9.0.2") && !/7\.1/.test(on9.hint ?? ""), on9);
+    const lut = decodeWith("8.0.1", "[Parsed_lut3d_0 @ 0x1] 3D LUT is empty", false); // the file alone decodes
+    check("  under FFmpeg 8.0.x a failure outside the webp decoder (a filter) is the plain decode error with ffmpeg's message",
+      lut.code === "decode_failed" && lut.message?.includes("3D LUT is empty") && !lut.message.includes("8.0.1") && !/7\.1/.test(lut.hint ?? ""), lut);
   }
   const { r: res, f: ff1 } = await shot("shape.png", { start: 0.25 });
   check("result: exactly output/t/width/height/alpha/bytes, bytes = file size, no sheet", JSON.stringify(Object.keys(res).sort()) === JSON.stringify(["alpha", "bytes", "height", "output", "t", "width"])
@@ -242,6 +284,23 @@ console.log("timeline without an audible clip: no audio track");
     const rs: any = await timed(`silent .mp4, ${workers} worker(s)`, () => api.render(SP, { out: so(`mute${workers}.mp4`), workers }));
     check(`silent .mp4, ${workers} worker(s): no audio stream, has_audio false, warned, no loudness`, kinds(so(`mute${workers}.mp4`)) === "video" && mute(rs), { k: kinds(so(`mute${workers}.mp4`)), rs });
     check(`silent .mp4, ${workers} worker(s): the QA of the written file finds nothing`, rs.qa?.ok === true && rs.qa.issues.length === 0, rs.qa);
+  }
+  { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    const durs = [...new Set<number>(j.packets.map((p: any) => +p.duration))];
+    check("silent .mp4, 2 workers: every frame lasts 1/24 s and starts on the frame grid", pts.length === 48 && durs.length === 1 && durs[0] * 24 * num === den && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, durs, pts: pts.slice(0, 6) });
+  }
+  { // two segments that end between milliseconds (73 frames at 24 fps each = 3.041666 s): the join still puts every frame on the grid and keeps all 146.
+    // FFmpeg 5.1 placed each segment after the previous one's millisecond-rounded .mov duration (off the grid here; frames lost over 16 segments)
+    const OP = join(tmp, "odd-split");
+    api.create(OP, { width: W, height: H, fps: 24 });
+    await applyLatest(OP, [{ op: "add_clip", track: "main", type: "color", color: "#336699", duration: 146 / 24 }]);
+    const out = join(OP, "renders", "odd.mp4"), rs: any = await api.render(OP, { out, workers: 2 });
+    const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", out], { encoding: "utf8" }).stdout);
+    const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
+    check("2 workers over 146 frames (segments ending between milliseconds): all 146 frames, each starting on the frame grid",
+      rs.frames === 146 && pts.length === 146 && pts.every((p: number, k: number) => p * 24 * num === k * den), { tb: j.streams[0].time_base, n: pts.length, off: pts.filter((p: number, k: number) => p * 24 * num !== k * den).slice(0, 5) });
   }
   const { outputQa } = await import("../src/analyze.ts");
   const want = { duration: 2, width: W, height: H, fps: 24, has_audio: false };
@@ -442,16 +501,20 @@ console.log("alpha in vp8/vp9 webm sources");
     check("round trip: transparent area shows the red background", corner[0] > 240 && corner[1] < 16 && corner[2] < 16, corner);
     check("round trip: opaque video area is not red", !(c[0] > 240 && c[1] < 16 && c[2] < 16), c);
   }
-  if (process.platform !== "win32") { // an ffmpeg without the libvpx decoders: the alpha source fails closed
-    const real = (process.env.PATH ?? "").split(":").map((d) => join(d, "ffmpeg")).find((f) => existsSync(f))!;
+  { // an ffmpeg without the libvpx decoders: the alpha source fails closed
+    const real = realBin("ffmpeg");
     const bin = join(tmp, "nolibvpx");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\nif [ "$2" = "-decoders" ]; then "${real}" "$@" | grep -v libvpx; exit 0; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    fakeBin(bin, "ffmpeg", `const a = process.argv.slice(2);
+if (a[1] === "-decoders") {
+  const r = (await import("node:child_process")).spawnSync(${JSON.stringify(real)}, a, { encoding: "utf8" });
+  process.stdout.write(r.stdout.split("\\n").filter((l) => !l.includes("libvpx")).join("\\n")); process.exit(0);
+}
+${passThrough(real)}`);
     const code = `const {FrameSource}=await import(${JSON.stringify(join(import.meta.dir, "../src/media.ts"))});` +
       `const o={kind:"video",srcW:64,srcH:64,rate:24,fit:"fill",box:[64,64],facts:${JSON.stringify({ ...VIDEO_FACTS, format: "matroska,webm" })}};const t=(x)=>{try{new FrameSource({path:"a.webm",...o,...x});return "ok"}catch(e){return e.code+"|"+e.hint}};` +
       `console.log(JSON.stringify([t({codec:"vp9",alpha:true}),t({codec:"vp8",alpha:true}),t({codec:"vp9",alpha:false}),t({codec:"h264",alpha:true}),t({codec:"constructor",alpha:true})]))`;
     const c = spawnSync(process.execPath, ["--no-install", "-e", code], { cwd: tmp, encoding: "utf8",
-      env: { PATH: `${bin}:${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
+      env: { PATH: `${bin}${delimiter}${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
     const [a9, a8, op, h2, inherited] = JSON.parse(c.stdout || "[]");
     const hint = (x: string) => x.slice(x.indexOf("|") + 1);
     check("no libvpx decoder: alpha vp9 fails with missing_dependency and a hint naming libvpx-vp9",
@@ -462,11 +525,13 @@ console.log("alpha in vp8/vp9 webm sources");
     check("an inherited object key is not a codec", inherited === "ok", { inherited });
     { // a failed `-decoders` listing is not kept: the first alpha source fails closed, the next one works once the listing succeeds
       const flaky = join(tmp, "flaky");
-      mkdirSync(flaky);
-      writeFileSync(join(flaky, "ffmpeg"), `#!/bin/sh\nif [ "$2" = "-decoders" ] && [ ! -e "${join(flaky, "tried")}" ]; then : > "${join(flaky, "tried")}"; exit 1; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+      const tried = JSON.stringify(join(flaky, "tried"));
+      fakeBin(flaky, "ffmpeg", `const fs = await import("node:fs");
+if (process.argv[3] === "-decoders" && !fs.existsSync(${tried})) { fs.writeFileSync(${tried}, ""); process.exit(1); }
+${passThrough(real)}`);
       const two = code.replace(/console\.log\(JSON\.stringify\(\[.*$/, `console.log(JSON.stringify([t({codec:"vp9",alpha:true}),t({codec:"vp9",alpha:true})]))`);
       const f = spawnSync(process.execPath, ["--no-install", "-e", two], { cwd: tmp, encoding: "utf8",
-        env: { PATH: `${flaky}:${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
+        env: { PATH: `${flaky}${delimiter}${process.env.PATH}`, HOME: tmp, AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") } });
       const [first, second] = JSON.parse(f.stdout || "[]");
       check("a failed decoder listing is not cached", first?.startsWith("missing_dependency|") && second === "ok", { first, second, err: f.stderr.slice(0, 300) });
     }
@@ -915,15 +980,13 @@ console.log("decode and render failures");
     check("relink_asset with the same path records the picture's length, and the frame past it is then held", after?.data?.length > 100, after?.code ?? after?.message);
   }
   // N3/N4: the picture's last frame is decoded once per source, however often a jump past the end repeats, and nothing asks ffprobe
-  if (process.platform !== "win32") {
+  {
     const bin = join(tmp, "shim-bin"), log = join(tmp, "shim.log");
-    mkdirSync(bin);
-    for (const tool of ["ffmpeg", "ffprobe"]) {
-      const real = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
-      writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    }
+    for (const tool of ["ffmpeg", "ffprobe"])
+      fakeBin(bin, tool, `(await import("node:fs")).appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(tool)} + " " + process.argv.slice(2).join(" ") + "\\n");
+${passThrough(realBin(tool))}`);
     const PATH1 = process.env.PATH;
-    process.env.PATH = `${bin}:${PATH1}`;
+    process.env.PATH = `${bin}${delimiter}${PATH1}`;
     const rs = new FrameSource({ path: join(m, "longaudio.mp4"), kind: "video", srcW: 64, srcH: 64, rate: 24, fit: "fill", box: [64, 64], srcDuration: 1, facts: (await api.probe(join(m, "longaudio.mp4"))) });
     const first = await rs.readAt(2.6).catch(() => Buffer.alloc(0));
     await rs.readAt(0.5);
@@ -1028,10 +1091,10 @@ console.log("decode and render failures");
 
   { // the subtitle sidecar a killed mux left beside the output: its name is derived from what embedSubtitles really uses
     const sdir = join(tmp, "sweep-sub"), bin = join(tmp, "fakebin-sub"), rec = join(tmp, "mux-args.txt"), video = join(sdir, "s.mp4");
-    mkdirSync(sdir); mkdirSync(bin);
-    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\nfor a; do echo "$a"; done > '${rec}'\nexit 1\n`, { mode: 0o755 });
+    mkdirSync(sdir);
+    fakeBin(bin, "ffmpeg", `(await import("node:fs")).writeFileSync(${JSON.stringify(rec)}, process.argv.slice(2).join("\\n") + "\\n"); process.exit(1);`);
     const { embedSubtitles } = await import("../src/subtitles.ts"), pathNow = process.env.PATH;
-    process.env.PATH = `${bin}:${pathNow}`;
+    process.env.PATH = `${bin}${delimiter}${pathNow}`;
     try { await embedSubtitles(video, [{ start: 0, end: 1, text: "x", clip: "c" }]); } catch { /* the stand-in fails the mux */ } finally { process.env.PATH = pathNow; }
     const args = readFileSync(rec, "utf8").trim().split("\n"), sidecar = basename(args[args.lastIndexOf("-i") + 1]);
     const other = HOST_TAG === "00000000" ? "11111111" : "00000000";
@@ -1241,5 +1304,5 @@ console.log("the JPEG side limit render.ts refuses at");
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
-if (!process.argv.includes("--keep") && !failures()) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

@@ -63,6 +63,7 @@ for (const f of srcFiles) {
     if (new RegExp("@ts-(?:ignore|nocheck)").test(line)) fail("no-ts-suppress", `${loc} contains TypeScript suppression comment`);
     if (!SAFE_WRITE_EXEMPT.has(f) && /\b(writeFileSync|cpSync)\s*\(/.test(line))
       fail("safe-write-only", `${loc} uses raw writeFileSync/cpSync instead of safe-write.ts`);
+    if (f !== "src/proc.ts" && /\bspawn\s*\(/.test(line)) fail("spawn-child-only", `${loc} starts a child process with spawn(): use spawnChild (proc.ts), which keeps it from outliving AgentCut`);
     for (const [kind, re] of SECRET_PATTERNS) if (re.test(line)) fail("no-secret", `${loc} matches ${kind}`);
   });
 }

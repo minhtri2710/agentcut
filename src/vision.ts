@@ -2,15 +2,15 @@
 // so packages are fetched on demand and AgentCut core never needs them. Results are cached per file hash + params and are
 // only computed by `prepare` (prepare.ts), never inside apply_ops.
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { stopOnAbort } from "./proc.ts";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnChild, stopOnAbort } from "./proc.ts";
 import { alive } from "./project.ts";
 import { inputSeek } from "./media.ts";
 import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
-import { commit, createFile, ensureDir, HOST_TAG, notWritable, partSibling, tmpSibling, writeFile } from "./safe-write.ts";
+import { commit, createFile, ensureDir, HOST_TAG, notWritable, partSibling, removeTemp, tmpSibling, writeFile } from "./safe-write.ts";
 import { has, isExecutable } from "./tts.ts";
 import { VISION_PY } from "./vision-py.ts";
 
@@ -116,7 +116,7 @@ export async function downloadModel(m: ModelPin, signal?: AbortSignal, idleMs = 
   } finally {
     clearTimeout(timer); signal?.removeEventListener("abort", stop);
     if (fd !== undefined) closeSync(fd);
-    if (tmp) rmSync(tmp, { force: true });
+    if (tmp) await removeTemp(tmp);
   }
 }
 export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cache") : join(userCache(), "vision"));
@@ -231,14 +231,14 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
     const script = join(dir, "helper.py");
     createFile(script, VISION_PY, 0o600);
     return await spawnHelper(uv, dir, script, d, job, allowDownload, onFrames, signal);
-  } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort: never mask the result or the abort reason */ } }
+  } finally { await removeTemp(dir); }
 }
 
 function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
   checkHelper(script);
   const env = { ...process.env, ...ORT_ENV, ...(d.kind === "matte" && { U2NET_HOME: userCache() }) };
   return new Promise((res, rej) => {
-    const ch = spawn(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
     ch.stdin.on("error", () => {});
     stopOnAbort(ch, signal);
@@ -301,7 +301,7 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
       commit(tmp, d.file);
     }
     else writeFile(d.file, JSON.stringify(r), baseOf(d));
-  } finally { rmSync(tmp, { force: true }); rmSync(`${tmp}.music`, { force: true }); }
+  } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }
 

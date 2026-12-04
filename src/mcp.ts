@@ -12,6 +12,7 @@ import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
 import { own } from "./own.ts";
+import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
 import { VERSION } from "./version.ts";
 
@@ -77,7 +78,10 @@ const TIME = z.number().finite().min(0);
 
 export function buildServer() {
   const state: { project?: string } = { project: process.env.AGENTCUT_PROJECT };
-  const lockedRoot = process.env.AGENTCUT_LOCK_PROJECT === "1" && state.project ? canonicalPath(state.project) : null;
+  const locked = process.env.AGENTCUT_LOCK_PROJECT === "1";
+  // a lock without a project must not start an unlocked server
+  if (locked && !state.project) throw new EditError("AGENTCUT_LOCK_PROJECT=1 needs AGENTCUT_PROJECT", "usage", "set AGENTCUT_PROJECT to the project folder the session is locked to");
+  const lockedRoot = locked ? canonicalPath(state.project!) : null;
   const runner = new JobRunner();
   runners.add(runner);
   if (stopping) runner.abortAll();
@@ -229,7 +233,7 @@ export function buildServer() {
     return waitJob(startJob("prepare", project, (progress, signal) => api.prepare(project, { progress, signal, allowDownload: a.allow_download, author })), a.wait_seconds, signal);
   });
   s.registerTool("cache", {
-    description: "Project cache (.agentcut/cache: vision analyses + mattes) and previews/ (frames, sheets, strips): action=info sizes (and the render scratch in .agentcut/tmp, apart from the total); action=prune deletes unreferenced files first (max_mb: until the total fits, then referenced ones too - prepare rebuilds them; older_than: e.g. '7d'); it also removes render scratch a gone process left in .agentcut/tmp. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
+    description: "Project cache (.agentcut/cache: vision analyses + mattes) and previews/ (frames, sheets, strips): action=info sizes (and the render scratch in .agentcut/tmp, apart from the total); action=prune deletes unreferenced files first (max_mb: until the total fits, then referenced ones too - prepare rebuilds them; older_than: e.g. '7d'); it also removes render scratch a gone process left in .agentcut/tmp. Files open in another process (Windows) are left and listed in in_use. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
     inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional() },
   }, wrap((a) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than }) : api.cache.info(proj(a.project)))));
   s.registerTool("export_timeline", {
@@ -312,8 +316,21 @@ export function shutdown(code: number) {
   })();
 }
 
+/** how long a refusal to start waits for stderr to take its reason (a full pipe that a launcher reads late) before it exits without it */
+const STDERR_WAIT_MS = 20_000;
 export async function startMcp() {
-  const server = buildServer();
+  let server: ReturnType<typeof buildServer>;
+  try { installComplete(); server = buildServer(); } catch (e: any) { // stdout is the protocol stream, launched as `agentcut mcp` too: a refusal to start goes to stderr
+    // exits from the write callback (as cli.ts emit): a pipe may take the bytes after write() returns, and process.exit() would cut them; a full
+    // pipe nobody reads holds that callback back, so it exits after STDERR_WAIT_MS anyway. Never returns, so `agentcut mcp` goes no further
+    // shortcut: on Windows the write itself blocks the process on a full pipe, so the timer cannot fire (diag PR #84, run 46578222751; the
+    // refusal is the first stderr write, so only a pipe other processes filled blocks it). Upgrade when Node or Bun can write a Windows pipe without blocking.
+    const code = e instanceof EditError && e.code === "usage" ? 2 : 1;
+    return new Promise<never>(() => {
+      setTimeout(() => process.exit(code), STDERR_WAIT_MS);
+      process.stderr.write(`agentcut mcp: ${e?.message ?? e}${e?.hint ? ` (${e.hint})` : ""}\n`, () => process.exit(code));
+    });
+  }
   for (const [sig, n] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]] as const) process.on(sig, () => shutdown(128 + n));
   process.stdin.on("end", () => shutdown(0)).on("close", () => shutdown(0));
   // a closed reader must not change the exit code: the reply is lost, the stop goes on (bounded by SHUTDOWN_MS)

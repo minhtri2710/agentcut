@@ -3,12 +3,13 @@
 // and the link's target is unchanged (content, entry list and directory mtimes, so create-then-remove behind a link is caught too);
 // a link at the final name of an output is replaced by a regular file and its target is left alone.
 // Run: bun tests/writes.ts [--keep]          (needs ffmpeg on PATH)
-import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
+import { fakeBin } from "./fake-bin.ts";
 import { EditError } from "../src/model.ts";
-import { applyLatest, check, failures, ff } from "./harness.ts";
+import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-writes-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -93,15 +94,15 @@ console.log("a project directory that is a link: refused, the target is unchange
     const c = await code(() => api.create(d, { preset: "reels" }));
     check(".agentcut as a link: init -> unsafe_path, nothing else is created, the target is unchanged", c === "unsafe_path" && readdirSync(d).join() === ".agentcut" && snap(t) === before, { c, entries: readdirSync(d), now: snap(t) });
   }
-  if (process.platform !== "win32") {
+  {
     const { runChat } = await import("../src/chat.ts");
-    const bin = join(tmp, "fake-pi-bin"); mkdirSync(bin);
-    writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const bin = join(tmp, "fake-pi-bin");
+    fakeBin(bin, "pi", "process.exit(0);");
     const p = await project("dir-chat-link"), t = outside("target"), before = snap(t);
     mkdirSync(join(p, ".agentcut"), { recursive: true });
     symlinkSync(t, join(p, ".agentcut", "chat"));
     const prevPath = process.env.PATH;
-    process.env.PATH = `${bin}:${prevPath}`;
+    process.env.PATH = `${bin}${delimiter}${prevPath}`;
     try {
       const c = await code(() => runChat("pi", p, "hi", undefined, () => {}, new AbortController().signal));
       check(".agentcut/chat as a link: runChat pi -> unsafe_path, the target is unchanged", c === "unsafe_path" && snap(t) === before, { c, now: snap(t) });
@@ -466,8 +467,8 @@ console.log("output paths through another spelling of the root, font files, and 
     symlinkSync(p, lnk);
     await via(lnk, "root through a symlink");
   }
-  // plain /tmp is /private/tmp on macOS
-  if (realpathSync("/tmp") !== "/tmp") {
+  // plain /tmp is /private/tmp on macOS (Windows has no /tmp)
+  if (process.platform !== "win32" && realpathSync("/tmp") !== "/tmp") {
     const root = mkdtempSync("/tmp/agentcut-writes-");
     try { api.create(root, { preset: "reels" }); await applyLatest(root, [{ op: "add_clip", track: "main", src: join(m, "av.mp4") }]); await via(root, "root under /tmp"); } finally { rmSync(root, { recursive: true, force: true }); }
   }
@@ -621,11 +622,10 @@ console.log("the feedback store and the font cache");
 console.log("subtitle mux part file carries the host tag (the render sweep can remove it after a crash)");
 {
   const bin = join(tmp, "fakebin"), rec = join(tmp, "mux-output.txt");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "ffmpeg"), '#!/bin/sh\nfor a; do last=$a; done\nprintf %s "$last" > "$AGENTCUT_TEST_MUX_REC"\nexit 1\n', { mode: 0o755 });
+  fakeBin(bin, "ffmpeg", '(await import("node:fs")).writeFileSync(process.env.AGENTCUT_TEST_MUX_REC, process.argv.at(-1)); process.exit(1);');
   const { embedSubtitles } = await import("../src/subtitles.ts");
   const path = process.env.PATH;
-  process.env.PATH = `${bin}:${path}`; process.env.AGENTCUT_TEST_MUX_REC = rec;
+  process.env.PATH = `${bin}${delimiter}${path}`; process.env.AGENTCUT_TEST_MUX_REC = rec;
   let c: string;
   try { c = await code(() => embedSubtitles(join(tmp, "out.mp4"), [{ start: 0, end: 1, text: "x", clip: "c" }])); } finally { process.env.PATH = path; delete process.env.AGENTCUT_TEST_MUX_REC; }
   const name = existsSync(rec) ? basename(readFileSync(rec, "utf8")) : "";
@@ -657,8 +657,217 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("render -o into folders that do not exist below one without write access: the hint names the one that exists", deep.error?.code === "not_writable" && deep.error.hint.includes(basename(outDir)) && !deep.error.hint.includes("/new"), deep);
   const eperm = S.notWritable({ code: "EPERM", path: join(tmp, "x", "f") }), eacces = S.notWritable({ code: "EACCES", path: join(tmp, "x", "f") });
   check("EPERM also says the file may be in use or the folder protected; EACCES does not", /in use/.test(eperm?.hint ?? "") && !/in use/.test(eacces?.hint ?? ""), { eperm, eacces });
+  // removeTemp in a process of its own (stderr is the process's fd 2): a temp folder whose parent is read-only is left, named on stderr, and
+  // nothing is thrown; with the stderr reader closed (a client that only reads stdout), or with stderr a pipe that is already full and that
+  // nobody reads (a client that ignores stderr: a FIFO filled first and held open), the result still reaches stdout
+  const held = join(tmp, "nw-temp"), scratch = join(held, "render-1-x"), rtScript = join(tmp, "remove-temp.ts");
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(rtScript, `import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+for await (const _ of process.stdin) { /* the parent ends stdin once its stderr reader is closed or kept */ }
+let thrown = null;
+try { await removeTemp(process.argv[2]); } catch (e) { thrown = String(e); }
+process.stdout.write(JSON.stringify({ thrown }) + "\\n");
+`);
+  // "full": the row ends when the result line arrives (the buffered note may keep the child's stderr busy) or after 10 s
+  const fifo = join(tmp, "remove-temp-stderr");
+  spawnSync("mkfifo", [fifo]);
+  const runRemove = (errMode: "read" | "closed" | "full") => new Promise<{ status: number | null; signal: string | null; out: string; err: string }>((done) => {
+    let rfd = -1, wfd: number | "pipe" = "pipe";
+    if (errMode === "full") {
+      rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK); wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
+    }
+    const ch = spawn(process.execPath, ["--no-install", rtScript, scratch], { stdio: ["pipe", "pipe", wfd] });
+    if (typeof wfd === "number") closeSync(wfd);
+    let out = "", err = "";
+    const end = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.stdout!.on("data", (d) => { out += d; if (errMode === "full" && out.includes("\n")) ch.kill("SIGKILL"); });
+    if (errMode === "closed") ch.stderr!.destroy(); else if (errMode === "read") ch.stderr!.on("data", (d) => { err += d; });
+    ch.stdin!.end();
+    ch.on("close", (status, signal) => { clearTimeout(end); if (rfd >= 0) closeSync(rfd); done({ status, signal, out, err }); });
+  });
+  chmodSync(held, 0o555);
+  let named, closed, full;
+  try { named = await runRemove("read"); closed = await runRemove("closed"); full = await runRemove("full"); } finally { chmodSync(held, 0o700); }
+  check("a temp folder that cannot be removed: removeTemp does not throw (a cleanup never replaces the operation's result or its error), leaves it and names it on stderr",
+    named.status === 0 && named.out.includes('"thrown":null') && existsSync(scratch) && named.err.includes(scratch), named);
+  check("  with the stderr reader closed, the note does not end the process: the result still reaches stdout and it exits 0",
+    closed.status === 0 && closed.out.includes('"thrown":null'), closed);
+  check("  with stderr a full pipe nobody reads, the note does not block the process: the result still reaches stdout",
+    full.out.includes('"thrown":null'), { ...full, out: full.out.slice(0, 200) });
+  // scopes and embedSubtitles end with that cleanup too: an ffmpeg that writes its temp, makes the folder read-only (as Windows holds a file
+  // a moment after its writer exited) and fails leaves the operation's own error, not the cleanup's, and the temp stays
+  const realFf = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim(), lockBin = join(tmp, "lock-bin");
+  mkdirSync(lockBin);
+  writeFileSync(join(lockBin, "ffmpeg"), `#!/bin/sh\n[ "$1" = -version ] && exec ${JSON.stringify(realFf)} "$@"\nfor a; do case "$a" in *.part-*) : > "$a"; d=$(dirname "$a");; esac; done\nchmod 555 "$d"\necho boom >&2\nexit 1\n`);
+  chmodSync(join(lockBin, "ffmpeg"), 0o755);
+  const { scopes } = await import("../src/scopes.ts"), { embedSubtitles } = await import("../src/subtitles.ts");
+  for (const [name, code, run] of [
+    ["scopes", "scopes_failed", (d: string) => scopes(Buffer.from("x"), join(d, "s.png"))],
+    ["embedSubtitles", "encode_failed", (d: string) => { writeFileSync(join(d, "v.mp4"), "x"); return embedSubtitles(join(d, "v.mp4"), [{ start: 0, end: 1, text: "x", clip: "c" }]); }],
+  ] as const) {
+    const d = join(tmp, `lock-${name}`), path0 = process.env.PATH;
+    mkdirSync(d);
+    let err: any;
+    process.env.PATH = `${lockBin}${delimiter}${path0}`;
+    try { await run(d); } catch (e) { err = e; } finally { process.env.PATH = path0; chmodSync(d, 0o700); }
+    const left = readdirSync(d).filter((f) => f.includes(".part-"));
+    check(`${name}: a temp its ffmpeg left that cannot be removed keeps the operation's own error (${code}); the temp stays`,
+      err?.code === code && left.length > 0, { code: err?.code, message: err?.message, left });
+  }
 }
 
-if (process.argv.includes("--keep")) console.log("kept", tmp); else rmSync(tmp, { recursive: true, force: true });
+{ // a temp that is busy for a moment (EBUSY twice, as Windows holds a file after its writer exited) is retried and removed, with no note.
+  // The busy rmSync is put in place by a preload, before any module imports node:fs, so safe-write's own import sees it
+  const busyPre = join(tmp, "busy-preload.ts"), busyMain = join(tmp, "busy-main.ts"), target = join(tmp, "busy-temp");
+  writeFileSync(busyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rm = fs.rmSync, target = process.env.BUSY_TARGET;
+globalThis.busyCalls = 0;
+fs.rmSync = (p, o) => { if (p === target && ++globalThis.busyCalls <= 2) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return rm(p, o); };
+`);
+  writeFileSync(busyMain, `import { existsSync, mkdirSync } from "node:fs";
+import { removeTemp } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.BUSY_TARGET;
+mkdirSync(target, { recursive: true });
+const t0 = performance.now();
+await removeTemp(target);
+process.stdout.write(JSON.stringify({ calls: globalThis.busyCalls, gone: !existsSync(target), ms: Math.round(performance.now() - t0) }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", busyPre, busyMain], { encoding: "utf8", env: { ...process.env, BUSY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("removeTemp retries a temp that is busy twice: removed on the third try after the 50 and 100 ms waits, with nothing on stderr",
+    j?.calls === 3 && j.gone && j.ms >= 140 && r.stderr === "", { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // a refused rename whose target also cannot be inspected (Windows: replacing and reading the attributes of a protected file both EPERM): the
+  // directory probe is best effort, so the rename's own error stays and is reported as not_writable, not lost to the probe's error.
+  // The stubs are put in place by a preload, before safe-write imports node:fs
+  const denyPre = join(tmp, "deny-preload.ts"), denyMain = join(tmp, "deny-main.ts"), target = join(tmp, "deny-target.md");
+  writeFileSync(denyPre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, lstat = fs.lstatSync, target = process.env.DENY_TARGET;
+const deny = (call, p) => Object.assign(new Error("EPERM: operation not permitted, " + call + " '" + p + "'"), { code: "EPERM", path: p });
+fs.renameSync = (a, b) => { if (b === target) throw deny("rename", b); return rename(a, b); };
+fs.lstatSync = (p, o) => { if (p === target) throw deny("lstat", p); return lstat(p, o); };
+`);
+  writeFileSync(denyMain, `import { writeFileSync } from "node:fs";
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.DENY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, message: e.message })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", denyPre, denyMain], { encoding: "utf8", env: { ...process.env, DENY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: a refused rename onto a target that cannot be inspected either is not_writable, not the probe's error",
+    j?.code === "not_writable" && /cannot write in/.test(j.message ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // settled (tests/harness.ts), which every suite's final removeTmp goes through: a busy error is retried, any other one is thrown at once
+  const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
+  let busy = 0, other = 0, always = 0;
+  const got = await settled(() => ++busy <= 2 ? fail("EBUSY") : "ok");
+  const enoent = await settled(() => { other++; return fail("ENOENT"); }).catch((e) => e.code);
+  const t0 = performance.now(), last = await settled(() => { always++; return fail("EPERM"); }).catch((e) => e.code), ms = performance.now() - t0;
+  check("settled: busy twice is returned on the third try; ENOENT is thrown on the first; EPERM on every try is thrown after 41 tries (about 2 s)",
+    got === "ok" && busy === 3 && enoent === "ENOENT" && other === 1 && last === "EPERM" && always === 41 && ms >= 1900, { busy, other, always, ms });
+}
+
+{ // another process reading the file a write replaces (the UI server, a second agent): Windows refuses a rename onto a file that is open (EPERM)
+  // for as long as it is held, so the replace is retried for a bounded time, then refused with not_writable; POSIX replaces an open file at once.
+  // Either way the old content stays whole until the new one is in place, and no part file is left (ui.ts "6 writers ..." lost an edit to this)
+  const dir = join(tmp, "held"), file = join(dir, "project.json");
+  mkdirSync(dir);
+  const hold = (ms: number) => new Promise<ReturnType<typeof spawn>>((res) => {
+    const p = spawn(process.execPath, ["-e", `const fs = require("node:fs"); const fd = fs.openSync(${JSON.stringify(file)}, "r"); process.stdout.write("held"); setTimeout(() => fs.closeSync(fd), ${ms});`], { stdio: ["ignore", "pipe", "inherit"] });
+    p.stdout!.once("data", () => res(p));
+  });
+  const win = process.platform === "win32", only = () => readdirSync(dir).join() === "project.json";
+  writeFileSync(file, "old");
+  const short = await hold(500);
+  const c1 = await code(() => S.writeFile(file, "new"));
+  const got1 = readFileSync(file, "utf8"), clean1 = only();
+  short.kill();
+  check("a file another process holds open for 0.5 s is replaced once it lets go (retried on Windows, at once elsewhere), no part file left",
+    c1 === "ok" && got1 === "new" && clean1, { c1, got1, left: readdirSync(dir) });
+  writeFileSync(file, "old");
+  const long = await hold(20_000), t0 = performance.now();
+  const c2 = await code(() => S.writeFile(file, "new")), ms = Math.round(performance.now() - t0);
+  const got2 = readFileSync(file, "utf8"), clean2 = only();
+  long.kill();
+  check(win ? "a file held open past the retry time: not_writable after about 5 s, the old content whole, no part file left"
+    : "a file held open: replaced at once, no part file left",
+    win ? c2 === "not_writable" && ms >= 4500 && ms < 9000 && got2 === "old" && clean2 : c2 === "ok" && got2 === "new" && ms < 1000 && clean2, { c2, ms, got2, left: readdirSync(dir) });
+}
+
+{ // commit on win32 when renameSync keeps failing with EBUSY past the retry deadline: mapped to EditError not_writable (never raw EBUSY -> internal).
+  // Verified via preload stubs + Object.defineProperty(process, "platform", { value: "win32" }) so it runs deterministically on every OS.
+  const ebusyPre = join(tmp, "ebusy-preload.ts"), ebusyMain = join(tmp, "ebusy-main.ts"), target = join(tmp, "ebusy-target.json");
+  writeFileSync(ebusyPre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, target = process.env.EBUSY_TARGET;
+globalThis.ebusyCalls = 0;
+fs.renameSync = (a, b) => { if (b === target) { globalThis.ebusyCalls++; throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY", path: b }); } return rename(a, b); };
+`);
+  writeFileSync(ebusyMain, `import { writeFileSync } from "node:fs";
+import { EditError } from ${JSON.stringify(join(import.meta.dir, "../src/model.ts"))};
+import { commit } from ${JSON.stringify(join(import.meta.dir, "../src/safe-write.ts"))};
+const target = process.env.EBUSY_TARGET, part = target + ".part";
+writeFileSync(target, "old"); writeFileSync(part, "new");
+try { commit(part, target); process.stdout.write(JSON.stringify({ ok: true })); }
+catch (e) { process.stdout.write(JSON.stringify({ code: e.code, isEdit: e instanceof EditError, hint: e.hint, calls: globalThis.ebusyCalls })); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", ebusyPre, ebusyMain], { encoding: "utf8", env: { ...process.env, EBUSY_TARGET: target } });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("commit: EBUSY past the Windows retry deadline is EditError not_writable (not raw EBUSY)",
+    j?.isEdit === true && j.code === "not_writable" && j.calls > 1 && /close any program/.test(j.hint ?? ""), { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // history() is read-only: calling it while save() has moved .agentcut/history/redo aside does not recreate redo/, so rollback on a failed save
+  // restores the redo entry intact (Devin #102 comment 4768106146).
+  const p = await project("redo-readonly");
+  await applyLatest(p, [{ op: "add_marker", t: 1, label: "m1" }]);
+  const proj = api.openProject(p);
+  const rev = proj.load().revision!;
+  proj.undo(1, rev, "zed");
+  check("redo-readonly setup: one redo entry before save", proj.history().redo.length === 1);
+  const pre = join(tmp, "redo-ro-preload.ts"), main = join(tmp, "redo-ro-main.ts");
+  writeFileSync(pre, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), rename = fs.renameSync, projFile = process.env.PROJ_FILE;
+let called = false;
+fs.renameSync = (a, b) => {
+  if (b === projFile) {
+    if (!called) { called = true; globalThis.onProjectWrite?.(); }
+    throw Object.assign(new Error("EPERM: busy"), { code: "EPERM", path: b });
+  }
+  return rename(a, b);
+};
+`);
+  writeFileSync(main, `import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { Project } from ${JSON.stringify(join(import.meta.dir, "../src/project.ts"))};
+const root = process.env.PROJ_ROOT;
+const proj = new Project(root);
+let redoDirDuringWrite = false;
+globalThis.onProjectWrite = () => {
+  proj.history();
+  redoDirDuringWrite = existsSync(join(root, ".agentcut", "history", "redo"));
+};
+let errCode = "";
+try {
+  const tl = proj.load();
+  proj.save(tl, "blocked", "zed");
+} catch (e) { errCode = e.code ?? e.message; }
+const after = proj.history();
+process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: after.redo.length }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+    encoding: "utf8", env: { ...process.env, PROJ_ROOT: p, PROJ_FILE: join(p, "project.json") },
+  });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("history() during a blocked save does not recreate redo/, so rollback keeps redo entries intact",
+    j?.errCode === "not_writable" && j.redoDirDuringWrite === false && j.redoAfter === 1, { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);

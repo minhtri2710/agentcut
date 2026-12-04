@@ -4,10 +4,10 @@
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { check, failures, ff } from "./harness.ts";
+import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-export-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store
@@ -325,16 +325,23 @@ console.log("caption sources and subtitle export");
   let dirErr: any;
   try { parseSrt(asDir); } catch (e) { dirErr = e; }
   check("a directory given as the srt is a named error with the path in the hint, not an internal one", dirErr?.code === "bad_media" && dirErr.hint?.includes(asDir), { code: dirErr?.code, hint: dirErr?.hint });
-  if (process.getuid?.() !== 0) {
+  {
+    // unreadable whoever runs it, root included: on POSIX a symlink loop (ELOOP); Windows, whose symlinks need a privilege, denies reading to
+    // everyone (S-1-1-0) with an ACL entry
     const locked = join(tmp, "locked.srt");
-    writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
-    chmodSync(locked, 0);
+    let deny;
+    if (process.platform === "win32") {
+      writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
+      deny = spawnSync("icacls", [locked, "/deny", "*S-1-1-0:(R)"], { encoding: "utf8" });
+    } else { symlinkSync("loop.srt", locked); symlinkSync("locked.srt", join(tmp, "loop.srt")); }
     let lockErr: any;
     try { parseSrt(locked); } catch (e) { lockErr = e; }
-    check("an unreadable srt is a named error with the path in the hint", lockErr?.code === "bad_media" && lockErr.hint?.includes(locked), { code: lockErr?.code, hint: lockErr?.hint });
-  } else console.log("  - running as root: the unreadable-srt row is skipped");
+    check("an unreadable srt is a named error with the path in the hint", lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
+      { code: lockErr?.code, hint: lockErr?.hint, ...(deny && { icacls: { status: deny.status, out: deny.stdout, err: deny.stderr || deny.error?.message } }) });
+    if (process.platform === "win32") spawnSync("icacls", [locked, "/reset"], { stdio: "ignore" }); // so the temp dir can be removed
+  }
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
-if (!process.argv.includes("--keep") && !failures()) rmSync(tmp, { recursive: true, force: true });
+if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

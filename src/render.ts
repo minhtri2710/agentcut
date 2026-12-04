@@ -303,7 +303,12 @@ export class Layer {
     return cv;
   }
 
-  close() { this.src?.close(); this.src = undefined; this.staticFr = undefined; this.child?.close(); this.child = undefined; }
+  private closing = new Set<Promise<void>>(); // closes started and not yet done: a later close() waits for them too (the render loop closes a finished layer without waiting)
+  close(): Promise<void> {
+    for (const c of [this.src?.close(), this.child?.close()]) if (c) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+    this.src = undefined; this.staticFr = undefined; this.child = undefined;
+    return Promise.all(this.closing).then(() => {});
+  }
 }
 
 const shadowCache = new WeakMap<Canvas, { key: string; canvas: Canvas; pad: number }>();
@@ -387,7 +392,8 @@ export class Renderer {
     if (live.length > 1 || live.some((L) => L.type === "compound")) await Promise.all(live.map((L) => L.warm(t - L.start)));
   }
 
-  close() { for (const L of this.layers) L.close(); this.layerCanvases.clear(); }
+  /** Closes every layer's decoders; resolves once they have exited. A call that ends with its renderer awaits this, so it leaves no decoder holding a file. */
+  close(): Promise<void> { const done = Promise.all(this.layers.map((L) => L.close())).then(() => {}); this.layerCanvases.clear(); return done; }
 
   private center(c: Clip, lw: number, lh: number): [number, number] {
     const { W0, H0, k, W, H } = this;
@@ -621,13 +627,13 @@ export const encodeStill = (cv: Canvas, fmt: string) =>
 
 export async function renderFrame(tl: Timeline, root: string, t: number, scale = 1, guides = false, fmt = "jpeg"): Promise<Buffer> {
   const r = new Renderer(tl, root, scale);
-  try { const cv = await r.frame(t, guides); return encodeStill(cv, fmt); } finally { r.close(); }
+  try { const cv = await r.frame(t, guides); return encodeStill(cv, fmt); } finally { await r.close(); }
 }
 
 /** One encoded frame at t with the size it was drawn at. */
 export async function stillFrame(tl: Timeline, root: string, t: number, scale: number, fmt: string) {
   const r = new Renderer(tl, root, scale);
-  try { return { data: encodeStill(await r.frame(t), fmt), width: r.W, height: r.H }; } finally { r.close(); }
+  try { return { data: encodeStill(await r.frame(t), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
 }
 
 /** One time-labelled tile per time (same order as `times`). */
@@ -658,7 +664,7 @@ export async function renderTiles(tl: Timeline, root: string, times: number[], t
     }));
     const bad = done.find((r) => r.status === "rejected");
     if (bad) throw (bad as PromiseRejectedResult).reason;
-  } finally { for (const rr of rs) rr.close(); }
+  } finally { await Promise.all(rs.map((rr) => rr.close())); }
   if (!tiles.length) throw new EditError("no frames", "empty");
   return tiles;
 }
