@@ -8,6 +8,23 @@ import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
 export const VISION_PY = String.raw`
 import json, os, signal, stat, subprocess, sys, tempfile, threading
 
+# A hard kill of this process (TerminateProcess) runs no handler, so on Windows we join a kill-on-close job: its only handle dies with us and takes our
+# ffmpeg children along. It covers that kill only; vision.ts stops us by closing stdin, which needs no job. Fails closed where Windows refuses the job.
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes as _w
+    _k = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k.CreateJobObjectW.restype = _w.HANDLE; _k.CreateJobObjectW.argtypes = [ctypes.c_void_p, _w.LPCWSTR]
+    _k.SetInformationJobObject.argtypes = [_w.HANDLE, ctypes.c_int, ctypes.c_void_p, _w.DWORD]
+    _k.AssignProcessToJobObject.argtypes = [_w.HANDLE, _w.HANDLE]
+    _k.GetCurrentProcess.restype = _w.HANDLE
+    class _Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION; only LimitFlags is set
+        _fields_ = [("times", ctypes.c_int64 * 2), ("LimitFlags", _w.DWORD), ("ws", ctypes.c_size_t * 2), ("procs", _w.DWORD), ("affinity", ctypes.c_size_t),
+                    ("prio", _w.DWORD * 2), ("io", ctypes.c_uint64 * 6), ("mem", ctypes.c_size_t * 4)]
+    _job, _lim = _k.CreateJobObjectW(None, None), _Limits(LimitFlags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (_job and _k.SetInformationJobObject(_job, 9, ctypes.byref(_lim), ctypes.sizeof(_lim)) and _k.AssignProcessToJobObject(_job, _k.GetCurrentProcess())):
+        raise SystemExit("could not put the helper in a kill-on-close job object (error %d): its ffmpeg children would outlive a hard kill" % ctypes.get_last_error())
+
 _kids, _lock = [], threading.Lock()
 def _spawn(args, **kw):  # every child goes through here so a stop can kill it; while a stop runs this blocks until the process exits
     with _lock:

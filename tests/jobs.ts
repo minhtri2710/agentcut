@@ -114,6 +114,143 @@ console.log("project lock (concurrent processes)");
     }
     rmSync(L5, { force: true });
   }
+  // child(stubs, body): run `body` in a child process after `stubs` (it may replace node:fs functions, as `fs`; `real` keeps the originals), with
+  // withLock, createExclusive and `attempt(file, platform)` (withLock presented as running on `platform`: its error code, or "acquired", and the ms
+  // it took). Injected errors make each row run the same on every host and as any user
+  const child = (name: string, stubs: string, body: string) => {
+    const script = join(tmp, `${name}.ts`);
+    writeFileSync(script, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), real = { ...fs };
+${stubs}
+const { withLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))});
+const { createExclusive } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/safe-write.ts"))});
+const attempt = (file, platform) => {
+  const was = Object.getOwnPropertyDescriptor(process, "platform"), t = performance.now();
+  Object.defineProperty(process, "platform", { value: platform });
+  let code; try { withLock(file, () => {}, 300); code = "acquired"; } catch (e) { code = e.code; } finally { Object.defineProperty(process, "platform", was); }
+  return { code, ms: Math.round(performance.now() - t) };
+};
+${body}
+`);
+    const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+    try { return JSON.parse(r.stdout); } catch { return { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) }; }
+  };
+  const fail = (code: string, what: string) => `Object.assign(new Error("${code}: ${what}"), { code: "${code}" })`;
+  // a held lock that cannot be read (on Windows: delete pending, EPERM/EACCES) is waited out on Windows, and its deadline says `locked` (retry), not the
+  // read error; elsewhere the read error is thrown at once
+  {
+    const D6 = join(tmp, "lock6"), L6 = join(D6, "lock");
+    mkdirSync(D6);
+    writeFileSync(L6, lockBody(process.pid));
+    const j = child("lock-unreadable", `fs.readFileSync = (f, ...a) => { if (f === ${JSON.stringify(L6)}) throw ${fail("EACCES", "permission denied, open")}; return real.readFileSync(f, ...a); };`,
+      `console.log(JSON.stringify({ onWin: attempt(${JSON.stringify(L6)}, "win32"), off: attempt(${JSON.stringify(L6)}, "linux") }));`);
+    check("a held lock that cannot be read: Windows waits it out and its deadline reports `locked`; elsewhere the read error comes at once",
+      j.onWin?.code === "locked" && j.onWin.ms >= 250 && j.off?.code === "EACCES" && j.off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), j);
+  }
+  // a volume that refuses every hard link with EPERM (a share without them): on Windows that EPERM is also what a delete pending lock gives, so a link
+  // made beside the lock settles it: refused, the lock reports unsupported_fs at once, not after its wait nor as `locked`; creating a project too
+  {
+    const D7 = join(tmp, "lock7");
+    mkdirSync(D7);
+    const j = child("link-refused", `fs.linkSync = () => { throw ${fail("EPERM", "operation not permitted, link")}; };`,
+      `const lock = attempt(${JSON.stringify(join(D7, "lock"))}, "win32");
+let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
+console.log(JSON.stringify({ lock, made }));`);
+    check("a volume that refuses hard links (EPERM): on Windows the lock reports unsupported_fs at once, not `locked`; createExclusive reports it too",
+      j.lock?.code === "unsupported_fs" && j.lock.ms < 250 && j.made === "unsupported_fs" && !readdirSync(D7).length, { j, files: readdirSync(D7) });
+  }
+  // the lock's own name refuses the link with EPERM (on Windows: delete pending, just released by another process) while links work beside it: the lock
+  // is waited out and its deadline says `locked` (retry), never that the volume lacks hard links
+  {
+    const D8 = join(tmp, "lock8"), L8 = join(D8, "lock");
+    mkdirSync(D8);
+    const j = child("lock-delete-pending", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L8)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };`,
+      `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L8)}, "win32") }));`);
+    check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
+      j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
+  }
+  // releasing the lock after the guarded call: on Windows another process (a scanner without delete sharing) may hold the lock file, so its delete
+  // fails with EPERM. The call's outcome stands (its result, or its own error); the delete is retried, and a lock still held then is removed by a
+  // retry in the background, not left with this live pid. Presented as win32, the lock's delete refused while `refusing` says so
+  {
+    const D9 = join(tmp, "lock9"), L9 = join(D9, "lock");
+    mkdirSync(D9);
+    const j = child("lock-release-held", `let refusing = 0; const notices = [], write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (s, ...a) => { notices.push(String(s)); return write(s, ...a); };
+fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L9)} && refusing && refusing--) throw ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
+Object.defineProperty(process, "platform", { value: "win32" });`,
+      `const run = (fn) => { const t = performance.now(); let out; try { out = withLock(${JSON.stringify(L9)}, fn, 300); } catch (e) { out = "threw " + (e.message ?? e); } return { out, ms: Math.round(performance.now() - t), left: fs.existsSync(${JSON.stringify(L9)}) }; };
+refusing = 3; const brief = run(() => "done");
+refusing = 3; const failed = run(() => { throw new Error("boom"); });
+refusing = Infinity; const long = run(() => "done");
+const told = notices.some((n) => n.includes(${JSON.stringify(L9)}));
+refusing = 0; const next = run(() => "next");
+refusing = Infinity; const again = run(() => "again");
+refusing = 0; const t = performance.now(); while (fs.existsSync(${JSON.stringify(L9)}) && performance.now() - t < 5000) await new Promise((r) => setTimeout(r, 50));
+console.log(JSON.stringify({ brief, failed, long, told, next, again, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
+    check("Windows, a lock file held briefly at release: the call's result stands and the lock is removed once free",
+      j.brief?.out === "done" && !j.brief.left, j);
+    check("Windows, the same when the guarded call threw: its own error comes out, not the release's, and the lock is removed",
+      j.failed?.out === "threw boom" && !j.failed.left, j);
+    check("Windows, a lock file held past the wait at release: the call's result stands and a notice names the lock",
+      j.long?.out === "done" && j.long.left && j.told, j);
+    // a long-lived process (the MCP server) does not exit to free its lock: its next call, which waits synchronously so no timer runs meanwhile,
+    // removes the lock it left once the file is free and takes it; a lock left again is removed by the background retry
+    check("Windows, the next call in the same process takes the lock it left, without the process exiting",
+      j.next?.out === "next" && !j.next.left, j);
+    check("Windows, a lock left by a release is removed by the background retry once the file is free",
+      j.again?.out === "again" && j.again.left && j.later === false, j);
+    check("Windows, the release waits for a held lock file no longer than the call's own lock wait (300 ms here), not the 5 s write wait",
+      j.long?.out === "done" && j.long.ms < 2000, j);
+  }
+  // the background retries, driven by hand (setInterval replaced) so their order is fixed: a retry left from an earlier release must not touch a
+  // later release's lock. Release A cannot remove its lock; the next call takes it back and its own release B is refused too. A's retry, if still
+  // running, then meets an error that is not a held file; B's retry, once the file is free, must still remove B's lock. While this process's own
+  // leftover is held, a call that waits it out is told so, not that another process holds it
+  {
+    const D10 = join(tmp, "lock10"), L10 = join(D10, "lock");
+    mkdirSync(D10);
+    const j = child("lock-release-retries", `let mode = "free"; const timers = [];
+globalThis.setInterval = (cb) => { const t = { cb, cleared: false, unref() { return t; } }; timers.push(t); return t; };
+globalThis.clearInterval = (t) => { if (t) t.cleared = true; };
+process.stderr.write = () => true;
+fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L10)} && mode !== "free") throw mode === "eio" ? ${fail("EIO", "i/o error, unlink")} : ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
+Object.defineProperty(process, "platform", { value: "win32" });`,
+      `const lock = (fn) => { try { return withLock(${JSON.stringify(L10)}, fn, 300); } catch (e) { return { code: e.code, message: e.message }; } };
+mode = "held"; lock(() => "a");
+const waited = lock(() => "never");
+mode = "free"; const b = lock(() => { mode = "held"; return "b"; });
+const [ta, tb] = timers;
+mode = "eio"; if (ta && !ta.cleared) ta.cb();
+mode = "free"; if (tb && !tb.cleared) tb.cb();
+console.log(JSON.stringify({ waited, b, retries: timers.length, aCleared: !!ta?.cleared, left: fs.existsSync(${JSON.stringify(L10)}) }));`);
+    check("Windows, a retry left from an earlier release does not drop a later release's lock: that later retry still removes it once the file is free",
+      j.b === "b" && j.retries === 2 && j.left === false, j);
+    check("Windows, a call that waits out this process's own lock it could not remove is told so, not that another process holds it",
+      j.waited?.code === "locked" && /this process/.test(j.waited.message) && !/another AgentCut process/.test(j.waited.message), j);
+  }
+  // a temp the lock code made is briefly held by another program (a scanner) when it is removed: the removal is retried, so the outcome stands
+  // (here `locked`), nothing is left beside the lock and nothing is reported. The first removal of each temp fails with EBUSY or EPERM
+  const once = (code: string, match: string) => `const tried = new Set();
+fs.rmSync = (f, ...a) => { if (String(f).includes(${JSON.stringify(match)}) && !tried.has(f)) { tried.add(f); throw ${fail(code, "resource busy or locked, unlink")}; } return real.rmSync(f, ...a); };
+let notices = 0; const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (t, ...a) => { if (String(t).includes("could not remove")) notices++; return write(t, ...a); };`;
+  { // the probe a refused lock link makes: its cleanup failing must not escape as the lock's error
+    const D11 = join(tmp, "lock11"), L11 = join(D11, "lock");
+    mkdirSync(D11);
+    const j = child("probe-busy", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L11)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };
+${once("EPERM", "link-probe")}`, `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L11)}, "win32"), notices }));`);
+    check("Windows, a lock name delete pending whose link probe is briefly held on removal: still `locked` at the deadline, no probe file left, no notice",
+      j.lock?.code === "locked" && j.notices === 0 && !readdirSync(D11).length, { j, files: readdirSync(D11) });
+  }
+  { // every try at a held lock makes a temp beside it: each one briefly held on removal must not be left behind, nor reported, try after try
+    const D12 = join(tmp, "lock12"), L12 = join(D12, "lock");
+    mkdirSync(D12);
+    writeFileSync(L12, lockBody(process.pid));
+    const j = child("temp-busy", once("EBUSY", ".part-"), `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L12)}, "linux"), notices }));`);
+    check("a held lock whose temps are briefly held on removal: `locked` at the deadline, only the lock left, no notice",
+      j.lock?.code === "locked" && j.notices === 0 && readdirSync(D12).join() === "lock", { j, files: readdirSync(D12) });
+  }
 }
 
 // ---------------------------------------------------------------- media + fake uv
@@ -289,6 +426,32 @@ const week = Date.now() / 1000 - 8 * 86400;
 utimesSync(oldF, week, week);
 const pr3: any = api.cache.prune(P, { olderThan: "7d" });
 check("older_than=7d removes only old unreferenced files", !existsSync(oldF) && existsSync(newF) && existsSync(join(cache, matte)) && pr3.removed.files === 1, pr3);
+
+// files another process holds open. Windows refuses their delete while they are held (EBUSY): prune waits, and a file still held when the
+// wait is over stays and is listed in in_use. POSIX deletes an open file at once.
+{
+  const brief = join(prev, "held-brief.bin"), long = join(prev, "held-long.bin");
+  writeFileSync(brief, "x"); writeFileSync(long, "x");
+  if (process.platform === "win32") {
+    const hold = (f: string, then: string) => {
+      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", `$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', 'None'); 'ready'; ${then}`], { env: { ...process.env, AC_HOLD: f }, stdio: ["pipe", "pipe", "inherit"] });
+      const ready = new Promise<string>((r) => { let out = ""; h.stdout!.on("data", (d) => { out += d; if (out.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
+      return { h, ready };
+    };
+    // prune blocks this process while it waits, so the brief holder lets go on its own clock; it starts last so its 500 ms are not spent waiting for the other
+    const l = hold(long, "[void][Console]::In.ReadLine()"), lr = await l.ready, b = hold(brief, "Start-Sleep -Milliseconds 500"), br = await b.ready;
+    const r: any = (() => { try { return api.cache.prune(P); } catch (e) { return e; } })();
+    l.h.stdin!.end(); await new Promise((res) => (l.h.exitCode !== null ? res(0) : l.h.once("exit", res)));
+    check("Windows: prune waits for a file held open briefly and deletes it; one still held when the wait is over stays, listed in in_use",
+      lr === "ready" && br === "ready" && r.files?.includes("previews/held-brief.bin") && !existsSync(brief) && existsSync(long) && JSON.stringify(r.in_use) === JSON.stringify(["previews/held-long.bin"]),
+      { lr, br, code: r.code, message: r.message, files: r.files, in_use: r.in_use });
+  } else {
+    const fds = [openSync(brief, "r"), openSync(long, "r")], r: any = api.cache.prune(P);
+    fds.forEach((fd) => closeSync(fd));
+    check("POSIX: prune deletes files held open at once; in_use is empty", !existsSync(brief) && !existsSync(long) && Array.isArray(r.in_use) && r.in_use.length === 0, r);
+  }
+  rmSync(long, { force: true });
+}
 
 // automatic previews cap: the newest preview stays, oldest go first; outputs outside previews/ are untouched
 process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.3";
@@ -532,15 +695,18 @@ if (process.env.FAKE_UV_SPLIT && !process.env.FAKE_UV_HELPER) {
 } else {
 const mode = process.env.FAKE_UV_MODE, job = JSON.parse(process.argv.at(-1));
 let stopped = false;
-if (mode === "stubborn" || mode === "deaf" || mode === "follow") process.on("SIGTERM", () => { stopped = true; appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); }); // the server sent it: its stop has begun
+const stop = () => { if (!stopped) appendFileSync(process.env.FAKE_UV_LOG + ".term", "term\\n"); stopped = true; }; // the server sent it: its stop has begun
+if (mode === "stubborn" || mode === "deaf" || mode === "follow") process.on("SIGTERM", stop);
 if (mode !== "deaf" && mode !== "follow") { process.stdin.on("end", () => { if (process.env.FAKE_UV_HELPER) { dec.kill("SIGKILL"); enc.kill("SIGKILL"); } process.exit(143); }); process.stdin.resume(); }
 const dec = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc2=s=" + job.w + "x" + job.h + ":r=30:d=25", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { stdio: ["ignore", "pipe", "ignore"] });
 const enc = spawn("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", job.w + "x" + job.h, "-framerate", "30", "-i", "-", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { stdio: ["pipe", "ignore", "ignore"] });
 appendFileSync(process.env.FAKE_UV_LOG, process.pid + " " + dec.pid + " " + enc.pid + "\\n");
 enc.stdin.on("error", () => {});
 dec.stdout.pipe(enc.stdin);
-// deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL
-enc.on("exit", () => { if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
+// deaf: once stopped, its ffmpeg ending (the stop reaches its whole process group on POSIX) does not end it either; it waits for the SIGKILL.
+// The group's SIGTERM ends the encoder and reaches this process at once, and either event may run first: an encoder ended by it is the stop (killed by
+// the signal, or ffmpeg's own exit 255 once it traps it, from about 25 ms after its start; its errors exit with other codes)
+enc.on("exit", (code, sig) => { if (mode === "deaf" && (sig || code === 255)) stop(); if (mode === "deaf" && stopped) return void setInterval(() => {}, 60_000); process.stdout.write(JSON.stringify({ out: job.out, frames: 750 })); process.exit(0); });
 }
 `);
 const m12 = join(m, "long.mp4");
@@ -1108,6 +1274,72 @@ console.log(JSON.stringify({ pid, code, hint }));
   check("the reaper killed before its process: the next child is refused with reaper_lost, and the hint says to restart", j?.pid > 0 && j.code === "reaper_lost" && /restart/.test(j.hint), { status: r.status, out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
 }
 
+{ // killed outright between a child's start and its listing (spawn has returned, the "+pid" line is not written yet): the gate's EOF stops it
+  // before it runs. The pause is made exact: a stand-in spawn starts the child for real, writes its pid, then blocks the process for good, which is
+  // then SIGKILLed. The child ignores the catchable signals, as the stubborn encoder of the launchers row does. "nopath": a bare name started with no
+  // PATH in its environment, which spawn finds on the system's default path, as an ffmpeg started that way is. "utf8": a #! script whose
+  // interpreter path has non-ASCII UTF-8 characters (e.g. a whisper console script in a user's venv), which shebang() keeps as raw bytes.
+  // "urlcwd": a relative executable with a file: URL cwd (SpawnOptions.cwd), which findable() resolves via fileURLToPath.
+  const script = join(tmp, "killed-mid-spawn.ts"), at = join(tmp, "mid-spawn.pid");
+  const utf8Dir = join(tmp, "andré"), utf8Sh = join(utf8Dir, "sh"), utf8Script = join(tmp, "utf8-shebang");
+  const relScript = join(tmp, "rel-shebang");
+  mkdirSync(utf8Dir, { recursive: true });
+  symlinkSync("/bin/sh", utf8Sh);
+  writeFileSync(utf8Script, `#!${utf8Sh}\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  writeFileSync(relScript, `#!./andré/sh\ntrap '' TERM HUP INT PIPE\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  writeFileSync(script, `import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const cp = createRequire(import.meta.url)("node:child_process"), real = cp.spawn;
+cp.spawn = (cmd, args, o) => {
+  const ch = real(cmd, args, o);
+  if (args?.includes("mid-spawn") && typeof ch.pid === "number" && ch.pid > 0) { writeFileSync(${JSON.stringify(at)}, String(ch.pid)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+  return ch;
+};
+const { spawnChild } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))});
+if (process.argv[2] === "nopath") spawnChild("sh", ["-c", "trap '' TERM HUP INT PIPE; while :; do sleep 1; done", "mid-spawn"], { stdio: "ignore", env: {} });
+else if (process.argv[2] === "utf8") spawnChild(${JSON.stringify(utf8Script)}, ["mid-spawn"], { stdio: "ignore" });
+else if (process.argv[2] === "urlcwd") spawnChild("./utf8-shebang", ["mid-spawn"], { stdio: "ignore", cwd: pathToFileURL(${JSON.stringify(tmp)}) });
+else if (process.argv[2] === "relinterp") spawnChild("./rel-shebang", ["mid-spawn"], { stdio: "ignore", cwd: ${JSON.stringify(tmp)} });
+else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
+`);
+  const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const readPid = () => { const n = existsSync(at) ? Number(readFileSync(at, "utf8").trim()) : 0; return Number.isInteger(n) && n > 0 ? n : 0; };
+  for (const mode of ["path", "nopath", "utf8", "urlcwd", "relinterp"]) {
+    rmSync(at, { force: true });
+    const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
+    const started = await until(() => readPid() > 0, 15_000), child = started ? readPid() : 0;
+    ch.kill("SIGKILL");
+    const gone = started && child > 0 && await until(() => !up(child), 5000);
+    if (!gone && child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
+    check(mode === "path" ? "a process killed outright after starting a child but before listing it: the gate stops it before it runs"
+      : mode === "nopath" ? "  the same for a bare name started with no PATH in its environment (found on the system's default path)"
+      : mode === "utf8" ? "  the same for a #! script whose interpreter path has non-ASCII UTF-8 characters"
+      : mode === "urlcwd" ? "  the same for a relative executable with a file: URL cwd"
+      : "  the same for a #! script whose relative interpreter is resolved from the child's cwd", started && gone, { started, child, gone });
+  }
+}
+{ // the gate (proc.ts spawnChild) hands the command its arguments as they are, through "$@": no shell reads them; it closes its pipe before the
+  // command runs; and a command exec cannot find fails as spawn does ('error' with its code), with no child started
+  const { run, spawnChild } = await import("../src/proc.ts");
+  const odd = ["a b", "'single' \"double\"", "$HOME $(echo x) `echo y` ${PATH} \\ * ;|&", ""];
+  const argv = await run(process.execPath, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...odd]);
+  check("a child's arguments reach it unchanged: spaces, quotes, $, backquotes, a backslash, shell operators, an empty one",
+    argv.status === 0 && argv.stdout.trim() === JSON.stringify(odd), argv);
+  const fd = await run("/bin/sh", ["-c", "if (: <&3) 2>/dev/null; then echo open; else echo closed; fi"]);
+  check("the gate's pipe (the fd after the child's stdio, 3 here) is closed before the command runs: the child does not hold it", fd.status === 0 && fd.stdout.trim() === "closed", fd);
+  const noExec = join(tmp, "not-executable");
+  writeFileSync(noExec, "#!/bin/sh\n", { mode: 0o644 });
+  const errOf = (cmd: string) => new Promise<string>((done) => {
+    const ch = spawnChild(cmd, [], { stdio: "ignore" });
+    ch.once("error", (e: any) => done(e.code)); ch.once("exit", (code) => done(`exit ${code}`));
+  });
+  const noInterp = join(tmp, "no-interpreter");
+  writeFileSync(noInterp, "#!/nonexistent/interpreter\n", { mode: 0o755 });
+  const codes = [await errOf("agentcut-no-such-command"), await errOf(join(tmp, "no-such-file")), await errOf(noExec), await errOf(noInterp)];
+  check("a command that cannot be run fails as spawn does, with no child: 'error' ENOENT by name and by path, EACCES for a file that is not executable, ENOENT for a script whose #! interpreter is missing",
+    codes.join() === "ENOENT,ENOENT,EACCES,ENOENT", codes);
+}
 { // a list write that fails (a full disk, here a read-only fd put where the list's was) never stops the process: the child being started is killed
   // and refused with reaper_lost, the exit handler of a running one notes it on stderr, and the process still ends by itself
   const script = join(tmp, "list-unwritable.ts");
@@ -1342,6 +1574,76 @@ c.once("exit", () => setTimeout(() => process.exit(0), 2500)); // past terminate
   if (grand > 0 && isAlive(grand)) try { process.kill(grand, "SIGKILL"); } catch { /* gone */ }
   check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM and that process ignores it", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
 }
+{ // a group that is empty before the grace ends is not sent the SIGKILL, and a terminate of a child that has exited sends nothing: an empty group's
+  // id is free for another process to take. The script records every process.kill it makes
+  const script = join(tmp, "group-empty.ts");
+  writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const calls: [number, string | number][] = [], real = process.kill.bind(process);
+process.kill = ((pid: number, sig?: string | number) => { calls.push([pid, sig ?? "SIGTERM"]); return real(pid, sig); }) as typeof process.kill;
+const grace = 3000, c = spawnChild("sleep", ["30.5"], { stdio: "ignore", group: true }), pid = c.pid!;
+terminate(c, grace);
+const deadline = new Promise((r) => setTimeout(r, grace)); // set after terminate's SIGKILL timer, with the same delay: it fires after that one
+await new Promise((r) => c.once("close", r));
+await deadline;
+const done = spawnChild("true", [], { stdio: "ignore", group: true });
+await new Promise((r) => done.once("close", r));
+const n = calls.length;
+terminate(done, grace);
+console.log(JSON.stringify({ sent: calls.filter(([p, s]) => p === -pid && s !== 0).map(([, s]) => s), late: calls.slice(n) }));
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("terminate of a child started with group: once the group is empty, the SIGKILL is not sent to its id", j?.sent?.join() === "SIGTERM", { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+  check("terminate of a child started with group that has already exited sends no signal", Array.isArray(j?.late) && j.late.length === 0, j?.late ?? r.stderr.slice(-300));
+}
+// a group outlives its leader while a process the leader started runs on (an agent CLI's tool with its own stdio): a terminate after the leader
+// exited still stops it, and so does the reaper when this process is killed
+const leaveTool = `const c = spawnChild("sh", ["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"], { stdio: ["ignore", "pipe", "ignore"], group: true }), pid = c.pid!;
+let out = ""; c.stdout!.on("data", (d) => (out += d));
+await new Promise((r) => c.once("close", r));
+const tool = Number(out.trim());
+if (!Number.isInteger(tool) || tool <= 0) { console.log(JSON.stringify({ tool, out })); process.exit(1); }`;
+{
+  const script = join(tmp, "group-left.ts");
+  writeFileSync(script, `import { spawnChild, terminate } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const calls: [number, string | number][] = [], real = process.kill.bind(process);
+process.kill = ((pid: number, sig?: string | number) => { calls.push([pid, sig ?? "SIGTERM"]); return real(pid, sig); }) as typeof process.kill;
+${leaveTool}
+const alive = () => { try { real(tool, 0); return true; } catch { return false; } }, before = alive();
+terminate(c, 1000);
+for (const t0 = Date.now(); alive() && Date.now() - t0 < 5000; ) await new Promise((r) => setTimeout(r, 20));
+const gone = !alive(), probes = () => calls.filter(([p, s]) => p === -pid && s === 0).length;
+// the group is empty for real, then the probe count settles (the probe that finds it empty may come one late tick after); from then on none comes
+for (const t0 = Date.now(); Date.now() - t0 < 5000; ) { try { real(-pid, 0); } catch { break; } await new Promise((r) => setTimeout(r, 20)); }
+let n = probes();
+for (const t0 = Date.now(); Date.now() - t0 < 5000; ) { await new Promise((r) => setTimeout(r, 200)); if (probes() === n) break; n = probes(); }
+await new Promise((r) => setTimeout(r, 300)); // six probe periods
+console.log(JSON.stringify({ tool, before, gone, probesAfter: probes() - n }));
+if (!gone) real(tool, "SIGKILL");
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 });
+  const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+  check("terminate of a child started with group, after it exited while a process it started runs on: that process is stopped, and the probe of the group ends once it is empty",
+    j?.tool > 0 && j.before === true && j.gone === true && j.probesAfter === 0, j ?? { out: r.stdout.slice(0, 300), err: r.stderr.slice(-300) });
+}
+{
+  const script = join(tmp, "group-left-reaper.ts");
+  writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+${leaveTool}
+console.log(tool);
+setTimeout(() => {}, 60000);
+`);
+  const p = spawn(process.execPath, ["--no-install", script], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  const started = await until(() => Number(out.trim()) > 0, 30_000), tool = Number(out.trim());
+  p.kill("SIGKILL");
+  const gone = started && (await until(() => !isAlive(tool), 3000));
+  if (tool > 0 && isAlive(tool)) try { process.kill(tool, "SIGKILL"); } catch { /* gone */ }
+  check("a group whose leader has exited stays listed for the reaper: the process the leader started ends within 3 s of this process being killed", started && gone, { tool, out });
+}
 { // the whole process group killed (a terminal's or a supervisor's kill): the reaper leads its own group, so it outlives that kill and still stops a
   // child that leads its own group too (uv under the vision helper), which the group kill did not reach
   const script = join(tmp, "group-killed.ts");
@@ -1391,14 +1693,24 @@ console.log("sweep of a dead process's leftovers");
     check(`R5: ${what} keeps a live pid's, impossible pids, near-miss names, symlinks and anything outside the cache and .agentcut/tmp`,
       kept.every((f) => existsSync(f)) && existsSync(join(tmpD, `render-${dead}-lnk123`)) && existsSync(join(outside, "d", "sentinel")), kept.filter((f) => !existsSync(f)));
   }
-  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (read-only parents) are left, prepare and render still succeed
-  if (process.getuid?.() === 0) console.log("  - skipped: running as root, chmod cannot make a directory read-only");
-  else {
+  // DL-04: housekeeping never fails the user's call: stale entries that cannot be removed (an orphan holding them, a read-only parent) are left,
+  // prepare and render still succeed. The deletes are refused by a stub (EPERM for exactly these entries) in a child, set before it imports the api,
+  // so the row runs the same on every OS and as any user (root ignores a read-only parent)
+  {
     plant(gone);
-    chmodSync(gone[2], 0o555); chmodSync(gone[3], 0o555); chmodSync(cacheD, 0o555); // the stale render and upload dirs cannot lose their files, the cache dir cannot lose its .part files
-    const r1: any = await api.prepare(P6).catch((e) => e), r2: any = await api.render(P6, { out: join(tmp, "sweep-out2.mp4"), quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
-    chmodSync(gone[2], 0o755); chmodSync(gone[3], 0o755); chmodSync(cacheD, 0o755);
-    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", r1.ready === true && r2.frames > 0 && gone.every(existsSync), { r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames, left: gone.filter(existsSync) });
+    const script = join(tmp, "dl04-child.ts");
+    writeFileSync(script, `import { createRequire } from "node:module";
+const req = createRequire(import.meta.url), fs = req("node:fs"), real = fs.rmSync, refused = new Set(${JSON.stringify(gone)});
+fs.rmSync = (p, ...a) => { if (refused.has(p)) throw Object.assign(new Error("EPERM: operation not permitted, rm"), { code: "EPERM" }); return real(p, ...a); };
+req("node:module").syncBuiltinESMExports?.();
+const api = await import(${JSON.stringify(resolve(import.meta.dir, "author-api.ts"))});
+const r1 = await api.prepare(${JSON.stringify(P6)}).catch((e) => e), r2 = await api.render(${JSON.stringify(P6)}, { out: ${JSON.stringify(join(tmp, "sweep-out2.mp4"))}, quality: "draft", sheet: false, workers: 1, end: 0.5 }).catch((e) => e);
+process.stdout.write("\\n" + JSON.stringify({ r1: r1?.message ?? r1.ready, r2: r2?.message ?? r2.frames }));
+process.exit(0);
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 120_000 });
+    const j = (() => { try { return JSON.parse(r.stdout.trim().split("\n").at(-1)!); } catch { return { out: r.stdout.slice(-300), err: r.stderr.slice(-300) }; } })(), left = gone.filter(existsSync);
+    check("R5: entries that cannot be removed do not fail prepare or render, and stay for the next sweep", j.r1 === true && j.r2 > 0 && left.length === gone.length, { ...j, left });
     await api.prepare(P6);
     check("R5: the next sweep removes them", gone.every((f) => !existsSync(f)));
   }
@@ -1491,6 +1803,81 @@ console.log("cache containment (symlinks)");
   check("dir swapped for a symlink after the walk: prune refuses, the outside file survives", swapped && swapCode === "unsafe_cache_dir" && intact() && existsSync(join(outside, name)) && existsSync(join(swapReal, name)), { swapped, swapCode });
   if (swapped) { unlinkSync(swap); rmSync(swapReal, { recursive: true, force: true }); }
   rmSync(join(outside, name), { force: true });
+
+  // a directory swapped for a symlink AFTER a busy EBUSY retry starts: contained() rechecks on every retry attempt and refuses before rmSync runs again.
+  {
+    const sub = join(prev, "retry-swap"), subReal = sub + ".real", target = join(sub, "old.bin"), outFile = join(outside, "old.bin");
+    mkdirSync(sub);
+    writeFileSync(target, Buffer.alloc(1000));
+    writeFileSync(outFile, "keep");
+    const pre = join(tmp, "retry-swap-pre.ts"), main = join(tmp, "retry-swap-main.ts");
+    writeFileSync(pre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const req = createRequire(import.meta.url), fs = req("node:fs"), realRm = fs.rmSync, target = process.env.TARGET;
+let calls = 0;
+fs.rmSync = (p, o) => {
+  if (p === target) {
+    calls++;
+    if (calls === 1) {
+      fs.renameSync(process.env.SUB, process.env.SUB_REAL);
+      fs.symlinkSync(process.env.OUTSIDE, process.env.SUB);
+      throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    }
+  }
+  return realRm(p, o);
+};
+req("node:module").syncBuiltinESMExports?.();
+globalThis.rmCalls = () => calls;
+`);
+    writeFileSync(main, `import { Project } from ${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))};
+import { prune } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
+let code = "";
+try { prune(new Project(process.env.PROJ)); } catch (e) { code = e.code ?? e.message; }
+process.stdout.write(JSON.stringify({ code, calls: globalThis.rmCalls() }));
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+      encoding: "utf8", env: { ...process.env, PROJ: P, TARGET: target, SUB: sub, SUB_REAL: subReal, OUTSIDE: outside },
+    });
+    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+    check("dir swapped for a symlink during a busy prune retry: refused with unsafe_cache_dir on the next attempt, outside file survives",
+      j?.code === "unsafe_cache_dir" && j.calls === 1 && readFileSync(outFile, "utf8") === "keep", { j, status: r.status, err: r.stderr.slice(-300) });
+    rmSync(sub, { force: true }); rmSync(subReal, { recursive: true, force: true }); rmSync(outFile, { force: true });
+  }
+
+  // automatic capPreviews is non-blocking on a busy Windows preview: skips the held file immediately and still evicts another eligible file.
+  {
+    const busy = join(prev, "cap-busy.bin"), next = join(prev, "cap-next.bin"), kept = join(prev, "cap-kept.bin");
+    writeFileSync(busy, Buffer.alloc(120_000)); utimesSync(busy, week - 20, week - 20);
+    writeFileSync(next, Buffer.alloc(120_000)); utimesSync(next, week - 10, week - 10);
+    writeFileSync(kept, Buffer.alloc(120_000));
+    const pre = join(tmp, "cap-busy-pre.ts"), main = join(tmp, "cap-busy-main.ts");
+    writeFileSync(pre, `import { createRequire } from "node:module";
+Object.defineProperty(process, "platform", { value: "win32" });
+const req = createRequire(import.meta.url), fs = req("node:fs"), realRm = fs.rmSync, busy = process.env.BUSY_FILE;
+let busyCalls = 0;
+fs.rmSync = (p, o) => {
+  if (p === busy) { busyCalls++; throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); }
+  return realRm(p, o);
+};
+req("node:module").syncBuiltinESMExports?.();
+globalThis.busyCalls = () => busyCalls;
+`);
+    writeFileSync(main, `import { existsSync } from "node:fs";
+import { Project } from ${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))};
+import { capPreviews } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
+const t0 = performance.now();
+capPreviews(new Project(process.env.PROJ), process.env.KEPT_FILE);
+const ms = Math.round(performance.now() - t0);
+process.stdout.write(JSON.stringify({ ms, busyCalls: globalThis.busyCalls(), busyLeft: existsSync(process.env.BUSY_FILE), nextGone: !existsSync(process.env.NEXT_FILE), keptLeft: existsSync(process.env.KEPT_FILE) }));
+`);
+    const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {
+      encoding: "utf8", env: { ...process.env, PROJ: P, AGENTCUT_PREVIEWS_MAX_MB: "0.25", BUSY_FILE: busy, NEXT_FILE: next, KEPT_FILE: kept },
+    });
+    const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
+    check("capPreviews on a busy file is non-blocking (does not wait 5 s) and still evicts the next eligible preview",
+      j?.busyCalls === 1 && j.ms < 1500 && j.busyLeft && j.nextGone && j.keptLeft, { j, status: r.status, err: r.stderr.slice(-300) });
+    rmSync(busy, { force: true }); rmSync(next, { force: true }); rmSync(kept, { force: true });
+  }
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} failure(s)` : "✓ all jobs checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);

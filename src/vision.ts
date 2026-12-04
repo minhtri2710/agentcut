@@ -284,6 +284,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
         const detail = `vision helper failed (${job.cmd}): ${(err + partial).trim().split("\n").slice(-4).join(" | ").slice(0, 500)}`;
         const bad = /does not match its pinned sha256: (.+)/.exec(err + partial)?.[1]?.trim();
         if (model && bad) return rej(new EditError(detail, "vision_failed", `the model file ${bad} is not the pinned file (its sha256 differs): delete it and run with allow_download=true to fetch it again`));
+        if (/kill-on-close job object/.test(err + partial)) return rej(new EditError(detail, "vision_failed", "Windows did not let the vision helper set up the kill-on-close job object it needs so its ffmpeg processes end with it (the Windows error code is in the message); most often AgentCut itself runs inside a job that forbids nested jobs (some sandboxes and service wrappers): run it outside that, and retry"));
         if (/No interpreter found/.test(err + partial)) return rej(new EditError(detail, "vision_failed", `the vision helper needs a Python ${PYTHON}; install one with \`uv python install 3.12\` (or put one on PATH), or run with allow_download=true so uv may fetch one, and retry`));
         return rej(new EditError(detail, "vision_failed",
           "the first run needs network access for uv to download packages; check the media file decodes (probe_media)"
