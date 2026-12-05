@@ -744,6 +744,7 @@ const preloads = { 1: cpusPreload(2), 2: cpusPreload(4) };
 let caseNo = 0;
 /** start `kind` (prepare: a slow matte; render: a render with `workers` workers), wait until it is visibly working, stop the server by `how`, report what is left */
 async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent", workers: 1 | 2 = 2, env: Record<string, string> = {}) {
+  console.log(`DIAGMARK stopDuring ${kind} ${how} ${mode} w${workers} ${JSON.stringify(env)}`); // DIAG
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
   const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog, ...env }, kind === "render" ? ["--preload", preloads[workers]] : []);
@@ -762,6 +763,7 @@ async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kil
   const logged = existsSync(uvLog) ? readFileSync(uvLog, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
   const procs = [...new Set([...tree(srv.pid), ...logged])];
   const t0 = performance.now();
+  console.log(`DIAGMARK stop now: ${how} procs=${procs.length}`); // DIAG
   if (how === "term") stopServer(srv); else if (how === "kill") process.kill(srv.pid, "SIGKILL"); else srv.child.stdin.end();
   const exited = await until(() => srv.exit, 10_000);
   const exitMs = srv.exit ? srv.exit.at - t0 : Infinity;
@@ -798,6 +800,7 @@ for (const [kind, mode] of [["prepare", "deaf"], ["render", "silent"]] as const)
   const r = await stopDuring("prepare", "kill", "silent", 2, { FAKE_UV_SPLIT: "1" });
   check(`R7: SIGKILL during a prepare whose helper runs under uv: uv, the helper and its ffmpeg (${r.procs.length} processes) are dead within 3 s`, r.working && r.procs.length >= 4 && r.exited && r.gone, r);
 }
+console.log("DIAGMARK group-child"); // DIAG
 { // a child asked to lead its own process group, or even to be detached, still ends when its process is killed outright: on POSIX the reaper kills
   // its group; on Windows spawnChild never detaches, as a detached child is in no job object and would outlive it
   const script = join(tmp, "group-child.ts");
