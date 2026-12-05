@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 # DIAG (do not merge): main 686b2ba lost its Windows runner after ~57 min (run 47475325365) with no log.
 # Round 1 (run 47480615036): each suite alone x3 on 686b2ba and 2e8e10e: no hang, no leftover process, free RAM >= 11 GB.
@@ -15,21 +16,20 @@ permissions:
 # Round 4 (run 47493054346): one step per suite, 686b2ba x12: 1/12 (job 145589925916) failed after jobs.ts: spawnSync ffmpeg with empty stderr at jobs.ts:894, then the next step died with 0xC0000142 (DLL init failed) at 13.4 GB free RAM.
 # Round 5 (run 47494971392): x12, handle total flat 45-50k and conhost 3 after every suite; no runner loss. jobs.ts R6 multi-worker red 1/12 (render already done at stop).
 # Round 6 (run 47496742395): tests/jobs.ts alone x6 per job: runner lost in 7 of 12 jobs, during run 1, 3, 5 or 6.
-# Round 7 (run 47502154186): void, the preload path was not in the main checkout. Round 7b: same, with the preload fetched from the diag commit.
-# Every process.kill of the test logs the target's image name ("KILL"); runner processes are refused ("KILL REFUSED").
+# Round 7b (run 47502456249): kill log preloaded: runner still lost in 8 of 12; in the 4 that finished, 13 kills per run, 0 aimed at a runner process: stale kills are not the cause.
+# Round 8: the PR head (686b2ba + diag), jobs.ts x6 per job, its latest output line and the machine state posted as commit status "diag-r<rep>" every 15 s.
 jobs:
   matrix:
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        ref: [686b2badeabaa7fc24563fdda1f2b3a2c67eb773]
         rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.ref }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
@@ -50,87 +50,146 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Fetch the diag preload (the checkout is main, which lacks it)
-        shell: bash
-        run: |
-          git fetch -q origin ${{ github.event.pull_request.head.sha || github.sha }}
-          git show FETCH_HEAD:diag/kill-log.ts > "$RUNNER_TEMP/kill-log.ts"
-          wc -c "$RUNNER_TEMP/kill-log.ts"
-
       - name: jobs run 1
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-1 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-1 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-1 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-1"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: jobs run 2
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-2 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-2 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-2 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-2"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: jobs run 3
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-3 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-3 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-3 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-3"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: jobs run 4
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-4 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-4 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-4 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-4"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: jobs run 5
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-5 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-5 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-5 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-5"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: jobs run 6
         if: always()
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           echo "SUITE jobs-6 start $(date -u +%H:%M:%S)"
-          KILL_LOG=$RUNNER_TEMP/kill-log.txt bun --no-install --preload "$RUNNER_TEMP/kill-log.ts" tests/jobs.ts; rc=$?
+          : > "$RUNNER_TEMP/last"
+          # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
+          ( while :; do
+              d="r${{ matrix.rep }}-6 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(tail -c 300 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+                -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
+              sleep 15
+            done ) & P=$!
+          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; done
+          rc=${PIPESTATUS[0]}
+          kill $P
           echo "SUITE jobs-6 rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-6"
-          echo "KILLS total=$(grep -c '^KILL' $RUNNER_TEMP/kill-log.txt) refused=$(grep -c 'REFUSED' $RUNNER_TEMP/kill-log.txt)"; grep -E 'REFUSED|name=none' $RUNNER_TEMP/kill-log.txt | tail -40; sort $RUNNER_TEMP/kill-log.txt | sed -E 's/pid=[0-9]+ //' | sort | uniq -c | sort -rn | head -40; : > $RUNNER_TEMP/kill-log.txt
           exit $rc
+        env:
+          GH_TOKEN: ${{ github.token }}
