@@ -19,7 +19,8 @@ permissions:
 # Round 7b (run 47502456249): kill log preloaded: runner still lost in 8 of 12; in the 4 that finished, 13 kills per run, 0 aimed at a runner process: stale kills are not the cause.
 # Round 8 (run 47507412825): runner lost 2/12; last statuses (15 s) were inside "shutdown while a job runs" (jobs.ts:699-800).
 # Round 9 (run 47512653006, 3 s statuses): lost 6/12; every loss stopped inside the shutdown rows (stopDuring), and in healthy jobs the poster also stalled ~60 s there.
-# Round 10: one long-lived watcher (diag/watch.ps1) posts first, then times a process start (sp) and a WMI query (wmi), with WindowsTerminal/OpenConsole/conhost counts.
+# Round 10 (run 47519302439): lost 4/12; the separate watcher stopped posting at the same moment (process start <= 0.45 s, WMI <= 0.08 s just before): the whole VM died at once, inside stopDuring rows.
+# Round 11: tests/jobs.ts run directly with diag/kill-guard.ts preloaded: a process.kill aimed at a process older than the test is refused and logged ("KILL REFUSED-OLD").
 jobs:
   matrix:
     timeout-minutes: 75
@@ -73,9 +74,10 @@ jobs:
           echo "SUITE jobs-1 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-1 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-1: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: jobs run 2
@@ -87,9 +89,10 @@ jobs:
           echo "SUITE jobs-2 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-2 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-2: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: jobs run 3
@@ -101,9 +104,10 @@ jobs:
           echo "SUITE jobs-3 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-3 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-3: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: jobs run 4
@@ -115,9 +119,10 @@ jobs:
           echo "SUITE jobs-4 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-4 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-4: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: jobs run 5
@@ -129,9 +134,10 @@ jobs:
           echo "SUITE jobs-5 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-5 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-5: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: jobs run 6
@@ -143,9 +149,10 @@ jobs:
           echo "SUITE jobs-6 start $(date -u +%H:%M:%S)"
           : > "$RUNNER_TEMP/last"
           : > "$RUNNER_TEMP/mark"
-          bun --no-install scripts/test.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
+          KILL_LOG="$RUNNER_TEMP/kill-log.txt" bun --no-install --preload ./diag/kill-guard.ts tests/jobs.ts 2>&1 | while IFS= read -r l; do printf '%s\n' "$l"; printf '%s\n' "$l" > "$RUNNER_TEMP/last"; case "$l" in DIAGMARK*) printf '%s\n' "${l#DIAGMARK }" > "$RUNNER_TEMP/mark";; esac; done
           rc=${PIPESTATUS[0]}
           echo "SUITE jobs-6 rc=$rc end $(date -u +%H:%M:%S)"
+          echo "KILLS jobs-6: total=$(grep -c '^KILL' "$RUNNER_TEMP/kill-log.txt") refused=$(grep -c 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt")"; grep 'REFUSED-OLD' "$RUNNER_TEMP/kill-log.txt"; : > "$RUNNER_TEMP/kill-log.txt"
           exit $rc
 
       - name: Watcher log
