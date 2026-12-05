@@ -9,6 +9,7 @@ import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { descendants } from "../scripts/proc-table.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-jobs-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -527,24 +528,15 @@ const procTable = (): number[][] => (process.platform === "win32"
   : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => { const [p, pp, t] = l.trim().split(/\s+/).map(Number); return [p, pp, t ?? NaN]; }).filter(([p, pp]) => p > 0 && pp > 0);
 /** a process running src/reaper.ts (or the binary's __reaper): one per AgentCut process with children, which outlives a cancelled job by design */
 const isReaper = (pid: number) => process.platform !== "win32" && /reaper\.(ts|js)\b|__reaper/.test(spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout);
-/** the descendants of `pid` in `rows` ([pid, parent pid, start ms]). The rows below kill what this lists, so on Windows (`dated`) a process that
- *  started before the one it names as parent is not its child, nor is one whose start, or whose parent's, is unknown: Windows keeps an exited parent's
- *  pid as ParentProcessId and gives that pid to a later process, so a server could inherit csrss and winlogon as children, and their kill stopped the
- *  CI runner (diag #138). scripts/test.ts killTree keeps the same rule. POSIX re-parents an orphan, so there every row is current. */
-const descendants = (pid: number, rows: number[][], dated: boolean): number[] => {
-  const start = new Map(rows.map(([p, , t]) => [p, t])), seen = new Set<number>([pid]), out: number[] = [];
-  for (let i = -1; i < out.length; i++) {
-    const parent = i < 0 ? pid : out[i];
-    for (const [c, p, t] of rows) if (p === parent && !seen.has(c) && (!dated || t >= start.get(parent)!)) { seen.add(c); out.push(c); }
-  }
-  return out;
-};
-const tree = (pid: number): number[] => descendants(pid, procTable(), process.platform === "win32");
-{ // a stand-in table: 400 started before 100 yet names it as parent (an older process under a reused pid), 600 has no start; on POSIX all are children
+// the processes under `pid`, which the rows below kill, walked as the test runner's deadline walks them (descendants, scripts/proc-table.ts); the table is
+// read synchronously here because tree() runs inside until()'s polling predicates
+const tree = (pid: number): number[] => descendants(pid, procTable(), process.platform === "win32").tree;
+{ // a stand-in table: 400 started before 100 yet names it as parent (an older process under a reused pid, like csrss under a server in diag #138),
+  // 600 has no start; on POSIX every row is a child
   const rows = [[100, 1, 5000], [200, 100, 6000], [300, 200, 7000], [400, 100, 1000], [500, 400, 2000], [600, 100, NaN], [700, 600, 8000]];
-  const win = descendants(100, rows, true).sort((a, b) => a - b), posix = descendants(100, rows, false).sort((a, b) => a - b);
+  const win = descendants(100, rows, true), posix = descendants(100, rows, false), sorted = (l: number[]) => JSON.stringify([...l].sort((x, y) => x - y));
   check("tree on Windows leaves out a process that started before the pid it names as parent, one with no start, and their children; on POSIX every row is a child",
-    JSON.stringify(win) === "[200,300]" && JSON.stringify(posix) === "[200,300,400,500,600,700]", { win, posix });
+    sorted(win.tree) === "[200,300]" && sorted(win.undated) === "[600]" && sorted(posix.tree) === "[200,300,400,500,600,700]" && !posix.undated.length, { win, posix });
 }
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
