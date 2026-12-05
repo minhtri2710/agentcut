@@ -9,6 +9,7 @@ import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { descendants } from "../scripts/proc-table.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-jobs-"));
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -520,18 +521,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // the answer is the last check, not a new one: a check can take long (tree on Windows) and the state can change after it
 const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
-// [pid, parent pid] of every process, in one read (PowerShell starts in about a second on Windows, so a query per process let a render end mid-walk)
+// [pid, parent pid, start ms] of every process, in one read (PowerShell starts in about a second on Windows, so a query per process let a render end
+// mid-walk); the start is NaN where Windows gives none (System, Idle) and on POSIX, which needs none
 const procTable = (): number[][] => (process.platform === "win32"
-  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"], { encoding: "utf8" })
-  : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2 && r.every((n) => n > 0));
+  ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $t = if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 'NaN' }; \"$($_.ProcessId) $($_.ParentProcessId) $t\" }"], { encoding: "utf8" })
+  : spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })).stdout.split(/\r?\n/).map((l) => { const [p, pp, t] = l.trim().split(/\s+/).map(Number); return [p, pp, t ?? NaN]; }).filter(([p, pp]) => p > 0 && pp > 0);
 /** a process running src/reaper.ts (or the binary's __reaper): one per AgentCut process with children, which outlives a cancelled job by design */
 const isReaper = (pid: number) => process.platform !== "win32" && /reaper\.(ts|js)\b|__reaper/.test(spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout);
-/** the descendants of `pid` */
-const tree = (pid: number): number[] => {
-  const t = procTable(), seen = new Set<number>([pid]), out: number[] = [];
-  for (let i = -1; i < out.length; i++) for (const [c, p] of t) if (p === (i < 0 ? pid : out[i]) && !seen.has(c)) { seen.add(c); out.push(c); }
-  return out;
-};
+// the processes under `pid`, which the rows below kill, walked as the test runner's deadline walks them (descendants, scripts/proc-table.ts); the table is
+// read synchronously here because tree() runs inside until()'s polling predicates
+const tree = (pid: number): number[] => descendants(pid, procTable(), process.platform === "win32").tree;
+{ // a stand-in table: 400 started before 100 yet names it as parent (an older process under a reused pid, like csrss under a server in diag #138),
+  // 600 has no start; on POSIX every row is a child
+  const rows = [[100, 1, 5000], [200, 100, 6000], [300, 200, 7000], [400, 100, 1000], [500, 400, 2000], [600, 100, NaN], [700, 600, 8000]];
+  const win = descendants(100, rows, true), posix = descendants(100, rows, false), sorted = (l: number[]) => JSON.stringify([...l].sort((x, y) => x - y));
+  check("tree on Windows leaves out a process that started before the pid it names as parent, one with no start, and their children; on POSIX every row is a child",
+    sorted(win.tree) === "[200,300]" && sorted(win.undated) === "[600]" && sorted(posix.tree) === "[200,300,400,500,600,700]" && !posix.undated.length, { win, posix });
+}
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
 function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {

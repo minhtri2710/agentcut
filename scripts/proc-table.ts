@@ -12,6 +12,26 @@ const WIN_TABLE = `$ps = [Diagnostics.Process]::GetProcesses(); $s = @{}; foreac
   "Get-CimInstance Win32_Process | ForEach-Object { $t = $s[[int]$_.ProcessId]; if ($null -eq $t) { $t = 'NaN' }; [Console]::Out.WriteLine(\"$($_.ProcessId) $($_.ParentProcessId) $t\") }; " +
   "[Console]::Out.WriteLine('end'); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
 
+/** The processes under `pid` in `rows` ([pid, parent pid, start ms]), each after its parent. On Windows (`dated`) a row that started before the pid
+ *  it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId and gives that pid to a later process (diag #87; in
+ *  diag #138 an MCP server under test inherited csrss and winlogon this way, and killing them stopped the CI runner). A row whose start, or whose
+ *  parent's, is unknown is in `undated` and not walked. POSIX re-parents an orphan, so there every row under a pid is its child. `start` gives each
+ *  pid's start (NaN: unknown); by default the table's. */
+export function descendants(pid: number, rows: number[][], dated: boolean, start = new Map(rows.map(([p, , t]) => [p, t]))): { tree: number[]; undated: number[] } {
+  const seen = new Set([pid]), tree: number[] = [], undated: number[] = [];
+  for (let i = -1; i < tree.length; i++) {
+    const parent = i < 0 ? pid : tree[i], since = start.get(parent) ?? NaN;
+    for (const [c, p, at] of rows) {
+      if (p !== parent || seen.has(c)) continue;
+      seen.add(c);
+      if (!dated) tree.push(c);
+      else if (!Number.isFinite(at) || !Number.isFinite(since)) undated.push(c); // maybe an older process under a reused pid, maybe a child (a cut-off row has no start)
+      else if (at >= since) tree.push(c);
+    }
+  }
+  return { tree, undated };
+}
+
 /** rows: [pid, parent pid] of every process, read once, plus on Windows its start time in ms (NaN if unknown); on Windows every dated pid stays that
  *  process's until release(). undefined when the lookup failed to start, failed or timed out. POSIX needs no start time: an orphan is re-parented, so
  *  a parent pid there is always the live parent. shortcut: POSIX does not pin pids, so a listed process that exits before the caller's kill may hand
