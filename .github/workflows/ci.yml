@@ -13,7 +13,8 @@ permissions:
 # Round 2 (run 47482259383): full list x4 per commit: the runner was lost after ~61 min in 1 of 4 on each commit (686b2ba and 2e8e10e), no log.
 # Round 3 (run 47487779731): x6 per commit: lost 1 of 6 on 2e8e10e (job 145573321124, ~60 min, no log); the 28 min watchdog never printed, so the runner died before it.
 # Round 4 (run 47493054346): one step per suite, 686b2ba x12: 1/12 (job 145589925916) failed after jobs.ts: spawnSync ffmpeg with empty stderr at jobs.ts:894, then the next step died with 0xC0000142 (DLL init failed) at 13.4 GB free RAM.
-# Round 5: same, x12, and after every suite the total handle count, the 5 processes with most handles, and conhost count ("MON"/"HND").
+# Round 5 (run 47494971392): x12, handle total flat 45-50k and conhost 3 after every suite; no runner loss. jobs.ts R6 multi-worker red 1/12 (render already done at stop).
+# Round 6: tests/jobs.ts alone, 6 steps per job, 12 jobs (72 runs); after each, the monitor and an ffmpeg spawn check ("SPAWN ok").
 jobs:
   matrix:
     timeout-minutes: 75
@@ -47,189 +48,74 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: suite ffmpeg-version
+      - name: jobs run 1
         if: always()
         continue-on-error: true
         shell: bash
         run: |
-          echo "SUITE ffmpeg-version start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/ffmpeg-version.ts; rc=$?
-          echo "SUITE ffmpeg-version rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite smoke
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE smoke start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/smoke.ts; rc=$?
-          echo "SUITE smoke rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite mcp
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE mcp start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/mcp.ts; rc=$?
-          echo "SUITE mcp rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite edit-ops
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE edit-ops start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/edit-ops.ts; rc=$?
-          echo "SUITE edit-ops rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite compound
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE compound start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/compound.ts; rc=$?
-          echo "SUITE compound rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite codecs
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE codecs start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/codecs.ts; rc=$?
-          echo "SUITE codecs rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite frames
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE frames start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/frames.ts; rc=$?
-          echo "SUITE frames rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite export
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE export start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/export.ts; rc=$?
-          echo "SUITE export rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite ui
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE ui start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/ui.ts; rc=$?
-          echo "SUITE ui rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite audio
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE audio start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/audio.ts; rc=$?
-          echo "SUITE audio rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite color-tts
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE color-tts start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/color-tts.ts; rc=$?
-          echo "SUITE color-tts rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite verify
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE verify start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/verify.ts; rc=$?
-          echo "SUITE verify rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite writes
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE writes start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/writes.ts; rc=$?
-          echo "SUITE writes rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite vision
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE vision start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/vision.ts; rc=$?
-          echo "SUITE vision rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite review
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE review start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/review.ts; rc=$?
-          echo "SUITE review rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
-          exit $rc
-
-      - name: suite jobs
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "SUITE jobs start $(date -u +%H:%M:%S)"
+          echo "SUITE jobs-1 start $(date -u +%H:%M:%S)"
           bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
-          echo "SUITE jobs rc=$rc end $(date -u +%H:%M:%S)"
+          echo "SUITE jobs-1 rc=$rc end $(date -u +%H:%M:%S)"
           powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-1"
           exit $rc
 
-      - name: suite launchers
+      - name: jobs run 2
         if: always()
         continue-on-error: true
         shell: bash
         run: |
-          echo "SUITE launchers start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/launchers.ts; rc=$?
-          echo "SUITE launchers rc=$rc end $(date -u +%H:%M:%S)"
+          echo "SUITE jobs-2 start $(date -u +%H:%M:%S)"
+          bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
+          echo "SUITE jobs-2 rc=$rc end $(date -u +%H:%M:%S)"
           powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-2"
+          exit $rc
+
+      - name: jobs run 3
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "SUITE jobs-3 start $(date -u +%H:%M:%S)"
+          bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
+          echo "SUITE jobs-3 rc=$rc end $(date -u +%H:%M:%S)"
+          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-3"
+          exit $rc
+
+      - name: jobs run 4
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "SUITE jobs-4 start $(date -u +%H:%M:%S)"
+          bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
+          echo "SUITE jobs-4 rc=$rc end $(date -u +%H:%M:%S)"
+          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-4"
+          exit $rc
+
+      - name: jobs run 5
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "SUITE jobs-5 start $(date -u +%H:%M:%S)"
+          bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
+          echo "SUITE jobs-5 rc=$rc end $(date -u +%H:%M:%S)"
+          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-5"
+          exit $rc
+
+      - name: jobs run 6
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "SUITE jobs-6 start $(date -u +%H:%M:%S)"
+          bun --no-install scripts/test.ts tests/jobs.ts; rc=$?
+          echo "SUITE jobs-6 rc=$rc end $(date -u +%H:%M:%S)"
+          powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' handles=' + (\$ps | Measure-Object HandleCount -Sum).Sum + ' conhost=' + @(\$ps | Where-Object ProcessName -eq 'conhost').Count; \$ps | Sort-Object HandleCount -Descending | Select-Object -First 5 | ForEach-Object { 'HND ' + \$_.Id + ' ' + \$_.ProcessName + ' h=' + \$_.HandleCount + ' ws=' + [int](\$_.WS/1MB) + 'MB' }; \$ps | Where-Object { \$_.ProcessName -match '^(bun|node|ffmpeg|ffprobe|uv|python|agentcut)\$' } | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' h=' + \$_.HandleCount }"
+          ffmpeg -v error -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo "SPAWN ok after jobs-6"
           exit $rc
