@@ -61,7 +61,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-1 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-1 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
@@ -85,7 +85,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-2 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-2 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
@@ -109,7 +109,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-3 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-3 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
@@ -133,7 +133,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-4 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-4 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
@@ -157,7 +157,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-5 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-5 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
@@ -181,7 +181,7 @@ jobs:
           : > "$RUNNER_TEMP/last"
           # a lost runner keeps no log: post the suite's latest line and the machine state as a commit status every 15 s, which outlives the runner
           ( while :; do
-              d="r${{ matrix.rep }}-6 $(date -u +%H:%M:%S) $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')") | $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-70) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' )"
+              d="r${{ matrix.rep }}-6 $(date -u +%H:%M:%S) $(cat "$RUNNER_TEMP/mark" 2>/dev/null | cut -c1-60) ~ $(tail -c 600 "$RUNNER_TEMP/last" | tr -d '\r' | tr '\n"\\' ' ' ) ~ $(powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; \$ps=Get-Process; 'freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + \$ps.Count + ' top=' + ((\$ps | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { \$_.ProcessName + ':' + [int]\$_.CPU }) -join ',')")"
               curl -s -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
                 -d "{\"state\":\"pending\",\"context\":\"diag-r${{ matrix.rep }}\",\"description\":\"${d:0:139}\"}"
