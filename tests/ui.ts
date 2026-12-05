@@ -71,9 +71,11 @@ for (const port of [99999, -1, 4810.5]) { // a port is a whole number from 0 to 
 const ui = await startUi(dir, { port: 0 });
 const base = ui.url.replace(/\/$/, "");
 // `text` is a raw JSON body (possibly empty or malformed); `port` aims at another ui server
+// every request opens its own connection (agent: false): a pooled one can sit idle past the server's keep-alive timeout (5 s) while a blocking
+// call holds this process (the stand-in host build, 7 s on a Windows runner), and the server has closed it by the time a request is written on it: ECONNRESET
 const raw = (path: string, o: { method?: string; host?: string; body?: unknown; text?: string; port?: number; origin?: string; headers?: Record<string, string> } = {}) => new Promise<{ status: number; body: Buffer; type: string; headers: Record<string, unknown> }>((ok, fail) => {
   const port = o.port ?? ui.port;
-  const rq = request({ host: "127.0.0.1", port, path, method: o.method ?? "GET",
+  const rq = request({ agent: false, host: "127.0.0.1", port, path, method: o.method ?? "GET",
     headers: { host: o.host ?? `127.0.0.1:${port}`, ...o.headers, ...(o.origin ? { origin: o.origin } : {}), ...(o.body || o.text !== undefined ? { "content-type": "application/json" } : {}) } }, (res) => {
     const ch: Buffer[] = [];
     res.on("data", (c) => ch.push(c));
@@ -390,7 +392,7 @@ for (const [method, p] of [["GET", "/%"], ["GET", "/api/state%"], ["GET", "/medi
 }
 check("  the server keeps serving", (await raw("/api/state")).status === 200);
 const xo = await new Promise<number>((ok) => {
-  const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST",
+  const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST",
     headers: { host: `127.0.0.1:${ui.port}`, origin: "http://evil.example", "content-type": "application/json" } }, (res) => { res.resume(); ok(res.statusCode!); });
   rq.end(JSON.stringify({ ops: [], revision: 0 }));
 });
@@ -399,7 +401,7 @@ check("cross-origin POST refused", xo === 403);
 const splitRev = (await api.info(dir)).revision;
 const split = await new Promise<string>((ok) => {
   const body = Buffer.from(JSON.stringify({ ops: [{ op: "nope_ệ" }], revision: splitRev })), cut = body.indexOf(Buffer.from("ệ")) + 1;
-  const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/json" } }, (res) => {
+  const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/json" } }, (res) => {
     const ch: Buffer[] = []; res.on("data", (c) => ch.push(c)); res.on("end", () => ok(Buffer.concat(ch).toString("utf8")));
   });
   rq.write(body.subarray(0, cut));
@@ -409,7 +411,7 @@ check("POST body keeps multi-byte text whole across chunks", split.includes("nop
 
 // a file dropped on the page: its bytes go to media/ under its own name, never over another file, and only as octet-stream
 const upload = (name: string, body: Buffer, o: { type?: string; origin?: string; chunked?: boolean } = {}) => new Promise<{ status: number; j: any }>((ok, fail) => {
-  const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/upload?name=" + encodeURIComponent(name), method: "POST",
+  const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/upload?name=" + encodeURIComponent(name), method: "POST",
     headers: { host: `127.0.0.1:${ui.port}`, "content-type": o.type ?? "application/octet-stream", ...(o.origin ? { origin: o.origin } : {}) } }, (res) => {
     const ch: Buffer[] = []; res.on("data", (c) => ch.push(c)); res.on("end", () => ok({ status: res.statusCode!, j: JSON.parse(Buffer.concat(ch).toString()) }));
   });
@@ -436,7 +438,7 @@ check("an upload up to AGENTCUT_UPLOAD_MAX_MB lands; past it (with a length, or 
   && ["big.jpg", "stream.jpg", "odd.jpg"].every((f) => !existsSync(join(dir, "media", f))) && scratchLeft().length === 0, capUps.concat(capBad).map((r) => [r.status, r.j.error]));
 check("  and its hint routes the file to an import by path, which does not copy it (no copy=true)", /import_media path=/.test(capUps[1].j.error?.hint) && !capUps[1].j.error.hint.includes("copy=true"), capUps[1].j.error);
 const opsOctet = await new Promise<number>((ok) => {
-  const rq = request({ host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });
+  const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream" } }, (res) => { res.resume(); ok(res.statusCode!); });
   rq.end("{}");
 });
 check("  and /api/ops still takes JSON only", opsOctet === 415, opsOctet);
@@ -669,7 +671,7 @@ console.log("cancel");
   const uk = await startUi(dirK, { port: 0 });
   const R = join(dirK, "renders"), left = () => (existsSync(R) ? readdirSync(R) : []);
   const events: any[] = [];
-  const sse = request({ host: "127.0.0.1", port: uk.port, path: "/api/events", headers: { host: `127.0.0.1:${uk.port}` } }, (res) => {
+  const sse = request({ agent: false, host: "127.0.0.1", port: uk.port, path: "/api/events", headers: { host: `127.0.0.1:${uk.port}` } }, (res) => {
     let buf = "";
     res.on("data", (c) => { buf += c; let i; while ((i = buf.indexOf("\n\n")) >= 0) { const m = /^event: (\w+)\ndata: (.*)$/s.exec(buf.slice(0, i)); buf = buf.slice(i + 2); if (m) events.push({ event: m[1], data: JSON.parse(m[2]) }); } });
   });
@@ -794,7 +796,7 @@ else {
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
   let pid = 0, aliveBefore = false, stopped = false;
   try {
-    const rq = request({ host: "127.0.0.1", port: ua.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ua.port}`, "content-type": "application/json" } });
+    const rq = request({ agent: false, host: "127.0.0.1", port: ua.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ua.port}`, "content-type": "application/json" } });
     rq.on("error", () => { /* the socket is destroyed below */ });
     rq.end(JSON.stringify({ ops: [{ op: "add_voiceover", text: "Hello there.", voice: "piper" }], revision: 0 })); // dirA is a new project
     for (let i = 0; i < 200 && !pid; i++) { await Bun.sleep(25); try { pid = Number(readFileSync(pidFile, "utf8")) || 0; } catch { /* not started yet */ } }
@@ -847,7 +849,7 @@ console.log("event stream over an unreadable history entry");
   /** GET /api/events: the head, the events seen, and whether the server ended the stream (the first `state` event also stops the read, as a page would have what it needs) */
   const stream = (port: number) => new Promise<{ status?: number; type: string; events: { event: string; data: any }[]; ended: boolean }>((ok) => {
     const out = { status: undefined as number | undefined, type: "", events: [] as { event: string; data: any }[], ended: false };
-    const rq = request({ host: "127.0.0.1", port, path: "/api/events", headers: { host: `127.0.0.1:${port}` } }, (res) => {
+    const rq = request({ agent: false, host: "127.0.0.1", port, path: "/api/events", headers: { host: `127.0.0.1:${port}` } }, (res) => {
       out.status = res.statusCode; out.type = String(res.headers["content-type"]);
       let buf = "";
       res.on("data", (c) => { buf += c; let i; while ((i = buf.indexOf("\n\n")) >= 0) { const m = /^event: (\w+)\ndata: (.*)$/s.exec(buf.slice(0, i)); buf = buf.slice(i + 2); if (m) out.events.push({ event: m[1], data: JSON.parse(m[2]) }); } if (out.events.some((e) => e.event === "state")) { rq.destroy(); ok(out); } });
@@ -930,7 +932,7 @@ hold.close();
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
   const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {
-    const rq = request({ host: "127.0.0.1", port: ui.port, path: "/files/renders/big.bin", headers: { host: `127.0.0.1:${ui.port}`, range: "bytes=0-" } }, (res) => {
+    const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/files/renders/big.bin", headers: { host: `127.0.0.1:${ui.port}`, range: "bytes=0-" } }, (res) => {
       res.once("data", () => { rq.destroy(); ok(); });
     });
     rq.on("error", () => {});
