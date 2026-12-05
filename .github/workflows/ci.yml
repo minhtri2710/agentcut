@@ -10,7 +10,8 @@ permissions:
 
 # DIAG (do not merge): main 686b2ba lost its Windows runner after ~57 min (run 47475325365) with no log.
 # Round 1 (run 47480615036): each suite alone x3 on 686b2ba and 2e8e10e: no hang, no leftover process, free RAM >= 11 GB.
-# Round 2: the full Windows CI command (all suites in one scripts/test.ts), 4 jobs per commit, same monitor ("MON" every 30 s, "LEFT" after).
+# Round 2 (run 47482259383): full list x4 per commit: the runner was lost after ~61 min in 1 of 4 on each commit (686b2ba and 2e8e10e), no log.
+# Round 3: full list x6 per commit; a watchdog at 28 min (healthy runs take 12-19 min) prints the process tree ("PS") and ends the run, so the log survives.
 jobs:
   matrix:
     timeout-minutes: 75
@@ -18,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: [686b2badeabaa7fc24563fdda1f2b3a2c67eb773, 2e8e10e8b106af8f5613a22caa96bfd9df8b6437]
-        rep: [1, 2, 3, 4]
+        rep: [1, 2, 3, 4, 5, 6]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,17 +45,32 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Full Windows suite list with monitor
+      - name: Full Windows suite list with monitor and watchdog
         shell: bash
         run: |
-          set +e  # the step's bash runs with -e: a red run must not stop the LEFT listing
+          set +e  # the step's bash runs with -e: a red run must not stop the listing
           git log --oneline -1
+          ps_tree() { powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -notmatch '^(svchost|System|Idle|Registry|smss|csrss|wininit|services|lsass|winlogon|fontdrvhost|dwm|Memory Compression)' } | ForEach-Object { \$p = Get-Process -Id \$_.ProcessId -ErrorAction SilentlyContinue; 'PS ' + \$_.ProcessId + ' ppid=' + \$_.ParentProcessId + ' ' + \$_.Name + ' start=' + \$_.CreationDate.ToString('HH:mm:ss') + ' cpu=' + [int]\$p.CPU + ' ws=' + [int](\$p.WS/1MB) + 'MB ' + \$_.CommandLine }"; }
           mon() { while :; do
-            powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + (Get-Process).Count; Get-Process | Sort-Object WS -Descending | Select-Object -First 6 | ForEach-Object { 'MON   ' + \$_.Id + ' ' + \$_.ProcessName + ' ' + [int](\$_.WS/1MB) + 'MB cpu=' + [int]\$_.CPU }"
+            powershell -NoProfile -Command "\$o=Get-CimInstance Win32_OperatingSystem; 'MON ' + (Get-Date -Format HH:mm:ss) + ' freeMB=' + [int](\$o.FreePhysicalMemory/1KB) + ' procs=' + (Get-Process).Count; Get-Process | Sort-Object CPU -Descending | Select-Object -First 5 | ForEach-Object { 'MON   ' + \$_.Id + ' ' + \$_.ProcessName + ' ' + [int](\$_.WS/1MB) + 'MB cpu=' + [int]\$_.CPU }"
             sleep 30; done; }
           mon & M=$!
           echo "RUN start $(date -u +%H:%M:%S)"
-          bun --no-install scripts/test.ts tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts tests/launchers.ts; rc=$?
+          s=$(date +%s)
+          bun --no-install scripts/test.ts tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts tests/launchers.ts &
+          T=$!
+          W=$(cat /proc/$T/winpid)
+          echo "RUN pid=$T winpid=$W"
+          while kill -0 $T 2>/dev/null; do
+            if [ $(( $(date +%s) - s )) -gt 1680 ]; then
+              echo "WATCHDOG $(date -u +%H:%M:%S): test runner still up after 28 min; process tree:"
+              ps_tree
+              taskkill //PID $W //T //F
+              break
+            fi
+            sleep 10
+          done
+          wait $T; rc=$?
           echo "RUN rc=$rc end $(date -u +%H:%M:%S)"
-          powershell -NoProfile -Command "Get-Process bun,node,ffmpeg,ffprobe,uv,python -ErrorAction SilentlyContinue | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' ' + [int](\$_.WS/1MB) + 'MB cpu=' + [int]\$_.CPU }"
+          powershell -NoProfile -Command "Get-Process bun,node,ffmpeg,ffprobe,uv,python,agentcut -ErrorAction SilentlyContinue | ForEach-Object { 'LEFT ' + \$_.Id + ' ' + \$_.ProcessName + ' start=' + \$_.StartTime.ToString('HH:mm:ss') + ' ' + [int](\$_.WS/1MB) + 'MB cpu=' + [int]\$_.CPU }"
           kill $M
