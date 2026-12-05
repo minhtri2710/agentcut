@@ -258,6 +258,12 @@ const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null)
   await R.frame(2.5); // more than 1 s past the video's end: the render loop closes its layer without waiting
   await R.close();
   check("a renderer's close() resolves only after the decoder of a layer the render loop already closed has exited", exited(dec), { pid: dec?.pid, exit: dec?.exitCode, signal: dec?.signalCode });
+  // an aborted render closes its renderer while a frame may still be drawn: that frame starts no decoder afterwards
+  const R2 = new Renderer(pj.absolutized(resolve(pj.load())), pj.root, 1);
+  await R2.close();
+  const late = await R2.frame(0.5).then(() => null, (e: Error) => e.message);
+  const v2 = R2.layers.find((L) => L.type === "video") as any;
+  check("a frame drawn after its renderer's close() fails and starts no decoder", !!late && !v2?.src, { late, src: !!v2?.src, proc: v2?.src?.proc?.pid });
 }
 row("split equals unsplit: 24 fps on 30 and 60 in mp4, mkv and webm, cut at slot 7 and 20", await attempt(async () => {
   const bad: string[] = [];

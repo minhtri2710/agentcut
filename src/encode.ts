@@ -164,7 +164,15 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   try {
     for (let i = i0; i < i1 && !broken && enc.exitCode === null; i++) {
       signal?.throwIfAborted();
-      await r.frame(t0 + i / fps);
+      // a frame still being drawn when the abort comes is not waited for (a 4K frame can outlast the MCP server's stop): the loop leaves at once,
+      // close() below stops its decoders (a closed renderer starts none), and the abandoned frame's own failure is dropped
+      const drawn = r.frame(t0 + i / fps);
+      if (signal) {
+        let stop = () => {};
+        const aborted = new Promise<never>((_, rej) => { stop = () => rej(signal.reason); signal.addEventListener("abort", stop, { once: true }); });
+        drawn.catch(() => {});
+        try { await Promise.race([drawn, aborted]); } finally { signal.removeEventListener("abort", stop); } // one listener per frame, gone when it settles
+      } else await drawn;
       // a stopped or crashed encoder never drains: wake up when it exits
       if (!enc.stdin!.write(r.pixels())) await Promise.race([once(enc.stdin!, "drain").catch(() => {}), exited]);
       onFrame?.(i - i0 + 1);

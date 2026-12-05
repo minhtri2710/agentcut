@@ -93,6 +93,7 @@ export class Layer {
 
   media(): FrameSource {
     if (!this.src) {
+      if (this.r.closed) throw new Error("renderer closed: no decoder starts after close()");
       const c = this.c, a = this.asset!, r = this.r;
       const speed = Number(c.speed ?? 1) || 1;
       const fit = c.fit === "blur" ? "contain" : c.fit ?? "cover";
@@ -112,6 +113,7 @@ export class Layer {
   /** compound: lazily built child compositor over the nested tracks (transparent, no global effects, same scale) */
   private sub(): Renderer {
     if (!this.child) {
+      if (this.r.closed) throw new Error("renderer closed: no nested renderer starts after close()");
       const r = this.r, { effects, ...st } = r.tl.settings;
       const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null },
         assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.root, r.k, r.skipText);
@@ -393,7 +395,8 @@ export class Renderer {
   }
 
   /** Closes every layer's decoders; resolves once they have exited. A call that ends with its renderer awaits this, so it leaves no decoder holding a file. */
-  close(): Promise<void> { const done = Promise.all(this.layers.map((L) => L.close())).then(() => {}); this.layerCanvases.clear(); return done; }
+  closed = false; // set by close(): a frame still in flight (an aborted render does not wait for it) starts no decoder after it; a layer the loop evicts stays reusable
+  close(): Promise<void> { this.closed = true; const done = Promise.all(this.layers.map((L) => L.close())).then(() => {}); this.layerCanvases.clear(); return done; }
 
   private center(c: Clip, lw: number, lh: number): [number, number] {
     const { W0, H0, k, W, H } = this;
