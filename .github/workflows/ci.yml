@@ -22,7 +22,8 @@ permissions:
 # Round 10 (run 47519302439): lost 4/12; the separate watcher stopped posting at the same moment (process start <= 0.45 s, WMI <= 0.08 s just before): the whole VM died at once, inside stopDuring rows.
 # Round 11 (run 47524881868): kills of processes older than the test refused: 0/12 lost (csrss, winlogon, dwm, svchost... were targeted).
 # Round 12 (run 47527472899): the fix PR head cabb07e (tree skips children older than their parent), no preload, jobs.ts x6 x12: 0/12 lost.
-# Round 13: the fix PR head 77cf919 (the same walk, shared in scripts/proc-table.ts descendants), no preload, jobs.ts x6 x12: expect 0 lost.
+# Round 13 (run 47595551508): the fix PR head 77cf919, no preload, jobs.ts x6 x12: 0/12 lost; R6/R7 render rows red in 6/72 runs (render done before the stop).
+# Round 14: the R6/R7 fix head 878671b (PR #140, render frame encoder held until stopped; on main b76ff81 with #139), jobs.ts x6 x12: expect 0 R6/R7 render rows red.
 jobs:
   matrix:
     timeout-minutes: 75
@@ -34,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 77cf919d62aa259018b305d40d48fe81cfc20604
+          ref: 878671bb4602ac869ae3745fbdd2d5d26c2b76e5
           fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
