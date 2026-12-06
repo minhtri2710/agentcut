@@ -21,7 +21,8 @@ permissions:
 # Round 9 (run 47512653006, 3 s statuses): lost 6/12; every loss stopped inside the shutdown rows (stopDuring), and in healthy jobs the poster also stalled ~60 s there.
 # Round 10 (run 47519302439): lost 4/12; the separate watcher stopped posting at the same moment (process start <= 0.45 s, WMI <= 0.08 s just before): the whole VM died at once, inside stopDuring rows.
 # Round 11 (run 47524881868): kills of processes older than the test refused: 0/12 lost (csrss, winlogon, dwm, svchost... were targeted).
-# Round 12: the fix PR head cabb07e (tree skips children older than their parent), no preload, jobs.ts x6 x12: expect 0 lost.
+# Round 12 (run 47527472899): the fix PR head cabb07e (tree skips children older than their parent), no preload, jobs.ts x6 x12: 0/12 lost.
+# Round 13: the fix PR head 77cf919 (the same walk, shared in scripts/proc-table.ts descendants), no preload, jobs.ts x6 x12: expect 0 lost.
 jobs:
   matrix:
     timeout-minutes: 75
@@ -33,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: cabb07e4dd6449af00d4113f0bf3238caa0b2f75
+          ref: 77cf919d62aa259018b305d40d48fe81cfc20604
           fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
