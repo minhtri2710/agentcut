@@ -53,6 +53,11 @@
 - [ ] ci-choco-ffmpeg - Windows CI installs ffmpeg from the Chocolatey feed (kind: ship) (noted 2026-12-06)
   .github/workflows/ci.yml runs "choco install ffmpeg -y". The feed answered 503 Service Unavailable for ffmpeg 9.1.0 in 2 of 12 diag jobs (diag #138 round 8, run 47507412825, jobs 145634747783 and 145634747883; log logs/choco-503-145634747783.log), which fails the job before any test runs.
   Install a pinned ffmpeg release download with its sha256 checked, cached between runs, instead of the feed. Own PR.
+- [ ] srt-acl-backup-privilege - tests/export.ts "an unreadable srt" is red on Windows when the suites run from Git Bash (kind: ship) (noted 2026-12-06)
+  Red in every job of diag #138 rounds 1-5, which ran the suites from shell: bash; green in every main and PR Windows CI run, which use the default PowerShell shell.
+  Cause, shown in diag PR #142 (runs 47668521893 and 47668717038): processes started from Git Bash run with SeBackupPrivilege and SeRestorePrivilege enabled (C:\Windows\System32\whoami.exe /priv, also from a powershell started by bash); from the PowerShell step both are disabled. The file's ACL is the same in both (Everyone:(DENY)(R)). From Git Bash, bun and node read the denied file; from PowerShell both get EPERM. Logs: logs/diag-srt-acl-47668521893.log, logs/diag-srt-acl-47668717038.log.
+  Not an AgentCut bug: parseSrt reads a file the process may read. The row's Windows fixture (an ACL deny) does not hold against an enabled backup privilege, so the row is red when the suites run from Git Bash as an administrator, on CI or on a developer's machine.
+  Fix, if the suites must pass from Git Bash: a Windows fixture whose read fails with backup privilege enabled. Own PR, red-first from Git Bash.
 - [ ] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (noted 2026-12-05)
   Reviewer Low on #122: moving forget(file) leaves every row green (mut-122-no-forget-first.log).
 - [ ] pin-real-download-off - no row pins realDownload = false (kind: ship) (noted 2026-12-05)
