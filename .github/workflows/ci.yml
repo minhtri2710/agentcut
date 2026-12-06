@@ -1,71 +1,53 @@
 name: CI
 
+# DIAG, do not merge. tests/export.ts "an unreadable srt" fails on Windows when the suite runs from Git Bash (diag #138 rounds 1-5, every job)
+# and passes from PowerShell (main CI). Hypothesis: the MSYS2 runtime enables SeBackupPrivilege for the admin runner user, child processes
+# inherit it enabled, and a read with backup semantics ignores the deny ACL the row sets. Each step prints the privilege state, reads an
+# ACL-denied file with bun and node, then runs the suite and prints the row.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  matrix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  srt:
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
       - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
         run: choco install ffmpeg -y
-
-      # An install can pass without installing (Chocolatey exits 0 on a 503 from its feed): fail here, not in every suite
-      - name: FFmpeg and ffprobe run
-        shell: bash
-        run: ffmpeg -version && ffprobe -version
-
-      # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
-      - name: Private TMPDIR (Linux)
-        if: runner.os == 'Linux'
-        run: d="$(mktemp -d "$HOME/agentcut-tmp.XXXXXX")" && chmod 700 "$d" && echo "TMPDIR=$d/" >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Static, typecheck & invariant gate
-        run: bun run check
+      - name: from PowerShell (as main CI)
+        if: always()
+        continue-on-error: true
+        run: |
+          whoami /priv | Select-String 'Backup|Restore'
+          $env:F = Join-Path $env:RUNNER_TEMP 'deny-ps.srt'; Set-Content $env:F 'x'; icacls $env:F /deny '*S-1-1-0:(R)' | Out-Null
+          bun -e "try { require('fs').readFileSync(process.env.F, 'utf8'); console.log('PROBE ps bun read: OK') } catch (e) { console.log('PROBE ps bun read: ' + e.code) }"
+          node -e "try { require('fs').readFileSync(process.env.F, 'utf8'); console.log('PROBE ps node read: OK') } catch (e) { console.log('PROBE ps node read: ' + e.code) }"
+          icacls $env:F /reset | Out-Null
+          bun --no-install tests/export.ts 2>&1 | Select-String 'unreadable srt|check\(s\) failed|all export checks passed'
 
-      - name: Run full test suite (macOS)
-        if: runner.os == 'macOS'
-        run: bun --no-install scripts/test.ts
-
-      - name: Run cross-platform test suites (Linux/Windows)
-        if: runner.os != 'macOS'
-        run: >-
-          bun --no-install scripts/test.ts
-          tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
-          tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
-          tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
-          tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts
-          tests/launchers.ts
+      - name: from Git Bash (as diag #138)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          whoami //priv | grep -E 'Backup|Restore'
+          export F="$(cygpath -w "$RUNNER_TEMP/deny-bash.srt")"; echo x > "$F"; icacls "$F" //deny '*S-1-1-0:(R)' > /dev/null
+          bun -e "try { require('fs').readFileSync(process.env.F, 'utf8'); console.log('PROBE bash bun read: OK') } catch (e) { console.log('PROBE bash bun read: ' + e.code) }"
+          node -e "try { require('fs').readFileSync(process.env.F, 'utf8'); console.log('PROBE bash node read: OK') } catch (e) { console.log('PROBE bash node read: ' + e.code) }"
+          powershell -NoProfile -Command "whoami /priv | Select-String 'Backup|Restore'"
+          icacls "$F" //reset > /dev/null
+          bun --no-install tests/export.ts 2>&1 | grep -E 'unreadable srt|check\(s\) failed|all export checks passed'
