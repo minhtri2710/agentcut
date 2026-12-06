@@ -1,71 +1,39 @@
 name: CI
 
+# DIAG (do not merge). tests/jobs.ts "helper exits normally (code 1, KeyError) with its stop watcher armed" hung once on Windows
+# (diag #138 round 12, run 47527472899, 1 of 72 jobs.ts runs): guard SIGKILL after 15 s, empty stderr. Not seen in 396 other logs.
+# Round 1: diag/helper-hang.ts runs that bogus job 800 times per runner, 12 runners, from Git Bash as round 12 did; half through a
+# faulthandler wrapper. A hang prints its Python stacks (if Python got that far) and the process's threads and children.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  matrix:
+  hh:
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        run: choco install ffmpeg -y
-
-      # An install can pass without installing (Chocolatey exits 0 on a 503 from its feed): fail here, not in every suite
-      - name: FFmpeg and ffprobe run
-        shell: bash
-        run: ffmpeg -version && ffprobe -version
-
-      # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
-      - name: Private TMPDIR (Linux)
-        if: runner.os == 'Linux'
-        run: d="$(mktemp -d "$HOME/agentcut-tmp.XXXXXX")" && chmod 700 "$d" && echo "TMPDIR=$d/" >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Static, typecheck & invariant gate
-        run: bun run check
+      - name: helper runs, part 1
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: bun --no-install diag/helper-hang.ts 400
 
-      - name: Run full test suite (macOS)
-        if: runner.os == 'macOS'
-        run: bun --no-install scripts/test.ts
-
-      - name: Run cross-platform test suites (Linux/Windows)
-        if: runner.os != 'macOS'
-        run: >-
-          bun --no-install scripts/test.ts
-          tests/ffmpeg-version.ts tests/smoke.ts tests/mcp.ts tests/edit-ops.ts
-          tests/compound.ts tests/codecs.ts tests/frames.ts tests/export.ts
-          tests/ui.ts tests/audio.ts tests/color-tts.ts tests/verify.ts
-          tests/writes.ts tests/vision.ts tests/review.ts tests/jobs.ts
-          tests/launchers.ts
+      - name: helper runs, part 2
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: bun --no-install diag/helper-hang.ts 400
