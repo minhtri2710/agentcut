@@ -4,7 +4,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { procTable } from "./proc-table.ts";
+import { descendants, procTable } from "./proc-table.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SUITES = ["ffmpeg-version", "smoke", "mcp", "edit-ops", "compound", "codecs", "frames", "export", "ui", "audio", "color-tts", "verify", "writes", "vision", "review", "jobs", "ui-browser", "realmedia", "launchers"]
@@ -36,19 +36,13 @@ const suites = args.length ? args : SUITES;
  *  gone is not one); exited: the suite had ended by itself before the table was read, so it was not killed; children: how many processes listed
  *  under it were killed. */
 async function killTree(ch: ChildProcess): Promise<{ listed: boolean; failed: string[]; undated: number[]; exited: boolean; children: number }> {
-  const pid = ch.pid!, before = ch.exitCode === null && ch.signalCode === null, t = await procTable(), all = [pid], failed: string[] = [], undated: number[] = [], win = process.platform === "win32";
+  const pid = ch.pid!, before = ch.exitCode === null && ch.signalCode === null, t = await procTable(), failed: string[] = [], win = process.platform === "win32";
   // not exited: this process still holds the suite, so its pid is still the suite's (in the table, and for the kill)
   const up = ch.exitCode === null && ch.signalCode === null, start = new Map(t?.rows.map(([p, , at]) => [p, at]));
   if (!up) start.set(pid, NaN);
   // POSIX, the suite gone by now: ps read the table while it was there when it lists the suite's pid under this runner
   const walk = up || win || (before && !!t?.rows.some(([p, pp]) => p === pid && pp === process.pid));
-  for (let i = 0; i < all.length; i++) for (const [c, p, at] of walk ? t?.rows ?? [] : []) {
-    if (p !== all[i] || all.includes(c) || undated.includes(c)) continue;
-    if (!win) { all.push(c); continue; }
-    const since = start.get(p) ?? NaN;
-    if (!Number.isFinite(at) || !Number.isFinite(since)) undated.push(c); // maybe an older process under a reused pid, maybe a child (a cut-off row has no start)
-    else if (at >= since) all.push(c);
-  }
+  const { tree, undated } = walk && t ? descendants(pid, t.rows, win, start) : { tree: [], undated: [] }, all = [pid, ...tree];
   const kill = (p: number) => { try { process.kill(p, "SIGKILL"); return true; } catch (e: any) { if (e?.code !== "ESRCH") failed.push(`${p} (${e?.code ?? e})`); return false; } };
   if (up) kill(pid);
   const children = all.slice(1).filter(kill).length;
