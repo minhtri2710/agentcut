@@ -742,6 +742,16 @@ enc.on("exit", (code, sig) => { if (mode === "deaf" && (sig || code === 255)) st
 }
 `);
 const m12 = join(m, "long.mp4");
+// the render cannot finish before the stop: a stand-in ffmpeg hands every call to the real one, but the frame encoder (raw frames on pipe:0) stays
+// up after its real ffmpeg is done until it is stopped. Without it a render could end before the test saw it working (on Windows each tree() is a
+// PowerShell query of about a second): 8 R6/R7 render rows in 72 runs of diag #138 round 13 found the render done and out.mp4 written at the stop
+const holdBin = join(tmp, "hold-bin");
+fakeBin(holdBin, "ffmpeg", `const args = process.argv.slice(2), encoder = args.includes("rawvideo") && args.includes("pipe:0");
+const c = (await import("node:child_process")).spawn(${JSON.stringify(realBin("ffmpeg"))}, args, { stdio: "inherit" });
+let stopped = false;
+for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => { stopped = true; if (c.exitCode !== null || c.signalCode !== null) process.exit(1); c.kill(s); });
+c.on("exit", (code) => { if (!encoder || stopped) process.exit(code ?? 1); setTimeout(() => process.exit(code ?? 1), 60_000); });`);
+const holdPath = `${holdBin}${delimiter}${process.env.PATH}`;
 ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=12", "-pix_fmt", "yuv420p", m12);
 // the MCP render picks its worker count from the CPUs (defaultWorkers): a server shown 4 renders the 12 s clip with 2 workers on any host, one shown
 // 2 with one (the macOS CI runner has 3 CPUs, which picks 1). A preload sets it on the module object, which the named import in src/encode.ts reads.
@@ -752,7 +762,7 @@ let caseNo = 0;
 async function stopDuring(kind: "prepare" | "render", how: "term" | "eof" | "kill", mode = "silent", workers: 1 | 2 = 2, env: Record<string, string> = {}) {
   const proj = join(tmp, `proj-stop-${++caseNo}`), outDir = join(tmp, `stop-out-${caseNo}`), out = join(outDir, "out.mp4"), cacheD = join(proj, ".agentcut", "cache");
   rmSync(uvLog, { force: true });
-  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog, ...env }, kind === "render" ? ["--preload", preloads[workers]] : []);
+  const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: mode, FAKE_UV_LOG: uvLog, ...(kind === "render" ? { PATH: holdPath } : {}), ...env }, kind === "render" ? ["--preload", preloads[workers]] : []);
   await srv.init();
   const madeStop = await srv.call("create_project", { path: proj, preset: "720p" });
   await srv.call("apply_ops", { revision: madeStop.revision, ops: kind === "prepare"
