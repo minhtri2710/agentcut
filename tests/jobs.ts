@@ -1275,14 +1275,22 @@ console.log("vision helper script (python3)");
     const file = join(tmp, "helper.py"), head = join(tmp, "helper-head.py");
     writeFileSync(file, VISION_PY);
     writeFileSync(head, VISION_PY.slice(0, VISION_PY.indexOf("def frames(")) + "\nimport sys, time\ntime.sleep(float(sys.argv[1]))\n"); // the stop watcher only, then a sleep
-    const runPy = (args: string[], stdio: "pipe" | "ignore", closeStdinAfterMs?: number) => new Promise<{ code: number | null; signal: string | null; ms: number; stderr: string }>((res) => {
+    const runPy = (args: string[], stdio: "pipe" | "ignore", closeStdinAfterMs?: number, diag = false) => new Promise<{ code: number | null; signal: string | null; ms: number; stderr: string; firstErrMs?: number | null; probe?: string; late?: string }>((res) => {
       const t = performance.now(), ch = spawn("python3", ["-I", ...args], { stdio: [stdio, "pipe", "pipe"] });
-      let stderr = ""; ch.stderr!.on("data", (d) => (stderr += d));
+      let stderr = "", firstErrMs: number | null = null, probe = ""; ch.stderr!.on("data", (d) => { if (firstErrMs === null) firstErrMs = Math.round(performance.now() - t); stderr += d; });
       if (closeStdinAfterMs !== undefined) setTimeout(() => ch.stdin!.end(), closeStdinAfterMs);
+      // DIAG: a run still alive at 12 s gets its process, threads (state, wait reason) and children listed
+      const look = diag ? setTimeout(() => { probe = spawnSync(process.platform === "win32" ? "powershell" : "ps", process.platform === "win32" ? ["-NoProfile", "-Command", `Get-CimInstance Win32_Process -Filter "ProcessId=${ch.pid} or ParentProcessId=${ch.pid}" | Select-Object ProcessId,ParentProcessId,Name,CreationDate,CommandLine | Format-List | Out-String -Width 300; Get-CimInstance Win32_Thread -Filter "ProcessHandle='${ch.pid}'" | Select-Object Handle,ThreadState,ThreadWaitReason,UserModeTime,KernelModeTime | Format-Table | Out-String -Width 200; Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" | Select-Object PercentProcessorTime | Out-String; Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory | Out-String`] : ["-o", "pid,ppid,stat,etime,command", "-g", String(ch.pid)], { encoding: "utf8" }).stdout; }, 12_000) : undefined;
       const guard = setTimeout(() => ch.kill("SIGKILL"), 15_000); // a hung python must fail the check, not the suite
-      ch.on("exit", (code, signal) => { clearTimeout(guard); res({ code, signal, ms: performance.now() - t, stderr }); });
+      ch.on("exit", (code, signal) => { clearTimeout(guard); clearTimeout(look); const r = { code, signal, ms: performance.now() - t, stderr, ...(diag ? { firstErrMs, probe } : {}) }; if (!diag) return res(r); const at = stderr.length; setTimeout(() => res({ ...r, late: stderr.slice(at) }), 1000); });
     });
-    const bogus = await runPy([file, '{"cmd":"bogus"}'], "pipe");
+    // DIAG: the same helper with first lines that write a start marker and arm faulthandler, so a hang shows how far python got
+    const diagFile = join(tmp, "helper-diag.py");
+    writeFileSync(diagFile, 'import faulthandler, sys\nsys.stderr.write("DIAG started\\n"); sys.stderr.flush()\nfaulthandler.dump_traceback_later(8, exit=False)\n' + VISION_PY);
+    const bogus = await runPy([diagFile, '{"cmd":"bogus"}'], "pipe", undefined, true);
+    const bogusOk = bogus.code === 1 && bogus.signal === null && /KeyError/.test(bogus.stderr);
+    console.log(`DIAGHH ${bogusOk ? "ok" : "BAD"} ${JSON.stringify({ code: bogus.code, signal: bogus.signal, ms: Math.round(bogus.ms), firstErrMs: bogus.firstErrMs })}`);
+    if (!bogusOk || bogus.ms > 5000) console.log(`DIAGHH detail\n--- stderr ---\n${bogus.stderr}\n--- after exit ---\n${bogus.late}\n--- probe ---\n${bogus.probe}`);
     check(`helper exits normally (code 1, KeyError) with its stop watcher armed, not by SIGABRT [${py.stdout.trim()}]`, bogus.code === 1 && bogus.signal === null && /KeyError/.test(bogus.stderr), bogus);
     const ok = await runPy([head, "0.3"], "pipe");
     check("helper that finishes normally with stdin an open pipe exits 0", ok.code === 0 && ok.signal === null, ok);

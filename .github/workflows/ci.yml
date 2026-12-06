@@ -2,8 +2,9 @@ name: CI
 
 # DIAG (do not merge). tests/jobs.ts "helper exits normally (code 1, KeyError) with its stop watcher armed" hung once on Windows
 # (diag #138 round 12, run 47527472899, 1 of 72 jobs.ts runs): guard SIGKILL after 15 s, empty stderr. Not seen in 396 other logs.
-# Round 1: diag/helper-hang.ts runs that bogus job 800 times per runner, 12 runners, from Git Bash as round 12 did; half through a
-# faulthandler wrapper. A hang prints its Python stacks (if Python got that far) and the process's threads and children.
+# Round 1 (run 47682457393): the helper alone, 800 runs x 12 runners from Git Bash: 9600/9600 normal, 0 hangs. So it needs the suite.
+# Round 2: the whole jobs.ts suite in a loop for 55 min per runner, 12 runners, from Git Bash; the row's helper gets a start marker and
+# faulthandler.dump_traceback_later(8), and a run alive at 12 s gets its process, threads, children, CPU and free memory listed.
 on:
   pull_request:
 
@@ -12,7 +13,7 @@ permissions:
 
 jobs:
   hh:
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -23,17 +24,24 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install FFmpeg (Windows)
+        run: choco install ffmpeg -y
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: helper runs, part 1
+      - name: jobs.ts in a loop for 55 min
         if: always()
         continue-on-error: true
         shell: bash
-        run: bun --no-install diag/helper-hang.ts 400
-
-      - name: helper runs, part 2
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: bun --no-install diag/helper-hang.ts 400
+        run: |
+          set +e
+          end=$((SECONDS + 3300)); i=0
+          while [ $SECONDS -lt $end ]; do
+            i=$((i + 1)); echo "SUITE jobs-$i start $(date -u +%H:%M:%S)"
+            bun --no-install scripts/test.ts tests/jobs.ts > "$RUNNER_TEMP/jobs-$i.log" 2>&1; rc=$?
+            grep -E 'DIAGHH|helper exits normally|✗|suites passed|failure\(s\)' "$RUNNER_TEMP/jobs-$i.log"
+            if grep -q 'DIAGHH detail' "$RUNNER_TEMP/jobs-$i.log"; then sed -n '/DIAGHH detail/,/^  [✓✗]/p' "$RUNNER_TEMP/jobs-$i.log"; fi
+            echo "SUITE jobs-$i rc=$rc end $(date -u +%H:%M:%S)"
+          done
