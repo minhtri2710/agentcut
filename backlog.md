@@ -32,7 +32,7 @@
   - :961 GET /files/renders/big.bin reuses :953's connection. Only a check() and an env restore run between them.
   - :1395 POST /api/render goes to a server started just before it, so it opens a new connection.
   No blocking step runs between a fetch and a pooled connection it could take. Evidence: logs/ui-fetch-conn-7a04e32.log (new connection per fetch) and logs/ui-fetch-hold-7a04e32.log (all ui checks pass with the process held 6 s before every fetch).
-  Bun's fetch does hit the race: a POST after a 6 s hold on a reused socket failed in 2 of 6 runs, and 0 of 6 with keepalive: false (probe probes/ka-fetch-probe.ts).
+  Bun's fetch does hit the race: a POST after a 6 s hold on a reused socket failed in 2 of 6 runs (3 of 6 in the Reviewer's rerun, logs/review-137-ka-fetch-probe.log), and 0 of 6 with keepalive: false (probe probes/ka-fetch-probe.ts).
   Rule for the next fetch() added after a blocking call: pass keepalive: false.
 - [ ] vt-hang - a hung VideoToolbox hangs renders with no bound (kind: ship) (noted 2026-12-05)
   When a VideoToolbox call hangs (hwaccel decode of a source 2560x1440 or larger, or a *_videotoolbox encoder), the render, codecs and frames hang with no error and no time limit. On main ab7582c, cancel_job of such a render never returns.
@@ -46,6 +46,13 @@
 - [ ] ci-runner-loss - GitHub runners lost or never acquired (kind: scout) (noted 2026-12-05)
   Windows jobs "lost communication" after about 61 min (run 47299636142, job 144927651730). macOS jobs "not acquired by Runner even after multiple attempts" (runs 47340861531 and 47352382809).
   A rerun is justified only with that annotation as evidence, never to turn a red row green.
+  Windows cause found and fixed (2026-12-06): tests/jobs.ts tree() trusted ParentProcessId, and Windows reuses pids, so cleanup loops SIGKILLed csrss, winlogon and dwm and the VM died. PR #139 (merged as b76ff81) skips processes older than their named parent, shared with the test runner's deadline in scripts/proc-table.ts. Diag #138: 4-8 of 12 runners lost before, 0 of 12 after (rounds 12-13). Evidence: win-runner-loss-686b2ba-2026-12-05.md. The macOS "not acquired" cases are not explained.
+- [ ] pin-mcp-stop-after-commit - no row stops the MCP server after a render committed its output (kind: ship) (noted 2026-12-06)
+  Covered elsewhere: a stop after the commit through the CLI (tests/jobs.ts "SIGTERM to a CLI render after its output was written", and the Windows kill row) and through MCP cancel_job ("cancel_job while the loudness pass runs"). Not covered: the MCP server's own shutdown (stdin EOF, SIGTERM, SIGKILL) once out.mp4 is in place: the job state it reports and whether out.mp4 stays whole. The R2/R6/R7 render rows cannot cover it, as they assert no output (PR #140 holds their encoder until the stop). Reviewer Info on #140.
+  A row next to the cancel_job loudness row: the stub-bin stand-in holds the loudness pass, then the server is stopped instead of cancelled. Red-first.
+- [ ] ci-choco-ffmpeg - Windows CI installs ffmpeg from the Chocolatey feed (kind: ship) (noted 2026-12-06)
+  .github/workflows/ci.yml runs "choco install ffmpeg -y". The feed answered 503 Service Unavailable for ffmpeg 9.1.0 in 2 of 12 diag jobs (diag #138 round 8, run 47507412825, jobs 145634747783 and 145634747883; log logs/choco-503-145634747783.log), which fails the job before any test runs.
+  Install a pinned ffmpeg release download with its sha256 checked, cached between runs, instead of the feed. Own PR.
 - [ ] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (noted 2026-12-05)
   Reviewer Low on #122: moving forget(file) leaves every row green (mut-122-no-forget-first.log).
 - [ ] pin-real-download-off - no row pins realDownload = false (kind: ship) (noted 2026-12-05)
