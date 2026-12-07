@@ -15,6 +15,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Gyan's 9.1 essentials build, the one Chocolatey's ffmpeg 9.1.0 package installed
+      FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z
+      FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,18 +47,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.tool_cache }}/ffmpeg-9.1
-          key: ffmpeg-windows-835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
+          key: ffmpeg-windows-${{ env.FFMPEG_SHA256 }}
 
       - name: Download FFmpeg (Windows)
         if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
-          URL: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z
-          SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
           DEST: ${{ runner.tool_cache }}/ffmpeg-9.1
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/ffmpeg.7z" "$URL"
-          echo "$SHA256  $RUNNER_TEMP/ffmpeg.7z" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/ffmpeg.7z" "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.7z" | sha256sum -c -
           7z x -y -o"$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffmpeg.7z" > /dev/null
           mkdir -p "$DEST" && mv "$RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin" "$DEST/bin"
 
