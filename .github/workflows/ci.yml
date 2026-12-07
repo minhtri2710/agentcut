@@ -15,6 +15,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Gyan's 9.1 essentials build, the one Chocolatey's ffmpeg 9.1.0 package installed
+      FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z
+      FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,14 +40,35 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Install FFmpeg (Windows)
+      # A pinned build checked by its sha256, not the Chocolatey feed, which answered 503 and failed jobs before any test ran
+      - name: Cache FFmpeg (Windows)
         if: runner.os == 'Windows'
-        run: choco install ffmpeg -y
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.tool_cache }}/ffmpeg-9.1
+          key: ffmpeg-windows-${{ env.FFMPEG_SHA256 }}
 
-      # An install can pass without installing (Chocolatey exits 0 on a 503 from its feed): fail here, not in every suite
+      - name: Download FFmpeg (Windows)
+        if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          DEST: ${{ runner.tool_cache }}/ffmpeg-9.1
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ffmpeg.7z" "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.7z" | sha256sum -c -
+          7z x -y -o"$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffmpeg.7z" > /dev/null
+          mkdir -p "$DEST" && mv "$RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin" "$DEST/bin"
+
+      - name: Put FFmpeg on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cygpath -w "$RUNNER_TOOL_CACHE/ffmpeg-9.1/bin" >> "$GITHUB_PATH"
+
+      # An install can pass without installing (a package manager that exits 0 after a failed fetch): fail here, not in every suite
       - name: FFmpeg and ffprobe run
         shell: bash
-        run: ffmpeg -version && ffprobe -version
+        run: command -v ffmpeg ffprobe && ffmpeg -version && ffprobe -version
 
       # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
       - name: Private TMPDIR (Linux)
