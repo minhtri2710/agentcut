@@ -7,7 +7,7 @@ import type { FrameSource } from "./media.ts";
 import {
   type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, normAnim, PAIR, parseTime, playsFrom, resolve, TEXTY, type Timeline, totalDuration, type Track,
 } from "./model.ts";
-import { type Layer, refuseJpegSize, Renderer, renderTiles, reviewScale, tileSize } from "./render.ts";
+import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, reviewScale, tileSize } from "./render.ts";
 import { cachedFaces } from "./ops-vision.ts";
 import { safeZones } from "./safe.ts";
 
@@ -277,6 +277,7 @@ const transitionLen = (L: Layer) => { const s = L.prev ? normAnim(L.c.transition
  * source in source order, whatever the clips that show them. Every other sample is drawn by the renderer as before.
  */
 async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: ReviewOpts): Promise<Finding[]> {
+  await hwDecodeWorks(tl); // before the keys are taken: a key names the decoder, and one that fell back at its first read would never be saved
   const step = 0.2, r = new Renderer(structuredClone(tl), root, Math.min(1, 64 / tl.settings.width), true);
   const dips: [number, number][] = [];
   for (const tr of visual(tl)) tr.clips.forEach((c, i) => {

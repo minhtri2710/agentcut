@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { encodeFrames, type SegmentJob } from "./encode.ts";
 import { registerFontDir } from "./fonts.ts";
+import { seedVideoToolbox } from "./media.ts";
 import { EditError } from "./model.ts";
 import { Renderer } from "./render.ts";
 
@@ -11,6 +12,7 @@ export async function runSegment(jobFile: string) {
   process.on("SIGTERM", () => stop.abort(new EditError("render worker stopped", "aborted")));
   const job: SegmentJob = JSON.parse(readFileSync(jobFile, "utf8"));
   for (const d of job.fontDirs) registerFontDir(d);
+  seedVideoToolbox(job.vt);
   const r = new Renderer(job.tl, job.root, job.scale);
   let last = 0;
   await encodeFrames(r, job.t0, job.i0, job.i1, job.v, job.out, undefined, (d) => {

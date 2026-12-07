@@ -34,10 +34,10 @@
   No blocking step runs between a fetch and a pooled connection it could take. Evidence: logs/ui-fetch-conn-7a04e32.log (new connection per fetch) and logs/ui-fetch-hold-7a04e32.log (all ui checks pass with the process held 6 s before every fetch).
   Bun's fetch does hit the race: a POST after a 6 s hold on a reused socket failed in 2 of 6 runs (3 of 6 in the Reviewer's rerun, logs/review-137-ka-fetch-probe.log), and 0 of 6 with keepalive: false (probe probes/ka-fetch-probe.ts).
   Rule for the next fetch() added after a blocking call: pass keepalive: false.
-- [ ] vt-hang - a hung VideoToolbox hangs renders with no bound (kind: ship) (noted 2026-12-05)
-  When a VideoToolbox call hangs (hwaccel decode of a source 2560x1440 or larger, or a *_videotoolbox encoder), the render, codecs and frames hang with no error and no time limit. On main ab7582c, cancel_job of such a render never returns.
-  Seen on macOS CI (PR #135, run 47352382809 attempt 2). Reproduced on main with a stand-in ffmpeg that hangs on every videotoolbox call: logs/vt-hang-{codecs,frames,jobs}-ab7582c.log.
-  Needs its own PR, red-first with that seam.
+- [x] vt-hang - a hung VideoToolbox hangs renders with no bound (kind: ship) (done 2026-12-07)
+  When a VideoToolbox call hangs (hwaccel decode of a source 2560x1440 or larger, or a *_videotoolbox encoder), the render, codecs and frames hung with no error and no time limit. Seen on macOS CI (PR #135, run 47352382809 attempt 2).
+  Fixed by PR #145: VideoToolbox is tried once per process for each use with a 5 s bound, then software with a warning. Red-first with a stand-in ffmpeg that hangs on every videotoolbox call: logs/vt-hang-{codecs,frames,jobs}-73dcce4.log.
+  Under that seam three libvpx rows of tests/codecs.ts still fail: they start ffmpeg with an env that drops REAL_FFMPEG, so the seam has no real ffmpeg to hand the call to (probes/vt-hang-libvpx-cause.txt). Not a product fault.
 - [x] r1b-inflight-frame - shutdown during a slow frame leaves the part file (kind: ship) (done 2026-12-05)
   The MCP server's stop waits SHUTDOWN_MS (1.9 s), but encodeFrames waited for the frame being drawn. Fixed by PR #135 (merged as 686b2ba), red-first with a seam: logs/r1b-red-89259ae.log.
 - [ ] win-cache-hold - Windows holds a just-written cache file (kind: scout) (noted 2026-12-05)

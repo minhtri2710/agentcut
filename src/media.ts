@@ -354,7 +354,33 @@ class FrameStream {
 }
 
 const LOOP_REACH = new Map<string, Promise<boolean>>(); // FrameSource.checkLoopLength: does the file hold a frame at the point, by file and point
-const HWACCEL = process.env.AGENTCUT_HWACCEL !== "0" && process.platform === "darwin";
+export const HWACCEL = process.env.AGENTCUT_HWACCEL !== "0" && process.platform === "darwin";
+/** The smallest source (in pixels) decoded with hwaccel: VideoToolbox saves ~2.6x CPU on 4K/HEVC but costs more than it saves on small sources. */
+export const HW_DECODE_MIN = 2560 * 1440;
+
+/** The seconds a VideoToolbox try may take (see videoToolbox). */
+export const VT_PROBE_MS = 5000;
+const vtTried = new Map<string, Promise<boolean>>(), vtKnown: Record<string, boolean> = {};
+/** Whether VideoToolbox works for `use` (an encoder such as h264_videotoolbox, or "decode": hwaccel decode), tried once per process: a tiny job that must
+ *  finish within VT_PROBE_MS. A VideoToolbox that hangs (seen on degraded macOS hosts, where every later call hangs too) or fails answers false, and the caller
+ *  uses software for the rest of the process. A render worker gets its parent's answers (seedVideoToolbox), so it tries nothing itself. */
+export function videoToolbox(use: string): Promise<boolean> {
+  let p = vtTried.get(use);
+  if (!p) vtTried.set(use, p = (use in vtKnown ? Promise.resolve(vtKnown[use]) : tryVideoToolbox(use)).then((ok) => (vtKnown[use] = ok)));
+  return p;
+}
+/** The answers videoToolbox has so far, for a render worker (seedVideoToolbox). */
+export const videoToolboxKnown = (): Record<string, boolean> => ({ ...vtKnown });
+export function seedVideoToolbox(known: Record<string, boolean>) { Object.assign(vtKnown, known); }
+async function tryVideoToolbox(use: string): Promise<boolean> {
+  const signal = AbortSignal.timeout(VT_PROBE_MS), src = ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=24:duration=0.2"];
+  try {
+    if (use !== "decode") return (await run("ffmpeg", [...src, "-c:v", use, "-allow_sw", "1", "-f", "null", "-"], { signal })).status === 0;
+    // the decode is tried on a short h264 stream made in software; with no libx264 there is nothing to try it on, and software decoding is kept
+    const sample = await run("ffmpeg", [...src, "-c:v", "libx264", "-preset", "ultrafast", "-f", "h264", "-"], { signal, binary: true });
+    return sample.status === 0 && (await run("ffmpeg", ["-v", "error", "-nostdin", "-hwaccel", "videotoolbox", "-f", "h264", ...inp("pipe:0"), "-f", "null", "-"], { signal, input: sample.stdout })).status === 0;
+  } catch { return false; } // the bound ran out (the child is stopped and reaped), or no child could start
+}
 
 export interface SourceOpts {
   path: string; kind: string; srcW: number; srcH: number; srcFps?: number | null;
@@ -430,6 +456,7 @@ export class FrameSource {
   private lengthCheck: Promise<void> | undefined; // a loop source: does the file hold its probed length (the first spawn starts it)
   private tail: { frame: Buffer | null } | undefined; // tailFrame's answer, constant for the source: back-seeks into a held region do not decode again
   private hw = HWACCEL;
+  private hwTry = false; // a source that would decode with hwaccel: its first read waits for videoToolbox("decode")
   private input: string[];
   private dec: string | null;
   private pre = 0; // seconds of source decoded before a stream's first slot
@@ -465,12 +492,13 @@ export class FrameSource {
     vf.push("format=rgba");
     this.vf = vf; this.view = [fb.ow, fb.oh];
     [this.w, this.h] = o.pan ? [fb.w, fb.h] : this.view;
-    // VideoToolbox saves ~2.6x CPU on 4K/HEVC but costs more than it saves on small sources
-    if (o.kind === "image" || o.srcW * o.srcH < 2560 * 1440) this.hw = false;
+    if (o.kind === "image" || o.srcW * o.srcH < HW_DECODE_MIN) this.hw = false;
     // an alpha vp8/vp9 source needs libvpx, which hwaccel does not replace
     const dec = alphaDecoder(o.codec, o.alpha, o.path);
     if (dec) this.hw = false;
     this.dec = dec;
+    if (vtKnown.decode === false) this.hw = false;
+    this.hwTry = this.hw;
     this.input = [...(dec ? ["-c:v", dec] : []), ...inp(o.path), ...VIDEO_MAP];
   }
 
@@ -679,6 +707,7 @@ export class FrameSource {
 
   private async readFrame(u: number): Promise<Buffer> {
     const o = this.o;
+    if (this.hwTry) { this.hwTry = false; this.hw &&= await videoToolbox("decode"); } // before the first hwaccel stream: a VideoToolbox that hangs would hang it for good
     const k = Math.max(0, Math.round(u * o.rate));
     if (this.eof && k > this.pos) return this.ending!;
     if (k === this.pos && this.tip) return this.tip;
