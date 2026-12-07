@@ -18,7 +18,7 @@ jobs:
     env:
       # Gyan's 9.1 essentials build, the one Chocolatey's ffmpeg 9.1.0 package installed
       FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z
-      FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
+      FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922d
     steps:
       - uses: actions/checkout@v4
         with:
