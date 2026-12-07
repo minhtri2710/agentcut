@@ -50,7 +50,7 @@
 - [ ] pin-mcp-stop-after-commit - no row stops the MCP server after a render committed its output (kind: ship) (noted 2026-12-06)
   Covered elsewhere: a stop after the commit through the CLI (tests/jobs.ts "SIGTERM to a CLI render after its output was written", and the Windows kill row) and through MCP cancel_job ("cancel_job while the loudness pass runs"). Not covered: the MCP server's own shutdown (stdin EOF, SIGTERM, SIGKILL) once out.mp4 is in place: the job state it reports and whether out.mp4 stays whole. The R2/R6/R7 render rows cannot cover it, as they assert no output (PR #140 holds their encoder until the stop). Reviewer Info on #140.
   A row next to the cancel_job loudness row: the stub-bin stand-in holds the loudness pass, then the server is stopped instead of cancelled. Red-first.
-- [ ] ci-choco-ffmpeg - Windows CI installs ffmpeg from the Chocolatey feed (kind: ship) (noted 2026-12-06)
+- [x] ci-choco-ffmpeg - Windows CI installs ffmpeg from the Chocolatey feed (kind: ship) (done 2026-12-07)
   .github/workflows/ci.yml runs "choco install ffmpeg -y". The feed answered 503 Service Unavailable for ffmpeg 9.1.0 in 2 of 12 diag jobs (diag #138 round 8, run 47507412825, jobs 145634747783 and 145634747883; log logs/choco-503-145634747783.log), which fails the job before any test runs.
   Install a pinned ffmpeg release download with its sha256 checked, cached between runs, instead of the feed. Own PR.
 - [ ] helper-bogus-hang-win - the vision helper's bogus-job row hung once on Windows, cause unknown (kind: scout) (noted 2026-12-07)
