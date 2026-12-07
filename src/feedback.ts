@@ -57,10 +57,10 @@ export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
   try {
     const f = eventsFile(), older = olderEventsFile(), size = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
-    // events.jsonl becomes events.1.jsonl (replacing it) past half the cap, or when the two together pass it, so they hold about the cap. That
-    // runs under the store's lock without waiting for it: while another process holds it (a rotation, a summary reading both files) a later
-    // event rotates. An append during the rename lands in one file or the other
-    const due = () => size(f) > 0 && (size(f) > MAX_EVENTS_BYTES / 2 || size(f) + size(older) > MAX_EVENTS_BYTES);
+    // events.jsonl becomes events.1.jsonl (replacing it) past half the cap, so the two hold about the cap. That runs under the store's lock
+    // without waiting for it: while another process holds it (a rotation, a summary reading both files) a later event rotates. An append
+    // during the rename lands in one file or the other
+    const due = () => size(f) > MAX_EVENTS_BYTES / 2;
     let why = "";
     if (due()) try { locked(() => { if (due()) commit(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
     // while it cannot rotate (a volume without hard links, a lock that stays held) the file stops at the cap
@@ -168,7 +168,15 @@ export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" 
 function readEvents(sinceDays?: number): any[] {
   const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
   const read = (f: string) => { try { return readFileSync(f, "utf8").split("\n"); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; } };
-  return locked(() => [olderEventsFile(), eventsFile()].flatMap(read)).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+  const both = () => [olderEventsFile(), eventsFile()].flatMap(read);
+  let reading = false, lines: string[];
+  try { lines = locked(() => { reading = true; return both(); }); }
+  catch (e: any) {
+    // a store where the lock cannot be made (read-only, no hard links) cannot be rotated either, as rotating takes that lock: read it as it is
+    if (reading || e?.code === "locked") throw e;
+    lines = both();
+  }
+  return lines.filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
     .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
 }
 const pct = (xs: number[], p: number) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };

@@ -1,7 +1,7 @@
 // End-to-end smoke test: generates synthetic media, exercises every op + template + export format through the CLI.
 // Run: bun tests/smoke.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
@@ -537,11 +537,24 @@ for (let i = 0; i < Number(n); i++) {
   rmSync(lockFile);
   const sumCode = await sumDone;
   check("the summary waits while another process holds the feedback lock, then counts every event", existsSync(sumReady) && early === "" && sumCode === 0 && Number(sumOut.trim()) === lines, { early, sumOut, sumErr: sumErr.slice(0, 400), sumCode, lines });
-  // a file left at the cap (the old single-file trim let it grow there) is not kept whole beside the new one: after two events both hold less than the cap
+  // a full events.jsonl rotates once: the events after it start the new file, and the older one keeps every line it had
   rmSync(evDropOlder, { force: true });
   fill(CAP - 64);
-  const r1 = record(), r2 = record(), both = statSync(evDrop).size + (statSync(evDropOlder, { throwIfNoEntry: false })?.size ?? 0);
-  check("events.jsonl near the cap: after two events the two event files together hold less than 5 MB", r1.err === "" && r2.err === "" && both < CAP, { r1, r2, both });
+  const seeded = Math.ceil((CAP - 64) / line.length), r1 = record(), r2 = record();
+  const olderLines = existsSync(evDropOlder) ? readFileSync(evDropOlder, "utf8").split("\n").filter(Boolean).length : 0, newer = readFileSync(evDrop, "utf8").split("\n").filter(Boolean);
+  check("a full events.jsonl rotates once: the next two events start the new file and events.1.jsonl keeps every older line",
+    r1.err === "" && r2.err === "" && olderLines === seeded && newer.length === 2 && newer.every((l) => /"type":"dropme"/.test(l)), { r1, r2, seeded, olderLines, newer: newer.length });
+  if (process.platform !== "win32") { // chmod makes no read-only folder on Windows
+    // a store this user cannot write to (a read-only copy): nothing can rotate it there, so the summary reads both files without the lock
+    const roHome = join(tmp, "home-ro"), roFb = join(roHome, "feedback");
+    mkdirSync(roFb, { recursive: true });
+    writeFileSync(join(roFb, "events.1.jsonl"), '{"type":"call","cmd":"a","ok":true}\n');
+    writeFileSync(join(roFb, "events.jsonl"), '{"type":"call","cmd":"b","ok":true}\n');
+    chmodSync(roFb, 0o555);
+    const ro = spawnSync(process.execPath, ["--no-install", summer, join(tmp, "ro-ready")], { env: { ...process.env, AGENTCUT_HOME: roHome }, encoding: "utf8" });
+    chmodSync(roFb, 0o755);
+    check("the summary of a feedback store this user cannot write to counts the events of both files", ro.status === 0 && ro.stdout.trim() === "2", { status: ro.status, out: ro.stdout.trim(), err: ro.stderr.slice(0, 400) });
+  }
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");
