@@ -546,13 +546,15 @@ for (let i = 0; i < Number(n); i++) {
     r1.err === "" && r2.err === "" && olderLines === seeded && newer.length === 2 && newer.every((l) => /"type":"dropme"/.test(l)), { r1, r2, seeded, olderLines, newer: newer.length });
   // seams in the recording process (a preload; AGENTCUT_TEST_SEAM picks one): its fs and Atomics are patched before feedback.ts loads
   const seamPre = join(tmp, "feedback-seam.ts");
-  writeFileSync(seamPre, `const fs = require("node:fs"), [mode, a, b] = (process.env.AGENTCUT_TEST_SEAM ?? "").split("|"), wait = Atomics.wait;
+  writeFileSync(seamPre, `const fs = require("node:fs"), wait = Atomics.wait;
+for (const seam of (process.env.AGENTCUT_TEST_SEAM ?? "").split(";")) { const [mode, a, b] = seam.split("|"); // several seams: "mode|a|b;mode|a"
 if (mode === "stall-stat") { // the first size check of events.jsonl returns, then waits for file b (another process rotates meanwhile)
   const stat = fs.statSync; let once = true;
   fs.statSync = function (p, ...r) { const st = stat.call(this, p, ...r); if (once && String(p).endsWith("events.jsonl")) { once = false; fs.writeFileSync(a, ""); while (!fs.existsSync(b)) wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } return st; };
 }
 if (mode === "rename-eperm") fs.renameSync = () => { throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); };
 if (mode === "count-sleeps") { let n = 0; Atomics.wait = (...r) => { n++; return wait(...r); }; process.on("exit", () => fs.writeFileSync(a, String(n))); }
+}
 `);
   const recordWith = (seam: string) => spawn(process.execPath, ["--no-install", "--preload", seamPre, recorder], { env: { ...process.env, AGENTCUT_HOME: dropHome, AGENTCUT_TEST_SEAM: seam }, stdio: ["ignore", "ignore", "pipe"] });
   const outcome = (c: ReturnType<typeof recordWith>) => new Promise<{ status: number | null; err: string }>((res) => { let err = ""; c.stderr!.on("data", (d) => (err += d)); c.on("exit", (status) => res({ status, err: err.trim() })); });
@@ -588,13 +590,16 @@ if (mode === "count-sleeps") { let n = 0; Atomics.wait = (...r) => { n++; return
       held.status === 0 && held.err === "" && n >= 0 && n <= 1 && countLines(evDrop, /"type":"dropme"/) === 1 && !existsSync(evDropOlder), { held, sleeps: n });
   }
   {
-    // a rename Windows refuses (a handle open elsewhere, a name delete pending): the rotation is skipped, the event is still appended, and
-    // events.jsonl stays past half the cap until a later event rotates it
+    // a rename Windows refuses (a handle open elsewhere, a name delete pending): the rotation is skipped at once, without retrying the rename
+    // (counted: the sleeps a retry takes), the event is still appended, and events.jsonl stays past half the cap until a later event rotates it
     rmSync(evDropOlder, { force: true });
     fill(2_700_000);
-    const before = statSync(evDrop).size, refused = await outcome(recordWith("rename-eperm"));
-    check("a rotation whose rename is refused (EPERM) is skipped: the event is still appended, events.jsonl is past half the cap until a later rotation",
-      refused.status === 0 && refused.err === "" && countLines(evDrop, /"type":"dropme"/) === 1 && statSync(evDrop).size > before && !existsSync(evDropOlder), { refused, before, now: statSync(evDrop).size });
+    const sleeps = join(tmp, "seam-sleeps-eperm");
+    rmSync(sleeps, { force: true });
+    const before = statSync(evDrop).size, refused = await outcome(recordWith(`rename-eperm;count-sleeps|${sleeps}`));
+    const n = existsSync(sleeps) ? Number(readFileSync(sleeps, "utf8")) : -1;
+    check("a rotation whose rename is refused (EPERM) is skipped at once (at most one sleep): the event is still appended, events.jsonl is past half the cap until a later rotation",
+      refused.status === 0 && refused.err === "" && n >= 0 && n <= 1 && countLines(evDrop, /"type":"dropme"/) === 1 && statSync(evDrop).size > before && !existsSync(evDropOlder), { refused, sleeps: n, before, now: statSync(evDrop).size });
     const next = record();
     check("  the next event rotates it", next.err === "" && countLines(evDropOlder, /"type":"dropme"/) === 1 && countLines(evDrop) === 1, { next, older: countLines(evDropOlder), newer: countLines(evDrop) });
   }
