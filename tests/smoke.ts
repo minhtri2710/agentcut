@@ -544,6 +544,60 @@ for (let i = 0; i < Number(n); i++) {
   const olderLines = existsSync(evDropOlder) ? readFileSync(evDropOlder, "utf8").split("\n").filter(Boolean).length : 0, newer = readFileSync(evDrop, "utf8").split("\n").filter(Boolean);
   check("a full events.jsonl rotates once: the next two events start the new file and events.1.jsonl keeps every older line",
     r1.err === "" && r2.err === "" && olderLines === seeded && newer.length === 2 && newer.every((l) => /"type":"dropme"/.test(l)), { r1, r2, seeded, olderLines, newer: newer.length });
+  // seams in the recording process (a preload; AGENTCUT_TEST_SEAM picks one): its fs and Atomics are patched before feedback.ts loads
+  const seamPre = join(tmp, "feedback-seam.ts");
+  writeFileSync(seamPre, `const fs = require("node:fs"), [mode, a, b] = (process.env.AGENTCUT_TEST_SEAM ?? "").split("|"), wait = Atomics.wait;
+if (mode === "stall-stat") { // the first size check of events.jsonl returns, then waits for file b (another process rotates meanwhile)
+  const stat = fs.statSync; let once = true;
+  fs.statSync = function (p, ...r) { const st = stat.call(this, p, ...r); if (once && String(p).endsWith("events.jsonl")) { once = false; fs.writeFileSync(a, ""); while (!fs.existsSync(b)) wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } return st; };
+}
+if (mode === "rename-eperm") fs.renameSync = () => { throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); };
+if (mode === "count-sleeps") { let n = 0; Atomics.wait = (...r) => { n++; return wait(...r); }; process.on("exit", () => fs.writeFileSync(a, String(n))); }
+`);
+  const recordWith = (seam: string) => spawn(process.execPath, ["--no-install", "--preload", seamPre, recorder], { env: { ...process.env, AGENTCUT_HOME: dropHome, AGENTCUT_TEST_SEAM: seam }, stdio: ["ignore", "ignore", "pipe"] });
+  const outcome = (c: ReturnType<typeof recordWith>) => new Promise<{ status: number | null; err: string }>((res) => { let err = ""; c.stderr!.on("data", (d) => (err += d)); c.on("exit", (status) => res({ status, err: err.trim() })); });
+  const countLines = (f: string, re?: RegExp) => existsSync(f) ? readFileSync(f, "utf8").split("\n").filter((l) => l && (!re || re.test(l))).length : 0;
+  {
+    // two processes both see events.jsonl past half the cap; the first rotates. The second checks again under the lock and finds the new file
+    // small, so it does not rotate a second time (which would replace the events.1.jsonl just made with one line)
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const seeded = countLines(evDrop), checked = join(tmp, "seam-checked"), go = join(tmp, "seam-go");
+    rmSync(checked, { force: true }); rmSync(go, { force: true });
+    const late = recordWith(`stall-stat|${checked}|${go}`), lateDone = outcome(late);
+    for (let i = 0; i < 400 && !existsSync(checked); i++) await new Promise((r) => setTimeout(r, 25));
+    const first = record();
+    writeFileSync(go, "");
+    const second = await lateDone;
+    check("two processes past half the cap at once: one rotates, the other checks again under the lock and does not rotate the new file over events.1.jsonl",
+      existsSync(checked) && first.err === "" && second.err === "" && countLines(evDropOlder) === seeded && countLines(evDrop, /"type":"dropme"/) === 2,
+      { first, second, seeded, older: countLines(evDropOlder), newer: countLines(evDrop) });
+  }
+  {
+    // an event never waits for the lock: with it held by this live process, the rotation is skipped at once (counted: the lock's sleeps)
+    // and the event is appended
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const sleeps = join(tmp, "seam-sleeps");
+    rmSync(sleeps, { force: true });
+    writeFileSync(lockFile, `${process.pid} ${"0".repeat(16)} ${hostname()}`);
+    const held = await outcome(recordWith(`count-sleeps|${sleeps}`));
+    rmSync(lockFile);
+    const n = existsSync(sleeps) ? Number(readFileSync(sleeps, "utf8")) : -1;
+    check("an event recorded while the feedback lock is held does not wait for it: at most one lock sleep, and the event is appended",
+      held.status === 0 && held.err === "" && n >= 0 && n <= 1 && countLines(evDrop, /"type":"dropme"/) === 1 && !existsSync(evDropOlder), { held, sleeps: n });
+  }
+  {
+    // a rename Windows refuses (a handle open elsewhere, a name delete pending): the rotation is skipped, the event is still appended, and
+    // events.jsonl stays past half the cap until a later event rotates it
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const before = statSync(evDrop).size, refused = await outcome(recordWith("rename-eperm"));
+    check("a rotation whose rename is refused (EPERM) is skipped: the event is still appended, events.jsonl is past half the cap until a later rotation",
+      refused.status === 0 && refused.err === "" && countLines(evDrop, /"type":"dropme"/) === 1 && statSync(evDrop).size > before && !existsSync(evDropOlder), { refused, before, now: statSync(evDrop).size });
+    const next = record();
+    check("  the next event rotates it", next.err === "" && countLines(evDropOlder, /"type":"dropme"/) === 1 && countLines(evDrop) === 1, { next, older: countLines(evDropOlder), newer: countLines(evDrop) });
+  }
   if (process.platform !== "win32") { // chmod makes no read-only folder on Windows
     // a store this user cannot write to (a read-only copy): nothing can rotate it there, so the summary reads both files without the lock
     const roHome = join(tmp, "home-ro"), roFb = join(roHome, "feedback");
