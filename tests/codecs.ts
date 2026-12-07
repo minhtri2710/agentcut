@@ -129,6 +129,12 @@ if (process.platform === "darwin") {
   const before = fired(), rv = await inProcess("const stats1 = {}, stats2 = {};\nawait api.review(" + JSON.stringify(VP) + ", { stats: stats1 });\nawait api.review(" + JSON.stringify(VP) + ", { stats: stats2 });\nconsole.log(JSON.stringify({ stats1, stats2 }));");
   check("  black-frame review in a fresh process: the first review keeps the frames it decoded in software, so the second decodes none",
     rv.code === 0 && rv.res?.stats1.frames > 0 && rv.res?.stats2.frames === 0 && rv.res?.stats2.memo > 0 && fired() - before === 1, { rv: rv.res ?? rv, fired: fired() - before });
+  // two renders started together in a fresh process: the encoder and the decoder are each tried once, and the second render waits for those
+  // same tries instead of starting its own
+  const before2 = fired(), both = await inProcess("const pick = " + pick + ";\nconst out = await Promise.all([1, 2].map((k) => api.render(" + JSON.stringify(VP) +
+    ", { out: " + JSON.stringify(join(VP, "renders", "vtp")) + " + k + \".mp4\", fast: true, workers: 1, sheet: false }).then(pick)));\nconsole.log(JSON.stringify(out));");
+  check("  two --fast renders started at once in a fresh process share one try each for the encoder and the decoder, and both render in software",
+    both.code === 0 && Array.isArray(both.res) && both.res.length === 2 && both.res.every(enc) && fired() - before2 === 2, { both: both.res ?? both, fired: fired() - before2 });
   for (const pid of existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").map(Number) : []) try { process.kill(pid, "SIGKILL"); } catch { /* stopped by the bound */ }
 }
 
