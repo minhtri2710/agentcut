@@ -1279,7 +1279,8 @@ console.log("vision helper script (python3)");
     const file = join(tmp, "helper.py"), head = join(tmp, "helper-head.py");
     writeFileSync(file, TRACE + VISION_PY);
     writeFileSync(head, TRACE + VISION_PY.slice(0, VISION_PY.indexOf("def frames(")) + "\nimport sys, time\ntime.sleep(float(sys.argv[1]))\n"); // the stop watcher only, then a sleep
-    const sh = (cmd: string, args: string[]) => new Promise<string>((ok) => execFile(cmd, args, { timeout: 8000, maxBuffer: 1 << 20 }, (e, out, err) => ok(`${out}${err}${e && !out ? String(e) : ""}`)));
+    let probePath = process.env.PATH ?? ""; // the capture row puts a slow stand-in for ps / powershell first
+    const sh = (cmd: string, args: string[]) => new Promise<string>((ok) => execFile(cmd, args, { timeout: 8000, maxBuffer: 1 << 20, env: { ...process.env, PATH: probePath } }, (e, out, err) => ok(`${out}${err}${e && !out ? String(e) : ""}`)));
     /** What a still-running helper is doing: its own row and its children's, its threads (Windows: state and wait reason), the host's CPU and free memory. */
     const evidence = async (pid: number): Promise<{ text: string; threads: number }> => {
       if (process.platform === "win32") {
@@ -1290,17 +1291,34 @@ console.log("vision helper script (python3)");
       const th = await sh("ps", process.platform === "darwin" ? ["-M", "-p", String(pid)] : ["-L", "-o", "lwp,stat,wchan:24,%cpu", "-p", String(pid)]);
       return { text: `processes:\n${rows.join("\n")}\nthreads:\n${th}load: ${loadavg().map((x) => x.toFixed(2)).join(" ")}, free memory: ${Math.round(freemem() / 2 ** 20)} of ${Math.round(totalmem() / 2 ** 20)} MB`, threads: Math.max(0, th.trim().split("\n").length - 1) };
     };
-    type PyRun = { code: number | null; signal: string | null; ms: number; stderr: string; pid?: number; probe?: { text: string; threads: number } };
-    const runPy = (args: string[], stdio: "pipe" | "ignore", closeStdinAfterMs?: number, o: { dumpS?: number; probeMs?: number; killMs?: number } = {}) => new Promise<PyRun>((res) => {
+    type PyRun = { code: number | null; signal: string | null; ms: number; stderr: string; pid?: number; probe?: { text: string; threads: number; ms: number } };
+    /** o.killAfter: kill the helper as soon as this holds of its stderr and the probe has finished (a test of the capture itself); the guard stays the outer bound */
+    const runPy = (args: string[], stdio: "pipe" | "ignore", closeStdinAfterMs?: number, o: { dumpS?: number; probeMs?: number; killAfter?: (stderr: string) => boolean } = {}) => new Promise<PyRun>((res) => {
       const t = performance.now(), ch = spawn("python3", ["-I", ...args], { stdio: [stdio, "pipe", "pipe"], env: { ...process.env, AGENTCUT_TEST_DUMP_S: String(o.dumpS ?? 8) } });
-      let stderr = "", probe: Promise<{ text: string; threads: number }> | undefined; ch.stderr!.on("data", (d) => (stderr += d));
+      let stderr = "", probe: Promise<{ text: string; threads: number; ms: number }> | undefined, probed = false;
+      const done = () => { if (o.killAfter && probed && o.killAfter(stderr)) ch.kill("SIGKILL"); };
+      ch.stderr!.on("data", (d) => { stderr += d; done(); });
       if (closeStdinAfterMs !== undefined) setTimeout(() => ch.stdin!.end(), closeStdinAfterMs);
-      const look = setTimeout(() => { probe = evidence(ch.pid!).then((p) => { console.log(`  ! python helper ${ch.pid} still running after ${o.probeMs ?? 12_000} ms:\n${p.text}`); return p; }); }, o.probeMs ?? 12_000);
-      const guard = setTimeout(() => ch.kill("SIGKILL"), o.killMs ?? 15_000); // a hung python must fail the check, not the suite
+      const look = setTimeout(() => {
+        const p0 = performance.now();
+        probe = evidence(ch.pid!).then((p) => {
+          const ms = Math.round(performance.now() - p0);
+          console.log(`  ! python helper ${ch.pid} still running after ${o.probeMs ?? 12_000} ms (this capture took ${ms} ms):\n${p.text}`);
+          probed = true; done();
+          return { ...p, ms };
+        });
+      }, o.probeMs ?? 12_000);
+      const guard = setTimeout(() => ch.kill("SIGKILL"), 15_000); // a hung python must fail the check, not the suite
       ch.on("exit", async (code, signal) => { clearTimeout(guard); clearTimeout(look); const ms = performance.now() - t; await new Promise((r) => setTimeout(r, 100)); res({ code, signal, ms, stderr, pid: ch.pid, ...(probe ? { probe: await probe } : {}) }); });
     });
     { // the capture itself, on a helper that hangs on purpose (it sleeps with its stdin pipe left open): its stacks and its state reach the log before it is killed
-      const hung = await runPy([head, "30"], "pipe", undefined, { dumpS: 1, probeMs: 2000, killMs: 4000 });
+      // the probe tools answer 2.5 s late (a cold PowerShell on a loaded runner): the helper must still be alive for them, so it is killed only
+      // once the probe has finished and its stacks are in
+      const slowBin = join(tmp, "slow-probe-bin"), probeTool = process.platform === "win32" ? "powershell" : "ps";
+      fakeBin(slowBin, probeTool, `${ARGS}await new Promise((r) => setTimeout(r, 2500));\n${passThrough(realBin(probeTool))}`);
+      probePath = slowBin + delimiter + (process.env.PATH ?? "");
+      const hung = await runPy([head, "30"], "pipe", undefined, { dumpS: 1, probeMs: 2000, killAfter: (s) => /_stop_on_eof/.test(s) && /time\.sleep|line \d+ in <module>/.test(s) });
+      probePath = process.env.PATH ?? "";
       check("an overrunning helper leaves its evidence: the start marker, every thread's stack (the stdin watcher's too) and its process with its threads",
         hung.signal === "SIGKILL" && /helper started/.test(hung.stderr) && /_stop_on_eof/.test(hung.stderr) && /time\.sleep|line \d+ in <module>/.test(hung.stderr) && !!hung.probe && hung.probe.text.includes(String(hung.pid)) && hung.probe.threads >= 2,
         { ...hung, stderr: hung.stderr.slice(0, 1500) });
