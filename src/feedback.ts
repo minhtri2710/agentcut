@@ -4,14 +4,14 @@
 //               batches, slow commands, render speed, internal errors
 //  -> summary - ranked improvement backlog (+ markdown report) for whoever improves AgentCut next.
 // Everything stays on this machine (~/.agentcut/feedback). Disable auto events with AGENTCUT_TELEMETRY=0.
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, renameSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { EditError, similarity } from "./model.ts";
 import { notice } from "./notice.ts";
 import { own } from "./own.ts";
 import { withLock } from "./project.ts";
-import { appendFile, commit, ensureDir, writeFile } from "./safe-write.ts";
+import { appendFile, ensureDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
 export const KINDS = ["bug", "missing_feature", "friction", "performance", "docs", "idea", "praise"] as const;
@@ -63,7 +63,7 @@ export function recordEvent(ev: Record<string, unknown>) {
     // lands in one file or the other
     const due = () => size(f) > MAX_EVENTS_BYTES / 2;
     let why = "";
-    if (due()) try { locked(() => { if (due()) commit(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
+    if (due()) try { locked(() => { if (due()) renameSync(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
     // while it cannot rotate (a volume without hard links, a lock that stays held) the file stops at the cap
     if (size(f) >= MAX_EVENTS_BYTES) throw new EditError(`${f} reached ${MAX_EVENTS_BYTES} bytes and could not be rotated (${why})`, "events_full", `check that ${dir()} is on a volume with hard links and that no AgentCut process is stuck holding its lock`);
     // one O_APPEND write, which takes no lock: an event never waits for (or is dropped because of) another process
