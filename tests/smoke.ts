@@ -513,6 +513,35 @@ for (let i = 0; i < Number(n); i++) {
   mkdirSync(join(dropFb, "events.jsonl"));
   const failed = record();
   check("an event that cannot be appended is reported on stderr with why", failed.status === 0 && /event 'dropme' was not recorded/.test(failed.err) && failed.err.includes("unsafe_path"), failed);
+  // rotation: the lock held by this live process stands for any rotation that cannot run (another process rotating, a volume without hard links)
+  rmSync(dropFb, { recursive: true, force: true });
+  mkdirSync(dropFb, { recursive: true });
+  const evDrop = join(dropFb, "events.jsonl"), evDropOlder = join(dropFb, "events.1.jsonl"), lockFile = join(dropFb, "lock"), CAP = 5 * 1024 * 1024, line = '{"cmd":"seed"}\n';
+  const fill = (bytes: number) => writeFileSync(evDrop, line.repeat(Math.ceil(bytes / line.length)));
+  fill(CAP);
+  writeFileSync(lockFile, `${process.pid} ${"0".repeat(16)} ${hostname()}`);
+  const atCap = statSync(evDrop).size, full = record();
+  check("events.jsonl at the 5 MB cap that cannot be rotated stops growing: the event is dropped, and stderr says why", full.status === 0 && /event 'dropme' was not recorded/.test(full.err) &&
+    full.err.includes("events_full") && statSync(evDrop).size === atCap && !existsSync(evDropOlder), { full, atCap, now: statSync(evDrop).size });
+  // the summary reads both files under the lock, so a rotation cannot move the newer file into the older one between its two reads
+  const summer = join(tmp, "summary-one.ts"), sumReady = join(tmp, "summary-ready");
+  writeFileSync(summer, `import { writeFileSync } from "node:fs"; const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); writeFileSync(process.argv[2], ""); console.log(F.summary().events);`);
+  rmSync(sumReady, { force: true });
+  const sum = spawn(process.execPath, ["--no-install", summer, sumReady], { env: { ...process.env, AGENTCUT_HOME: dropHome }, stdio: ["ignore", "pipe", "pipe"] });
+  let sumOut = "", sumErr = "";
+  sum.stdout!.on("data", (d) => (sumOut += d)); sum.stderr!.on("data", (d) => (sumErr += d));
+  const sumDone = new Promise<number | null>((res) => sum.on("exit", res));
+  for (let i = 0; i < 400 && !existsSync(sumReady); i++) await new Promise((r) => setTimeout(r, 25));
+  await new Promise((r) => setTimeout(r, 500));
+  const early = sumOut, lines = readFileSync(evDrop, "utf8").split("\n").filter(Boolean).length;
+  rmSync(lockFile);
+  const sumCode = await sumDone;
+  check("the summary waits while another process holds the feedback lock, then counts every event", existsSync(sumReady) && early === "" && sumCode === 0 && Number(sumOut.trim()) === lines, { early, sumOut, sumErr: sumErr.slice(0, 400), sumCode, lines });
+  // a file left at the cap (the old single-file trim let it grow there) is not kept whole beside the new one: after two events both hold less than the cap
+  rmSync(evDropOlder, { force: true });
+  fill(CAP - 64);
+  const r1 = record(), r2 = record(), both = statSync(evDrop).size + (statSync(evDropOlder, { throwIfNoEntry: false })?.size ?? 0);
+  check("events.jsonl near the cap: after two events the two event files together hold less than 5 MB", r1.err === "" && r2.err === "" && both < CAP, { r1, r2, both });
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");

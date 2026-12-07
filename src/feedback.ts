@@ -55,19 +55,21 @@ export function extractMisses(err: any): Miss[] {
 
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
-  let f: string;
-  try { // one O_APPEND write per event, which takes no lock: an event never waits for (or is dropped because of) another process
-    f = eventsFile();
+  try {
+    const f = eventsFile(), older = olderEventsFile(), size = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
+    // events.jsonl becomes events.1.jsonl (replacing it) past half the cap, or when the two together pass it, so they hold about the cap. That
+    // runs under the store's lock without waiting for it: while another process holds it (a rotation, a summary reading both files) a later
+    // event rotates. An append during the rename lands in one file or the other
+    const due = () => size(f) > 0 && (size(f) > MAX_EVENTS_BYTES / 2 || size(f) + size(older) > MAX_EVENTS_BYTES);
+    let why = "";
+    if (due()) try { locked(() => { if (due()) commit(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
+    // while it cannot rotate (a volume without hard links, a lock that stays held) the file stops at the cap
+    if (size(f) >= MAX_EVENTS_BYTES) throw new EditError(`${f} reached ${MAX_EVENTS_BYTES} bytes and could not be rotated (${why})`, "events_full", `check that ${dir()} is on a volume with hard links and that no AgentCut process is stuck holding its lock`);
+    // one O_APPEND write, which takes no lock: an event never waits for (or is dropped because of) another process
     appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
   } catch (e: any) { // feedback must never break the tool: a failure drops the event, but never silently
     notice(`agentcut: event '${ev.type}' was not recorded (${e?.code ?? "error"}: ${e?.message ?? e})`);
-    return;
   }
-  // past half the cap events.jsonl becomes events.1.jsonl (replacing the older half), so the two stay under MAX_EVENTS_BYTES; an append that lands
-  // during the rename goes to one file or the other. A busy lock is not waited for: whoever holds it, a later event rotates
-  const over = () => (statSync(f, { throwIfNoEntry: false })?.size ?? 0) > MAX_EVENTS_BYTES / 2;
-  try { if (over()) locked(() => { if (over()) commit(f, olderEventsFile()); }, 0); }
-  catch (e: any) { if (e?.code !== "locked") notice(`agentcut: ${f} was not rotated (${e?.code ?? "error"}: ${e?.message ?? e})`); }
 }
 
 /** Record one CLI/MCP call from its JSON response; type "job" is a background job's own outcome (listed with the errors, not counted as a call). */
@@ -162,12 +164,12 @@ export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" 
 }
 
 // ------------------------------------------------------------------ summary
+/** Both files, read under the store's lock so no rotation moves the newer file into the older one between the two reads. */
 function readEvents(sinceDays?: number): any[] {
-  try {
-    const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
-    return [olderEventsFile(), eventsFile()].flatMap((f) => { try { return readFileSync(f, "utf8").split("\n"); } catch { return []; } }).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
-      .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
-  } catch { return []; }
+  const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
+  const read = (f: string) => { try { return readFileSync(f, "utf8").split("\n"); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; } };
+  return locked(() => [olderEventsFile(), eventsFile()].flatMap(read)).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
 }
 const pct = (xs: number[], p: number) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 
