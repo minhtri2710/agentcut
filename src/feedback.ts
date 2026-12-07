@@ -4,14 +4,14 @@
 //               batches, slow commands, render speed, internal errors
 //  -> summary - ranked improvement backlog (+ markdown report) for whoever improves AgentCut next.
 // Everything stays on this machine (~/.agentcut/feedback). Disable auto events with AGENTCUT_TELEMETRY=0.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { EditError, similarity } from "./model.ts";
 import { notice } from "./notice.ts";
 import { own } from "./own.ts";
 import { withLock } from "./project.ts";
-import { appendFile, ensureDir, writeFile } from "./safe-write.ts";
+import { appendFile, commit, ensureDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
 export const KINDS = ["bug", "missing_feature", "friction", "performance", "docs", "idea", "praise"] as const;
@@ -28,8 +28,8 @@ const SLOW_MS: Record<string, number> = { apply: 1500, apply_ops: 1500, op: 1500
 export const home = () => process.env.AGENTCUT_HOME ?? join(homedir(), ".agentcut");
 const dir = () => ensureDir(home(), join(home(), "feedback"));
 const notesFile = () => join(dir(), "notes.json");
-const eventsFile = () => join(dir(), "events.jsonl");
-/** One cross-process lock for the store: the events trim and the notes read-modify-write must not interleave with another process's append or write. */
+const eventsFile = () => join(dir(), "events.jsonl"), olderEventsFile = () => join(dir(), "events.1.jsonl");
+/** One cross-process lock for the store: the notes read-modify-write, and the events rotation (two processes must not rotate at once). */
 const locked = <T>(fn: () => T, waitMs?: number): T => withLock(join(dir(), "lock"), fn, waitMs);
 const telemetryOn = () => process.env.AGENTCUT_TELEMETRY !== "0";
 
@@ -55,18 +55,19 @@ export function extractMisses(err: any): Miss[] {
 
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
-  try {
-    const f = eventsFile();
-    locked(() => {
-      if (existsSync(f) && statSync(f).size > MAX_EVENTS_BYTES) { // keep the newest half
-        const lines = readFileSync(f, "utf8").split("\n");
-        writeFile(f, lines.slice(Math.floor(lines.length / 2)).join("\n"), home());
-      }
-      appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
-    }, 1000); // telemetry waits briefly for the lock, then drops the event
+  let f: string;
+  try { // one O_APPEND write per event, which takes no lock: an event never waits for (or is dropped because of) another process
+    f = eventsFile();
+    appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
   } catch (e: any) { // feedback must never break the tool: a failure drops the event, but never silently
     notice(`agentcut: event '${ev.type}' was not recorded (${e?.code ?? "error"}: ${e?.message ?? e})`);
+    return;
   }
+  // past half the cap events.jsonl becomes events.1.jsonl (replacing the older half), so the two stay under MAX_EVENTS_BYTES; an append that lands
+  // during the rename goes to one file or the other. A busy lock is not waited for: whoever holds it, a later event rotates
+  const over = () => (statSync(f, { throwIfNoEntry: false })?.size ?? 0) > MAX_EVENTS_BYTES / 2;
+  try { if (over()) locked(() => { if (over()) commit(f, olderEventsFile()); }, 0); }
+  catch (e: any) { if (e?.code !== "locked") notice(`agentcut: ${f} was not rotated (${e?.code ?? "error"}: ${e?.message ?? e})`); }
 }
 
 /** Record one CLI/MCP call from its JSON response; type "job" is a background job's own outcome (listed with the errors, not counted as a call). */
@@ -164,7 +165,7 @@ export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" 
 function readEvents(sinceDays?: number): any[] {
   try {
     const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
-    return readFileSync(eventsFile(), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    return [olderEventsFile(), eventsFile()].flatMap((f) => { try { return readFileSync(f, "utf8").split("\n"); } catch { return []; } }).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
       .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
   } catch { return []; }
 }

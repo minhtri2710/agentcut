@@ -487,15 +487,17 @@ for (let i = 0; i < Number(n); i++) {
   const codes = await race("notes", 15);
   const notes = readNotes();
   check("two processes adding notes at once: every note is kept", codes.every((c) => c === 0) && notes.length === before + 30 && new Set(notes.map((x: any) => x.id)).size === notes.length, { codes, before, now: notes.length });
-  // events.jsonl over the size limit (about 10 MB of short lines, so the trim takes long and the half kept is still under the limit): the first append trims it while the other process appends
-  const evFile = join(fbDir, "events.jsonl");
+  // events.jsonl just past half the 5 MB cap: the first append rotates it to events.1.jsonl while the other process appends
+  const evFile = join(fbDir, "events.jsonl"), evOlder = join(fbDir, "events.1.jsonl");
   const seed = '{"cmd":"seed"}\n';
-  writeFileSync(evFile, seed.repeat(Math.ceil(10_000_000 / seed.length)));
+  rmSync(evOlder, { force: true });
+  writeFileSync(evFile, seed.repeat(Math.ceil(2_700_000 / seed.length)));
   const ecodes = await race("events", 400);
-  const ids = new Set(readFileSync(evFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
-  check("two processes appending events while one trims events.jsonl: no event is lost", ecodes.every((c) => c === 0) && ids.size === 800 && statSync(evFile).size < 5 * 1024 * 1024, { ecodes, kept: ids.size, size: statSync(evFile).size });
-  // an event that cannot be recorded is dropped (feedback never breaks the tool), but never silently: the lock held past the wait (by this live
-  // process), and an append that fails (events.jsonl is a directory) each leave a line on stderr naming the event's type and why
+  const ids = new Set([evOlder, evFile].flatMap((f) => existsSync(f) ? readFileSync(f, "utf8").split("\n") : []).filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
+  const evBytes = [evFile, evOlder].reduce((n, f) => n + (statSync(f, { throwIfNoEntry: false })?.size ?? 0), 0);
+  check("two processes appending events while one rotates events.jsonl: no event is lost, and the two files stay under 5 MB", ecodes.every((c) => c === 0) && ids.size === 800 && evBytes < 5 * 1024 * 1024, { ecodes, kept: ids.size, evBytes });
+  // an append takes no lock, so an event is kept while another live process holds the store's lock (here this one); an event that cannot be
+  // appended (events.jsonl is a directory) is dropped, as feedback never breaks the tool, but never silently: stderr names its type and why
   const dropHome = join(tmp, "home-drop"), dropFb = join(dropHome, "feedback"), recorder = join(tmp, "record-one.ts");
   writeFileSync(recorder, `const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); F.recordEvent({ type: "dropme" });`);
   const record = () => {
@@ -504,12 +506,13 @@ for (let i = 0; i < Number(n); i++) {
   };
   mkdirSync(dropFb, { recursive: true });
   writeFileSync(join(dropFb, "lock"), `${process.pid} ${"0".repeat(16)} ${hostname()}`);
-  const held = record();
+  const held = record(), heldEvents = existsSync(join(dropFb, "events.jsonl")) ? readFileSync(join(dropFb, "events.jsonl"), "utf8") : "";
+  check("an event recorded while another live AgentCut process holds the feedback lock is kept, not dropped", held.status === 0 && held.err === "" && /"type":"dropme"/.test(heldEvents), { held, heldEvents });
   rmSync(join(dropFb, "lock"));
+  rmSync(join(dropFb, "events.jsonl"), { force: true });
   mkdirSync(join(dropFb, "events.jsonl"));
   const failed = record();
-  const reported = (r: typeof held, code: string) => r.status === 0 && /event 'dropme' was not recorded/.test(r.err) && r.err.includes(code);
-  check("an event that cannot be recorded is reported on stderr with why: a lock held past the wait, and an append that fails", reported(held, "locked") && reported(failed, "unsafe_path"), { held, failed });
+  check("an event that cannot be appended is reported on stderr with why", failed.status === 0 && /event 'dropme' was not recorded/.test(failed.err) && failed.err.includes("unsafe_path"), failed);
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");
