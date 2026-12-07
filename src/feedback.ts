@@ -4,7 +4,7 @@
 //               batches, slow commands, render speed, internal errors
 //  -> summary - ranked improvement backlog (+ markdown report) for whoever improves AgentCut next.
 // Everything stays on this machine (~/.agentcut/feedback). Disable auto events with AGENTCUT_TELEMETRY=0.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, renameSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { EditError, similarity } from "./model.ts";
@@ -28,8 +28,8 @@ const SLOW_MS: Record<string, number> = { apply: 1500, apply_ops: 1500, op: 1500
 export const home = () => process.env.AGENTCUT_HOME ?? join(homedir(), ".agentcut");
 const dir = () => ensureDir(home(), join(home(), "feedback"));
 const notesFile = () => join(dir(), "notes.json");
-const eventsFile = () => join(dir(), "events.jsonl");
-/** One cross-process lock for the store: the events trim and the notes read-modify-write must not interleave with another process's append or write. */
+const eventsFile = () => join(dir(), "events.jsonl"), olderEventsFile = () => join(dir(), "events.1.jsonl");
+/** One cross-process lock for the store: the notes read-modify-write, and the events rotation (two processes must not rotate at once). */
 const locked = <T>(fn: () => T, waitMs?: number): T => withLock(join(dir(), "lock"), fn, waitMs);
 const telemetryOn = () => process.env.AGENTCUT_TELEMETRY !== "0";
 
@@ -56,14 +56,18 @@ export function extractMisses(err: any): Miss[] {
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
   try {
-    const f = eventsFile();
-    locked(() => {
-      if (existsSync(f) && statSync(f).size > MAX_EVENTS_BYTES) { // keep the newest half
-        const lines = readFileSync(f, "utf8").split("\n");
-        writeFile(f, lines.slice(Math.floor(lines.length / 2)).join("\n"), home());
-      }
-      appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
-    }, 1000); // telemetry waits briefly for the lock, then drops the event
+    const f = eventsFile(), older = olderEventsFile(), size = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
+    // events.jsonl becomes events.1.jsonl (replacing it) past half the cap, so the two hold about the cap. One try, no wait: the lock (two
+    // processes must not both rotate; checked again inside it, as another may have rotated meanwhile) or the rename (Windows refuses it while
+    // a handle is open or the name is delete pending) refused skips this rotation, and a later event rotates. An append during the rename
+    // lands in one file or the other
+    const due = () => size(f) > MAX_EVENTS_BYTES / 2;
+    let why = "";
+    if (due()) try { locked(() => { if (due()) renameSync(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
+    // while it cannot rotate (a volume without hard links, a lock that stays held) the file stops at the cap
+    if (size(f) >= MAX_EVENTS_BYTES) throw new EditError(`${f} reached ${MAX_EVENTS_BYTES} bytes and could not be rotated (${why})`, "events_full", `check that ${dir()} is on a volume with hard links and that no AgentCut process is stuck holding its lock`);
+    // one O_APPEND write, which takes no lock: an event never waits for (or is dropped because of) another process
+    appendFile(f, JSON.stringify({ t: new Date().toISOString(), v: VERSION, ...ev }) + "\n", home());
   } catch (e: any) { // feedback must never break the tool: a failure drops the event, but never silently
     notice(`agentcut: event '${ev.type}' was not recorded (${e?.code ?? "error"}: ${e?.message ?? e})`);
   }
@@ -161,12 +165,20 @@ export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" 
 }
 
 // ------------------------------------------------------------------ summary
+/** Both files, read under the store's lock so no rotation moves the newer file into the older one between the two reads. */
 function readEvents(sinceDays?: number): any[] {
-  try {
-    const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
-    return readFileSync(eventsFile(), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
-      .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
-  } catch { return []; }
+  const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
+  const read = (f: string) => { try { return readFileSync(f, "utf8").split("\n"); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; } };
+  const both = () => [olderEventsFile(), eventsFile()].flatMap(read);
+  let reading = false, lines: string[];
+  try { lines = locked(() => { reading = true; return both(); }); }
+  catch (e: any) {
+    // a store where the lock cannot be made (read-only, no hard links) cannot be rotated either, as rotating takes that lock: read it as it is
+    if (reading || e?.code === "locked") throw e;
+    lines = both();
+  }
+  return lines.filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((e) => e && (!cut || Date.parse(e.t) >= cut));
 }
 const pct = (xs: number[], p: number) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 

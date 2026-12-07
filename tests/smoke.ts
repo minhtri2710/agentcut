@@ -1,7 +1,7 @@
 // End-to-end smoke test: generates synthetic media, exercises every op + template + export format through the CLI.
 // Run: bun tests/smoke.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
@@ -487,15 +487,17 @@ for (let i = 0; i < Number(n); i++) {
   const codes = await race("notes", 15);
   const notes = readNotes();
   check("two processes adding notes at once: every note is kept", codes.every((c) => c === 0) && notes.length === before + 30 && new Set(notes.map((x: any) => x.id)).size === notes.length, { codes, before, now: notes.length });
-  // events.jsonl over the size limit (about 10 MB of short lines, so the trim takes long and the half kept is still under the limit): the first append trims it while the other process appends
-  const evFile = join(fbDir, "events.jsonl");
+  // events.jsonl just past half the 5 MB cap: the first append rotates it to events.1.jsonl while the other process appends
+  const evFile = join(fbDir, "events.jsonl"), evOlder = join(fbDir, "events.1.jsonl");
   const seed = '{"cmd":"seed"}\n';
-  writeFileSync(evFile, seed.repeat(Math.ceil(10_000_000 / seed.length)));
+  rmSync(evOlder, { force: true });
+  writeFileSync(evFile, seed.repeat(Math.ceil(2_700_000 / seed.length)));
   const ecodes = await race("events", 400);
-  const ids = new Set(readFileSync(evFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
-  check("two processes appending events while one trims events.jsonl: no event is lost", ecodes.every((c) => c === 0) && ids.size === 800 && statSync(evFile).size < 5 * 1024 * 1024, { ecodes, kept: ids.size, size: statSync(evFile).size });
-  // an event that cannot be recorded is dropped (feedback never breaks the tool), but never silently: the lock held past the wait (by this live
-  // process), and an append that fails (events.jsonl is a directory) each leave a line on stderr naming the event's type and why
+  const ids = new Set([evOlder, evFile].flatMap((f) => existsSync(f) ? readFileSync(f, "utf8").split("\n") : []).filter(Boolean).map((l) => JSON.parse(l).id).filter(Boolean));
+  const evBytes = [evFile, evOlder].reduce((n, f) => n + (statSync(f, { throwIfNoEntry: false })?.size ?? 0), 0);
+  check("two processes appending events while one rotates events.jsonl: no event is lost, and the two files stay under 5 MB", ecodes.every((c) => c === 0) && ids.size === 800 && evBytes < 5 * 1024 * 1024, { ecodes, kept: ids.size, evBytes });
+  // an append takes no lock, so an event is kept while another live process holds the store's lock (here this one); an event that cannot be
+  // appended (events.jsonl is a directory) is dropped, as feedback never breaks the tool, but never silently: stderr names its type and why
   const dropHome = join(tmp, "home-drop"), dropFb = join(dropHome, "feedback"), recorder = join(tmp, "record-one.ts");
   writeFileSync(recorder, `const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); F.recordEvent({ type: "dropme" });`);
   const record = () => {
@@ -504,12 +506,114 @@ for (let i = 0; i < Number(n); i++) {
   };
   mkdirSync(dropFb, { recursive: true });
   writeFileSync(join(dropFb, "lock"), `${process.pid} ${"0".repeat(16)} ${hostname()}`);
-  const held = record();
+  const held = record(), heldEvents = existsSync(join(dropFb, "events.jsonl")) ? readFileSync(join(dropFb, "events.jsonl"), "utf8") : "";
+  check("an event recorded while another live AgentCut process holds the feedback lock is kept, not dropped", held.status === 0 && held.err === "" && /"type":"dropme"/.test(heldEvents), { held, heldEvents });
   rmSync(join(dropFb, "lock"));
+  rmSync(join(dropFb, "events.jsonl"), { force: true });
   mkdirSync(join(dropFb, "events.jsonl"));
   const failed = record();
-  const reported = (r: typeof held, code: string) => r.status === 0 && /event 'dropme' was not recorded/.test(r.err) && r.err.includes(code);
-  check("an event that cannot be recorded is reported on stderr with why: a lock held past the wait, and an append that fails", reported(held, "locked") && reported(failed, "unsafe_path"), { held, failed });
+  check("an event that cannot be appended is reported on stderr with why", failed.status === 0 && /event 'dropme' was not recorded/.test(failed.err) && failed.err.includes("unsafe_path"), failed);
+  // rotation: the lock held by this live process stands for any rotation that cannot run (another process rotating, a volume without hard links)
+  rmSync(dropFb, { recursive: true, force: true });
+  mkdirSync(dropFb, { recursive: true });
+  const evDrop = join(dropFb, "events.jsonl"), evDropOlder = join(dropFb, "events.1.jsonl"), lockFile = join(dropFb, "lock"), CAP = 5 * 1024 * 1024, line = '{"cmd":"seed"}\n';
+  const fill = (bytes: number) => writeFileSync(evDrop, line.repeat(Math.ceil(bytes / line.length)));
+  fill(CAP);
+  writeFileSync(lockFile, `${process.pid} ${"0".repeat(16)} ${hostname()}`);
+  const atCap = statSync(evDrop).size, full = record();
+  check("events.jsonl at the 5 MB cap that cannot be rotated stops growing: the event is dropped, and stderr says why", full.status === 0 && /event 'dropme' was not recorded/.test(full.err) &&
+    full.err.includes("events_full") && statSync(evDrop).size === atCap && !existsSync(evDropOlder), { full, atCap, now: statSync(evDrop).size });
+  // the summary reads both files under the lock, so a rotation cannot move the newer file into the older one between its two reads
+  const summer = join(tmp, "summary-one.ts"), sumReady = join(tmp, "summary-ready");
+  writeFileSync(summer, `import { writeFileSync } from "node:fs"; const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); writeFileSync(process.argv[2], ""); console.log(F.summary().events);`);
+  rmSync(sumReady, { force: true });
+  const sum = spawn(process.execPath, ["--no-install", summer, sumReady], { env: { ...process.env, AGENTCUT_HOME: dropHome }, stdio: ["ignore", "pipe", "pipe"] });
+  let sumOut = "", sumErr = "";
+  sum.stdout!.on("data", (d) => (sumOut += d)); sum.stderr!.on("data", (d) => (sumErr += d));
+  const sumDone = new Promise<number | null>((res) => sum.on("exit", res));
+  for (let i = 0; i < 400 && !existsSync(sumReady); i++) await new Promise((r) => setTimeout(r, 25));
+  await new Promise((r) => setTimeout(r, 500));
+  const early = sumOut, lines = readFileSync(evDrop, "utf8").split("\n").filter(Boolean).length;
+  rmSync(lockFile);
+  const sumCode = await sumDone;
+  check("the summary waits while another process holds the feedback lock, then counts every event", existsSync(sumReady) && early === "" && sumCode === 0 && Number(sumOut.trim()) === lines, { early, sumOut, sumErr: sumErr.slice(0, 400), sumCode, lines });
+  // a full events.jsonl rotates once: the events after it start the new file, and the older one keeps every line it had
+  rmSync(evDropOlder, { force: true });
+  fill(CAP - 64);
+  const seeded = Math.ceil((CAP - 64) / line.length), r1 = record(), r2 = record();
+  const olderLines = existsSync(evDropOlder) ? readFileSync(evDropOlder, "utf8").split("\n").filter(Boolean).length : 0, newer = readFileSync(evDrop, "utf8").split("\n").filter(Boolean);
+  check("a full events.jsonl rotates once: the next two events start the new file and events.1.jsonl keeps every older line",
+    r1.err === "" && r2.err === "" && olderLines === seeded && newer.length === 2 && newer.every((l) => /"type":"dropme"/.test(l)), { r1, r2, seeded, olderLines, newer: newer.length });
+  // seams in the recording process (a preload; AGENTCUT_TEST_SEAM picks one): its fs and Atomics are patched before feedback.ts loads
+  const seamPre = join(tmp, "feedback-seam.ts");
+  writeFileSync(seamPre, `const fs = require("node:fs"), wait = Atomics.wait;
+for (const seam of (process.env.AGENTCUT_TEST_SEAM ?? "").split(";")) { const [mode, a, b] = seam.split("|"); // several seams: "mode|a|b;mode|a"
+if (mode === "stall-stat") { // the first size check of events.jsonl returns, then waits for file b (another process rotates meanwhile)
+  const stat = fs.statSync; let once = true;
+  fs.statSync = function (p, ...r) { const st = stat.call(this, p, ...r); if (once && String(p).endsWith("events.jsonl")) { once = false; fs.writeFileSync(a, ""); while (!fs.existsSync(b)) wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } return st; };
+}
+if (mode === "rename-eperm") fs.renameSync = () => { throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); };
+if (mode === "count-sleeps") { let n = 0; Atomics.wait = (...r) => { n++; return wait(...r); }; process.on("exit", () => fs.writeFileSync(a, String(n))); }
+}
+`);
+  const recordWith = (seam: string) => spawn(process.execPath, ["--no-install", "--preload", seamPre, recorder], { env: { ...process.env, AGENTCUT_HOME: dropHome, AGENTCUT_TEST_SEAM: seam }, stdio: ["ignore", "ignore", "pipe"] });
+  const outcome = (c: ReturnType<typeof recordWith>) => new Promise<{ status: number | null; err: string }>((res) => { let err = ""; c.stderr!.on("data", (d) => (err += d)); c.on("exit", (status) => res({ status, err: err.trim() })); });
+  const countLines = (f: string, re?: RegExp) => existsSync(f) ? readFileSync(f, "utf8").split("\n").filter((l) => l && (!re || re.test(l))).length : 0;
+  {
+    // two processes both see events.jsonl past half the cap; the first rotates. The second checks again under the lock and finds the new file
+    // small, so it does not rotate a second time (which would replace the events.1.jsonl just made with one line)
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const seeded = countLines(evDrop), checked = join(tmp, "seam-checked"), go = join(tmp, "seam-go");
+    rmSync(checked, { force: true }); rmSync(go, { force: true });
+    const late = recordWith(`stall-stat|${checked}|${go}`), lateDone = outcome(late);
+    for (let i = 0; i < 400 && !existsSync(checked); i++) await new Promise((r) => setTimeout(r, 25));
+    const first = record();
+    writeFileSync(go, "");
+    const second = await lateDone;
+    check("two processes past half the cap at once: one rotates, the other checks again under the lock and does not rotate the new file over events.1.jsonl",
+      existsSync(checked) && first.err === "" && second.err === "" && countLines(evDropOlder) === seeded && countLines(evDrop, /"type":"dropme"/) === 2,
+      { first, second, seeded, older: countLines(evDropOlder), newer: countLines(evDrop) });
+  }
+  {
+    // an event never waits for the lock: with it held by this live process, the rotation is skipped at once (counted: the lock's sleeps)
+    // and the event is appended
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const sleeps = join(tmp, "seam-sleeps");
+    rmSync(sleeps, { force: true });
+    writeFileSync(lockFile, `${process.pid} ${"0".repeat(16)} ${hostname()}`);
+    const held = await outcome(recordWith(`count-sleeps|${sleeps}`));
+    rmSync(lockFile);
+    const n = existsSync(sleeps) ? Number(readFileSync(sleeps, "utf8")) : -1;
+    check("an event recorded while the feedback lock is held does not wait for it: at most one lock sleep, and the event is appended",
+      held.status === 0 && held.err === "" && n >= 0 && n <= 1 && countLines(evDrop, /"type":"dropme"/) === 1 && !existsSync(evDropOlder), { held, sleeps: n });
+  }
+  {
+    // a rename Windows refuses (a handle open elsewhere, a name delete pending): the rotation is skipped at once, without retrying the rename
+    // (counted: the sleeps a retry takes), the event is still appended, and events.jsonl stays past half the cap until a later event rotates it
+    rmSync(evDropOlder, { force: true });
+    fill(2_700_000);
+    const sleeps = join(tmp, "seam-sleeps-eperm");
+    rmSync(sleeps, { force: true });
+    const before = statSync(evDrop).size, refused = await outcome(recordWith(`rename-eperm;count-sleeps|${sleeps}`));
+    const n = existsSync(sleeps) ? Number(readFileSync(sleeps, "utf8")) : -1;
+    check("a rotation whose rename is refused (EPERM) is skipped at once (at most one sleep): the event is still appended, events.jsonl is past half the cap until a later rotation",
+      refused.status === 0 && refused.err === "" && n >= 0 && n <= 1 && countLines(evDrop, /"type":"dropme"/) === 1 && statSync(evDrop).size > before && !existsSync(evDropOlder), { refused, sleeps: n, before, now: statSync(evDrop).size });
+    const next = record();
+    check("  the next event rotates it", next.err === "" && countLines(evDropOlder, /"type":"dropme"/) === 1 && countLines(evDrop) === 1, { next, older: countLines(evDropOlder), newer: countLines(evDrop) });
+  }
+  if (process.platform !== "win32") { // chmod makes no read-only folder on Windows
+    // a store this user cannot write to (a read-only copy): nothing can rotate it there, so the summary reads both files without the lock
+    const roHome = join(tmp, "home-ro"), roFb = join(roHome, "feedback");
+    mkdirSync(roFb, { recursive: true });
+    writeFileSync(join(roFb, "events.1.jsonl"), '{"type":"call","cmd":"a","ok":true}\n');
+    writeFileSync(join(roFb, "events.jsonl"), '{"type":"call","cmd":"b","ok":true}\n');
+    chmodSync(roFb, 0o555);
+    const ro = spawnSync(process.execPath, ["--no-install", summer, join(tmp, "ro-ready")], { env: { ...process.env, AGENTCUT_HOME: roHome }, encoding: "utf8" });
+    chmodSync(roFb, 0o755);
+    check("the summary of a feedback store this user cannot write to counts the events of both files", ro.status === 0 && ro.stdout.trim() === "2", { status: ro.status, out: ro.stdout.trim(), err: ro.stderr.slice(0, 400) });
+  }
 }
 
 console.log("cli surface: --start/--end, transcribe, tts");
