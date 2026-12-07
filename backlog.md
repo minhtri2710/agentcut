@@ -63,8 +63,9 @@
   Mechanism, from the sources (not run here): at bun-v1.4.5 (a773343, CI's Bun), readFileSync opens through sys::open (src/runtime/node/node_fs.rs:7123), which on Windows is sys_uv::open (src/sys/lib.rs:3645), i.e. libuv's uv_fs_open (src/sys/sys_uv.rs:98); Bun builds oven-sh/libuv 8023581 (scripts/build/deps/libuv.ts:28, no patch touches fs__open), whose fs__open always sets FILE_FLAG_BACKUP_SEMANTICS (src/win/fs.c:588). node opens through libuv's fs__open too. CreateFileW's documentation says that flag makes the system override file security checks when the process holds those privileges, so the deny does not apply from Git Bash. Bun main (b4928cb) opens with NtCreateFile and FILE_OPEN_FOR_BACKUP_INTENT instead (src/sys/windows/fs.rs:140), the same backup semantics. Copies: probes/bun-1.4.5-open-path/.
   Not an AgentCut bug: parseSrt only reads, and the row's Windows fixture is the deny ACL (tests/export.ts:333), which an enabled backup privilege overrides. So the row is red when the suites run from Git Bash as an administrator, on CI or on a developer's machine.
   Fix, if the suites must pass from Git Bash: a Windows fixture whose read fails without relying on the access check, which backup semantics skip. Own PR, red-first from Git Bash.
-- [ ] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (noted 2026-12-05)
+- [x] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (done 2026-12-07)
   Reviewer Low on #122: moving forget(file) leaves every row green (mut-122-no-forget-first.log).
+  Removed instead of pinned: withLock reaches release() only after dropLeftover has dropped this process's record of the lock (a delete refused as in use leaves the file, so the lock is not taken), so the call found no record to drop. Only a third party deleting a live process's lock in that gap could leave one.
 - [ ] pin-real-download-off - no row pins realDownload = false (kind: ship) (noted 2026-12-05)
   Reviewer Low on #95: setting it to true leaves every row green (mut-95-download-on.log).
 - [x] ui-templates - UI: templates in the Library (kind: ship) (done 2026-11-25)
