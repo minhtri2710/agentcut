@@ -1068,6 +1068,34 @@ ${passThrough(realBin("ffmpeg"))}`);
       process.kill(s2.pid, "SIGTERM");
       await until(() => s2.exit, 10_000);
     }
+    // MCP: the server itself stops while the loudness pass runs, after out.mp4 was written: by its own stop (${STOP}) or killed outright. out.mp4 stays
+    // whole either way; on its own stop a render_status call in flight is answered with the job done before the server exits. The call is known to be
+    // accepted before the stop: the server reads its requests in order, and a later one has been answered
+    for (const how of ["stop", "kill"] as const) {
+      const D = join(tmp, `stop-extras-${how}-out`), out = join(D, "out.mp4"), P = await mkAudio(`stop-extras-${how}`);
+      rmSync(markLoud, { force: true });
+      const s2 = mcpProc({ PATH: withBin });
+      await s2.init();
+      const job = await s2.call("render", { project: P, output: out, draft: true, wait_seconds: 0 });
+      const held = await until(() => existsSync(markLoud), 60_000);
+      const procs = tree(s2.pid).filter((p) => !isReaper(p));
+      const status = how === "stop" ? s2.start("tools/call", { name: "render_status", arguments: { job_id: job.job_id, wait_seconds: 30 } }) : undefined;
+      const before = await s2.call("render_status", { job_id: job.job_id, wait_seconds: 0 });
+      const t0 = performance.now();
+      if (how === "stop") stopServer(s2); else process.kill(s2.pid, "SIGKILL");
+      const exited = await until(() => s2.exit, 10_000), exitMs = s2.exit ? s2.exit.at - t0 : Infinity;
+      const reply = status ? await Promise.race([status.p, sleep(1000).then(() => null)]) : null;
+      const r = (() => { try { return JSON.parse(reply.result.content.find((c: any) => c.type === "text").text); } catch { return null; } })();
+      const gone = await until(() => procs.every((p) => !isAlive(p)), 3000);
+      for (const p of procs) if (isAlive(p)) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
+      const whole = existsSync(out) && streams(out) === "audio,video" && !decodeErr(out) && stray(D).join() === "out.mp4";
+      if (how === "stop") check(`the server's own stop (${STOP}) while the loudness pass runs: exits ${STOP_CODE} in ${(exitMs / 1000).toFixed(2)}s, the render_status call in flight is answered done with the output (loudness skipped and marked), out.mp4 stays whole, the stand-in is dead, no render temp`,
+        held && before.status === "running" && exited && exitMs < 3000 && s2.exit?.code === STOP_CODE && r?.ok === true && r.status === "done" && r.result?.output === out && !r.result.loudness && /skipped/.test(r.result.loudness_error ?? "") && whole && gone && !renderTmpLeft(P).length,
+        { held, before: before.status, exitMs, exit: s2.exit, r, out: stray(D), streams: existsSync(out) ? streams(out) : null, decode: existsSync(out) ? decodeErr(out) : null, procs, left: procs.filter(isAlive), tmp: renderTmpLeft(P) });
+      else check("the server killed outright (SIGKILL; TerminateProcess on Windows) while the loudness pass runs: out.mp4 stays whole and the stand-in is dead",
+        held && before.status === "running" && exited && whole && gone,
+        { held, before: before.status, exit: s2.exit, out: stray(D), streams: existsSync(out) ? streams(out) : null, decode: existsSync(out) ? decodeErr(out) : null, procs, left: procs.filter(isAlive) });
+    }
     // CLI: the same signal after the commit prints the real ok:true result, and the process still ends by the signal
     {
       const P = await mkAudio("cancel-extras-cli"), D = join(P, "renders");
