@@ -479,8 +479,9 @@ if (process.platform === "darwin" && process.env.AGENTCUT_HWACCEL !== "0") {
   ff("-f", "lavfi", "-i", pic("25", 2, 2560, 1440, 160), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", big);
   const bad: string[] = [];
   const mk = async (hw: boolean) => { const info = (await api.probe(big)), s = new FrameSource({ path: big, kind: "video", srcW: 2560, srcH: 1440, srcFps: 25, srcIn: 0.31, rate: 30, fit: "fill", box: [2560, 1440], srcDuration: info.duration, facts: info }); (s as any).hw = hw; return s; };
-  const sw = (await mk(false)), hw = (await mk(true)), usesHw = (hw as any).hw;
+  const sw = (await mk(false)), hw = (await mk(true));
   for (let k = 0; k < 20; k++) { const a = num(await sw.readAt(k / 30), 2560, 1440, 160), b = num(await hw.readAt(k / 30), 2560, 1440, 160); if (a !== b) bad.push(`k=${k} software ${a} hwaccel ${b}`); }
+  const usesHw = (hw as any).hw; // after the reads: a VideoToolbox that failed its try leaves the source in software
   sw.close(); hw.close();
   row("a 2560x1440 source decoded with hwaccel shows the frames software decoding shows", bad);
   check("hwaccel was in use for that row", usesHw === true);

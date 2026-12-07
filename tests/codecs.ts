@@ -90,6 +90,29 @@ if (process.platform === "darwin") {
   check("the hardware draft h264 export carries the BT.709 tags", r.encoder === "h264_videotoolbox" && tagsOf(out("h264_hw_draft.mp4")) === BT709, { e: r.encoder, t: tagsOf(out("h264_hw_draft.mp4")) });
 }
 
+if (process.platform === "darwin") {
+  // a VideoToolbox that never answers (a degraded macOS runner): this stand-in hangs every videotoolbox call and hands the rest to the real ffmpeg.
+  // The render tries VideoToolbox once per process for each use (h264_videotoolbox encode, hwaccel decode of a 2560x1440 source), within a bound, then renders in software
+  const vtBin = join(tmp, "vt-hang-bin"), vtLog = join(tmp, "vt-hang.log"), big = join(m, "vt-big.mp4"), VP = join(tmp, "vt-proj");
+  fakeBin(vtBin, "ffmpeg", `if (process.argv.slice(2).some((a) => a.includes("videotoolbox"))) { (await import("node:fs")).appendFileSync(${JSON.stringify(vtLog)}, process.pid + "\\n"); setInterval(() => {}, 1 << 30); }
+else ${passThrough(realBin("ffmpeg"))}`);
+  ff("-f", "lavfi", "-i", "testsrc2=size=2560x1440:rate=24:duration=0.5", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", big);
+  api.create(VP, { width: 320, height: 180, fps: 24 });
+  await applyLatest(VP, [{ op: "add_clip", track: "main", src: big, duration: 0.5 }]);
+  const t0 = performance.now(), child = spawn(process.execPath, ["--no-install", join(import.meta.dir, "../src/cli.ts"), "render", "-o", join(VP, "renders", "vt.mp4"), "--fast", "--workers", "1", "--no-sheet", "-p", VP],
+    { env: { ...process.env, PATH: `${vtBin}${delimiter}${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"] });
+  let so = ""; child.stdout.on("data", (d) => (so += d));
+  const guard = setTimeout(() => child.kill("SIGKILL"), 60_000); // main hangs here for good
+  const [code] = await new Promise<[number | null]>((ok) => child.on("close", (c) => ok([c])));
+  clearTimeout(guard);
+  const ms = Math.round(performance.now() - t0), res = (() => { try { return JSON.parse(so); } catch { return null; } })();
+  const fired = existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").length : 0;
+  for (const pid of existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").map(Number) : []) try { process.kill(pid, "SIGKILL"); } catch { /* stopped by the bound */ }
+  check(`a hung VideoToolbox: a --fast render of a 2560x1440 source tries it once for the encoder and once for the decoder, then renders in software with a warning (${ms} ms)`,
+    code === 0 && res?.ok === true && res.encoder === "libx264" && res.warnings?.some((w: string) => /h264_videotoolbox/.test(w)) && existsSync(join(VP, "renders", "vt.mp4")) && fired === 2 && ms < 30_000,
+    { code, ms, fired, res: res ?? so.slice(0, 400) });
+}
+
 console.log("opaque defaults unchanged");
 r = await timed("auto .mov", () => renderVideo(tl(), p.root, out("auto.mov"), { workers: 1 }));
 v = probe(out("auto.mov")).streams.find((s) => s.codec_type === "video");

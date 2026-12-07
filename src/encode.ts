@@ -9,7 +9,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { own } from "./own.ts";
-import { hasCodec, needFfmpeg } from "./media.ts";
+import { hasCodec, HW_DECODE_MIN, HWACCEL, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
 import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { Renderer } from "./render.ts";
@@ -50,7 +50,8 @@ export const QUALITY: Record<string, { crf: number; preset: string; vp9: number;
 };
 const ALL_EXTS = [...Object.keys(FORMATS), ".gif", ...Object.keys(AUDIO_FORMATS)].join(", ");
 
-const hasVideoToolbox = (enc: string) => process.platform === "darwin" && hasCodec("encoders", enc);
+/** A VideoToolbox encoder is used when this FFmpeg has it and it did not fail its try (renderVideo awaits videoToolbox before it plans the output). */
+const hasVideoToolbox = (enc: string) => process.platform === "darwin" && hasCodec("encoders", enc) && videoToolboxKnown()[enc] !== false;
 function needEncoder(name: string, what: string) {
   if (!hasCodec("encoders", name)) throw new EditError(`this FFmpeg build has no ${name} encoder (needed for ${what})`, "encoder_missing",
     "install an FFmpeg build with it (e.g. a full static build) or pick another codec/format");
@@ -128,7 +129,8 @@ export function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha
   return { codec, alpha, v, mux: [...mux, ...(FORMATS[gif ? ".mp4" : ext]?.flags ?? [])], a: [...(FORMATS[gif ? ".mp4" : ext]?.audio ?? [])], warnings };
 }
 
-export interface SegmentJob { tl: Timeline; root: string; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string }
+/** vt: the parent's VideoToolbox answers (videoToolboxKnown), so a worker never tries it itself. */
+export interface SegmentJob { tl: Timeline; root: string; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string; vt: Record<string, boolean> }
 
 /** Scratch dir of one render: `<project>/.agentcut/tmp/render-<pid>-<rand>/`. The pid lets cache.ts sweepStale remove it after a crash. */
 const renderTmp = (root: string) => mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `render-${process.pid}-`));
@@ -264,7 +266,15 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const ext = extname(output).toLowerCase();
   if (AUDIO_FORMATS[ext]) return renderAudio(tl, root, output, ext, o);
   const gif = ext === ".gif";
+  // VideoToolbox is tried once per process before this render would use it, both tries at once: one that hangs or fails leaves the render (and the
+  // later ones of this process) to software, with a warning
+  const vtEnc = outputDraw(tl, ext, o).plan.v[1], bigVideo = HWACCEL && Object.values(tl.assets ?? {}).some((x) => x.kind === "video" && (x.width ?? 0) * (x.height ?? 0) >= HW_DECODE_MIN);
+  const tries = Promise.all([vtEnc?.endsWith("_videotoolbox") ? videoToolbox(vtEnc) : true, bigVideo ? videoToolbox("decode") : true]);
+  const [encOk, decOk] = o.signal ? await Promise.race([tries, new Promise<never>((_, no) => o.signal!.addEventListener("abort", () => no(o.signal!.reason), { once: true }))]) : await tries;
+  o.signal?.throwIfAborted();
   const { plan, tl: rtl, scale } = outputDraw(tl, ext, o);
+  if (!encOk) plan.warnings.push(`VideoToolbox did not finish a test encode with ${vtEnc} within ${VT_PROBE_MS / 1000} s: encoded with ${plan.v[1]} instead (this process does not try it again)`);
+  if (!decOk) plan.warnings.push(`VideoToolbox did not finish a test decode within ${VT_PROBE_MS / 1000} s: sources of 2560x1440 or more were decoded in software (this process does not try it again)`);
   const { v, mux, a } = plan;
   plan.warnings.push(...colourWarnings(tl));
   const probe = new Renderer(structuredClone(rtl), root, scale);
@@ -295,7 +305,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
-        jobs.push({ tl: rtl, root, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`) });
+        jobs.push({ tl: rtl, root, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`), vt: videoToolboxKnown() });
       const done = new Array(jobs.length).fill(0);
       const cmd = workerCommand();
       // the first failure (a worker, the audio mix, or the caller's abort) stops every other worker and the mix; all of them have exited
