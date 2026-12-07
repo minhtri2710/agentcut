@@ -497,6 +497,7 @@ export class FrameSource {
     const dec = alphaDecoder(o.codec, o.alpha, o.path);
     if (dec) this.hw = false;
     this.dec = dec;
+    if (vtKnown.decode === false) this.hw = false;
     this.hwTry = this.hw;
     this.input = [...(dec ? ["-c:v", dec] : []), ...inp(o.path), ...VIDEO_MAP];
   }

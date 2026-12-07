@@ -92,25 +92,44 @@ if (process.platform === "darwin") {
 
 if (process.platform === "darwin") {
   // a VideoToolbox that never answers (a degraded macOS runner): this stand-in hangs every videotoolbox call and hands the rest to the real ffmpeg.
-  // The render tries VideoToolbox once per process for each use (h264_videotoolbox encode, hwaccel decode of a 2560x1440 source), within a bound, then renders in software
-  const vtBin = join(tmp, "vt-hang-bin"), vtLog = join(tmp, "vt-hang.log"), big = join(m, "vt-big.mp4"), VP = join(tmp, "vt-proj");
-  fakeBin(vtBin, "ffmpeg", `if (process.argv.slice(2).some((a) => a.includes("videotoolbox"))) { (await import("node:fs")).appendFileSync(${JSON.stringify(vtLog)}, process.pid + "\\n"); setInterval(() => {}, 1 << 30); }
-else ${passThrough(realBin("ffmpeg"))}`);
+  // VideoToolbox is tried once per process for each use (h264_videotoolbox encode, hwaccel decode of a 2560x1440 source), within a bound; then software
+  const vtBin = join(tmp, "vt-hang-bin"), vtLog = join(tmp, "vt-hang.log"), big = join(m, "vt-big.mp4"), VP = join(tmp, "vt-proj"), UP = join(tmp, "vt-unused");
+  fakeBin(vtBin, "ffmpeg", 'if (process.argv.slice(2).some((a) => a.includes("videotoolbox"))) { (await import("node:fs")).appendFileSync(' + JSON.stringify(vtLog) + ', process.pid + "\\n"); setInterval(() => {}, 1 << 30); }\nelse ' + passThrough(realBin("ffmpeg")));
   ff("-f", "lavfi", "-i", "testsrc2=size=2560x1440:rate=24:duration=0.5", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", big);
   api.create(VP, { width: 320, height: 180, fps: 24 });
   await applyLatest(VP, [{ op: "add_clip", track: "main", src: big, duration: 0.5 }]);
-  const t0 = performance.now(), child = spawn(process.execPath, ["--no-install", join(import.meta.dir, "../src/cli.ts"), "render", "-o", join(VP, "renders", "vt.mp4"), "--fast", "--workers", "1", "--no-sheet", "-p", VP],
-    { env: { ...process.env, PATH: `${vtBin}${delimiter}${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"] });
-  let so = ""; child.stdout.on("data", (d) => (so += d));
-  const guard = setTimeout(() => child.kill("SIGKILL"), 60_000); // main hangs here for good
-  const [code] = await new Promise<[number | null]>((ok) => child.on("close", (c) => ok([c])));
-  clearTimeout(guard);
-  const ms = Math.round(performance.now() - t0), res = (() => { try { return JSON.parse(so); } catch { return null; } })();
-  const fired = existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").length : 0;
+  api.create(UP, { width: 320, height: 180, fps: 24 });
+  await applyLatest(UP, [{ op: "import_media", path: big }, { op: "add_clip", track: "text", text: "T", at: 0, duration: 0.5 }]); // the big file is imported, no clip plays it
+  const fired = () => existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").length : 0;
+  // one fresh process per script, PATH led by the stand-in; it prints one JSON line
+  const inProcess = async (body: string) => {
+    const t0 = performance.now(), child = spawn(process.execPath, ["--no-install", "-e", "const api = await import(" + JSON.stringify(join(import.meta.dir, "../src/api.ts")) + "), fs = await import(\"node:fs\");\n" + body],
+      { cwd: tmp, env: { ...process.env, PATH: vtBin + delimiter + process.env.PATH }, stdio: ["ignore", "pipe", "pipe"] });
+    let so = "", se = ""; child.stdout.on("data", (d) => (so += d)); child.stderr.on("data", (d) => (se += d));
+    const guard = setTimeout(() => child.kill("SIGKILL"), 90_000); // without the bound these hang for good
+    const [code] = await new Promise<[number | null]>((ok) => child.on("close", (c) => ok([c])));
+    clearTimeout(guard);
+    const res = (() => { try { return JSON.parse(so); } catch { return null; } })();
+    return { code, ms: Math.round(performance.now() - t0), res, out: res ? undefined : (so + se).slice(0, 600) };
+  };
+  const firedJs = "fs.existsSync(" + JSON.stringify(vtLog) + ") ? fs.readFileSync(" + JSON.stringify(vtLog) + ", \"utf8\").trim().split(\"\\n\").length : 0";
+  const pick = "(r) => ({ encoder: r.encoder, warnings: r.warnings ?? [], fired: " + firedJs + " })";
+  const rr = await inProcess("const pick = " + pick + ", out = [];\n" +
+    "out.push(pick(await api.render(" + JSON.stringify(UP) + ", { out: " + JSON.stringify(join(UP, "renders", "u.mp4")) + ", workers: 1, sheet: false })));\n" +
+    "for (const k of [1, 2]) out.push(pick(await api.render(" + JSON.stringify(VP) + ", { out: " + JSON.stringify(join(VP, "renders", "vt")) + " + k + \".mp4\", fast: true, workers: 1, sheet: false })));\n" +
+    "console.log(JSON.stringify(out));");
+  const [unused, first, second] = rr.res ?? [];
+  const enc = (x: any) => x?.encoder === "libx264" && x.warnings.some((w: string) => /h264_videotoolbox/.test(w));
+  check("a hung VideoToolbox: a render whose only 2560x1440 file is imported but played by no clip tries no VideoToolbox decode", rr.code === 0 && unused?.fired === 0, { unused, rr: rr.res ? undefined : rr });
+  check("  a --fast render of a 2560x1440 clip then tries it once for the encoder and once for the decoder, and renders in software with a warning (" + rr.ms + " ms for the three renders)",
+    rr.code === 0 && enc(first) && first.warnings.some((w: string) => /test decode/.test(w)) && first.fired === 2 && existsSync(join(VP, "renders", "vt1.mp4")) && rr.ms < 30_000, { first, ms: rr.ms });
+  check("  the next --fast render in that process tries nothing again and still says it used software", rr.code === 0 && enc(second) && second.fired === 2 && existsSync(join(VP, "renders", "vt2.mp4")), { second });
+  // black-frame review keeps the brightness of a plain clip's frames under a key that names how it was decoded: a decoder that fell back
+  // before the key was taken must not leave the second review to decode again
+  const before = fired(), rv = await inProcess("const stats1 = {}, stats2 = {};\nawait api.review(" + JSON.stringify(VP) + ", { stats: stats1 });\nawait api.review(" + JSON.stringify(VP) + ", { stats: stats2 });\nconsole.log(JSON.stringify({ stats1, stats2 }));");
+  check("  black-frame review in a fresh process: the first review keeps the frames it decoded in software, so the second decodes none",
+    rv.code === 0 && rv.res?.stats1.frames > 0 && rv.res?.stats2.frames === 0 && rv.res?.stats2.memo > 0 && fired() - before === 1, { rv: rv.res ?? rv, fired: fired() - before });
   for (const pid of existsSync(vtLog) ? readFileSync(vtLog, "utf8").trim().split("\n").map(Number) : []) try { process.kill(pid, "SIGKILL"); } catch { /* stopped by the bound */ }
-  check(`a hung VideoToolbox: a --fast render of a 2560x1440 source tries it once for the encoder and once for the decoder, then renders in software with a warning (${ms} ms)`,
-    code === 0 && res?.ok === true && res.encoder === "libx264" && res.warnings?.some((w: string) => /h264_videotoolbox/.test(w)) && existsSync(join(VP, "renders", "vt.mp4")) && fired === 2 && ms < 30_000,
-    { code, ms, fired, res: res ?? so.slice(0, 400) });
 }
 
 console.log("opaque defaults unchanged");

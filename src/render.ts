@@ -6,7 +6,7 @@ import { setCanvas } from "./canvas.ts";
 import * as A from "./anim.ts";
 import { ease } from "./ease.ts";
 import { applyEffects, applyMask, shapePath } from "./effects.ts";
-import { coverOffset, FrameSource, MATTE_FACTS } from "./media.ts";
+import { coverOffset, FrameSource, HW_DECODE_MIN, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { playsFrom } from "./pair.ts";
 import { edgesOf, safeZones } from "./safe.ts";
 import {
@@ -351,6 +351,15 @@ const tileScale = (tl: Timeline, tileW: number) => Math.min(1, tileW / tl.settin
 export const tileSize = (tl: Timeline, tileW: number) => frameSize(tl.settings, tileScale(tl, tileW));
 /** The scale review lays text out at for its safe-area check: the smallest scale whose boxes must stay safe. */
 export const reviewScale = (W: number) => Math.min(1, 540 / W);
+
+/** Whether hwaccel decode works, tried (videoToolbox) only when a drawn clip would use it: a video clip, on a visible track or in a compound, whose
+ *  source is 2560x1440 or larger. Footage that is only imported, or only heard, tries nothing. Awaited before a render plans its workers and before
+ *  black-frame review takes its cache keys, so both see the decoder their reads will use. */
+export function hwDecodeWorks(tl: Timeline): Promise<boolean> {
+  const plays = (tracks: Timeline["tracks"]): boolean => tracks.some((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio" && tr.clips.some((c) => c.enabled !== false &&
+    (c.type === "video" ? (tl.assets[c.asset]?.width ?? 0) * (tl.assets[c.asset]?.height ?? 0) >= HW_DECODE_MIN : c.type === "compound" && Array.isArray(c.tracks) && plays(c.tracks))));
+  return HWACCEL && plays(tl.tracks) ? videoToolbox("decode") : Promise.resolve(true);
+}
 
 export class Renderer {
   W0: number; H0: number; W: number; H: number; k: number; fps: number; duration: number;

@@ -9,10 +9,10 @@ import { basename, dirname, extname, join } from "node:path";
 import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { own } from "./own.ts";
-import { hasCodec, HW_DECODE_MIN, HWACCEL, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
+import { hasCodec, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
 import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
-import { Renderer } from "./render.ts";
+import { hwDecodeWorks, Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
 import { commit, createFile, ensureDir, HOST_TAG, partSibling, removeTemp } from "./safe-write.ts";
 
@@ -268,8 +268,9 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const gif = ext === ".gif";
   // VideoToolbox is tried once per process before this render would use it, both tries at once: one that hangs or fails leaves the render (and the
   // later ones of this process) to software, with a warning
-  const vtEnc = outputDraw(tl, ext, o).plan.v[1], bigVideo = HWACCEL && Object.values(tl.assets ?? {}).some((x) => x.kind === "video" && (x.width ?? 0) * (x.height ?? 0) >= HW_DECODE_MIN);
-  const tries = Promise.all([vtEnc?.endsWith("_videotoolbox") ? videoToolbox(vtEnc) : true, bigVideo ? videoToolbox("decode") : true]);
+  // the encoder asked for is named from the codec, not from the plan: once its try failed the plan already holds the software one, and every later render still says why
+  const codec = outputDraw(tl, ext, o).plan.codec, vtEnc = o.hwEncode && (codec === "h264" || codec === "hevc") && process.platform === "darwin" && hasCodec("encoders", `${codec}_videotoolbox`) ? `${codec}_videotoolbox` : null;
+  const tries = Promise.all([vtEnc ? videoToolbox(vtEnc) : true, hwDecodeWorks(tl)]);
   const [encOk, decOk] = o.signal ? await Promise.race([tries, new Promise<never>((_, no) => o.signal!.addEventListener("abort", () => no(o.signal!.reason), { once: true }))]) : await tries;
   o.signal?.throwIfAborted();
   const { plan, tl: rtl, scale } = outputDraw(tl, ext, o);
