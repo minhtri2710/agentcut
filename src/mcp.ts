@@ -158,8 +158,19 @@ export function buildServer() {
   s.registerTool("apply_ops", {
     description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
-      revision: REV },
-  }, wrap((a, signal) => api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal })));
+      revision: REV, confirm: z.boolean().optional().describe("Bypass the large-edit proposal guard"), request_id: z.string().optional().describe("Return the original result if this write was already submitted") },
+  }, wrap((a, signal) => api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal, confirm: a.confirm, requestId: a.request_id })));
+  s.registerTool("propose", { description: "Dry-run each labelled item against revision and save the proposal for human review, without changing the timeline.",
+    inputSchema: z.strictObject({ project: P, revision: REV, summary: z.string(), items: z.array(z.strictObject({ label: z.string(), saved_s: z.number(), ops: z.array(z.record(z.string(), z.any())) })) }),
+  }, wrap((a, signal) => api.propose(proj(a.project), a.revision, a.summary, a.items, who(), signal)));
+  s.registerTool("proposal_list", { description: "List proposals, verdicts and available cut previews.", inputSchema: z.strictObject({ project: P }) }, wrap((a) => api.proposalList(proj(a.project))));
+  const verdictInput = z.strictObject({ project: P, revision: REV, id: z.string(), items: z.array(z.string()).optional() });
+  s.registerTool("proposal_accept", { description: "Apply all pending items (or the selected item ids) in one atomic batch. Items that cannot be safely retargeted are marked stale.", inputSchema: verdictInput },
+    wrap((a, signal) => api.proposalAccept(proj(a.project), a.revision, a.id, a.items, who(), signal)));
+  s.registerTool("proposal_skip", { description: "Record a skip verdict for all pending items (or the selected item ids), without editing the timeline.", inputSchema: verdictInput },
+    wrap((a) => api.proposalSkip(proj(a.project), a.revision, a.id, a.items, who())));
+  s.registerTool("proposal_lessons", { description: "List prior proposal verdicts and source ranges for this project; use skips to avoid suggesting those ranges again.", inputSchema: z.strictObject({ project: P }) },
+    wrap((a) => api.proposalLessons(proj(a.project))));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
   s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.undo(proj(a.project), a.steps, a.revision, who())));
   s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.redo(proj(a.project), a.steps, a.revision, who())));

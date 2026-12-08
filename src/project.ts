@@ -1,11 +1,11 @@
 // Project folder: project.json + media/ renders/ previews/ fonts/ + .agentcut/history (undo/redo).
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as presolve, sep } from "node:path";
 import { FONT_FILE, fontCheck, registerFontDir } from "./fonts.ts";
 import {
-  clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
+  clipDur, clipStart, clone, type Dict, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
   totalDuration, type Track, validate,
 } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -76,6 +76,7 @@ export const UI_AUTHOR = "you";
 export const UNKNOWN_AUTHOR = "unknown";
 /** What history, undo and redo report per entry: who made the edit, and (once it was undone or redone) who last moved it between the stacks. */
 export interface HistoryEntry { label: string; author: string; movedBy?: string }
+type RequestReceipt = { request_id: string; result: Dict };
 const authorRule = `1 to ${AUTHOR_MAX} characters: letters (accented ones too), digits, spaces and . _ - : @ / + (no leading or trailing space)`;
 /** Every history write goes through this: no caller identity is missing_author, a value that is not plain text of at most AUTHOR_MAX characters is bad_author. */
 export function checkAuthor(v: unknown): string {
@@ -313,38 +314,54 @@ export class Project {
 
   /** Write tl if it is based on the revision on disk (else EditError "conflict"); returns the new revision, and how many of the oldest undo entries
    *  the cap removed (dropped). `author` is who made the change: the history entry records it (missing_author / bad_author otherwise). */
-  save(tl: Timeline, label: string, author: string | undefined): { revision: number; dropped: number } {
+  save(tl: Timeline, label: string, author: string | undefined, receipt?: { id: string; result: (revision: number, dropped: number) => Dict; replay: () => Dict | undefined }, beforeWrite?: () => () => void): { revision: number; dropped: number; replay?: Dict; result?: Dict } {
     checkVersion(tl, "the timeline to save", "save only a timeline loaded from the project");
     const by = checkAuthor(author);
     resolve(tl);
     return this.locked(() => {
+      if (receipt) {
+        const replay = receipt.replay();
+        if (replay) return { revision: replay.revision, dropped: 0, replay };
+      }
       const cur = readFileSync(this.file, "utf8");
       const disk = revisionOf(parse(cur), () => this.highestStored());
       this.checkRevision(revisionOf(tl), disk);
-      this.entries("undo"); this.entries("redo"); // both stacks verified before the first write
-      const pushed = this.push("undo", cur, disk, label, by);
+      const undo = this.entries("undo"); this.entries("redo"); // both stacks verified before the first write
+      const request = receipt && { request_id: receipt.id, result: receipt.result(disk + 1, Math.max(0, undo.length + 1 - MAX_HISTORY)) };
+      const pushed = this.push("undo", cur, disk, label, by, undefined, request, undo);
       tl.revision = disk + 1;
       // invariant: after a save the redo stack is empty, or the save did not happen. The stack is moved aside before the write (a failure there throws with nothing
       // written), put back if the write fails (history stays as it was), and removed afterwards; a removal that fails leaves an unread dir, never a replayable stack.
       let aside: string | undefined;
+      let restore: (() => void) | undefined;
+      let receiptFile: string | undefined;
       try {
+        restore = beforeWrite?.();
+        if (request) {
+          const file = this.requestFile(request.request_id);
+          this.plainDir(".agentcut", "history", "requests");
+          writeFile(file, JSON.stringify(request), this.root);
+          receiptFile = file;
+        }
         const redo = this.stack("redo"), to = join(dirname(redo), `.redo-${randomBytes(8).toString("hex")}`);
         renameSync(redo, to); aside = to;
         this.write(tl);
       } catch (e) {
         if (aside) try { renameSync(aside, join(dirname(aside), "redo")); } catch { /* redo stays gone: empty, never stale */ }
         rmSync(pushed, { force: true });
+        if (receiptFile) rmSync(receiptFile, { force: true });
+        restore?.();
         throw e;
       }
       try { rmSync(aside, { recursive: true, force: true }); } catch { /* inert: no stack reads this name */ }
-      return { revision: tl.revision, dropped: this.prune("undo") };
+      return { revision: tl.revision, dropped: this.prune("undo"), ...(request && { result: request.result }) };
     });
   }
 
   private write(tl: Timeline) { writeFile(this.file, JSON.stringify(tl, null, 2), this.root); }
 
   /** history and the lock live under .agentcut: a permission failure anywhere in the locked call (making the dirs, the lock, a history entry) is the named not_writable. */
-  private locked<T>(fn: () => T): T {
+  locked<T>(fn: () => T): T {
     try { return withLock(join(this.plainDir(".agentcut"), "lock"), fn); }
     catch (e: any) { throw notWritable(e) ?? e; }
   }
@@ -377,11 +394,25 @@ export class Project {
   }
   /** The next name is one more than the highest in the stack (padded to 19 digits): the order is the numeric value and never depends on the clock. Returns the new path.
    *  `revision` is the revision of the state `content` holds (for a project.json with no valid revision, the number it is taken to have): the field is written here and read only in readEntry. */
-  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string) {
-    const last = this.entries(name).reduce((m, f) => { const n = BigInt(basename(f, ".json")); return n > m ? n : m; }, 0n);
+  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string, request?: RequestReceipt, entries = this.entries(name)) {
+    const top = entries.at(-1), last = top ? BigInt(basename(top, ".json")) : 0n;
     const file = join(this.stack(name), `${(last + 1n).toString().padStart(19, "0")}.json`);
-    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), timeline: content }), this.root);
+    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), ...request, timeline: content }), this.root);
     return file;
+  }
+  private requestFile(id: string) {
+    return join(this.root, ".agentcut", "history", "requests", createHash("sha256").update(id).digest("hex") + ".json");
+  }
+  replay(id: string): Dict | undefined {
+    checkDir(this.root, join(this.root, ".agentcut", "history", "requests"));
+    const file = this.requestFile(id), stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isFile()) throw new EditError("request receipt is not a regular file", "unsafe_path", "remove the link or directory from .agentcut/history/requests");
+    let receipt: RequestReceipt;
+    try { receipt = JSON.parse(readFileSync(file, "utf8")); } catch (e: any) {
+      throw new EditError(`cannot read request receipt: ${e.message}`, "bad_json", "restore the request receipt or remove it from .agentcut/history/requests");
+    }
+    if (receipt.request_id === id && receipt.result?.revision <= this.load().revision) return receipt.result;
   }
   /** Drop the oldest entries above the cap; returns how many went, which the call reports (history_dropped), so the loss is never silent. Called only after the project
    *  write has succeeded: a call that fails must leave the history as it was, so nothing is pruned before the commit point. A failure here is not a failure of the
@@ -394,7 +425,7 @@ export class Project {
   /** A history entry (label, author, revision, timeline text, and who last moved it between the stacks); an entry that is not valid JSON, has no revision that is a
    *  whole number >= 0, or names an author that is not plain text, is a named error. The one place that reads an entry without an author as UNKNOWN_AUTHOR,
    *  and the only reader of an entry's revision (never its timeline text). `beside`: the state of project.json the hint may speak of (see entryFix); only a read that knows the file is fine, or never looked, says "sound". */
-  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; timeline: string; revision: number } {
+  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; timeline: string; revision: number } & Partial<RequestReceipt> {
     const at = `${stack}/${basename(file)}`, hint = entryFix(at, beside);
     let d: any;
     try { d = JSON.parse(readFileSync(file, "utf8")); }
@@ -430,11 +461,11 @@ export class Project {
       if (rev !== undefined) { requireRevision(base); this.checkRevision(base, rev); }
       else if (from !== "undo") throw damage; // an unreadable project.json has no revision to name, and only undo may run there (it is the way out); redo fails with the file's own error
       // every snapshot this call will use is read and version-checked before anything is written: all or nothing
-      const e = this.entries(from), snaps: { file: string; label: string; author: string; tl: Timeline }[] = [];
+      const e = this.entries(from), snaps: { file: string; label: string; author: string; tl: Timeline; request?: RequestReceipt }[] = [];
       const beside: Beside = rev === undefined ? "undo" : "sound";
       for (let i = 0; i < steps && i < e.length; i++) {
         const file = e[e.length - 1 - i], d = Project.readEntry(file, from, beside);
-        snaps.push({ file, label: d.label, author: d.author, tl: parse(d.timeline, `${from}/${basename(file)}`, beside) });
+        snaps.push({ file, label: d.label, author: d.author, tl: parse(d.timeline, `${from}/${basename(file)}`, beside), ...(d.request_id && d.result && { request: { request_id: d.request_id, result: d.result } }) });
       }
       if (!snaps.length) throw damage ?? new EditError(`nothing to ${from}`, "empty_history"); // nothing to restore from: the file's own error is the useful one
       // the damaged file is taken to have the number the hint gives (the history's highest + 1), and the entry that keeps it records that number: the undone state lands on the next one
@@ -442,7 +473,7 @@ export class Project {
       this.entries(to); // the stack this call writes to is verified before the first write
       let dropped = 0;
       for (const sn of snaps) {
-        const pushed = this.push(to, cur, rev, sn.label, sn.author, by);
+        const pushed = this.push(to, cur, rev, sn.label, sn.author, by, sn.request);
         sn.tl.revision = ++rev;
         try { this.write(sn.tl); } catch (err) { rmSync(pushed, { force: true }); throw err; } // the snapshot stays where it was until the project file is written
         unlinkSync(sn.file);

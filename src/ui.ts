@@ -15,10 +15,11 @@ import { CHAT_CLIS, type ChatCli, chatEngine, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { libraryStill } from "./library.ts";
 import { AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
-import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
+import { type Asset, EditError, PRESETS, refuseUnknown, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
 import { run } from "./proc.ts";
 import { Project, UI_AUTHOR } from "./project.ts";
+import { proposalWatchPath } from "./proposals.ts";
 import { copyFile, ensureDir, linkRefusal, notWritable, removeTemp, writeFile } from "./safe-write.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
@@ -36,7 +37,7 @@ export const UPLOAD_MAX_MB = () => {
   if (v?.trim() === "" || !Number.isFinite(n) || n < 0) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
   return n;
 };
-const STATUS: Record<string, number> = { too_large: 413, conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
+const STATUS: Record<string, number> = { too_large: 413, conflict: 409, proposal_conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
 const PEAK_RATE = 50;
 const EXPORT_FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3", ".m4a", ".flac", ".png", ".webp"];
 const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only outputs are served
@@ -89,6 +90,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
 
     if (req.method === "GET" && (path === "/" || path.startsWith("/assets/"))) return page(req, res, path, PAGE);
     if (req.method === "GET" && path === "/api/state") return json(res, 200, { ok: true, ...(await state()) });
+    if (req.method === "GET" && path === "/api/proposals") return json(res, 200, api.proposalList(root));
     if (req.method === "GET" && path === "/api/events") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
       let ping: ReturnType<typeof setInterval> | undefined;
@@ -103,6 +105,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (res.destroyed) return;
       clients.add(res);
       send(res, "state", s);
+      send(res, "proposals", {});
       ping = setInterval(() => { if (!res.writableEnded && !res.destroyed) res.write(": ping\n\n"); }, 20_000);
       ping.unref?.();
       return;
@@ -148,13 +151,18 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const body = await readJson(req);
       const rev = body.revision; // as sent: no revision is missing_revision, and anything but a whole number >= 0 is bad_revision that echoes it
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says
-      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, signal: gone.signal }));
+      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, signal: gone.signal, confirm: body.confirm, requestId: body.request_id }));
+      if (path === "/api/proposals/accept" || path === "/api/proposals/skip") {
+        refuseUnknown(Object.keys(body), ["id", "items", "revision"], path);
+        const r = path.endsWith("/accept") ? await api.proposalAccept(root, rev, body.id, body.items, UI_AUTHOR, gone.signal) : api.proposalSkip(root, rev, body.id, body.items, UI_AUTHOR);
+        return json(res, 200, r);
+      }
       if (path === "/api/undo") return json(res, 200, { ok: true, ...api.undo(root, body.steps ?? 1, rev, UI_AUTHOR) }); // steps: the history panel undoes back to an entry
       if (path === "/api/redo") return json(res, 200, { ok: true, ...api.redo(root, body.steps ?? 1, rev, UI_AUTHOR) });
       if (path === "/api/chat") return json(res, 200, { ok: true, ...startChat(body.message, body.cli) });
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
-      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, body.language, gone.signal)) });
+      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, body.language, gone.signal, body.cached_only)) });
       if (path === "/api/review") return json(res, 200, { ok: true, revision: p.load().revision, ...(await api.review(root, { signal: gone.signal })) });
       if (path === "/api/sheet") {
         const r = await api.sheet(root, { count: Number(body.count ?? 12), cols: 4, tileWidth: 320, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
@@ -260,11 +268,13 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   }
 
   /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version and language: whisper takes a while, the page asks again on every open. */
-  async function transcript(id: unknown, language: unknown, signal: AbortSignal) {
-    if (typeof id !== "string" || (language !== undefined && typeof language !== "string")) throw new EditError("transcript takes {asset: id, language?: code}", "bad_request");
+  async function transcript(id: unknown, language: unknown, signal: AbortSignal, cachedOnly?: unknown) {
+    if (typeof id !== "string" || (language !== undefined && typeof language !== "string") || (cachedOnly !== undefined && typeof cachedOnly !== "boolean"))
+      throw new EditError("invalid transcript arguments", "bad_request", "pass {asset: id, language?: code, cached_only?: boolean}");
     const a = asset(id), st = statSync(a.abs, { throwIfNoEntry: false });
     const file = join(cacheDir, "transcripts", createHash("sha1").update(`${a.abs}|${st?.mtimeMs}|${st?.size}|${language ?? ""}`).digest("hex").slice(0, 24) + ".json");
     if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
+    if (cachedOnly) return { words: null };
     const r = await api.analyze.transcribe(a.abs, language, undefined, undefined, undefined, signal);
     const out = { language: r.language, words: r.words };
     ensureDir(root, join(cacheDir, "transcripts"));
@@ -318,6 +328,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   let lastRev = -1;
   // one push at a time, in the order the changes were seen: state() waits for Skia on the first text project, and two quick saves must not end with the older state sent last
   let pushing: Promise<void> = Promise.resolve();
+  const proposalDir = proposalWatchPath(p);
+  watchFile(proposalDir, { interval: 150 }, () => broadcast("proposals", {}));
   watchFile(p.file, { interval: 150 }, () => {
     pushing = pushing.then(async () => {
       try { const s = await state(); if (s.revision !== lastRev) { lastRev = s.revision; broadcast("state", s); } }
@@ -326,6 +338,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   });
   server.on("close", () => {
     unwatchFile(p.file);
+    unwatchFile(proposalDir);
     chat.ctl?.abort();
     runner.abortAll();
     for (const c of clients) c.end();

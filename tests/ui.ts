@@ -319,6 +319,24 @@ const waitEvent = async (match: (e: any) => boolean) => {
 const waitRev = (rev: number) => waitEvent((e) => e.event === "state" && e.data.revision === rev);
 const waitJob = (id: string) => waitEvent((e) => e.event === "job" && e.data.id === id && e.data.status === "done");
 check("SSE sends the current state on connect", await waitRev(r0 + N));
+{
+  const before = (await jget("/api/proposals")).j;
+  await waitEvent((e) => e.event === "proposals");
+  const offset = events.length;
+  const proposed = await cliAsync(["-p", dir, "propose", "--revision", before.revision, "--summary", "Agent shortlist",
+    "--items", JSON.stringify([{ label: "Remove pause", saved_s: 0.3, ops: [{ op: "remove_range", id: vid.id, start: 0.5, end: 0.8 }] }])]);
+  check("agent proposal sends a live event without changing the timeline", proposed.ok && await waitEvent((e) => e.event === "proposals" && events.indexOf(e) >= offset) &&
+    (await jget("/api/state")).j.revision === before.revision, proposed);
+  const after = (await jget("/api/proposals")).j;
+  const body = { revision: after.revision, id: proposed.proposal_id, items: ["1"] };
+  const conflict = await jget("/api/proposals/accept", { method: "POST", body: { ...body, revision: after.revision - 1 } });
+  const skipped = await jget("/api/proposals/skip", { method: "POST", body });
+  const repeat = await jget("/api/proposals/accept", { method: "POST", body });
+  check("proposal review preview, revision conflict and skip use the HTTP contract",
+    after.proposals[0]?.items[0]?.previews[0]?.start === 0.5 && conflict.status === 409 &&
+    skipped.j.skipped?.[0] === "1" && skipped.j.revision === before.revision && repeat.status === 409 &&
+    api.proposalLessons(dir).lessons[0]?.by === "you", { after, conflict, skipped, repeat });
+}
 
 const ap = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "update_clip", id: vid.id, set: { opacity: 0.5 } }], revision: r0 + N, author: "mallory" } });
 check("op via HTTP applied", ap.status === 200 && ap.j.ok && ap.j.revision === r0 + N + 1, ap.j);

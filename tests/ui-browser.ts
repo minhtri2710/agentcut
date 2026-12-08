@@ -1246,6 +1246,21 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 }]);
       await until("talk seen", atRev(load().revision));
       const talkAsset = clipOf(load(), "talk").asset;
+      const proposalApi = await import("../src/api.ts"), proposalRev = load().revision;
+      await click("#tab-proposals");
+      const proposed = await proposalApi.propose(dir, proposalRev, "Agent cut shortlist", [
+        { label: "Pause", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }] },
+        { label: "Keep this word", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 22, end: 22.4 }] },
+      ], "browser-test");
+      check("proposal panel updates live without changing revision", !!proposed.proposal_id &&
+        await until("queued proposal", `$("proposals").textContent.includes("Agent cut shortlist")`) && load().revision === proposalRev);
+      await click("#proposals li:first-child .proposal-buttons button");
+      check("proposal preview jumps to the cut", Math.abs(await nowT() - 21) < 0.02);
+      await click("#proposals aside button");
+      check("proposal preview can load transcript at both boundaries",
+        await until("cut words", `$("proposals").querySelector("aside").textContent.includes("one two three")`));
+      await js(`document.querySelector("#proposals li:last-child button").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "S", shiftKey: true, bubbles: true, cancelable: true }));`);
+      check("proposal skip shortcut is in-panel and does not edit", await until("skipped", `$("proposals").textContent.includes("Skipped")`) && load().revision === proposalRev);
       await clickClip("talk");
       await click("#tab-transcript");
       await click("#txgo");
@@ -1286,6 +1301,15 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await click("#txcut");
       check("  after the source was replaced, Cut changes nothing: it says so and shows the new words", await until("stale", `${words} === "four,five" && $("msg").className === "err"`, 30_000)
         && load().revision === revStale, [await js(words), await js(`$("msg").textContent`), load().revision, revStale]);
+      await proposalApi.propose(dir, revStale, "Marker review", [1, 2].map((t) => ({ label: "Marker " + t, saved_s: 0, ops: [{ op: "add_marker", t }] })), "browser-test");
+      await click("#tab-proposals");
+      await until("marker proposal", `!!document.querySelector('#proposals section[aria-label="Marker review"] button')`);
+      await click('#proposals section[aria-label="Marker review"] button');
+      check("proposal accept all commits one revision for both items", await untilFile((tl) => tl.revision === revStale + 1) &&
+        await until("marker items accepted", `document.querySelector('#proposals section[aria-label="Marker review"]').textContent.match(/Accepted/g).length === 2`));
+      await until("marker edit seen", atRev(load().revision));
+      await click("#undo");
+      await untilFile((tl) => tl.revision === revStale + 2);
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
   }

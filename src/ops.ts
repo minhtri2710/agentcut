@@ -137,11 +137,11 @@ op("remove_asset", "Remove an asset (force=true also removes clips using it).", 
 
 // ---------------------------------------------------------------- settings / tracks
 op("set_settings", "Change canvas/output settings. effects: whole-frame effects (letterbox, grain, vignette...).",
-  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", effects: "list", name: "project name" },
+  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", effects: "list", name: "project name", review_over: "deleted clip seconds before review (default 30)", review_pieces: "split pieces before review (default 20)" },
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win
-    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"] as const) if (k in a) st[k] = a[k];
+    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects", "review_over", "review_pieces"] as const) if (k in a) st[k] = a[k];
     if (a.name) tl.name = a.name;
     return { settings: st };
   });
@@ -1046,7 +1046,11 @@ function keepPlaced(prior: Timeline, work: Timeline) {
     throw new EditError(`track '${id}' is locked`, "locked", `update_track id=${id} set={locked: false} first`);
 }
 
-function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
+export type EditImpact = { seconds: number; pieces: number };
+const shrinks = new Set(["remove_clip", "remove_track", "remove_asset", "trim_clip", "update_clip", "replace_timeline", "j_cut", "l_cut", "snap_to_beats"]);
+const durations = (tl: Timeline) => new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, clipDur(c)] as const)));
+
+function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
   const work = structuredClone(tl);
   const results: Dict[] = [];
   for (const [i, o] of ops.entries()) {
@@ -1058,9 +1062,22 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
       refuseProtoKeys(args);
       if (!("..." in def.args)) refuseUnknown(Object.keys(args), argNames(name), name);
       const before = lockedClips(work), magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])), prior = before.size ? structuredClone(work) : null;
-      results.push({ op: name, ...yield def.fn(p, work, args) });
+      const lengths = impact && (shrinks.has(name) || name === "freeze_frame") ? durations(work) : undefined;
+      const result: Dict = { op: name, ...yield def.fn(p, work, args) };
+      results.push(result);
       keepLocked(before, lockedClips(work, true, magnetic));
       if (prior) keepPlaced(prior, work);
+      if (impact) {
+        if (name === "remove_range" || name === "remove_silence") {
+          impact.seconds += result.removed_seconds ?? 0;
+          if (result.segments?.length > 1) impact.pieces += result.segments.length;
+        } else if (name === "split_clip") impact.pieces += 2;
+        else if (lengths) {
+          const remain = durations(work);
+          if (name === "freeze_frame") { if (remain.size - lengths.size > 1) impact.pieces += 2; }
+          else for (const [id, d] of lengths) impact.seconds += Math.max(0, d - (remain.get(id) ?? 0));
+        }
+      }
     } catch (e: any) {
       if (e instanceof EditError) { e.path = e.path ? `ops[${i}](${name})${e.path.startsWith(".") ? "" : " "}${e.path}` : `ops[${i}](${name})`; throw e; }
       if (e instanceof TypeError && /undefined|null/.test(e.message)) throw new EditError(`ops[${i}](${name}): missing or invalid argument`, "missing_arg", `${name} takes: ${Object.keys(def.args).join(", ")}`, `ops[${i}]`);
@@ -1071,8 +1088,8 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
   return [work, results];
 }
 
-export async function applyOps(p: Project, tl: Timeline, ops: Dict[]): Promise<[Timeline, Dict[]]> {
-  const steps = opSteps(p, tl, ops);
+export async function applyOps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): Promise<[Timeline, Dict[]]> {
+  const steps = opSteps(p, tl, ops, impact);
   let step = steps.next();
   while (!step.done) {
     let result: Dict;

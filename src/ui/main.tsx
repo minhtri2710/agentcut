@@ -18,6 +18,7 @@ import { TemplateDialog } from "./templates.tsx";
 import { Library } from "./library.tsx";
 import { Media } from "./media.tsx";
 import { History, Review } from "./review.tsx";
+import { pending, Proposals, refreshProposals } from "./proposals.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
 import { clearStateless, fail } from "./messages.ts";
@@ -100,6 +101,7 @@ const TABS = [
   { id: "transcript", label: () => t("transcript"), icon: AudioLines, body: Transcript },
   { id: "chat", label: () => t("railAgent"), icon: Bot, body: Chat },
   { id: "review", label: () => t("review"), icon: ListChecks, body: Review },
+  { id: "proposals", label: () => t("proposals") + (pending() ? ` (${pending()})` : ""), icon: ListChecks, body: Proposals },
   { id: "history", label: () => t("history"), icon: HistoryIcon, body: History },
 ];
 
@@ -158,7 +160,8 @@ function startEditor() {
   initKeyboard();
   window.addEventListener("resize", () => { changed(); requestFrame(); });
   const events = new EventSource("/api/events");
-  events.addEventListener("state", (e) => { setState(JSON.parse((e as MessageEvent).data)); });
+  events.addEventListener("state", (e) => { setState(JSON.parse((e as MessageEvent).data)); if (st.tab === "proposals") refreshProposals(); });
+  events.addEventListener("proposals", refreshProposals);
   events.addEventListener("job", (e) => { onJobEvent(JSON.parse((e as MessageEvent).data)); });
   events.addEventListener("chat", (e) => { onChatEvent(JSON.parse((e as MessageEvent).data)); });
   events.addEventListener("error", (e) => { const d = (e as MessageEvent).data; if (d) fail(JSON.parse(d), true); }); // the stream's error means the server could not build the state

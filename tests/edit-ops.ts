@@ -2374,6 +2374,42 @@ console.log("update_clip speed keeps the source a clip plays; ripple_delete is r
   check("ripple_delete runs remove_clip: the same timeline and results, on a magnetic track and with ripple=true on another",
     JSON.stringify(dt) === JSON.stringify(rt) && JSON.stringify(dr) === JSON.stringify(rr) && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1), dr);
 }
+console.log("proposals");
+{
+  const p = join(tmp, "proposals");
+  api.create(p);
+  const base = await api.apply(p, [
+    { op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "talk", duration: 6 },
+    { op: "set_settings", review_over: 0.5, review_pieces: 1 },
+  ], { revision: 0 });
+  const cut = (start: number, end: number) => ({ op: "remove_range", id: "talk", start, end });
+  const make = (ops: any[]) => ({ label: "Cut", saved_s: 1, ops });
+  const req = { revision: base.revision, requestId: "guarded-cut" };
+  const a = await api.apply(p, [cut(1, 2)], req), b = await api.apply(p, [cut(1, 2)], req);
+  check("guard queues without a save and a retry returns the same proposal", !!a.proposed && JSON.stringify(a) === JSON.stringify(b) && api.proposalList(p).revision === base.revision, { a, b });
+  const bad = await api.propose(p, base.revision, "Bad ops", [make([{ ...cut(1, 2), typo: 1 }])], "agent").catch((e: any) => e);
+  check("proposal dry run rejects invalid ops without persisting", bad instanceof Error && api.proposalList(p).proposals.length === 1, bad);
+  const row = await api.propose(p, base.revision, "Review", [make([cut(3.5, 4)]), make([cut(4.5, 5)]), make([cut(2, 4)])], "agent");
+  const split = await api.apply(p, [{ op: "split_clip", id: "talk", at: 3 }], { revision: base.revision, requestId: "split", confirm: true });
+  const retry = await api.apply(p, [{ op: "split_clip", id: "talk", at: 3 }], { revision: base.revision, requestId: "split" });
+  check("confirmed split saves once; replay works with the original revision", split.revision === base.revision + 1 && JSON.stringify(split) === JSON.stringify(retry), { split, retry });
+  const preview = api.proposalList(p).proposals.find((x) => x.id === row.proposal_id)!;
+  check("cut preview retargets to the new right clip and crossing range becomes stale", preview.items[0].previews?.[0]?.clip === split.results[0].right && preview.items[2].stale === true, preview);
+  const picked = await api.proposalAccept(p, split.revision, row.proposal_id, ["1", "3"], "human");
+  check("accept applies only the safe selected item and marks crossing range stale", picked.revision === split.revision + 1 && picked.accepted.join() === "1" && picked.stale.join() === "3", picked);
+  const skip = api.proposalSkip(p, picked.revision, row.proposal_id, ["2"], "human");
+  const lessons = api.proposalLessons(p).lessons;
+  check("skip changes no revision and persists accepted/skipped source ranges", skip.revision === picked.revision && lessons.length === 2 && lessons.some((i) => i.verdict === "skipped" && i.anchor?.start === 4.5), lessons);
+  const pieceGuard = await api.apply(p, [{ op: "split_clip", id: "talk", at: 1 }], { revision: skip.revision });
+  check("piece limit alone queues a split", !!pieceGuard.proposed && pieceGuard.impact.seconds === 0, pieceGuard);
+  const tx = await api.propose(p, skip.revision, "Conflicting items", [
+    make([{ op: "remove_clip", id: "talk" }]), make([{ op: "update_clip", id: "talk", opacity: 0.5 }]),
+  ], "agent");
+  const failed = await api.proposalAccept(p, skip.revision, tx.proposal_id, undefined, "human").catch((e: any) => e);
+  const after = api.proposalList(p);
+  check("invalid combined acceptance changes neither timeline nor verdicts", failed instanceof Error && after.revision === skip.revision &&
+    after.proposals.find((r) => r.id === tx.proposal_id)?.items.every((i) => !i.verdict), failed);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

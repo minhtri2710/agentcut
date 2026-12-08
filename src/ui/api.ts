@@ -1,6 +1,6 @@
 import { droppedNote, fail, NO_STATE, show } from "./messages.ts";
 import { t } from "./i18n.ts";
-import { st } from "./state.ts";
+import { changed, st } from "./state.ts";
 import type { Dict, Op } from "./types.ts";
 
 /** POST JSON; resolves with the body when it says ok, rejects with its error */
@@ -21,7 +21,8 @@ export const appliedText = (r: Dict) => t("applied", r.revision) + (r.errors ? t
 /** revision: the one the edit was computed from, when that is not the page's current one (an answer the server measured at a revision) */
 export function ops(list: Op[], label?: string, revision?: number): Promise<Dict | undefined> {
   return (revision === undefined ? stamped("/api/ops", { ops: list, label }) : api("/api/ops", { ops: list, label, revision })).then((r): Dict | undefined => {
-    show("ok", appliedText(r));
+    if (r.proposed) { st.tab = "proposals"; show("ok", t("proposalQueued")); changed(); return undefined; }
+    else show("ok", appliedText(r));
     return r;
   }, (e) => { fail(e); return undefined; });
 }
