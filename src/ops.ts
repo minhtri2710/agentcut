@@ -4,6 +4,7 @@ import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import { AUDIO_FX_KEYS } from "./audiofx.ts";
 import { firstCovering } from "./fonts.ts";
+import { cutEdge, type CutRanges, type CutSide, nearCut, type RemovedRange, sameCut as sameRemoval, sameRange } from "./cut-ranges.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
 import {
   allClips, type Asset, CLIP_TYPES, type Clip, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
@@ -137,11 +138,11 @@ op("remove_asset", "Remove an asset (force=true also removes clips using it).", 
 
 // ---------------------------------------------------------------- settings / tracks
 op("set_settings", "Change canvas/output settings. effects: whole-frame effects (letterbox, grain, vignette...).",
-  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", effects: "list", name: "project name" },
+  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", cut_crossfade_ms: "removal-seam audio fade in ms (0..20, default 5; 0 = off)", effects: "list", name: "project name" },
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win
-    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"] as const) if (k in a) st[k] = a[k];
+    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "cut_crossfade_ms", "effects"] as const) if (k in a) st[k] = a[k];
     if (a.name) tl.name = a.name;
     return { settings: st };
   });
@@ -585,6 +586,7 @@ function splitAt(tl: Timeline, id: string, t: number): [Clip, Clip, Track, numbe
     else right.in = round6(parseTime(c.in ?? 0) + left * (Number(c.speed ?? 1) || 1));
   }
   delete right.transition; delete right.enter; delete c.exit; delete c.fade_out; delete right.fade_in;
+  if (c.cut_ranges) { delete c.cut_ranges.tail; delete right.cut_ranges!.head; }
   rightKfs(right, left);
   if (c.type === "captions" && c.words) c.words = c.words.map(normWord).filter((w: any) => w.start < left);
   placeAt(tl, tr, right, t);
@@ -603,6 +605,7 @@ function splitAt(tl: Timeline, id: string, t: number): [Clip, Clip, Track, numbe
       dropFollow(au); dropFollow(ar);
       ar.attach_to = right.id; ar.offset = 0; ar.name = `audio of ${right.id}`;
       delete au.fade_out; delete ar.fade_in;
+      if (au.cut_ranges) { delete au.cut_ranges.tail; delete ar.cut_ranges!.head; }
       rightKfs(ar, t - as);
       atr.clips.splice(atr.clips.indexOf(au) + 1, 0, ar);
     } else if (as >= t - 1e-6) { au.attach_to = right.id; au.offset = round6(as - t); }
@@ -628,7 +631,7 @@ op("freeze_frame", "Freeze the frame at a timeline time for `duration` seconds (
     if (!atStart && t < e - 1e-3) insertAfter = splitAt(tl, a.id, t)[0];
     const [tr] = findClip(tl, insertAfter.id);
     const fz: Clip = { ...structuredClone(c0), id: newId(tl, "frz"), in: round6(srcT), duration: round6(parseTime(a.duration ?? 2)), freeze: true };
-    for (const k of ["transition", "enter", "exit", "keyframes", "fade_in", "fade_out", "reverse"]) delete fz[k];
+  for (const k of ["transition", "enter", "exit", "keyframes", "fade_in", "fade_out", "reverse", "cut_ranges"]) delete fz[k];
     dropFollow(fz);
     if (atStart && tr.magnetic && c0.transition) { fz.transition = c0.transition; delete c0.transition; } // the cut from the previous clip now leads into the freeze
     if (!tr.magnetic) shiftClips(tl, tr, tr.clips.filter((x) => clipStart(x) >= t - 1e-6), clipDur(fz)); // leaves the target's shifted start resolved for placeAt
@@ -642,6 +645,7 @@ op("duplicate_clip", "Copy a clip (optionally to another track/time); a video wi
   const [tr, , c] = findClip(tl, a.id);
   const dup: Clip = { ...structuredClone(c), id: newId(tl, PREFIX[c.type]) };
   delete dup.group; // a copy is not part of the expanded compound's regroup set
+  delete dup.cut_ranges;
   const dest = a.track ? findTrack(tl, a.track) : tr;
   refuseAttachedMagnetic(c, dest);
   place(tl, dest, dup, dest.magnetic ? (dest === tr ? { after: c.id } : {}) : { at: a.at ?? clipEnd(c) });
@@ -653,6 +657,7 @@ op("duplicate_clip", "Copy a clip (optionally to another track/time); a video wi
   const audio = linkedAudio(tl, c).map(([atr, au]) => { // the copy of a picture with detached sound gets its own copy of every piece of that sound, connected to it
     const ad: Clip = { ...structuredClone(au), id: newId(tl, PREFIX.audio), attach_to: dup.id, name: `audio of ${dup.id}` };
     delete ad.group;
+    delete ad.cut_ranges;
     atr.clips.push(ad);
     atr.clips.sort((x, y) => clipStart(x) - clipStart(y));
     return ad.id;
@@ -880,10 +885,49 @@ function cuttable(tl: Timeline, c: Clip, opName: string) {
   return la;
 }
 
+const cutSpeed = (c: Clip) => Number(c.speed ?? 1) || 1;
+const cutIn = (c: Clip) => parseTime(c.in ?? 0);
+const cutOut = (c: Clip) => cutIn(c) + clipDur(c) * cutSpeed(c);
+const removalEdge = (c: Clip, side: CutSide) => cutEdge(c, side, side === "head" ? cutIn(c) : cutOut(c));
+
+function recordCuts(tl: Timeline, tr: Track, c: Clip, pieces: Clip[], prev?: Clip, next?: Clip, detached?: true) {
+  if (!pieces.length) return;
+  const previous = c.cut_ranges?.asset === c.asset ? c.cut_ranges : undefined;
+  const needsCut = cutIn(pieces[0]) > cutIn(c) + 5e-6 || cutOut(pieces[pieces.length - 1]) < cutOut(c) - 5e-6 ||
+    pieces.some((p, i) => i && cutIn(p) > cutOut(pieces[i - 1]) + 5e-6);
+  if (!previous && !needsCut) { for (const p of pieces) delete p.cut_ranges; return; }
+  let group = previous?.group;
+  if (!group) {
+    group = `${tl.revision}:${c.id}`;
+    while (tr.clips.some((p) => p.cut_ranges?.group === group)) group += ":";
+  }
+  const provenance: CutRanges = { group, asset: c.asset, ...(detached || previous?.detached ? { detached: true } : {}) };
+  for (const p of pieces) p.cut_ranges = { ...provenance };
+  const first = pieces[0], last = pieces[pieces.length - 1];
+  const extend = (side: CutSide, piece: Clip, start: number, end: number, other?: Clip) => {
+    const old = removalEdge(c, side), opposite = side === "head" ? "tail" : "head";
+    if (end <= start + 5e-6) { if (old) piece.cut_ranges![side] = old; return; }
+    const r: RemovedRange = [round6(start), round6(end), "edge"];
+    if (old?.[2] === "edge" || (old && other && sameRemoval(c, other) && sameRange(old, removalEdge(other, opposite)))) {
+      if (side === "head") r[0] = old[0]; else r[1] = old[1];
+      r[2] = old[2];
+      if (r[2] === "seam") other!.cut_ranges![opposite] = r;
+    }
+    piece.cut_ranges![side] = r;
+  };
+  extend("head", first, cutIn(c), cutIn(first), prev);
+  extend("tail", last, cutOut(last), cutOut(c), next);
+  pieces.slice(1).forEach((p, i) => {
+    const left = pieces[i], a = round6(cutOut(left)), b = cutIn(p);
+    if (b > a + 5e-6) left.cut_ranges!.tail = p.cut_ranges!.head = [a, b, "seam"];
+  });
+}
+
 /** Replace clip c (index ci of tr) by the source runs segs ([in, out] media seconds, in order, inside the clip), back to back from its start; its detached audio la is cut into the
  *  same runs. The first run keeps the clip's id, transition and enter; the last its exit and fade-out. Returns the runs' clip ids. */
 function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnType<typeof soleAudio>, segs: number[][]): string[] {
   const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
+  const prev = tr.clips[ci - 1], next = tr.clips[ci + 1];
   tr.clips.splice(ci, 1);
   let t = clipStart(c);
   const ids: string[] = [];
@@ -897,6 +941,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
     tr.clips.splice(ci + j, 0, nc);
     ids.push(nc.id);
   });
+  recordCuts(tl, tr, c, tr.clips.slice(ci, ci + segs.length), prev, next, la ? true : undefined);
   if (la) { // detached audio is cut into the same segments, each attached to its picture with the same lead
     const [atr, au] = la, vs = clipStart(c), ve = clipEnd(c), as = clipStart(au), ae = as + clipDur(au), asp = Number(au.speed ?? 1) || 1;
     // [lo, hi) is the source run (in pre-cut timeline time) and off its place from the segment's start
@@ -913,6 +958,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
       if (j === segs.length - 1 && ae > ve + 1e-6) add(j, Math.max(ve, as), ae, o1 - o0 + Math.max(ve, as) - ve); // an L-cut lead keeps its length after the last
     });
     let at = atr.clips.indexOf(au);
+    const ai = at, before = atr.clips[at - 1], after = atr.clips[at + 1];
     atr.clips.splice(at, 1);
     parts.forEach(({ j, lo, hi, off }, k) => {
       const ap: Clip = structuredClone(au);
@@ -926,6 +972,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
       if (lo > as) rightKfs(ap, lo - as);
       atr.clips.splice(at++, 0, ap);
     });
+    recordCuts(tl, atr, au, atr.clips.slice(ai, at), before, after);
   }
   return ids;
 }
@@ -966,6 +1013,72 @@ op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing:
     const ids = keepSegments(tl, tr, ci, c, la, segs);
     resolve(tl);
     return { segments: ids, removed_seconds: round6(Math.min(ce, to) - Math.max(cs, from)) };
+  });
+
+op("restore_range", "Restore one complete removal using its source range on either adjoining clip. Only consecutive pieces of the same cut are joined; unrelated free-track clips stay in place.",
+  { id: "adjacent clip id", start: "source seconds (cut_ranges)", end: "source seconds (cut_ranges)" }, (_p, tl, a) => {
+    const [tr, ci, c] = findClip(tl, a.id);
+    const from = parseTime(a.start, "start"), to = parseTime(a.end, "end");
+    const hint = "use the exact source start/end from cut_ranges on an adjoining clip; if the cut pieces were moved or trimmed, undo those edits first";
+    if (from < 0 || from >= to) throw new EditError("restore_range needs a positive source span", "bad_value", hint);
+    const missing = () => new EditError(`no restorable cut ${from}..${to} on '${c.id}'`, "cut_not_found", hint);
+    resolve(tl);
+    const matches = (side: CutSide) => {
+      const r = removalEdge(c, side);
+      return r && nearCut(r[0], from) && nearCut(r[1], to) ? r : undefined;
+    };
+    const head = matches("head"), tail = matches("tail"), r = head ?? tail;
+    if (!r) throw missing();
+    const isSeam = r[2] === "seam", prepend = !!head && !isSeam;
+    const li = isSeam && head ? ci - 1 : ci, left = tr.clips[li], right = isSeam ? tr.clips[li + 1] : undefined;
+    if (!left || (isSeam && (!right || !sameRemoval(left, right) || cutSpeed(left) !== cutSpeed(right) ||
+      !nearCut(clipEnd(left), clipStart(right)) || !sameRange(removalEdge(left, "tail"), r) ||
+      !sameRange(removalEdge(right, "head"), r)))) throw missing();
+    const grow = (p: Clip, seconds: number, side: CutSide, rr: RemovedRange) => {
+      if (p.until_end || p.end_at || computedDuration(p)) throw missing();
+      if (side === "head") { p.in = rr[0]; shiftKfs(p, seconds); }
+      p.duration = round6(clipDur(p) + seconds);
+      delete p.cut_ranges![side];
+    };
+    const added = (r[1] - r[0]) / cutSpeed(left);
+    const sound = linkedAudio(tl, left), rightSound = right ? linkedAudio(tl, right) : [];
+    const side = prepend ? "head" : "tail";
+    if (sound.length || rightSound.length || left.cut_ranges?.detached) {
+      const at = prepend ? clipStart(left) : clipEnd(left);
+      const covers = (l: Clip, rr: RemovedRange) => nearCut((rr[1] - rr[0]) / cutSpeed(l), added);
+      const local = !isSeam;
+      const pairs = sound.flatMap(([tr, l]) => {
+        const rr = removalEdge(l, "tail");
+        if (rr?.[2] !== "seam" || !nearCut(clipEnd(l), at) || !covers(l, rr)) return [];
+        return (local ? sound : rightSound).flatMap(([qr, q]) => qr === tr && q !== l && nearCut(clipStart(q), at) &&
+          sameRemoval(l, q) && sameRange(removalEdge(q, "head"), rr) ? [{ l, q, rr }] : []);
+      });
+      const l = sound[0]?.[1], rr = l && removalEdge(l, side);
+      if (pairs.length === 1 && (local ? sound.length === 2 : sound.length === 1 && rightSound.length === 1)) {
+        const { l, q, rr } = pairs[0];
+        grow(l, added, "tail", rr);
+        delete q.cut_ranges!.head;
+        if (local) q.offset = round6(parseTime(q.offset ?? 0) + added); // the J/L lead and the body follow the same picture
+      } else if (local && sound.length === 1 && rr?.[2] === "edge" && covers(l, rr) &&
+        nearCut(prepend ? clipStart(l) : clipEnd(l), at)) {
+        grow(l, added, side, rr);
+      } else {
+        throw new EditError("detached audio no longer covers this removal as one aligned cut", "audio_cut", "restore the removal with undo, or edit the detached sound and picture separately");
+      }
+    }
+    if (!tr.magnetic) {
+      const shift: Clip[] = [];
+      for (let i = li + 1; i < tr.clips.length; i++) {
+        const x = tr.clips[i], prev = tr.clips[i - 1];
+        if (!sameRemoval(left, x) || !nearCut(clipEnd(prev), clipStart(x))) break;
+        shift.push(x);
+      }
+      if (shift.length) shiftClips(tl, tr, shift, added);
+    }
+    grow(left, added, side, r);
+    if (right) delete right.cut_ranges!.head;
+    resolve(tl);
+    return { id: left.id, restored_seconds: round6(added) };
   });
 
 op("apply_template", "Build a whole video from a template (expands into ordinary ops you can edit afterwards). On a timeline with clips it builds a section after the end of main: its titles, music and beat cuts follow the new clips. Media, audio and visual args take paths or asset ids. Templates: " + Object.keys(TEMPLATES).join(", ") + ".",

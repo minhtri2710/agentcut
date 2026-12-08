@@ -52,6 +52,8 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"add_voiceover","text":"Xin chào","voice":"Linh","captions":"tiktok"}             OS / piper / openai:nova (see guide audio)
 {"op":"snap_to_beats","track":"main","beats":"/abs/song.mp3","every":2}                 retime magnetic cuts to beats
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
+{"op":"restore_range","id":"vid1","start":2.1,"end":3.4}   restore one cut using the exact SOURCE seconds in an adjoining clip's cut_ranges (unlike remove_range, which takes timeline seconds). In the transcript, activate a struck-through word to restore its cut. If the pieces were moved apart, trimmed at the cut, or have non-aligned detached audio, use undo instead.
+{"op":"set_settings","cut_crossfade_ms":5}          same-source removal seam smoothing, 0 = off
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"set_keyframes","id":"vid3","prop":"speed","keyframes":[[0,1],[1,0.25,"ease_in_out"],[2,3]]}   speed ramp
 {"op":"add_effect","id":"vid1","type":"glitch","start":0,"duration":0.5}                 omit id = whole video

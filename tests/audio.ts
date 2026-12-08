@@ -90,6 +90,45 @@ const wavOf = (name: string, x: Float32Array) => {
   if (r.status !== 0) throw new Error(`ffmpeg failed: ${r.stderr}`);
   return f;
 };
+{
+  console.log("removal seam");
+  const rate = 48000, q = join(tmp, "seams");
+  const step = wavOf("seam.wav", Float32Array.from({ length: 3 * rate }, (_, i) => i < 1.5 * rate ? 0.5 : -0.5));
+  api.create(q, { width: 320, height: 240, fps: 24 });
+  await applyLatest(q, [
+    { op: "set_settings", loudness: null },
+    { op: "add_clip", id: "seam", track: "voice", src: step, at: 0, duration: 3 },
+    { op: "remove_range", id: "seam", start: 1, end: 2 },
+  ]);
+  const p = api.openProject(q), timeline = p.absolutized(p.load());
+  const readMix = async (name: string, fade?: number, source = timeline) => {
+    const tl = structuredClone(source);
+    if (fade !== undefined) tl.settings.cut_crossfade_ms = fade;
+    const f = await buildAudio(tl, join(tmp, name + ".wav"));
+    const r = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-af", "pan=mono|c0=c0", "-f", "s16le", "-"], { maxBuffer: 1 << 20 });
+    if (r.status !== 0) throw new Error(String(r.stderr));
+    return new Int16Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 2);
+  };
+  const delta = (a: Int16Array, at = rate) => {
+    let peak = 0;
+    for (let i = at - 1000; i < at + 1000; i++) peak = Math.max(Math.abs(a[i] - a[i - 1]), peak);
+    return peak / 32768;
+  };
+  const smooth = await readMix("seam-default"), hard = await readMix("seam-off", 0), long = await readMix("seam-10ms", 10);
+  check(`default 5 ms removal crossfade lowers peak sample difference (${delta(hard).toFixed(6)} -> ${delta(smooth).toFixed(6)})`,
+    delta(hard) > 0.99 && delta(smooth) < 0.01 && delta(long) < delta(smooth) * 0.6);
+  check("crossfade preserves exact sample length and does not move either side", smooth.length === 2 * rate &&
+    smooth.length === hard.length && long.length === hard.length && smooth[rate - 10] === hard[rate - 10] && smooth[rate + 480] === hard[rate + 480]);
+  for (const speed of [0.5, 2]) {
+    const retimed = structuredClone(timeline);
+    for (const c of retimed.tracks.find((tr) => tr.id === "voice")!.clips) {
+      c.speed = speed; c.duration = Number(c.duration) / speed; c.start = Number(c.start) / speed;
+    }
+    const mixed = await readMix(`seam-speed-${speed}`, undefined, retimed), peak = delta(mixed, rate / speed);
+    check(`atempo at ${speed}x has enough source lookahead to smooth the cut without a dropout, peak ${peak.toFixed(6)}`,
+      peak < 0.01 && mixed.length === 2 * rate / speed);
+  }
+}
 /** one-clip project (denoise on/off), mixed with the loudness master off; returns the mixed wav */
 const project = async (name: string, src: string, dur: number, denoise: boolean) => {
   const proj = join(tmp, name);

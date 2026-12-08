@@ -3,10 +3,11 @@ import { statSync, unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
+import { cutEdge, nearCut, sameCut, sameRange } from "./cut-ranges.ts";
 import { inp } from "./ffinput.ts";
 import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
-import { type Clip, EditError, hasSound, isRetimed, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
+import { type Clip, CUT_CROSSFADE_MS, EditError, hasSound, isRetimed, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
 
 const { atempo } = FX;
 export const measureCache = new Map<string, number | null>();
@@ -148,6 +149,23 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   t1 ??= T;
   const sr = Number(tl.settings.sample_rate ?? 48000), fps = Number(tl.settings.fps);
   const srcs = audioSources(tl);
+  const maxFade = Math.round(Number(tl.settings.cut_crossfade_ms ?? CUT_CROSSFADE_MS) * sr / 1000);
+  const heads: number[] = [], tails: [offset: number, length: number, sourceLimit: number][] = [];
+  if (maxFade > 1) for (let i = 1; i < srcs.length; i++) {
+    const a = srcs[i - 1], b = srcs[i], l = a.clip, r = b.clip;
+    if (!l.cut_ranges?.tail || !r.cut_ranges?.head || a.track !== b.track || a.path !== b.path ||
+      l.fade_out || r.fade_in || !sameCut(l, r)) continue;
+    const speed = Number(l.speed ?? 1), dur = parseTime(l.duration), inRight = parseTime(r.in ?? 0);
+    const leftStart = parseTime(l.start ?? 0), seam = parseTime(r.start ?? 0);
+    if (!nearCut(leftStart + dur, seam)) continue;
+    const from = cutEdge(l, "tail", parseTime(l.in ?? 0) + dur * speed), to = cutEdge(r, "head", inRight);
+    if (from?.[2] !== "seam" || !sameRange(from, to)) continue;
+    const n = Math.min(maxFade, Math.floor((from[1] - from[0]) / speed * sr), Math.floor(parseTime(r.duration) * sr / 2));
+    if (n > 1) {
+      heads[i] = n;
+      tails[i - 1] = [Math.round(seam * sr) - Math.round(leftStart * sr), n, from[1]];
+    }
+  }
   const voice = voiceSpans(tl).sort((a, b) => a[0] - b[0]);
   const merged: [number, number][] = [];
   for (const [s, e] of voice) { const l = merged[merged.length - 1]; if (l && s - l[1] < 0.5) l[1] = Math.max(l[1], e); else merged.push([s, e]); }
@@ -173,12 +191,15 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     // a ramped clip follows keyframes.speed alone (as render.ts does; `speed` is not read); the runs rebuild its time map before the chain below
     // reversed, the segment is duration*speed long whatever the ramp consumes: render.ts reads that segment backwards
     const runs = c.keyframes?.speed ? rampRuns(c.keyframes.speed, dur, fps, sr) : null, span = runs && !c.reverse ? runs[runs.length - 1].u1 : c._span ?? dur * speed;
+    const headFade = heads[i], tailFade = tails[i], at = Math.round(start * sr);
     // one period cut or padded to N samples, then looped in source time (before atempo); a clip that never wraps skips it. Memory follows the period, not the clip (10 min is ~130 MB)
     const per = period === null ? 0 : Math.round(period * sr);
     const wrap = per > 0 && cin + span > period! + 1e-6 ? [`aresample=${sr}`, `atrim=end_sample=${per}`, `apad=whole_len=${per}`, `aloop=loop=-1:size=${per}`, "asetpts=PTS-STARTPTS"] : [];
     // first_pts=0: a sound that starts after 0 s in its file keeps that lead-in as silence (atrim + the rebase below would play it early); the separated stems are made the same way
-    const base = ["aresample=first_pts=0", ...wrap, `atrim=start=${cin}:duration=${span}`, "asetpts=PTS-STARTPTS", ...(c.reverse ? ["areverse"] : [])];
-    const head = [...base, ...(runs ? [] : atempo(speed)), `aresample=${sr}`, STEREO]; // the plain source span: what denoise and normalize measure (a ramp changes neither level nor noise floor)
+    const trim = `atrim=start=${cin}:duration=${span}`;
+    const base = ["aresample=first_pts=0", ...wrap, trim, "asetpts=PTS-STARTPTS", ...(c.reverse ? ["areverse"] : [])];
+    const tempo = runs ? [] : atempo(speed);
+    const head = [...base, ...tempo, `aresample=${sr}`, STEREO]; // the plain source span: what denoise and normalize measure (a ramp changes neither level nor noise floor)
     const ch = [...head];
     if (fx("pitch")) ch.push("apad=pad_dur=0.1", ...FX.pitchFilters(fx("pitch"), sr), `atrim=duration=${dur}`); // padding lets atempo flush the clip's last samples
     const dn = FX.denoiseStrength(fx("denoise"));
@@ -196,10 +217,20 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (c.keyframes?.volume) ch.push(EVAL_FRAME, `volume='${kfExpr(c.keyframes.volume)}':eval=frame`, REFRAME);
     if (c.fade_in) ch.push(`afade=t=in:st=0:d=${Number(c.fade_in)}`);
     if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, dur - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
+    // Opposing qsin ramps + the existing amix are a sample-aligned acrossfade. The outgoing handle plays after the cut under the incoming clip; neither clip moves.
+    if (tailFade) {
+      const [seam, n, limit] = tailFade, end = seam + n;
+      // atempo can flush short on its last window. Give it removed source for lookahead, then keep only the exact output samples of the seam.
+      const lookahead = tempo.length ? 0.125 : 0;
+      ch[ch.indexOf(trim)] = `atrim=start=${cin}:duration=${Math.min(limit - cin, (end / sr + lookahead) * speed)}`;
+      if (fx("pitch")) ch[ch.indexOf(`atrim=duration=${dur}`)] = `atrim=end_sample=${end}`;
+      ch.push(`apad=whole_len=${end}`, `atrim=end_sample=${end}`, `afade=t=out:ss=${seam}:ns=${n}:curve=qsin`);
+    }
+    if (headFade) ch.push(`afade=t=in:ss=0:ns=${headFade}:curve=qsin`);
     // adelay stamps its lead-in silence from an unset pts when its first input frame is late (an in-point > 0 drops the first decoded frames), so a later atrim or amix drops it: restamp by sample count
-    ch.push(`adelay=${Math.round(start * sr)}S:all=1`, "asetpts=N/SR/TB");
+    ch.push(`adelay=${at}S:all=1`, "asetpts=N/SR/TB");
     const onBus = bus(tr).length > 0;
-    if (!onBus) ch.push(...duck(tr, start, start + dur));
+    if (!onBus) ch.push(...duck(tr, start, tailFade ? start + (tailFade[0] + tailFade[1]) / sr : start + dur));
     const lines: string[] = [];
     if (!runs) lines.push(`[${i}:a]${ch.join(",")}[a${i}]`);
     else { // one varispeed run per label: the source span at the run's average rate, cut or padded to its exact sample count so the seams never accumulate

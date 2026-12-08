@@ -1221,7 +1221,7 @@ console.log("page modules");
   const { num } = await import("../src/ui/time.ts");
   const { viewOf, clipOrder, resolveRef } = await import("../src/ui/view.ts");
   const { pts, packKf, kfAt, kfBase, kfTimes } = await import("../src/ui/keyframes.ts");
-  const { dragEdit, dropEdit, fieldValue, libEdit, clipWords, cutWords, kfMoveBatch, clipPatch, regroupIds } = await import("../src/ui/edits.ts");
+  const { dragEdit, dropEdit, fieldValue, libEdit, clipWords, cutWords, removedWords, kfMoveBatch, clipPatch, regroupIds } = await import("../src/ui/edits.ts");
   const { errText, mbOf, frameScale, prepareText } = await import("../src/ui/text.ts");
   const clip = (id: string, o: Record<string, unknown> = {}) => ({ id, type: "color", start: 0, duration: 1, ...o });
   const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
@@ -1308,6 +1308,13 @@ console.log("page modules");
     !tw[0].on && tw[1].on && near(tw[1].t0, 10.3) && near(tw[1].t1, 10.7) && tw[2].on && near(tw[2].t1, 12.2), tw);
   check("cutWords: one remove_range over the picked words in either order, kept inside the clip",
     JSON.stringify(cutWords(tc, tw, 2, 1)) === '{"op":"remove_range","id":"tv","start":10.3,"end":12}', cutWords(tc, tw, 2, 1));
+  const cut = { group: "cut", asset: "a" }, interval = [3, 4, "seam"];
+  const a = clip("a", { type: "video", asset: "a", start: 10, in: 1, duration: 1, speed: 2, cut_ranges: { ...cut, tail: interval } });
+  const b = clip("b", { type: "video", asset: "a", start: 11, in: 4, duration: 1, speed: 2, cut_ranges: { ...cut, head: interval } });
+  const sourceWords = [{ start: 2.9, end: 3.3 }, { start: 3.1, end: 3.7 }, { start: 4.2, end: 4.5 }];
+  check("removedWords: only fully removed words get a source-time restore action, from either side of an intact seam",
+    JSON.stringify(removedWords(a, [a, b], sourceWords)) === '[null,{"op":"restore_range","id":"a","start":3,"end":4},null]'
+    && removedWords(b, [a, b], sourceWords)[1]?.id === "b" && !removedWords(a, [a, { ...b, start: 12 }], sourceWords).some(Boolean));
   const thrown = (f: () => unknown) => { try { f(); return null; } catch (e: any) { return e.code; } };
   check("fieldValue: empty removes the field, numbers and booleans where the field takes them, text where it takes strings, else bad_value",
     fieldValue(["number"], " ") === null && fieldValue(["number", "string"], "2.5") === 2.5 && fieldValue(["number", "string"], "50%") === "50%" && fieldValue(["boolean", "number"], "true") === true

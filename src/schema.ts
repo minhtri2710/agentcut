@@ -2,6 +2,7 @@
 // Leaf-adjacent: imports only own.ts, parse.ts, color.ts, audiofx.ts (no layout, validate, or anim).
 import { AUDIO_FX_DOC, PER_CLIP_KEYS } from "./audiofx.ts";
 import { COLOR_SPACES, GRADE_FIELDS, LOOKS, NO_MATRIX } from "./color.ts";
+import type { CutRanges } from "./cut-ranges.ts";
 import { own } from "./own.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
 
@@ -22,6 +23,7 @@ export interface BaseClip extends Dict {
   offset?: number | string;
   match_duration?: boolean | string;
   end_offset?: number | string;
+  cut_ranges?: CutRanges;
 }
 export interface VideoClip extends BaseClip { type: "video"; asset: string }
 export interface ImageClip extends BaseClip { type: "image"; asset: string }
@@ -244,6 +246,7 @@ export const SPEED_MIN = 0.1, SPEED_MAX = 8;
 const SPEED_LENGTH = "update_clip speed scales the duration by old/new speed, so the clip plays the same source, and its keyframes, effect windows and fades scale with it (a duration, keyframes, effects or fades sent in the same edit are kept as sent; a freeze, a speed ramp, until_end, end_at and match_duration keep their length); detached audio at the same speed follows";
 export const OVERSHOOT = ["back_out", "elastic_out"];
 export const SAMPLE_RATE_MIN = 8000, SAMPLE_RATE_MAX = 192000;
+export const CUT_CROSSFADE_MS = 5, CUT_CROSSFADE_MAX_MS = 20;
 export const MEDIA_FIELDS: FieldTable = {
   asset: [T("string"), "asset id"], src: [T("string"), "file path (auto-imported)"],
   in: [T("number", "string"), "source in-point seconds"],
@@ -312,6 +315,10 @@ export const COMPOUND_FIELDS: FieldTable = {
   volume: ranged("volume", "gain applied to all nested audio"), muted: [T("boolean"), "drop nested audio"],
 };
 export const RAMPS = new Set(["video"]);
+const AUDIO_CLIP_FIELDS: FieldTable = {
+  ...AUDIO_FX_FIELDS,
+  cut_ranges: [T("object"), "removal provenance: {group, asset, head?, tail?, detached?}; edges are [source start, source end, edge|seam] (written by removal ops)"],
+};
 
 export function fieldsFor(t: string): FieldTable {
   const f: FieldTable = { ...COMMON_FIELDS };
@@ -320,7 +327,7 @@ export function fieldsFor(t: string): FieldTable {
     if (!RAMPS.has(t)) f.keyframes = [T("object"), "{prop: [[t, value, easing?], ...]} t relative to clip start; props: " + ANIMATABLE.filter((k) => k !== "speed").join(",") + " (speed ramps only on video clips)"];
   }
   if (t === "video" || t === "image" || t === "audio") Object.assign(f, MEDIA_FIELDS);
-  if (t === "video" || t === "audio") Object.assign(f, AUDIO_FX_FIELDS);
+  if (t === "video" || t === "audio") Object.assign(f, AUDIO_CLIP_FIELDS);
   if (t === "audio") {
     for (const k of ["fit", "size", "focus", "crop", "filters", "color", "freeze", "remove_background"]) delete f[k];
     f.keyframes = [T("object"), "{volume: [[t, gain]]}"];
@@ -350,6 +357,7 @@ export const SETTINGS_FIELDS: FieldTable = {
   width: [T("number"), "canvas width px"], height: [T("number"), "canvas height px"], fps: [T("number"), "frames per second"],
   background: [T("string"), "canvas colour"], duration: [T("number", "null"), "force total duration"],
   loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],
+  cut_crossfade_ms: [T("number"), `audio crossfade at removal seams in ms (0..${CUT_CROSSFADE_MAX_MS}, default ${CUT_CROSSFADE_MS}; 0 = off)`],
   effects: [T("array"), "whole-frame effects, times relative to the timeline: " + Object.keys(EFFECTS).join(",")],
 };
 

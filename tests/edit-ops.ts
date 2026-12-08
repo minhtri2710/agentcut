@@ -1225,6 +1225,13 @@ console.log("pieces of an attached clip keep their place and length");
   check("remove_silence with detached audio: one audio piece per picture segment, attached to it", segs2.length === 2 && aud2.length === 2 && !!ps0 && !!ps1, { segs2, aud2 });
   check("  a piece starts where its segment's sound starts; the J-cut lead stays on the first", near(ps1?.offset, 0) && near(ps1?.in, segs2[1]?.in) && near(ps1?.duration, segs2[1]?.duration) && near(ps0?.offset, -0.3) && near(ps0?.in, segs2[0]?.in - 0.3) && near(ps0?.duration, segs2[0]?.duration + 0.3), { segs2, aud2 });
   check("  and the project validates", si2.errors === 0, si2.issues);
+  const skippedAudio = segs2[0].cut_ranges.tail;
+  await applyLatest(S2, [{ op: "restore_range", id: segs2[1].id, start: skippedAudio[0], end: skippedAudio[1] }]);
+  const rejoined = (await api.info(S2, "json")).timeline.tracks.flatMap((tr: any) => tr.clips);
+  const rejoinedBy = (id: string) => rejoined.find((p: any) => p.id === id);
+  check("restore_range restores a remove_silence seam along with detached audio and keeps the J-cut lead",
+    skippedAudio[2] === "seam" && near(rejoinedBy(segs2[1].id).start, 0.5 + segs2[1].in) &&
+    near(rejoinedBy(ps0.id).offset, -0.3) && near(rejoinedBy(ps0.id).start + rejoinedBy(ps0.id).duration, rejoinedBy(ps1.id).start), rejoined);
   // the J/L lead keeps its length when the silence sits at the head or the tail (gap.mp4 is silent from 2 to 3.5 s)
   const S3 = join(tmp, "proj-jl");
   api.create(S3, { preset: "720p" });
@@ -1241,6 +1248,16 @@ console.log("pieces of an attached clip keep their place and length");
   check("remove_silence with tail silence and an L-cut: the lead stays 0.3 s of the sound after the picture",
     lp.length === 2 && near(lp[0].offset, 0) && near(lp[0].duration, ls.duration) && near(lp[1].offset, ls.duration) && near(lp[1].duration, 0.3) && near(lp[1].in, 2.3)
     && near(lp[1].start, ls.start + ls.duration), { ls, lp });
+  await applyLatest(S3, [[hs, "head"], [ls, "tail"]].map(([p, side]) => {
+    const [start, end] = p.cut_ranges[side];
+    return { op: "restore_range", id: p.id, start, end };
+  }));
+  const grown = (await api.info(S3, "json")).timeline.tracks.flatMap((tr: any) => tr.clips);
+  const grownBy = (id: string) => grown.find((p: any) => p.id === id);
+  check("restoring removal at the head or tail preserves a split J/L lead and rejoins the sound",
+    near(grownBy(hs.id).in, 2.2) && near(grownBy(ls.id).duration, 2.3) &&
+    [hp, lp].every(([l, r]) => near(grownBy(l.id).start + grownBy(l.id).duration, grownBy(r.id).start)) &&
+    near(grownBy(hp[0].id).offset, -0.3) && near(grownBy(lp[1].id).offset, 2.3), grown);
   { // the detached audio starts after segment 0 ends: its first piece attaches to a later segment and is named after it
     const S4 = join(tmp, "proj-late-audio");
     api.create(S4, { preset: "720p" });
@@ -2373,6 +2390,37 @@ console.log("update_clip speed keeps the source a clip plays; ripple_delete is r
   const [rt, rr] = await del("remove_clip"), [dt, dr] = await del("ripple_delete");
   check("ripple_delete runs remove_clip: the same timeline and results, on a magnetic track and with ripple=true on another",
     JSON.stringify(dt) === JSON.stringify(rt) && JSON.stringify(dr) === JSON.stringify(rr) && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1), dr);
+}
+console.log("restore_range");
+{
+  const q = join(tmp, "restorable");
+  api.create(q, { preset: "720p" });
+  const run = (ops: any[]) => applyLatest(q, ops);
+  const part = (id: string) => (api.openProject(q).load().tracks.flatMap((t: any) => t.clips) as any[]).find((c) => c.id === id);
+  await run([
+    { op: "add_clip", id: "line", track: "overlay", src: join(m, "a.mp4"), at: 2, in: 1, duration: 2, speed: 2 },
+    { op: "add_clip", id: "other", track: "overlay", src: join(m, "b.mp4"), at: 4, duration: 1 },
+    { op: "detach_audio", id: "line" },
+  ]);
+  const seam = (await run([{ op: "remove_range", id: "line", start: 2.5, end: 3 }])).results[0].segments[1];
+  check("interior removal stores the source gap on both pieces, including detached sound",
+    JSON.stringify(part("line").cut_ranges.tail) === '[2,3,"seam"]' && JSON.stringify(part(seam).cut_ranges.head) === '[2,3,"seam"]' &&
+    JSON.stringify(part("aud1").cut_ranges.tail) === '[2,3,"seam"]', part("line"));
+  await run([{ op: "restore_range", id: seam, start: 2, end: 3 }]);
+  check("restoring from the right extends picture and sound, leaves unrelated free clips in place and consumes the marker",
+    near(part("line").duration, 1) && near(part(seam).start, 3) && near(part("other").start, 4) && near(part("aud1").duration, 1) &&
+    !part("line").cut_ranges.tail && !part(seam).cut_ranges.head, [part("line"), part(seam), part("aud1")]);
+  try {
+    await run([{ op: "update_clip", id: "other", set: { name: "should not save" } }, { op: "restore_range", id: seam, start: 2, end: 3 }]);
+    check("restoring twice must fail", false);
+  } catch (e: any) {
+    check("a consumed marker can't be restored twice and failed batches are atomic", e.code === "cut_not_found" && !!e.hint && part("other").name !== "should not save", e);
+  }
+  await run([{ op: "remove_range", id: "line", start: 2, end: 2.25 }]);
+  check("leading removal uses edge provenance, not a fabricated seam", JSON.stringify(part("line").cut_ranges.head) === '[1,1.5,"edge"]', part("line"));
+  await run([{ op: "restore_range", id: "line", start: 1, end: 1.5 }]);
+  check("restoring a leading cut keeps the anchor and expands detached audio backwards in source time",
+    near(part("line").in, 1) && near(part("line").start, 2) && near(part("aud1").in, 1) && near(part(seam).start, 3), part("line"));
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);

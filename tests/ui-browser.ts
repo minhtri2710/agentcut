@@ -1278,6 +1278,19 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await click("#undo");
       check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
+      await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+      await click("#tab-media");
+      await click("#tab-transcript");
+      await js(`document.querySelectorAll("#words .word")[1].click()`);
+      await click("#txcut");
+      await until("word struck through", `!!document.querySelector('#words button.removed s') && document.querySelector('#words button.removed s').textContent === "two"`);
+      const revRestore = load().revision;
+      await js(`document.querySelector("#words button.word").focus()`);
+      const tabbed = await tabTo(`e.matches("#words button.removed")`, 2);
+      await press("Enter", "Enter", 13);
+      check("  at 1024x768 a keyboard-activated struck-through word restores its cut", tabbed && await untilFile((tl) => tl.revision === revRestore + 1 && parts(tl).length === 2 && parts(tl)[0].duration === 1.4 && parts(tl)[1].start === 21.4), parts(load()));
+      await until("restore seen", `${atRev(load().revision)} && !document.querySelector('#words button.removed')`);
+      await viewport(1440);
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
       asr('{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}');
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=500:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);

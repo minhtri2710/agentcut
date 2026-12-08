@@ -161,6 +161,10 @@ export function registerEditOps(h: OpHelpers) {
     }
     if (v.keyframes?.volume) aud.keyframes = { volume: structuredClone(v.keyframes.volume) };
     if (v.group) aud.group = structuredClone(v.group); // the sound belongs to the same expanded compound
+    if (v.cut_ranges) {
+      aud.cut_ranges = structuredClone(v.cut_ranges);
+      delete aud.cut_ranges.detached;
+    }
     tr.clips.push(aud);
     v.muted = true;
     resolve(tl);
@@ -211,6 +215,7 @@ export function registerEditOps(h: OpHelpers) {
       if (aud.keyframes?.volume) v.keyframes = { ...v.keyframes, volume: structuredClone(aud.keyframes.volume) };
       else if (v.keyframes) { delete v.keyframes.volume; if (!Object.keys(v.keyframes).length) delete v.keyframes; }
       if (aud.muted) v.muted = true; else delete v.muted;
+      if (v.cut_ranges) delete v.cut_ranges.detached;
       if (aud.note) v.note = v.note ? `${v.note}\n${aud.note}` : aud.note;
       for (const x of allClips(tl)) { // aud lines up with v exactly, so what followed aud keeps its place and length
         if (x.attach_to === aud.id) x.attach_to = v.id;

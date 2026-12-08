@@ -2,19 +2,21 @@ import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { AudioLines, Scissors } from "lucide-react";
 import { api, ops } from "./api.ts";
-import { clipWords, cutWords } from "./edits.ts";
+import { clipWords, cutWords, removedWords } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { browserKey } from "./keyboard.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
 import { changed, findClip, S, st, V } from "./state.ts";
 import type { ApiError, Clip } from "./types.ts";
+import { findIn, type Found } from "./view.ts";
 import { seek } from "./viewer.tsx";
 
 /** the clip the transcript is of: the selected video/audio clip whose source plays forward at one speed (what remove_range cuts) */
-function txClip(): Clip | null {
-  const c = st.S && st.sel && !V().nested ? findClip(st.sel) : null;
-  return c && (c.type === "video" || c.type === "audio") && c.asset && !c.reverse && !c.freeze && !c.loop && !(c.keyframes && c.keyframes.speed) ? c : null;
+function txClip(): Found | null {
+  const found = st.S && st.sel && !V().nested ? findIn(V().tracks, st.sel) : null;
+  const c = found?.c;
+  return c && (c.type === "video" || c.type === "audio") && c.asset && !c.reverse && !c.freeze && !c.loop && !c.keyframes?.speed ? found : null;
 }
 const keyOf = (c: Clip) => c.asset + "|" + (S().timeline.assets[c.asset] || {}).path;
 
@@ -36,22 +38,27 @@ function cut(c: Clip) {
 }
 
 export function Transcript() {
-  const c = txClip(), tx = c ? st.tx[keyOf(c)] : undefined;
-  if (!c) return <div id="transcript" className="pbody"><EmptyState isCompact icon={ico(AudioLines)} title={t("transcript")} description={t("txPick")} /></div>;
+  const found = txClip();
+  if (!found) return <div id="transcript" className="pbody"><EmptyState isCompact icon={ico(AudioLines)} title={t("transcript")} description={t("txPick")} /></div>;
+  const { c, tr } = found, tx = st.tx[keyOf(c)];
   if (!tx || !tx.words) return (
     <div id="transcript" className="pbody">
       <EmptyState isCompact icon={ico(AudioLines)} title={c.id} description={t("txHint")}
         actions={<Button id="txgo" size="sm" variant="primary" label={tx ? t("txBusy") : t("txGo")} isLoading={!!tx} onClick={() => load(c)} />} />
     </div>
   );
-  const ws = clipWords(c, tx.words), x = st.txSel && st.txSel.id === c.id && ws[st.txSel.a] && ws[st.txSel.b] ? st.txSel : null, sel = x && [Math.min(x.a, x.b), Math.max(x.a, x.b)];
+  const ws = clipWords(c, tx.words), x = st.txSel && st.txSel.id === c.id && ws[st.txSel.a]?.on && ws[st.txSel.b]?.on ? st.txSel : null, sel = x && [Math.min(x.a, x.b), Math.max(x.a, x.b)];
+  const removed = removedWords(c, tr.clips, tx.words);
   return (
     <div id="transcript" className="pbody" onKeyDown={(e) => { if ((e.key === "Delete" || e.key === "Backspace") && sel && !browserKey(e)) { e.preventDefault(); e.stopPropagation(); cut(c); } }}>
       <div className="mut">{t("txHint")}</div>
       <div className="row"><Button id="txcut" size="sm" variant="destructive" icon={ico(Scissors)} label={t("txCut")} isDisabled={!sel} onClick={() => cut(c)} /></div>
       <p id="words">
         {!ws.length && <span className="mut">{t("txNone")}</span>}
-        {ws.map((w, i) => (
+        {ws.map((w, i) => removed[i] ? (
+          <button key={i} type="button" className="word removed" data-i={i} title={t("txRestore", w.text)} aria-label={t("txRestore", w.text)}
+            onClick={() => { void ops([removed[i]!], "restore words in " + c.id).then((r) => { if (r && st.txSel?.id === c.id) { st.txSel = null; changed(); } }); }}><s>{w.text}</s></button>
+        ) : (
           <button key={i} type="button" className={"word" + (w.on ? "" : " off") + (sel && i >= sel[0] && i <= sel[1] ? " pick" : "") + (w.on && st.t >= w.t0 && st.t < w.t1 ? " now" : "")} disabled={!w.on} data-i={i}
             onClick={(e) => { st.txSel = { id: c.id, a: e.shiftKey && x ? x.a : i, b: i }; seek(Math.max(w.t0, 0)); }}>{w.text}</button>
         ))}
