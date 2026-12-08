@@ -58,7 +58,7 @@ function Prop({ c, k, label, min, max, step, def, ro, anim, read = (v) => v, wri
   read?: (v: number) => number; write?: (v: number) => unknown; unit?: string;
 }) {
   const stored = typeof c[k] === "number" ? read(c[k]) : k === "x" || k === "y" ? kfBase(c, k, S().timeline.settings) : def;
-  const field = useFieldDraft(String(+stored.toFixed(3)), (raw) => editOp(c, { [k]: write(draftNum(raw)) }), "update " + c.id);
+  const field = useFieldDraft(String(stored), (raw) => editOp(c, { [k]: write(draftNum(raw)) }), "update " + c.id);
   const v = Number(field.text);
   const animated = !!anim && !!(c.keyframes || {})[anim];
   return (
@@ -236,7 +236,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
 
 /** a colour grade number: merged into the grade by update_clip; the look's value (else the neutral one) is the base, and setting it back clears the override */
 function GradeSlider({ c, k, min, max, base, value, ro, label }: { c: Clip; k: string; min: number; max: number; base: number; value: number; ro: boolean; label: string }) {
-  const field = useFieldDraft(String(+value.toFixed(2)), (raw) => {
+  const field = useFieldDraft(String(value), (raw) => {
     const x = draftNum(raw);
     return editOp(c, { color: { [k]: x === base ? null : +x.toFixed(3) } });
   }, "update " + c.id);
