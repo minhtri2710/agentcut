@@ -75,7 +75,7 @@ export async function embedSubtitles(video: string, cues: Cue[], base?: string, 
   const vtt = codec === "webvtt"; // webvtt is stream-copied from the vtt sidecar (its entities stay); the srt sidecars below are read by ffmpeg's srt reader
   // new names next to the video; nothing exists at them. The sidecar is named like the mux output (a part name of the video, so the next
   // render of it sweeps one a SIGKILL left behind), which hides its format from ffmpeg: it is named with -f.
-  const sub = liveTemp(partSibling(video, base)), tmp = liveTemp(partSibling(video, base));
+  const sub = partSibling(video, base), tmp = partSibling(video, base); void liveTemp;
   // the srt reader (and a SubRip player) reads <tags>, {...} overrides and \N line breaks: an invisible word joiner keeps them literal, as for -->
   createFile(sub, vtt ? formatCues(cues, "vtt") : formatCues(cues.map((q) => ({ ...q, text: q.text.replace(/<|\{|\\(?=[Nn])/g, "$&\u2060") })), "srt"));
   try {
