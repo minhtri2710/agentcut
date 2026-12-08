@@ -5,7 +5,7 @@ import { inp } from "./ffinput.ts";
 import { captionPages, captionWords, pageSpans } from "./captions.ts";
 import { run } from "./proc.ts";
 import { EditError, isRetimed, parseTime, type Timeline, type Track, visibleSpan } from "./model.ts";
-import { commit, createFile, partSibling, removeTemp } from "./safe-write.ts";
+import { commit, createFile, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
 
 export interface Cue { start: number; end: number; text: string; clip: string }
 export const SUB_FORMATS: Record<string, "srt" | "vtt"> = { ".srt": "srt", ".vtt": "vtt" };
@@ -75,7 +75,7 @@ export async function embedSubtitles(video: string, cues: Cue[], base?: string, 
   const vtt = codec === "webvtt"; // webvtt is stream-copied from the vtt sidecar (its entities stay); the srt sidecars below are read by ffmpeg's srt reader
   // new names next to the video; nothing exists at them. The sidecar is named like the mux output (a part name of the video, so the next
   // render of it sweeps one a SIGKILL left behind), which hides its format from ffmpeg: it is named with -f.
-  const sub = partSibling(video, base), tmp = partSibling(video, base);
+  const sub = liveTemp(partSibling(video, base)), tmp = liveTemp(partSibling(video, base));
   // the srt reader (and a SubRip player) reads <tags>, {...} overrides and \N line breaks: an invisible word joiner keeps them literal, as for -->
   createFile(sub, vtt ? formatCues(cues, "vtt") : formatCues(cues.map((q) => ({ ...q, text: q.text.replace(/<|\{|\\(?=[Nn])/g, "$&\u2060") })), "srt"));
   try {
