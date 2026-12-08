@@ -57,8 +57,10 @@ export function kfExpr(kfs: any[], v = "t"): string {
 }
 
 interface Win { base: number; w0: number; w1: number; gain: number; track: Track }
+const fadeWindow = Symbol("fadeWindow");
+type MixClip = Clip & { [fadeWindow]?: { offset: number; duration: number } };
 /** clip c of a compound's nested timeline -> parent time, trimmed to the compound's visible window [w0, w1] */
-function mapClip(c: Clip, w?: Win): Clip | null {
+function mapClip(c: Clip, w?: Win): MixClip | null {
   if (!w) return c;
   const s = parseTime(c.start ?? 0), e = s + parseTime(c.duration), v = visibleSpan(s, e, w.w0, w.w1);
   if (!v) return null;
@@ -66,7 +68,9 @@ function mapClip(c: Clip, w?: Win): Clip | null {
   const head = a - s, tail = e - b, speed = Number(c.speed ?? 1) || 1, ramp = c.keyframes?.speed;
   // a ramped clip skips the ramp's integral over the cut head (a reversed ramp sets its in-point below)
   const skip = !ramp ? (c.reverse ? tail : head) * speed : c.reverse ? 0 : speedIntegral(ramp, head);
-  const m: Clip = { ...c, start: w.base + a - w.w0, duration: b - a, in: parseTime(c.in ?? 0) + skip };
+  const m: MixClip = { ...c, start: w.base + a - w.w0, duration: b - a, in: parseTime(c.in ?? 0) + skip };
+  if ((head > 1e-6 && (c.fade_in || c.fade_out)) || (tail > 1e-6 && c.fade_out))
+    m[fadeWindow] = { offset: head, duration: e - s };
   if (ramp && c.reverse) {
     // the picture shows source lo + duration*speed - integral(t), held at the clip's own `in` (lo) once the ramp has used the segment up: the window enters the reversed segment at `end`
     // and the ramp takes it down to `low` by the window's close, so the sound covers [max(lo, low), end]; a window that enters at or past lo has no sound
@@ -76,17 +80,15 @@ function mapClip(c: Clip, w?: Win): Clip | null {
     m._span = end - m.in;
   }
   if (head > 1e-6) {
-    delete m.fade_in;
     const shift = (kfs: any[]) => parseKfs(kfs).map(([t, v, e]) => [t - head, v, e]);
     if (c.keyframes?.volume) m.keyframes = { ...c.keyframes, volume: shift(c.keyframes.volume) };
     if (ramp) m.keyframes = { ...m.keyframes, speed: shift(ramp) };
   }
-  if (tail > 1e-6) delete m.fade_out;
   return m;
 }
 
 /** Every enabled clip on an unmuted track, compound clips flattened into parent-time clips (audio needs speed 1). */
-function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: Clip; gain: number }> {
+function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: MixClip; gain: number }> {
   for (const t of tracks) {
     if (t.muted) continue;
     const track = w ? { ...w.track, ...t } : t, gain = (w?.gain ?? 1) * Number(t.volume ?? 1);
@@ -103,7 +105,7 @@ function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: C
 }
 
 export function audioSources(tl: Timeline) {
-  const out: { track: Track; clip: Clip; path: string; volume: number }[] = [];
+  const out: { track: Track; clip: MixClip; path: string; volume: number }[] = [];
   for (const { track, clip: c, gain } of flatClips(tl.tracks)) {
     if (!hasSound(c, tl.assets)) continue;
     const a = tl.assets[c.asset], vol = Number(c.volume ?? 1) * gain;
@@ -194,8 +196,11 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     }
     ch.push(`volume=${s.volume.toFixed(4)}`);
     if (c.keyframes?.volume) ch.push(EVAL_FRAME, `volume='${kfExpr(c.keyframes.volume)}':eval=frame`, REFRAME);
+    const fade = c[fadeWindow], fadeSamples = fade ? Math.round(fade.offset * sr) : 0;
+    if (fadeSamples) ch.push(`asetpts=PTS+${fadeSamples}/(${sr}*TB)`);
     if (c.fade_in) ch.push(`afade=t=in:st=0:d=${Number(c.fade_in)}`);
-    if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, dur - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
+    if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, (fade?.duration ?? dur) - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
+    if (fadeSamples) ch.push("asetpts=PTS-STARTPTS");
     // adelay stamps its lead-in silence from an unset pts when its first input frame is late (an in-point > 0 drops the first decoded frames), so a later atrim or amix drops it: restamp by sample count
     ch.push(`adelay=${Math.round(start * sr)}S:all=1`, "asetpts=N/SR/TB");
     const onBus = bus(tr).length > 0;
