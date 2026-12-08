@@ -482,6 +482,20 @@ console.log("retimed compound: the warning names only what plays now but is not 
     && new Set(nested.map((c) => c.id)).size === nested.length && Object.keys(tl.assets).length === 1 && cs[0].in === 0.5 && cs[0].duration === 1 && cs[2].start === 4);
   api.undo(dest, 1, inserted.revision);
   check("undo removes inserted compounds but keeps the library", (await api.info(dest)).duration === 0 && api.listTemplates().length === 2);
+
+  const pictureOnly = await applyLatest(source, [{ op: "save_template", name: "Main and dialogue", ids: ["picture"] }]);
+  const onOverlay = await applyLatest(dest, [col("main", "existing", "blue"), { op: "insert_template", template: pictureOnly.results[0].id, track: "overlay", at: 0 }]);
+  const compound = onOverlay.results[1].id;
+  const opened = (await applyLatest(dest, [{ op: "expand_compound", id: compound }])).results[0];
+  const tracks = api.openProject(dest).load().tracks;
+  const expandedPicture = tracks.find((t) => t.id === "main_1")?.clips.find((c) => c.group?.id === compound);
+  check("expanding a template with only main and dialogue members uses those tracks, not its overlay home",
+    opened.created_tracks.includes("main_1") && expandedPicture?.group?.track === "overlay" &&
+    tracks.find((t) => t.id === "dialogue")?.clips.some((c) => c.attach_to === expandedPicture?.id) &&
+    !tracks.find((t) => t.id === "overlay")?.clips.length, { opened, tracks: tracks.map((t) => t.id) });
+  if (expandedPicture) await applyLatest(dest, [{ op: "update_clip", id: expandedPicture.id, set: { opacity: 0.8 } }]);
+  check("regrouping an expanded template with no home-track member gets the same error as a moved compound",
+    await rejects(() => applyLatest(dest, [{ op: "make_compound", from: compound }]), "home_track_empty"));
 }
 
 console.log(failures() ? `\n${failures()} FAILED` : "\nall compound checks passed");

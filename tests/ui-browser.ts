@@ -1255,6 +1255,11 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await ENTER();
     const compact = `Array.from(document.querySelectorAll("[data-saved-template]")).find((e) => e.textContent.includes("Compact opening"))`;
     check("1024x768: a keyboard save updates the library without editing the project", await until("compact saved", `!!${compact}`) && load().revision === revS + 3);
+    check("1024x768: keyboard save keeps focus on the name field", await js(`document.activeElement.id === "saved-template-name"`));
+    await press("Escape", "Escape", 27);
+    check("1024x768: Escape works straight after a keyboard save", await until("closed after save", `!$("left").offsetWidth && document.activeElement.id === "narrow-templates"`));
+    await ENTER();
+    await until("reopened Templates", `document.activeElement.id === "tab-templates" && !!${compact}`);
     await js(`$("saved-template-track").focus()`);
     check("1024x768: the saved template's Insert action is keyboard-reachable", await tabTo(`e === (${compact})`, 8));
     await ENTER();

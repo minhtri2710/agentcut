@@ -1,6 +1,6 @@
 import { Item } from "@astryxdesign/core/Item";
 import { LayoutTemplate } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ops } from "./api.ts";
 import { libEdit } from "./edits.ts";
 import { t } from "./i18n.ts";
@@ -23,6 +23,7 @@ export function applyLib(kind: string, name: string, c: Clip | null) {
 type Saved = { id: string; name: string; duration: number };
 function SavedTemplates({ off }: { off: boolean }) {
   const [items, setItems] = useState<Saved[]>([]), [busy, setBusy] = useState(false), [target, setTarget] = useState("main");
+  const nameField = useRef<HTMLInputElement>(null);
   const read = (signal?: AbortSignal) => fetch("/api/templates", { signal }).then((r) => r.json()).then((r) => {
     if (!r.ok) throw r.error;
     setItems(r.templates);
@@ -40,6 +41,7 @@ function SavedTemplates({ off }: { off: boolean }) {
     <form className="tpllist" onSubmit={async (e) => {
       e.preventDefault();
       if (off || busy || !ids.length || !st.templateName.trim()) return;
+      nameField.current?.focus();
       setBusy(true);
       const name = st.templateName;
       try {
@@ -50,7 +52,7 @@ function SavedTemplates({ off }: { off: boolean }) {
       } finally { setBusy(false); }
     }}>
       <label htmlFor="saved-template-name">{t("tplName")}</label>
-      <input id="saved-template-name" value={st.templateName} maxLength={120} onChange={(e) => { st.templateName = e.target.value; changed(); }} />
+      <input ref={nameField} id="saved-template-name" value={st.templateName} maxLength={120} onChange={(e) => { st.templateName = e.target.value; changed(); }} />
       <button type="submit" disabled={off || busy || !ids.length || !st.templateName.trim()}>{t("tplSave")}</button>
     </form>
     {items.length > 0 && <div className="tpllist">
