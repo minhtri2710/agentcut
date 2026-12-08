@@ -942,8 +942,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   console.log("review and history panels");
   {
     await viewport(1024, 768);
+    await js(`location.reload()`);
     check("at 1024×768 the panels start collapsed and the tools remain accessible",
-      await js(`$("panel-toggle").getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0`));
+      await until("narrow editor loaded with the tools collapsed", `$("panel-toggle")?.getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0 && !!$("rev").textContent`));
     await click("#panel-toggle");
     await click("#tab-history");
     check("at 1024×768 the collapsed rail opens History and Escape returns focus to its toggle",
