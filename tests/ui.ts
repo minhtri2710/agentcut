@@ -212,6 +212,8 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   const { Renderer } = await import("../src/render.ts");
   const abortDir = join(tmp, "abort-ui"), made0 = api.create(abortDir, { preset: "square" });
   await api.apply(abortDir, [{ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2 }], { revision: made0.revision });
+  const uncached = await api.frameImage(abortDir, 0.5, { scale: 0.25, signal: AbortSignal.abort() }).then((r) => r, (e) => e);
+  check("an already aborted frame request without the Renderer cache renders nothing", (uncached as any)?.name === "AbortError", String(uncached));
   const abortUi = await startUi(abortDir, { port: 0 });
   const draw = Renderer.prototype.frame, AC = globalThis.AbortController;
   let drawn = 0, made = 0, aborts = 0, open = () => {}, reached = () => {};
