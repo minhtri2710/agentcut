@@ -52,6 +52,10 @@ export const changed = () => redraw();
 
 export const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
+export function inspectorDirty() {
+  return $<HTMLTextAreaElement>("insp").value !== st.inspBase || !!$("side").querySelector("[data-field-draft]");
+}
+
 export const S = (): State => st.S!;
 export const V = (): View => st.V!;
 export const total = (): number => (st.S ? st.S.duration : 0);

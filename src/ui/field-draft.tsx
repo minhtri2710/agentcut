@@ -44,7 +44,7 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
   return {
     text: draft?.text ?? current, edit, commit, saving, hasDraft: !!draft,
     discard: () => { setDraft(null); setError(null); },
-    feedback: status && <div className="field-feedback">
+    feedback: status && <div className="field-feedback" data-field-draft={draft ? true : undefined}>
       <span role="status">{t(status)}</span>
       {draft && blocked && <div>{t("fieldAnimated")}</div>}
       {conflict && <div>

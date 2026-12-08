@@ -99,6 +99,8 @@ check("  not gzipped when the browser refuses it (gzip;q=0)", (await raw(assetUr
 check("  an asset of no build is 404, an Object property name too", (await raw("/assets/app.000000000000.js")).status === 404 && (await raw("/assets/constructor")).status === 404);
 check("served editor exposes a compact Review button and responsive tool panel", pageJs.body.toString().includes('id:"compactreview"')
   && pageJs.body.toString().includes('"aria-controls":"left"') && /#main\[data-tools-open\]\s+#left/.test(pageCss.body.toString()));
+check("served editor marks inspector field drafts and queries the marker before changing selection",
+  pageJs.body.toString().includes('"data-field-draft":') && pageJs.body.toString().includes('querySelector("[data-field-draft]")'));
 const st0 = await raw("/api/state");
 const st = await jget("/api/state");
 check("state has timeline + revision + history", st.j.ok && st.j.revision === r0 + N && st.j.timeline.tracks.length > 0 && Array.isArray(st.j.history.undo), st.j);

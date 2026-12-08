@@ -7,7 +7,7 @@ import { hist } from "./history.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
-import { $, changed, findClip, openPath, select, st } from "./state.ts";
+import { changed, findClip, inspectorDirty, openPath, select, st } from "./state.ts";
 import type { ApiError, Dict, HistoryEntry } from "./types.ts";
 import { seek } from "./viewer.tsx";
 
@@ -24,7 +24,7 @@ function goTo(f: Dict) {
   const time = f.evidence?.t ?? f.t, clip = f.evidence?.clip_id ?? f.id;
   if (time !== undefined) seek(time);
   if (!clip || (!st.path.length && clip === st.sel)) return;
-  if ($<HTMLTextAreaElement>("insp").value !== st.inspBase) {
+  if (inspectorDirty()) {
     show("err", t("reviewDraft"));
     return;
   }
