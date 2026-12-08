@@ -7,10 +7,14 @@ import { ensureDir, notWritable } from "./safe-write.ts";
 
 interface Record { revision: number; config: string; findings: Finding[] }
 
-function matches(a: Finding, b: Finding, tolerance: number) {
+function captionKeys(f: Finding, live?: Set<string>) {
+  return f.caption_page_key && live?.has(f.caption_page_key) ? [f.caption_page_key] : f.caption_page_words;
+}
+
+function matches(a: Finding, b: Finding, tolerance: number, live?: Set<string>) {
   if (a.type !== b.type || a.id !== b.id) return false;
   if (a.type === "low_text_contrast" && a.caption_page_words && b.caption_page_words)
-    return a.caption_page_words.some((word) => b.caption_page_words!.includes(word));
+    return captionKeys(b, live)!.some((key) => key === a.caption_page_key || a.caption_page_words!.includes(key));
   if (a.type === "text_over_face" && a.picture_id && b.picture_id && a.picture_id !== b.picture_id) return false;
   if (a.type.startsWith("validation_") && a.message !== b.message) return false;
   if (a.id && ["text_unsafe", "text_too_short", "shot_too_short", "shot_too_long", "cut_off_beat", "low_text_contrast"].includes(a.type)) return true;
@@ -33,7 +37,8 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
   const tolerance = 1.5 / Number(tl.settings.fps);
   for (const f of findings) {
     let match = -1;
-    for (let i = 0; i < prior.length; i++) if (matches(f, prior[i], tolerance) && (match < 0 || Math.abs(prior[i].t - f.t) < Math.abs(prior[match].t - f.t))) match = i;
+    const live = f.id ? visibleCaptionWords.get(f.id) : undefined;
+    for (let i = 0; i < prior.length; i++) if (matches(f, prior[i], tolerance, live) && (match < 0 || Math.abs(prior[i].t - f.t) < Math.abs(prior[match].t - f.t))) match = i;
     if (match < 0) diff.new.push(f);
     else { prior.splice(match, 1); diff.unchanged.push(f); }
   }
@@ -41,7 +46,7 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
   for (const f of prior) {
     const checked = f.id ? contrast.get(f.id) : undefined;
     const live = f.id ? visibleCaptionWords.get(f.id) : undefined;
-    const surviving = live && f.caption_page_words?.filter((word) => live.has(word));
+    const surviving = live && captionKeys(f, live)?.filter((word) => live.has(word));
     const insufficient = f.id && existing.has(f.id) && (f.type === "low_text_contrast"
       ? checked !== null && !surviving?.every((word) => checked?.has(word))
       : f.type === "text_over_face" ? (f.picture_id ? uncheckedFaces.get(f.id)?.has(f.picture_id) : uncheckedFaces.has(f.id))

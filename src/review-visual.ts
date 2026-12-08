@@ -118,19 +118,24 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
   const requested = new Map<number, Set<string>>();
   const layers = r.layers.filter((L) => TEXTY.has(L.type));
   const layerById = new Map(layers.map((L) => [L.c.id, L]));
-  const captionPages = new Map<string, { a: number; b: number; words: string[] }[]>();
+  const captionPages = new Map<string, { a: number; b: number; words: string[]; key: string }[]>();
   const visibleCaptionWords = new Map<string, Set<string>>();
   for (const L of layers) if (enabled && L.type === "captions") {
     const cin = Number(L.c._caption_in) || 0;
+    const texts = L.pages.map((page) => JSON.stringify(page.map((j) => L.words[j].text)));
+    const counts = new Map<string, number>(), positions = new Map<string, number>();
+    for (const text of texts) counts.set(text, (counts.get(text) ?? 0) + 1);
     const pages = L.spans.flatMap(([start, end], i) => {
+      const text = texts[i], position = positions.get(text) ?? 0;
+      positions.set(text, position + 1);
       const a = Math.max(0, start), b = Math.min(L.dur, end);
       if (b - a <= 1e-9) return [];
       const words = L.pages[i].map((j) => L.words[j]).filter((w) => w.end > 0 && w.start < L.dur)
         .map((w) => JSON.stringify([round6(cin + w.start), round6(cin + w.end), w.text]));
-      return [{ a, b, words }];
+      return [{ a, b, words, key: JSON.stringify([text, position, counts.get(text)]) }];
     });
     captionPages.set(L.c.id, pages);
-    visibleCaptionWords.set(L.c.id, new Set(pages.flatMap((p) => p.words)));
+    visibleCaptionWords.set(L.c.id, new Set(pages.flatMap((p) => [p.key, ...p.words])));
   }
   const samples = (L: Layer) => (L.type === "text" ? [0.2, 0.5, 0.8].map((p) => L.dur * p) :
     (captionPages.get(L.c.id) ?? []).map(({ a, b }) => (a + b) * 0.5));
@@ -140,7 +145,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     if (!requested.has(q)) requested.set(q, new Set());
     requested.get(q)!.add(id);
   }
-  const memokey = key && requested.size ? reviewDigest([key, "contrast-v7"]) : undefined;
+  const memokey = key && requested.size ? reviewDigest([key, "contrast-v8"]) : undefined;
   const file = join(r.root, ".agentcut", "cache", "review-frames.json");
   const imageDir = join(r.root, "previews", "review"), written: string[] = [];
   const saved = memokey ? readReviewFile<{ key: string; memo: VisualMemo }>(r.root, file) : undefined;
@@ -177,7 +182,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
       if (L.type !== "captions") checked.set(id, null);
       else if (page) {
         const words = checked.get(id) ?? [];
-        words.push(...page.words);
+        words.push(page.key, ...page.words);
         checked.set(id, words);
       }
       const findingKey = page ? JSON.stringify([id, page.a, page.b]) : id;
@@ -190,7 +195,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
         cv.getContext("2d").drawImage(frame, ...crop, 0, 0, crop[2], crop[3]);
       }
       best.set(findingKey, { ratio, image: cv, finding: { type: "low_text_contrast", id, t: rounded(t), ratio: +ratio.toFixed(2),
-        ...(page?.words.length && { caption_page_words: page.words }),
+        ...(page && { caption_page_key: page.key, caption_page_words: page.words }),
         message: `${id} has low text contrast (~${ratio.toFixed(1)}:1) against the picture`,
         hint: "try a dark background box, contrasting stroke or shadow, then review again",
         evidence: { clip_id: id, t: rounded(t), path: canWrite ? file : null, kind: "crop" } } });

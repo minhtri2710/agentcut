@@ -555,6 +555,11 @@ console.log("review: history, rendered text contrast and speech pacing");
     first.findings.filter(low).length === 1 && second.findings.filter(low).length === 2 &&
       second.diff.unchanged.filter(low).length === 1 && second.diff.new.filter(low).length === 1 && !second.diff.resolved.some(low),
     { first: first.findings.filter(low), second: second.findings.filter(low), resolved: second.diff.resolved.filter(low) });
+  await applyLatest(d, [{ op: "update_clip", id: "repeat", set: { words: words.map((w) => ({ ...w, start: w.start + 0.3, end: w.end + 0.3 })) } }]);
+  const retimed = await api.review(d, opts);
+  check("retiming every word keeps both same-text caption page failures unchanged",
+    retimed.diff.unchanged.filter(low).length === 2 && !retimed.diff.new.some(low) && !retimed.diff.resolved.some(low),
+    { unchanged: retimed.diff.unchanged.filter(low), resolved: retimed.diff.resolved.filter(low) });
 }
 {
   const d = join(tmp, "review-caption-budget");

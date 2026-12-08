@@ -71,6 +71,7 @@ export interface Finding {
   type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string; wpm?: number; ratio?: number;
   picture_id?: string;
   caption_page_words?: string[];
+  caption_page_key?: string;
   evidence?: { clip_id: string | null; t: number; path: string | null; kind: "preview" | "crop" };
   fix?: { op: string; id: string; start: number; end: number };
 }
