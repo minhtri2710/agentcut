@@ -1259,9 +1259,10 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await press("Escape", "Escape", 27);
     check("1024x768: Escape works straight after a keyboard save", await until("closed after save", `!$("left").offsetWidth && document.activeElement.id === "narrow-templates"`));
     await ENTER();
-    await until("reopened Templates", `document.activeElement.id === "tab-templates" && !!${compact}`);
+    const compactAction = `(${compact})?.querySelector('button:not([aria-disabled="true"]):not(:disabled)')`;
+    await until("reopened Templates", `document.activeElement.id === "tab-templates" && !!${compactAction}`);
     await js(`$("saved-template-track").focus()`);
-    check("1024x768: the saved template's Insert action is keyboard-reachable", await tabTo(`e === (${compact})`, 8));
+    check("1024x768: the saved template's Insert action is keyboard-reachable", await tabTo(`e === (${compactAction})`, 8));
     await ENTER();
     check("1024x768: a keyboard insert adds the saved compound", await untilFile((tl) => tl.revision === revS + 4 && mainOf(tl).some((c: any) => c.type === "compound" && c.name === "Compact opening")));
     await until("compact insert seen", atRev(load().revision));
