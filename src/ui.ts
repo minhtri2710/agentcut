@@ -530,7 +530,7 @@ function pipe(rs: ReturnType<typeof createReadStream>, res: ServerResponse) {
   rs.pipe(res);
 }
 
-function thumbnail(abs: string, t: number, alpha: boolean, facts?: VideoFacts, fps?: number | null): Promise<Buffer> {
+function thumbnail(abs: string, t: number, alpha: boolean, facts?: VideoFacts & { codec?: string }, fps?: number | null): Promise<Buffer> {
   return limitThumb(async () => {
     const ss = seekArgs(t, facts, fps);
     const decoder = alphaDecoder(facts?.codec, alpha, abs);
