@@ -1287,7 +1287,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const revRestore = load().revision;
       await js(`document.querySelector("#words button.word").focus()`);
       const tabbed = await tabTo(`e.matches("#words button.removed")`, 2);
-      await press("Enter", "Enter", 13);
+      await ENTER();
       check("  at 1024x768 a keyboard-activated struck-through word restores its cut", tabbed && await untilFile((tl) => tl.revision === revRestore + 1 && parts(tl).length === 2 && parts(tl)[0].duration === 1.4 && parts(tl)[1].start === 21.4), parts(load()));
       await until("restore seen", `${atRev(load().revision)} && !document.querySelector('#words button.removed')`);
       await viewport(1440);
