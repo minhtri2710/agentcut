@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { api, appliedText } from "./api.ts";
+import { api, appliedText, showQueuedProposal } from "./api.ts";
 import { t } from "./i18n.ts";
 import { fail, show } from "./messages.ts";
 import { S } from "./state.ts";
@@ -26,6 +26,11 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
     try {
       const baseRevision = keepMine || (d.revision < revision && d.base === current) ? revision : d.revision;
       const result = await api("/api/ops", { ops: [build(text)], label, revision: baseRevision });
+      if (result.proposed) {
+        setSaved(null); setDraft(null);
+        showQueuedProposal();
+        return;
+      }
       setSaved({ text, revision: result.revision });
       setDraft(null);
       show("ok", appliedText(result));

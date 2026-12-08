@@ -21,13 +21,14 @@ import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
 
 const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
-type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
+type MarkSplit = (source: Clip, pieces: Clip[]) => void;
+type OpFn = (p: Project, tl: Timeline, a: Dict, markSplit?: MarkSplit) => Dict | Promise<Dict>;
 export const OPS: Record<string, { fn: OpFn; doc: string; args: Dict }> = {};
 /** The argument names an op declares: a key "a|b" declares both; "..." makes the op open (any key, which the op checks itself). */
 type ArgNames<K extends string> = K extends `${infer H}|${infer T}` ? H | ArgNames<T> : K;
 type OpArgs<A> = "..." extends keyof A ? Dict : { [K in ArgNames<keyof A & string>]?: any };
 /** `a` is typed from the declared args, so reading an undeclared key is a compile error. */
-const op = <A extends Dict>(name: string, doc: string, args: A, fn: (p: Project, tl: Timeline, a: OpArgs<A>) => Dict | Promise<Dict>) => { OPS[name] = { fn: fn as OpFn, doc, args }; };
+const op = <A extends Dict>(name: string, doc: string, args: A, fn: (p: Project, tl: Timeline, a: OpArgs<A>, markSplit?: MarkSplit) => Dict | Promise<Dict>) => { OPS[name] = { fn: fn as OpFn, doc, args }; };
 
 /** The names op `name` declares ("a|b" is both). "..." is not a name: it marks an op that checks the rest itself. */
 const argNames = (name: string) => Object.keys(OPS[name].args).flatMap((k) => k.split("|")).filter((k) => k !== "...");
@@ -45,11 +46,57 @@ function parseAt(tl: Timeline, v: unknown): number {
 
 // ---------------------------------------------------------------- media
 /** The existing file `path` names: absolute, or relative to the current directory or the project. */
+function mediaPath(p: Project, path: string): string {
+  const src = absPath(path), fallback = presolve(p.root, path);
+  return !existsSync(src) && existsSync(fallback) ? fallback : src;
+}
+
 function mediaSource(p: Project, path: string): string {
-  let src = absPath(path);
-  if (!existsSync(src) && existsSync(join(p.root, path))) src = join(p.root, path);
+  const src = mediaPath(p, path);
   if (!existsSync(src)) throw new EditError(`file not found: ${path}`, "not_found", "use an absolute path, or a path relative to the current directory or the project folder");
   return src;
+}
+
+export function bindOpPaths(p: Project, tl: Timeline, op: Dict): Dict {
+  if (!op || typeof op !== "object") return op;
+  const media = (v: unknown) => typeof v === "string" && v ? mediaPath(p, v) : v;
+  const file = (v: unknown) => typeof v === "string" && v ? absPath(v) : v;
+  const assetOrFile = (v: unknown) => typeof v === "string" && !own(tl.assets, v) ? media(v) : v;
+  const fields = (args: Dict, keys: string[], path: (v: unknown) => unknown) => {
+    const out = { ...args };
+    for (const key of keys) if (Object.hasOwn(out, key)) out[key] = path(out[key]);
+    return out;
+  };
+  const captions = (args: Dict) => fields(fields(args, ["srt"], file), ["transcribe"], assetOrFile);
+  const clip = (a: Dict) => {
+    const out = fields(fields(a, ["src"], media), ["srt"], file);
+    if (Array.isArray(out.filters)) out.filters = out.filters.map((f: Dict) => f?.type === "lut" ? fields(f, ["path"], file) : f);
+    return out;
+  };
+  switch (op.op) {
+    case "import_media": case "relink_asset": return fields(op, ["path"], media);
+    case "add_clip": return clip(op);
+    case "update_clip": {
+      const bind = (a: Dict) => fields(fields(a, ["src"], media), ["srt"], file);
+      return op.set && typeof op.set === "object" && !Array.isArray(op.set) ? { ...op, set: bind(op.set) } : bind(op);
+    }
+    case "add_sequence": return { ...op,
+      ...(op.defaults && { defaults: clip(op.defaults) }),
+      ...(Array.isArray(op.items) && { items: op.items.map((it: Dict | string) => typeof it === "string" ? media(it) : it && clip(it)) }) };
+    case "add_captions": return captions(op);
+    case "add_voiceover": return op.captions && typeof op.captions === "object" && !Array.isArray(op.captions)
+      ? { ...op, captions: captions(op.captions) } : op;
+    case "snap_to_beats": return fields(op, ["beats"], assetOrFile);
+    case "apply_template": {
+      const template = own(TEMPLATES, op.name), out = { ...op };
+      for (const [k, spec] of Object.entries(template?.args ?? {})) {
+        if (spec.kind === "media" && Array.isArray(out[k])) out[k] = out[k].map(assetOrFile);
+        else if (Object.hasOwn(out, k) && (spec.kind === "visual" || spec.kind === "audio")) out[k] = assetOrFile(out[k]);
+      }
+      return out;
+    }
+    default: return op;
+  }
 }
 
 /** The asset record of the media file `src`, probed first so that a file that is not media leaves nothing in media/; copy puts it into media/ (staged, dropped with a batch that is not saved). */
@@ -137,11 +184,11 @@ op("remove_asset", "Remove an asset (force=true also removes clips using it).", 
 
 // ---------------------------------------------------------------- settings / tracks
 op("set_settings", "Change canvas/output settings. effects: whole-frame effects (letterbox, grain, vignette...).",
-  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", effects: "list", name: "project name" },
+  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", sample_rate: "Hz (48000)", effects: "list", name: "project name", review_over: "deleted clip seconds before review (default 30)", review_pieces: "split pieces before review (default 20)" },
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win
-    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"] as const) if (k in a) st[k] = a[k];
+    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects", "review_over", "review_pieces"] as const) if (k in a) st[k] = a[k];
     if (a.name) tl.name = a.name;
     return { settings: st };
   });
@@ -611,13 +658,14 @@ function splitAt(tl: Timeline, id: string, t: number): [Clip, Clip, Track, numbe
   return [c, right, tr, ci];
 }
 
-op("split_clip", "Split a clip at a timeline time; returns the new right-hand clip id.", { id: "clip id", at: "timeline seconds" }, (p, tl, a) => {
+op("split_clip", "Split a clip at a timeline time; returns the new right-hand clip id.", { id: "clip id", at: "timeline seconds" }, (p, tl, a, markSplit) => {
   const [l, r] = splitAt(tl, a.id, parseAt(tl, a.at));
+  markSplit?.(l, [l, r]);
   return { left: l.id, right: r.id };
 });
 
 op("freeze_frame", "Freeze the frame at a timeline time for `duration` seconds (CapCut 'Freeze'). Later clips on a magnetic track are pushed back.",
-  { id: "video clip id", at: "timeline seconds", duration: "s (2)" }, (p, tl, a) => {
+  { id: "video clip id", at: "timeline seconds", duration: "s (2)" }, (p, tl, a, markSplit) => {
     const [, , c0] = findClip(tl, a.id);
     if (c0.type !== "video") throw new EditError("freeze_frame needs a video clip", "bad_type");
     const t = parseAt(tl, a.at), s = clipStart(c0), e = s + clipDur(c0);
@@ -625,7 +673,11 @@ op("freeze_frame", "Freeze the frame at a timeline time for `duration` seconds (
     const atStart = t <= s + 1e-3; // a freeze of the first frame plays before the clip
     const srcT = sourceAt(c0, Math.min(clipDur(c0), Math.max(0, t - s)), "freeze_frame");
     let insertAfter = c0;
-    if (!atStart && t < e - 1e-3) insertAfter = splitAt(tl, a.id, t)[0];
+    if (!atStart && t < e - 1e-3) {
+      const [left, right] = splitAt(tl, a.id, t);
+      insertAfter = left;
+      markSplit?.(c0, [left, right]);
+    }
     const [tr] = findClip(tl, insertAfter.id);
     const fz: Clip = { ...structuredClone(c0), id: newId(tl, "frz"), in: round6(srcT), duration: round6(parseTime(a.duration ?? 2)), freeze: true };
     for (const k of ["transition", "enter", "exit", "keyframes", "fade_in", "fade_out", "reverse"]) delete fz[k];
@@ -773,7 +825,7 @@ async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, time
 }
 op("add_captions", "Add animated captions from word timings, .srt/.vtt, or by transcribing media (needs whisper). preset: tiktok (default), bold_pop, pill, clean, reveal, neon.",
   { words: "[{text,start,end}]", srt: "path", transcribe: "media path or asset id; where clips on the timeline play that media the words follow them (see GUIDE), else they are media seconds from at", transcribe_range: "[start, end] seconds of the media to transcribe: only the speech; silences are left out, but whisper may invent text over a long music-only stretch and times words early after a music lead-in", language: "for transcribe", preset: "caption preset", track: "captions", at: "start (0); refused with a transcribe of media that plays on the timeline", style: "karaoke|word|reveal|line", "...": "text style overrides" },
-  addCaptions);
+  (p, tl, a) => addCaptions(p, tl, a));
 
 op("add_voiceover", "Text-to-speech into media/ (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>' for an OpenAI-compatible server; see list_voices (CLI: agentcut voices)), placed on the voice track. captions=true (or a caption preset name) adds timed captions. Each sentence is synthesized separately (one request per sentence for openai; rate applies to each), so captions follow the real sentence timing. piper runs with ORT_DISABLE_TELEMETRY=1.",
   { text: "script", voice: "voice name, optionally provider-prefixed", rate: "words/min", track: "voice", at: "start (default end of voice track)", captions: "bool | preset name | caption fields" }, async (p, tl, a) => {
@@ -931,7 +983,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
 }
 
 op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapCut 'remove pauses'): the clip becomes its speech segments; a video's detached audio is cut into the same segments.",
-  { id: "clip id", noise_db: "-35", min_silence: "s (0.4)", padding: "s kept around speech (0.1)" }, (p, tl, a) => {
+  { id: "clip id", noise_db: "-35", min_silence: "s (0.4)", padding: "s kept around speech (0.1)" }, (p, tl, a, markSplit) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_silence needs a video or audio clip", "bad_type");
     resolve(tl);
@@ -946,13 +998,14 @@ op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapC
     }
     if (!segs.length) throw new EditError("no speech found with these settings", "no_speech", "raise noise_db (e.g. -30) or lower min_silence");
     const ids = keepSegments(tl, tr, ci, c, la, segs);
+    markSplit?.(c, tr.clips.slice(ci, ci + ids.length));
     resolve(tl);
     const kept = segs.reduce((x, [s, e]) => x + e - s, 0);
     return { segments: ids, kept_seconds: +(kept / speed).toFixed(3), removed_seconds: +((cout - cin - kept) / speed).toFixed(3) };
   });
 
 op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing: the time span of words): the clip becomes what is before and after it, back to back from its start; a video's detached audio is cut the same way.",
-  { id: "clip id", start: "timeline seconds", end: "timeline seconds" }, (p, tl, a) => {
+  { id: "clip id", start: "timeline seconds", end: "timeline seconds" }, (p, tl, a, markSplit) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_range needs a video or audio clip", "bad_type");
     resolve(tl);
@@ -964,6 +1017,7 @@ op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing:
     const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0), src = (t: number) => round6(cin + (Math.min(ce, Math.max(cs, t)) - cs) * speed);
     const segs = [[cin, src(from)], [src(to), src(ce)]].filter(([x, y]) => y - x > 1e-3);
     const ids = keepSegments(tl, tr, ci, c, la, segs);
+    markSplit?.(c, tr.clips.slice(ci, ci + ids.length));
     resolve(tl);
     return { segments: ids, removed_seconds: round6(Math.min(ce, to) - Math.max(cs, from)) };
   });
@@ -1046,10 +1100,30 @@ function keepPlaced(prior: Timeline, work: Timeline) {
     throw new EditError(`track '${id}' is locked`, "locked", `update_track id=${id} set={locked: false} first`);
 }
 
-function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
+export type EditImpact = { seconds: number; pieces: number };
+export type PrepareOp = (op: Dict, timeline: Timeline, index: number) => Dict;
+const shrinks = new Set(["remove_clip", "remove_track", "remove_asset", "trim_clip", "update_clip", "replace_timeline", "j_cut", "l_cut", "roll_edit", "slide_clip", "snap_to_beats"]);
+const durations = (tl: Timeline) => new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, clipDur(c)] as const)));
+
+function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, prepare?: PrepareOp): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
   const work = structuredClone(tl);
   const results: Dict[] = [];
-  for (const [i, o] of ops.entries()) {
+  let splitPieces: WeakSet<Clip> | undefined;
+  const markSplit: MarkSplit | undefined = impact && ((source, pieces) => {
+    if (splitPieces && pieces.length === 1 && source.type === "compound") {
+      const copies = allClips(pieces[0].tracks ?? []);
+      for (const child of allClips(source.tracks ?? [])) {
+        const copy = copies.next();
+        if (copy.done) break;
+        if (splitPieces.has(child)) splitPieces.add(copy.value);
+      }
+    }
+    if (pieces.length < 2 && !splitPieces?.has(source)) return;
+    splitPieces ??= new WeakSet();
+    for (const piece of pieces) splitPieces.add(piece);
+  });
+  for (const [i, raw] of ops.entries()) {
+    const o = prepare ? prepare(raw, work, i) : raw;
     if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
     const name: string = own(ALIASES, o.op) ?? o.op, def = own(OPS, name);
     if (!def) { const s = suggest(o.op, Object.keys(OPS)); throw new EditError(`ops[${i}]: unknown op '${o.op}'`, "unknown_op", `${s ? `did you mean '${s}'? ` : ""}ops: ${Object.keys(OPS).join(", ")}`, `ops[${i}]`); }
@@ -1058,9 +1132,18 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
       refuseProtoKeys(args);
       if (!("..." in def.args)) refuseUnknown(Object.keys(args), argNames(name), name);
       const before = lockedClips(work), magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])), prior = before.size ? structuredClone(work) : null;
-      results.push({ op: name, ...yield def.fn(p, work, args) });
+      const lengths = impact && shrinks.has(name) ? durations(work) : undefined;
+      const result: Dict = { op: name, ...yield def.fn(p, work, args, markSplit) };
+      results.push(result);
       keepLocked(before, lockedClips(work, true, magnetic));
       if (prior) keepPlaced(prior, work);
+      if (impact) {
+        if (name === "remove_range" || name === "remove_silence") impact.seconds += result.removed_seconds ?? 0;
+        else if (lengths) {
+          const remain = durations(work);
+          for (const [id, d] of lengths) impact.seconds += Math.max(0, d - (remain.get(id) ?? 0));
+        }
+      }
     } catch (e: any) {
       if (e instanceof EditError) { e.path = e.path ? `ops[${i}](${name})${e.path.startsWith(".") ? "" : " "}${e.path}` : `ops[${i}](${name})`; throw e; }
       if (e instanceof TypeError && /undefined|null/.test(e.message)) throw new EditError(`ops[${i}](${name}): missing or invalid argument`, "missing_arg", `${name} takes: ${Object.keys(def.args).join(", ")}`, `ops[${i}]`);
@@ -1068,11 +1151,12 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
     }
   }
   resolve(work);
+  if (impact && splitPieces) for (const c of allClips(work.tracks)) if (splitPieces.has(c)) impact.pieces++;
   return [work, results];
 }
 
-export async function applyOps(p: Project, tl: Timeline, ops: Dict[]): Promise<[Timeline, Dict[]]> {
-  const steps = opSteps(p, tl, ops);
+export async function applyOps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, prepare?: PrepareOp): Promise<[Timeline, Dict[]]> {
+  const steps = opSteps(p, tl, ops, impact, prepare);
   let step = steps.next();
   while (!step.done) {
     let result: Dict;

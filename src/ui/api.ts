@@ -1,6 +1,6 @@
 import { droppedNote, fail, NO_STATE, show } from "./messages.ts";
 import { t } from "./i18n.ts";
-import { st } from "./state.ts";
+import { changed, st } from "./state.ts";
 import type { Dict, Op } from "./types.ts";
 
 /** POST JSON; resolves with the body when it says ok, rejects with its error */
@@ -17,11 +17,16 @@ export function stamped(path: string, body: Dict): Promise<Dict> {
 /** the message an applied batch shows: its revision, the errors that remain, and what the history cap deleted */
 export const appliedText = (r: Dict) => t("applied", r.revision) + (r.errors ? t("errorsRemain", r.errors) : "") + droppedNote(r);
 
+export function showQueuedProposal() {
+  st.tab = "proposals"; st.panelOpen = "proposals"; show("ok", t("proposalQueued")); changed();
+}
+
 /** every edit goes out stamped. Resolves undefined when the edit failed (the error is shown). */
 /** revision: the one the edit was computed from, when that is not the page's current one (an answer the server measured at a revision) */
 export function ops(list: Op[], label?: string, revision?: number): Promise<Dict | undefined> {
   return (revision === undefined ? stamped("/api/ops", { ops: list, label }) : api("/api/ops", { ops: list, label, revision })).then((r): Dict | undefined => {
-    show("ok", appliedText(r));
+    if (r.proposed) { showQueuedProposal(); return undefined; }
+    else show("ok", appliedText(r));
     return r;
   }, (e) => { fail(e); return undefined; });
 }

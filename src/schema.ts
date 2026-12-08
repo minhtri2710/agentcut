@@ -347,6 +347,8 @@ export const TRACK_FIELDS: FieldTable = {
   ...Object.fromEntries(Object.entries(AUDIO_FX_FIELDS).map(([k, [t, d]]) => [k, [t, `${d} (${(PER_CLIP_KEYS as readonly string[]).includes(k) ? "applied to each clip without its own" : "applied to the track mix"})`]])),
 };
 export const SETTINGS_FIELDS: FieldTable = {
+  review_over: [T("number"), "propose batches deleting more than this many clip seconds (default 30)"],
+  review_pieces: [T("number"), "propose batches splitting into more than this many pieces (default 20)"],
   width: [T("number"), "canvas width px"], height: [T("number"), "canvas height px"], fps: [T("number"), "frames per second"],
   background: [T("string"), "canvas colour"], duration: [T("number", "null"), "force total duration"],
   loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],

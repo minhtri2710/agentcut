@@ -67,7 +67,7 @@ export function registerCompoundOps(h: OpHelpers) {
     "top-level clip and gap that expand_compound stamped with that compound id (field group; it survives split_clip), gives the compound that id and " +
     "name, and clears the stamps. Rebuild inner groups first (inner_expanded otherwise).",
     { ids: "clip ids or refs like 'main#1' (first one picks the track); or use from", from: "id of an expanded compound: regroup the clips its expand_compound stamped (instead of ids)",
-      id: "compound id (auto cmpN; with from: that id)", name: "label (with from: the compound's old name)" }, (p, tl, a) => {
+      id: "compound id (auto cmpN; with from: that id)", name: "label (with from: the compound's old name)" }, (p, tl, a, markSplit) => {
       resolve(tl);
       const refs: unknown[] = Array.isArray(a.ids) ? a.ids : typeof a.ids === "string" ? a.ids.split(",") : [];
       if (a.from !== undefined && refs.length) throw new EditError("pass either 'ids' or 'from', not both", "bad_arg", "ids groups the clips you list; from regroups an expanded compound");
@@ -94,7 +94,8 @@ export function registerCompoundOps(h: OpHelpers) {
         if (tr.magnetic && i1 - i0 + 1 !== idx.length)
           throw new EditError(`selected clips on magnetic track '${tr.id}' are not contiguous`, "not_contiguous", `select a contiguous run, e.g. ${tr.clips.slice(i0, i1 + 1).map((c) => c.id).join(", ")}`);
         const clips = idx.map((i) => {
-          const n = structuredClone(tr.clips[i]);
+          const source = tr.clips[i], n = structuredClone(source);
+          markSplit?.(source, [n]);
           n.start = round6(clipStart(n) - s0);
           delete n.until_end; delete n.group;
           if (tr.magnetic || (n.attach_to && !sel.has(n.attach_to))) detach(n);
@@ -131,7 +132,7 @@ export function registerCompoundOps(h: OpHelpers) {
 
   h.op("expand_compound", "Break a compound clip apart: its nested clips go back onto the same-id tracks (created if missing) at their current " +
     "timeline positions, trimmed to the visible part (in/duration). On the compound's magnetic track they are spliced in its place (gaps fill holes). " +
-    "Every clip and gap it places gets a `group` stamp {id, name, track, parent?} (parent = the stamp the expanded compound itself carried); make_compound from=<id> regroups them, and the rebuilt compound takes that parent stamp back. The compound's volume, muted and enabled go to its clips; layer fields that act on its picture (effects, opacity, mask, ...), until_end, pending, and a transition on a non-magnetic track or with none of its clips back on its storyline are refused (layer_properties; values that change nothing, like opacity 1, are fine). On another storyline the clips take the gap make_compound left there, else a new track just above it. Needs speed 1.", { id: "compound clip id or ref" }, (p, tl, a) => {
+    "Every clip and gap it places gets a `group` stamp {id, name, track, parent?} (parent = the stamp the expanded compound itself carried); make_compound from=<id> regroups them, and the rebuilt compound takes that parent stamp back. The compound's volume, muted and enabled go to its clips; layer fields that act on its picture (effects, opacity, mask, ...), until_end, pending, and a transition on a non-magnetic track or with none of its clips back on its storyline are refused (layer_properties; values that change nothing, like opacity 1, are fine). On another storyline the clips take the gap make_compound left there, else a new track just above it. Needs speed 1.", { id: "compound clip id or ref" }, (p, tl, a, markSplit) => {
       resolve(tl);
       const [home, ci, c] = findClip(tl, h.resolveRef(tl, String(a.id ?? "")));
       if (c.type !== "compound") throw new EditError(`'${c.id}' is a ${c.type} clip, not a compound`, "bad_type", "pass the id of a compound clip (see info)");
@@ -153,6 +154,7 @@ export function registerCompoundOps(h: OpHelpers) {
           const s = clipStart(n0), e = s + clipDur(n0), x0 = Math.max(s, w0), x1 = Math.min(e, w0 + dur);
           if (x1 - x0 < 1e-3) { dropped.push(n0.id); continue; }
           const n = structuredClone(n0);
+          markSplit?.(n0, [n]);
           trim(n, x0 - s, e - x1, c.id);
           const fields = fieldsFor(n.type); // what the compound did to all its audio and to its visibility now sits on each clip
           if (c.enabled === false) n.enabled = false;

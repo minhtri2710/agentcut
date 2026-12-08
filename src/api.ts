@@ -12,7 +12,8 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, bindOpPaths, opsDoc as opsDocs, OPS, type PrepareOp } from "./ops.ts";
+import * as PR from "./proposals.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
@@ -134,57 +135,142 @@ function issueKey(tl: M.Timeline, ord: Map<M.Clip, number>, i: M.Issue) {
 }
 
 /** `revision` must be written by every call that saves (a dry run may leave it out, and a revision it gives is still checked). */
-type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; signal?: AbortSignal } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
+type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; signal?: AbortSignal; confirm?: boolean; requestId?: string } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
 
 /** author: who is making the change (required unless dryRun: the history entry records it; see checkAuthor). revision: the revision the caller based the ops on, required unless dryRun
  *  (missing_revision; a stale one is EditError "conflict", which names who changed the project): the batch never lands on a state the caller did not see, since ids are reused.
  *  An op that needs a transcription, speech, a silence scan or beats throws AN.NeedsAnalysis; the analysis runs here (async, stopped by `signal`),
  *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again: one round per analysis the batch asks for, plus the last.
  *  A conflict ends the call and the analysis with it: the resend runs it again. */
-export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts) {
+export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts, prepare?: PrepareOp) {
   o.signal?.throwIfAborted();
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
   if (!o.dryRun) { checkAuthor(o.author); requireRevision(o.revision); } // before any analysis or font work: a call with no identity or no revision does nothing
+  if (o.confirm !== undefined && typeof o.confirm !== "boolean") throw new M.EditError("confirm must be boolean", "bad_request", "use confirm: true to bypass proposal review");
+  if (o.requestId !== undefined && (typeof o.requestId !== "string" || !o.requestId.trim() || o.requestId.length > 120 || o.dryRun || !list.length))
+    throw new M.EditError("request_id requires a non-empty write batch and a 1–120 character string", "bad_request", "omit request_id for dry runs and empty batches");
+  const p = openProject(project);
+  if (o.requestId) {
+    const replay = p.locked(() => PR.idempotentResult(p, o.requestId!));
+    if (replay) return replay;
+  }
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
-  const p = openProject(project);
-  try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
+  try { return await applyRounds(p, list, o, undefined, prepare); } finally { await AN.release(p); }
 }
 
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
 export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
-async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
+async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts, beforeWrite?: () => () => void, prepare?: PrepareOp): Promise<M.Dict> {
   for (;;) {
     o.signal?.throwIfAborted();
     const tl = p.load();
     await loadForText(tl);
     o.signal?.throwIfAborted();
+    if (o.revision !== undefined && o.revision !== tl.revision && o.requestId) {
+      const replay = p.locked(() => PR.idempotentResult(p, o.requestId!));
+      if (replay) return replay;
+    }
     if (o.revision !== undefined) p.checkRevision(o.revision, tl.revision);
     const cur = M.resolve(structuredClone(tl)); // validate resolves a copy, so its paths index the resolved order
     const curKey = issueKeyer(cur), before = new Set(p.validate(cur).filter((i) => i.level === "error").flatMap((i) => [curKey(i), curKey(i, true)]));
-    let saved = false, dropped = 0; // files the ops wrote into media/ stay only when the batch is saved
+    let saved = false; // files the ops wrote into media/ stay only when the batch is saved
     try {
-      const [next, results] = await applyOps(p, tl, list);
+      const impact = o.dryRun || o.confirm ? undefined : { seconds: 0, pieces: 0 };
+      const [next, results] = await applyOps(p, tl, list, impact, prepare);
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
       if (added.length && !o.allowInvalid)
         throw new M.EditError(`batch rejected: it would add ${added.length} validation error(s); nothing was changed`, "validation_failed",
           added[0].hint ?? "fix the listed fields and resend the whole batch", undefined, { issues: added.slice(0, 15) });
+      const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
+      const result = (revision: number, dropped: number) =>
+        ({ ok: true, project: p.root, dry_run: !!o.dryRun, revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) });
+      if (impact && (M.round6(impact.seconds) > (tl.settings.review_over ?? 30) || impact.pieces > (tl.settings.review_pieces ?? 20))) {
+        return p.locked(() => {
+          const replay = o.requestId && PR.idempotentResult(p, o.requestId);
+          if (replay) return replay;
+          p.checkRevision(tl.revision, p.load().revision);
+          const summary = `Review edit batch: ${M.round6(impact.seconds)} s removed, ${impact.pieces} split pieces`;
+          const row = PR.build(p, tl, summary, o.author!, [{ label: summary, saved_s: M.round6(impact.seconds), ops: list }], o.requestId ? PR.guardedId(o.requestId) : undefined);
+          const proposed = { ok: true, project: p.root, revision: tl.revision, proposed: row.id, impact, next: "review with proposal_list, then proposal_accept or proposal_skip" };
+          PR.store(p, { ...row, ...(o.requestId && { request_id: o.requestId, result: proposed }) });
+          return proposed;
+        });
+      }
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
         const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
-        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
+        const commit = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author,
+          o.requestId ? { id: o.requestId, result, replay: () => PR.idempotentResult(p, o.requestId!) } : undefined, beforeWrite);
+        if (commit.replay) return commit.replay;
+        saved = true;
+        return commit.result ?? result(commit.revision, commit.dropped);
       }
-      const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
-      return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) };
+      return result(next.revision, 0);
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
       await AN.compute(p, e.req, o.signal);
     } finally { p.discardStaged(saved); }
   }
+}
+
+export async function propose(project: string | undefined, revision: number | undefined, summary: unknown, items: unknown, author: string | undefined, signal?: AbortSignal) {
+  const by = checkAuthor(author), title = PR.text(summary, "summary"), list = PR.inputs(items), p = openProject(project);
+  requireRevision(revision);
+  const tl = p.load();
+  p.checkRevision(revision, tl.revision);
+  for (const item of list) {
+    const bound = item.ops.slice();
+    await apply(p.root, item.ops, { dryRun: true, revision, signal }, (op, work, i) => bound[i] = bindOpPaths(p, work, op));
+    item.ops = bound;
+  }
+  signal?.throwIfAborted();
+  const row = PR.build(p, tl, title, by, list);
+  return p.locked(() => {
+    p.checkRevision(revision, p.load().revision);
+    PR.store(p, row);
+    return { ok: true, project: p.root, revision, proposal_id: row.id };
+  });
+}
+
+export function proposalList(project?: string) {
+  const p = openProject(project), tl = p.load();
+  return { ok: true, project: p.root, revision: tl.revision, proposals: PR.listing(p, tl) };
+}
+export function proposalLessons(project?: string) {
+  const root = project === undefined ? undefined : openProject(project).root;
+  return { ok: true, lessons: PR.lessons().filter((v) => root === undefined || v.project === root) };
+}
+
+export async function proposalAccept(project: string | undefined, revision: number | undefined, id: string, items: unknown, author: string | undefined, signal?: AbortSignal) {
+  const by = checkAuthor(author), p = openProject(project), tl = p.load();
+  requireRevision(revision);
+  p.checkRevision(revision, tl.revision);
+  const row = PR.proposal(p, id), selected = PR.select(row, items), plan = PR.plan(p, tl, row, selected);
+  const mark = () => PR.verdicts(p, row, selected, plan.accepted, plan.stale, by, revision + 1);
+  let result: M.Dict = { ok: true, project: p.root, revision };
+  if (plan.ops.length) {
+    if (TEXTY.test(JSON.stringify(plan.ops))) await loadCanvas();
+    try {
+      result = await applyRounds(p, plan.ops, { revision, author: by, signal, confirm: true, label: `accept proposal ${id}` }, mark, plan.prepare);
+    } finally { await AN.release(p); }
+  } else if (selected.length) p.locked(() => { p.checkRevision(revision, p.load().revision); mark(); });
+  return { ...result, revision: Number(result.revision), proposal_id: id, accepted: plan.accepted, stale: plan.stale, ...(selected.length && p.locked(() => PR.learn(p, id))) };
+}
+
+export function proposalSkip(project: string | undefined, revision: number | undefined, id: string, items: unknown, author: string | undefined) {
+  const by = checkAuthor(author), p = openProject(project);
+  requireRevision(revision);
+  return p.locked(() => {
+    p.checkRevision(revision, p.load().revision);
+    const row = PR.proposal(p, id), selected = PR.select(row, items);
+    if (selected.length) PR.verdicts(p, row, selected, [], [], by);
+    return { ok: true, project: p.root, revision, proposal_id: id, skipped: selected.map((i) => i.id), ...(selected.length && PR.learn(p, id)) };
+  });
 }
 
 export async function validate(project?: string) {
@@ -519,6 +605,7 @@ export function capabilities() {
     matte_models: M.MATTE_MODELS.map((name) => ({ name, approx_mb: M.MATTE_MB[name], cached: modelCached(name), ...(M.MATTE_PINS[name].licence && { licence: M.MATTE_PINS[name].licence }) })),
     engines: { transcribe: AN.transcribeEngine(), tts: AN.ttsProviders(), vision: visionEngine() },
     ops: Object.keys(OPS),
+    proposal_tools: ["propose", "proposal_list", "proposal_accept", "proposal_skip", "proposal_lessons"],
   };
 }
 export const schema = () => M.schemaDoc();

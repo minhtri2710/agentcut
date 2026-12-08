@@ -1288,9 +1288,79 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
     try {
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
-      await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 }]);
+      const { width, height } = load().settings;
+      await applyLatest(dir, [
+        { op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 },
+        { op: "set_settings", width: 180, height: 320 },
+      ]);
       await until("talk seen", atRev(load().revision));
       const talkAsset = clipOf(load(), "talk").asset;
+      const proposalApi = await import("../src/api.ts"), proposalRev = load().revision;
+      await viewport(1024, 768);
+      await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+      await until("compact breakpoint", `innerWidth === 1024 && innerHeight === 768 && !!$("compact-proposals").offsetWidth`);
+      await js(`$("undo").focus()`);
+      check("compact proposals are reachable by Tab with the panel collapsed", await tabTo('e.id === "compact-proposals"', 3) &&
+        await js(`!$("lpanel").offsetWidth && $("tab-media").offsetWidth > 0 && $("compact-proposals").getAttribute("aria-expanded") === "false"`),
+        await js(`[document.activeElement.id, $("lpanel").offsetWidth, $("compact-proposals").getAttribute("aria-expanded")]`));
+      const proposed = await proposalApi.propose(dir, proposalRev, "Agent cut shortlist", [
+        { label: "Pause", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }] },
+        { label: "Keep this word", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 22, end: 22.4 }] },
+      ], "browser-test");
+      check("the closed compact proposal button shows the live pending count", await until("compact pending badge", `$("compact-proposals").textContent.includes("Proposals (2)")`));
+      await ENTER();
+      check("Enter opens the compact drawer without motion and moves focus inside", await until("focused compact drawer",
+        `document.activeElement.id === "compact-proposals-close" && $("compact-proposals").getAttribute("aria-expanded") === "true" &&
+          $("lpanel").getBoundingClientRect().right <= innerWidth && $("lpanel").getBoundingClientRect().bottom <= innerHeight &&
+          $("lpanel").getAnimations().length === 0`));
+      check("proposal panel updates live without changing revision", !!proposed.proposal_id &&
+        await until("queued proposal", `$("proposals").textContent.includes("Agent cut shortlist")`) && load().revision === proposalRev);
+      await click("#proposals li:first-child .proposal-buttons button");
+      check("proposal preview jumps to the cut", Math.abs(await nowT() - 21) < 0.02);
+      await viewport(700, 768);
+      const visiblePortrait = `(() => {
+        const img = $("frame"), frame = img.getBoundingClientRect(), panel = $("lpanel").getBoundingClientRect();
+        return img.complete && img.naturalHeight > img.naturalWidth && frame.height > 0 && panel.width > 0 &&
+          (panel.left >= frame.right || panel.top >= frame.bottom) &&
+          document.elementFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2) === img;
+      })()`;
+      await click("#proposals li:first-child .proposal-buttons button:nth-child(2)");
+      const endVisible = await until("visible portrait at end", `$("time").textContent === "21.40 s" && ${visiblePortrait}`);
+      await click("#proposals li:first-child .proposal-buttons button");
+      check("at 700×768 both cut boundaries keep the portrait frame visible with Proposals open",
+        endVisible && await until("visible portrait at start", `$("time").textContent === "21.00 s" && ${visiblePortrait}`));
+      await viewport(600, 500);
+      await click("#proposals li:first-child .proposal-buttons button:nth-child(2)");
+      check("at 600×500 seeking still shows the portrait frame above the scrollable proposal drawer",
+        await until("visible portrait above short drawer", `$("time").textContent === "21.40 s" && ${visiblePortrait} &&
+          $("frame").offsetHeight >= 50 && $("proposals").scrollHeight > $("proposals").clientHeight`));
+      await viewport(1024, 768);
+      await click("#proposals aside button");
+      check("proposal preview can load transcript at both boundaries",
+        await until("cut words", `$("proposals").querySelector("aside").textContent.includes("one two three")`));
+      await js(`document.querySelector("#proposals li:last-child button").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "S", shiftKey: true, bubbles: true, cancelable: true }));`);
+      check("proposal skip shortcut is in-panel and does not edit", await until("skipped", `$("proposals").textContent.includes("Skipped")`) && load().revision === proposalRev);
+      await js(`$("compact-proposals-close").focus()`);
+      await press("Escape", "Escape", 27);
+      check("Escape closes compact proposals and restores focus", await until("compact drawer closed",
+        `document.activeElement.id === "compact-proposals" && $("compact-proposals").getAttribute("aria-expanded") === "false" &&
+          $("compact-proposals").textContent.includes("Proposals (1)") && !$("lpanel").offsetWidth`));
+      const guard = await applyLatest(dir, [{ op: "set_settings", review_over: 1 }]);
+      await until("guard setting seen", atRev(guard.revision));
+      await clickClip("talk");
+      await click("#itab-more");
+      await until("duration field", `$("f-duration")?.value === "3"`);
+      await typeIn('$("f-duration")', "1");
+      check("a guarded inspector edit opens the compact proposals drawer without reporting Saved",
+        await until("inspector edit queued", `$("compact-proposals").getAttribute("aria-expanded") === "true" &&
+          $("proposals")?.textContent.includes("Review edit batch: 2 s removed") &&
+          $("msg").textContent === ${JSON.stringify(t("proposalQueued"))} && $("f-duration").value === "3" &&
+          !Array.from($("f-duration").closest(".frow").querySelectorAll('[role="status"]')).some(e => e.textContent === "Saved")`) &&
+        load().revision === guard.revision && clipOf(load(), "talk").duration === 3, await js(`$("msg").textContent`));
+      await applyLatest(dir, [{ op: "set_settings", review_over: 30, width, height }]);
+      await until("guard setting restored", atRev(load().revision));
+      await page("Emulation.setEmulatedMedia", { features: [] });
+      await viewport(1440);
       await clickClip("talk");
       await click("#tab-transcript");
       await click("#txgo");
@@ -1331,6 +1401,15 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await click("#txcut");
       check("  after the source was replaced, Cut changes nothing: it says so and shows the new words", await until("stale", `${words} === "four,five" && $("msg").className === "err"`, 30_000)
         && load().revision === revStale, [await js(words), await js(`$("msg").textContent`), load().revision, revStale]);
+      await proposalApi.propose(dir, revStale, "Marker review", [1, 2].map((t) => ({ label: "Marker " + t, saved_s: 0, ops: [{ op: "add_marker", t }] })), "browser-test");
+      await click("#tab-proposals");
+      await until("marker proposal", `!!document.querySelector('#proposals section[aria-label="Marker review"] button')`);
+      await click('#proposals section[aria-label="Marker review"] button');
+      check("proposal accept all commits one revision for both items", await untilFile((tl) => tl.revision === revStale + 1) &&
+        await until("marker items accepted", `document.querySelector('#proposals section[aria-label="Marker review"]').textContent.match(/Accepted/g).length === 2`));
+      await until("marker edit seen", atRev(load().revision));
+      await click("#undo");
+      await untilFile((tl) => tl.revision === revStale + 2);
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
   }

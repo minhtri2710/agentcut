@@ -44,6 +44,15 @@ const ap = await call("apply_ops", { revision: created.json.revision, ops: [
 check("apply_ops", ap.json.ok && ap.json.results[0].added.length === 2, ap.json);
 const dry = await call("apply_ops", { ops: [{ op: "add_marker", t: 1 }], dry_run: true });
 check("apply_ops names the project root, dry run included", ap.json.project === created.json.project && dry.json.dry_run && dry.json.project === created.json.project, { ap: ap.json.project, dry: dry.json.project, created: created.json.project });
+{
+  const proposed = (await call("propose", { revision: ap.json.revision, summary: "Review", items: [
+    { label: "Add marker", saved_s: 0, ops: [{ op: "add_marker", t: 1 }] },
+  ] })).json;
+  const list = (await call("proposal_list")).json;
+  const skip = (await call("proposal_skip", { revision: ap.json.revision, id: proposed.proposal_id })).json;
+  check("MCP proposal, listing, skip and lessons share the current project", proposed.ok && list.proposals?.[0]?.id === proposed.proposal_id
+    && skip.skipped?.join() === "1" && (await call("proposal_lessons")).json.lessons?.[0]?.verdict === "skipped", { proposed, list, skip });
+}
 const bad = await call("apply_ops", { revision: ap.json.revision, ops: [{ op: "add_clip", text: "x", enter: "fly_in" }] });
 check("bad batch rejected + hint", !bad.json.ok && bad.json.error.code === "validation_failed", bad.json);
 const fr = await call("preview_frame", { t: 1 });

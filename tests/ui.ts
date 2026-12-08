@@ -97,6 +97,9 @@ const gz = await raw(assetUrls[0], { headers: { "accept-encoding": "gzip, br" } 
 check("  gzipped when the browser accepts it, and the same text unzipped", gz.headers["content-encoding"] === "gzip" && gunzipSync(gz.body).equals(assetUrls[0].endsWith(".js") ? pageJs.body : pageCss.body) && gz.body.length < pageJs.body.length / 2);
 check("  not gzipped when the browser refuses it (gzip;q=0)", (await raw(assetUrls[0], { headers: { "accept-encoding": "gzip;q=0, br" } })).headers["content-encoding"] === undefined);
 check("  an asset of no build is 404, an Object property name too", (await raw("/assets/app.000000000000.js")).status === 404 && (await raw("/assets/constructor")).status === 404);
+check("served assets include the compact proposal controls and drawer styles",
+  ["compact-proposals", "compact-proposals-close", "panel-toggle"].every((id) => pageJs.body.includes(id)) &&
+  /#lpanel\{[^}]*position:absolute/.test(pageCss.body.toString()));
 const st0 = await raw("/api/state");
 const st = await jget("/api/state");
 check("state has timeline + revision + history", st.j.ok && st.j.revision === r0 + N && st.j.timeline.tracks.length > 0 && Array.isArray(st.j.history.undo), st.j);
@@ -319,6 +322,43 @@ const waitEvent = async (match: (e: any) => boolean) => {
 const waitRev = (rev: number) => waitEvent((e) => e.event === "state" && e.data.revision === rev);
 const waitJob = (id: string) => waitEvent((e) => e.event === "job" && e.data.id === id && e.data.status === "done");
 check("SSE sends the current state on connect", await waitRev(r0 + N));
+{
+  const project = join(tmp, "guarded-inspector");
+  api.create(project);
+  const seed = await api.apply(project, [{ op: "add_clip", track: "main", id: "long", type: "color", color: "red", duration: 50 }], { revision: 0 });
+  const editor = await startUi(project, { port: 0 });
+  try {
+    const op = { op: "update_clip", id: "long", set: { duration: 10 } };
+    const sent = await jget("/api/ops", { method: "POST", port: editor.port, body: { ops: [op], label: "update long", revision: seed.revision } });
+    const state = await jget("/api/state", { port: editor.port });
+    const list = await jget("/api/proposals", { port: editor.port });
+    check("an inspector duration edit can queue for review without saving the new value",
+      sent.status === 200 && !!sent.j.proposed && sent.j.revision === seed.revision &&
+      state.j.revision === seed.revision && state.j.timeline.tracks[0].clips[0].duration === 50 &&
+      list.j.proposals[0]?.id === sent.j.proposed && list.j.proposals[0].items[0].ops[0].set.duration === 10, { sent, list });
+  } finally {
+    editor.server.closeAllConnections?.();
+    await new Promise((ok) => editor.server.close(ok));
+  }
+}
+{
+  const before = (await jget("/api/proposals")).j;
+  await waitEvent((e) => e.event === "proposals");
+  const offset = events.length;
+  const proposed = await cliAsync(["-p", dir, "propose", "--revision", before.revision, "--summary", "Agent shortlist",
+    "--items", JSON.stringify([{ label: "Remove pause", saved_s: 0.3, ops: [{ op: "remove_range", id: vid.id, start: 0.5, end: 0.8 }] }])]);
+  check("agent proposal sends a live event without changing the timeline", proposed.ok && await waitEvent((e) => e.event === "proposals" && events.indexOf(e) >= offset) &&
+    (await jget("/api/state")).j.revision === before.revision, proposed);
+  const after = (await jget("/api/proposals")).j;
+  const body = { revision: after.revision, id: proposed.proposal_id, items: ["1"] };
+  const conflict = await jget("/api/proposals/accept", { method: "POST", body: { ...body, revision: after.revision - 1 } });
+  const skipped = await jget("/api/proposals/skip", { method: "POST", body });
+  const repeat = await jget("/api/proposals/accept", { method: "POST", body });
+  check("proposal review preview, revision conflict and skip use the HTTP contract",
+    after.proposals[0]?.items[0]?.previews[0]?.start === 0.5 && conflict.status === 409 &&
+    skipped.j.skipped?.[0] === "1" && skipped.j.revision === before.revision && repeat.status === 409 &&
+    api.proposalLessons(dir).lessons[0]?.by === "you", { after, conflict, skipped, repeat });
+}
 
 const ap = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "update_clip", id: vid.id, set: { opacity: 0.5 } }], revision: r0 + N, author: "mallory" } });
 check("op via HTTP applied", ap.status === 200 && ap.j.ok && ap.j.revision === r0 + N + 1, ap.j);

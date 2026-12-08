@@ -5,7 +5,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2 } from "lucide-react";
+import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2, X } from "lucide-react";
 import { hist } from "./history.ts";
 import { getLang, setLang, t, type Lang } from "./i18n.ts";
 import { Frame, ico, LangSwitch } from "./kit.tsx";
@@ -18,6 +18,7 @@ import { TemplateDialog } from "./templates.tsx";
 import { Library } from "./library.tsx";
 import { Media } from "./media.tsx";
 import { History, Review } from "./review.tsx";
+import { pending, Proposals, refreshProposals } from "./proposals.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
 import { fail } from "./messages.ts";
@@ -28,6 +29,19 @@ import { requestFrame } from "./frame.ts";
 import { Viewer } from "./viewer.tsx";
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
+
+function proposalLabel() {
+  const count = pending();
+  return t("proposals") + (count ? ` (${count})` : "");
+}
+
+const compactPanels = () => matchMedia("(max-width:1100px)").matches;
+
+function closeCompactPanel() {
+  const focus = st.panelOpen === "proposals" ? "compact-proposals" : "panel-toggle";
+  st.panelOpen = null; changed();
+  $(focus).focus();
+}
 
 function Header() {
   const S = st.S, last = (l: { label?: string }[]) => l[l.length - 1]?.label || "";
@@ -44,6 +58,12 @@ function Header() {
           isDisabled={!!S && !S.history.redo.length} onClick={() => hist("redo")} />
       </span>
       <span className="grow" />
+      <Button id="compact-proposals" size="sm" icon={ico(ListChecks)} label={proposalLabel()}
+        aria-expanded={!!st.panelOpen && st.tab === "proposals"} aria-controls="lpanel"
+        onClick={() => {
+          if (st.panelOpen && st.tab === "proposals") closeCompactPanel();
+          else { st.tab = "proposals"; st.panelOpen = "proposals"; changed(); }
+        }} />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
       <LangSwitch onPick={switchLang} />
       <span className="sep" />
@@ -90,6 +110,7 @@ const TABS = [
   { id: "transcript", label: () => t("transcript"), icon: AudioLines, body: Transcript },
   { id: "chat", label: () => t("railAgent"), icon: Bot, body: Chat },
   { id: "review", label: () => t("review"), icon: ListChecks, body: Review },
+  { id: "proposals", label: proposalLabel, icon: ListChecks, body: Proposals },
   { id: "history", label: () => t("history"), icon: HistoryIcon, body: History },
 ];
 
@@ -99,22 +120,27 @@ function railKeys(e: React.KeyboardEvent) {
   const j = e.key === "ArrowDown" ? (i + 1) % n : e.key === "ArrowUp" ? (i - 1 + n) % n : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
   if (j < 0 || browserKey(e)) return;
   e.preventDefault();
-  st.tab = TABS[j].id; changed();
+  st.tab = TABS[j].id; if (compactPanels()) st.panelOpen = "rail"; changed();
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());
 }
 
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
-  const [open, setOpen] = useState(false);
-  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); };
+  const proposal = tab.id === "proposals", open = !!st.panelOpen;
+  const focusProposal = proposal && st.panelOpen === "proposals";
+  useLayoutEffect(() => {
+    if (focusProposal && compactPanels()) $("compact-proposals-close").focus();
+  }, [focusProposal]);
+  const showTab = (id: string) => { st.tab = id; if (compactPanels()) st.panelOpen = "rail"; changed(); };
   return (
-    <aside id="left" data-open={open} onKeyDown={(e) => {
-      if (e.key === "Escape" && !e.defaultPrevented && open && matchMedia("(max-width:1100px)").matches) {
-        setOpen(false); $("panel-toggle").focus();
+    <aside id="left" data-open={open} data-proposals={open && proposal} onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !browserKey(e) && open && compactPanels()) {
+        e.preventDefault(); closeCompactPanel();
       }
     }}>
-      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "closePanels" : "openPanels")}</button>
-      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) setOpen(true); }}>
+      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open}
+        onClick={() => { st.panelOpen = open ? null : "rail"; changed(); }}>{t(open ? "closePanels" : "openPanels")}</button>
+      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
         {TABS.map((x) => (
           <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
@@ -122,7 +148,8 @@ function Left() {
         ))}
       </nav>
       <div id="lpanel" role="tabpanel" aria-labelledby={"tab-" + tab.id}>
-        <div className="phead">{tab.label()}</div>
+        <div className={proposal ? "phead proposal-head" : "phead"}>{tab.label()}{proposal && <IconButton id="compact-proposals-close" size="sm" variant="ghost"
+          icon={ico(X)} label={t("proposalClose")} onClick={closeCompactPanel} />}</div>
         <tab.body />
       </div>
     </aside>
@@ -155,7 +182,8 @@ function startEditor() {
   initKeyboard();
   window.addEventListener("resize", () => { changed(); requestFrame(); });
   const events = new EventSource("/api/events");
-  events.addEventListener("state", (e) => { setState(JSON.parse((e as MessageEvent).data)); });
+  events.addEventListener("state", (e) => { setState(JSON.parse((e as MessageEvent).data)); if (st.tab === "proposals") refreshProposals(); });
+  events.addEventListener("proposals", refreshProposals);
   events.addEventListener("job", (e) => { onJobEvent(JSON.parse((e as MessageEvent).data)); });
   events.addEventListener("chat", (e) => { onChatEvent(JSON.parse((e as MessageEvent).data)); });
   events.addEventListener("error", (e) => { const d = (e as MessageEvent).data; if (d) fail(JSON.parse(d), true); }); // the stream's error means the server could not build the state

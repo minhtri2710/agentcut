@@ -1,7 +1,7 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
@@ -2373,6 +2373,165 @@ console.log("update_clip speed keeps the source a clip plays; ripple_delete is r
   const [rt, rr] = await del("remove_clip"), [dt, dr] = await del("ripple_delete");
   check("ripple_delete runs remove_clip: the same timeline and results, on a magnetic track and with ripple=true on another",
     JSON.stringify(dt) === JSON.stringify(rt) && JSON.stringify(dr) === JSON.stringify(rr) && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1), dr);
+}
+console.log("proposals");
+{
+  const p = join(tmp, "proposals");
+  api.create(p);
+  const base = await api.apply(p, [
+    { op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "talk", duration: 6 },
+    { op: "set_settings", review_over: 0.5, review_pieces: 1 },
+  ], { revision: 0 });
+  const cut = (start: number, end: number) => ({ op: "remove_range", id: "talk", start, end });
+  const make = (ops: any[]) => ({ label: "Cut", saved_s: 1, ops });
+  const req = { revision: base.revision, requestId: "guarded-cut" };
+  const a = await api.apply(p, [cut(1, 2)], req), b = await api.apply(p, [cut(1, 2)], req);
+  check("guard queues without a save and a retry returns the same proposal", !!a.proposed && JSON.stringify(a) === JSON.stringify(b) && api.proposalList(p).revision === base.revision, { a, b });
+  const bad = await api.propose(p, base.revision, "Bad ops", [make([{ ...cut(1, 2), typo: 1 }])], "agent").catch((e: any) => e);
+  check("proposal dry run rejects invalid ops without persisting", bad instanceof Error && api.proposalList(p).proposals.length === 1, bad);
+  const row = await api.propose(p, base.revision, "Review", [make([cut(3.5, 4)]), make([cut(4.5, 5)]), make([cut(2, 4)])], "agent");
+  const split = await api.apply(p, [{ op: "split_clip", id: "talk", at: 3 }], { revision: base.revision, requestId: "split", confirm: true });
+  const retry = await api.apply(p, [{ op: "split_clip", id: "talk", at: 3 }], { revision: base.revision, requestId: "split" });
+  check("confirmed split saves once; replay works with the original revision", split.revision === base.revision + 1 && JSON.stringify(split) === JSON.stringify(retry), { split, retry });
+  const preview = api.proposalList(p).proposals.find((x) => x.id === row.proposal_id)!;
+  check("cut preview retargets to the new right clip and crossing range becomes stale", preview.items[0].previews?.[0]?.clip === split.results[0].right && preview.items[2].stale === true, preview);
+  const picked = await api.proposalAccept(p, split.revision, row.proposal_id, ["1", "3"], "human");
+  check("accept applies only the safe selected item and marks crossing range stale", picked.revision === split.revision + 1 && picked.accepted.join() === "1" && picked.stale.join() === "3", picked);
+  const skip = api.proposalSkip(p, picked.revision, row.proposal_id, ["2"], "human");
+  const lessons = api.proposalLessons(p).lessons;
+  check("skip changes no revision and persists accepted/skipped source ranges", skip.revision === picked.revision && lessons.length === 2 && lessons.some((i) => i.verdict === "skipped" && i.anchor?.start === 4.5), lessons);
+  const pieceGuard = await api.apply(p, [{ op: "split_clip", id: "talk", at: 1 }], { revision: skip.revision });
+  check("piece limit alone queues a split", !!pieceGuard.proposed && pieceGuard.impact.seconds === 0, pieceGuard);
+  const tx = await api.propose(p, skip.revision, "Conflicting items", [
+    make([{ op: "remove_clip", id: "talk" }]), make([{ op: "update_clip", id: "talk", opacity: 0.5 }]),
+  ], "agent");
+  const failed = await api.proposalAccept(p, skip.revision, tx.proposal_id, undefined, "human").catch((e: any) => e);
+  const after = api.proposalList(p);
+  check("invalid combined acceptance changes neither timeline nor verdicts", failed instanceof Error && after.revision === skip.revision &&
+    after.proposals.find((r) => r.id === tx.proposal_id)?.items.every((i) => !i.verdict), failed);
+}
+{
+  const p = join(tmp, "split-guard");
+  api.create(p);
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", type: "color", color: "black", id: "longcut", duration: 50 }], { revision: 0 });
+  const splits = Array.from({ length: 20 }, (_, i) => ({ op: "split_clip", id: "longcut", at: 35 - i }));
+  const queued = await api.apply(p, splits, { revision: base.revision });
+  check("twenty splits of the same clip queue exactly 21 final pieces", !!queued.proposed && queued.revision === base.revision &&
+    queued.impact.pieces === 21 && queued.impact.seconds === 0, queued);
+  const group = { op: "make_compound", id: "review-group", ids: Array.from({ length: 21 }, (_, i) => "main#" + i) };
+  for (const tail of [[group], [group, { op: "expand_compound", id: group.id }]]) {
+    const grouped = await api.apply(p, [...splits, ...tail], { revision: base.revision });
+    check(`grouped splits still count 21 pieces after ${tail.at(-1)!.op}`, !!grouped.proposed &&
+      grouped.revision === base.revision && grouped.impact.pieces === 21, grouped);
+  }
+  const applied = await api.apply(p, splits.slice(0, 11), { revision: base.revision });
+  check("eleven descending splits leave twelve clips and apply under the default limit",
+    !applied.proposed && applied.revision === base.revision + 1 && applied.results?.length === 11 &&
+    JSON.parse(readFileSync(join(p, "project.json"), "utf8")).tracks[0].clips.length === 12, applied);
+}
+{
+  const p = join(tmp, "mixed-proposal");
+  api.create(p);
+  const base = await api.apply(p, ["first", "later"].map((id) => ({ op: "add_clip", track: "main", src: join(m, "a.mp4"), id, duration: 5 })), { revision: 0 });
+  const item = (id: string, start: number, end: number) => ({ label: id, saved_s: end - start, ops: [{ op: "remove_range", id, start, end }] });
+  const q = await api.propose(p, base.revision, "Mixed cut and marker", [
+    item("first", 1, 2), { label: "Marker", saved_s: 0, ops: [{ op: "add_marker", t: 0 }] }, item("later", 6, 7),
+  ], "agent");
+  const applied = await api.proposalAccept(p, base.revision, q.proposal_id, undefined, "human");
+  const tl = JSON.parse(readFileSync(join(p, "project.json"), "utf8"));
+  check("a mixed proposal keeps reviewed source boundaries after an earlier magnetic cut",
+    applied.revision === base.revision + 1 && applied.accepted.join() === "1,2,3" && tl.markers.length === 1 &&
+    JSON.stringify(tl.tracks[0].clips.slice(2).map((c: any) => [c.in ?? 0, c.duration])) === "[[0,1],[2,3]]", tl.tracks[0].clips);
+}
+for (const replacement of ["new-id", "original"]) {
+  const p = join(tmp, "replacement-proposal-" + replacement);
+  api.create(p);
+  const add = { op: "add_clip", track: "main", src: join(m, "a.mp4") };
+  const base = await api.apply(p, [{ ...add, id: "original", duration: 5 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Cut original", [{ label: "Pause", saved_s: 1,
+    ops: [{ op: "remove_range", id: "original", start: 2, end: 3 }] }], "agent");
+  const next = await api.apply(p, [{ op: "remove_clip", id: "original" }, { ...add, id: replacement, in: 1, duration: 3 }],
+    { revision: base.revision, confirm: true });
+  const listed = api.proposalList(p).proposals[0].items[0];
+  const accepted = await api.proposalAccept(p, next.revision, q.proposal_id, undefined, "human");
+  check(`a replacement from the same source is stale (id: ${replacement})`, listed.stale && accepted.stale.join() === "1" &&
+    accepted.accepted.length === 0 && accepted.revision === next.revision, { listed, accepted });
+}
+{
+  const p = join(tmp, "proposal-media"), reviewer = join(tmp, "proposal-reviewer"), cwd = process.cwd();
+  api.create(p); mkdirSync(reviewer);
+  copyFileSync(join(m, "b.mp4"), join(reviewer, "a.mp4"));
+  try {
+    process.chdir(m);
+    const q = await api.propose(p, 0, "Import media", [{ label: "Import", saved_s: 0, ops: [
+      { op: "add_clip", track: "main", src: "a.mp4", duration: 1 },
+    ] }], "agent");
+    process.chdir(reviewer);
+    const listed = api.proposalList(p).proposals[0].items[0].ops[0].src;
+    await api.proposalAccept(p, 0, q.proposal_id, undefined, "human");
+    const tl = JSON.parse(readFileSync(join(p, "project.json"), "utf8"));
+    const source = realpathSync(join(m, "a.mp4"));
+    check("a proposal keeps the submitter's media when the reviewer has a different file of the same name",
+      realpathSync(listed) === source && realpathSync(tl.assets.a.path) === source, { listed, assets: tl.assets });
+  } finally { process.chdir(cwd); }
+}
+for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {
+  const p = join(tmp, "guard-" + op);
+  api.create(p);
+  const base = await api.apply(p, ["a", "b", "c"].map((id) => ({ op: "add_clip", track: "main", type: "color", color: "black", id, duration: 50 })), { revision: 0 });
+  const queued = await api.apply(p, [{ op, id, by: 31 }], { revision: base.revision });
+  check(`${op} queues a 31-second source trim even though total timeline length does not change`,
+    !!queued.proposed && queued.impact.seconds === 31 && api.proposalList(p).revision === base.revision, queued);
+}
+{
+  const p = join(tmp, "partly-accepted-proposal");
+  api.create(p);
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "talk", duration: 5 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Review cuts separately", [[1, 2], [3, 4], [0.5, 2.5], [4.25, 4.5]].map(([start, end]) => ({
+    label: "Pause", saved_s: end - start, ops: [{ op: "remove_range", id: "talk", start, end }],
+  })), "agent");
+  const first = await api.proposalAccept(p, base.revision, q.proposal_id, ["1"], "human");
+  const row = api.proposalList(p).proposals[0];
+  const second = await api.proposalAccept(p, first.revision, q.proposal_id, ["2", "3"], "human");
+  check("a reviewed source gap keeps a later cut pending but makes a crossing cut stale",
+    row.items[1].previews?.[0]?.start === 2 && row.items[2].stale && second.accepted.join() === "2" &&
+    second.stale.join() === "3" && second.revision === first.revision + 1, { row, second });
+  const third = await api.proposalAccept(p, second.revision, q.proposal_id, ["4"], "human");
+  check("successive partial accepts on the same source preserve the remaining safe cuts", third.accepted.join() === "4" &&
+    third.revision === second.revision + 1, third);
+}
+for (const change of ["replace with new id", "replace with reused id", "add unrelated marker"]) {
+  const p = join(tmp, "after-partial-" + change.replaceAll(" ", "-"));
+  api.create(p);
+  const add = { op: "add_clip", track: "main", src: join(m, "a.mp4") };
+  const base = await api.apply(p, [{ ...add, id: "talk", duration: 5 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Review cuts separately", [[1, 2], [3, 4]].map(([start, end]) => ({
+    label: "Pause", saved_s: 1, ops: [{ op: "remove_range", id: "talk", start, end }],
+  })), "agent");
+  const first = await api.proposalAccept(p, base.revision, q.proposal_id, ["1"], "human");
+  const survivor = api.proposalList(p).proposals[0].items[1].previews![0].clip;
+  const edit = change === "add unrelated marker" ? [{ op: "add_marker", t: 0 }] : [
+    { op: "remove_clip", id: survivor },
+    { ...add, id: change === "replace with reused id" ? survivor : "replacement", in: 2, duration: 3 },
+  ];
+  const next = await api.apply(p, edit, { revision: first.revision });
+  const listed = api.proposalList(p).proposals[0].items[1];
+  const file = join(p, "project.json"), before = readFileSync(file, "utf8");
+  const last = await api.proposalAccept(p, next.revision, q.proposal_id, ["2"], "human");
+  check(`pending cut after partial acceptance is stale after ${change}`, listed.stale && !listed.previews &&
+    last.accepted.length === 0 && last.stale.join() === "2" && last.revision === next.revision && readFileSync(file, "utf8") === before, { listed, last });
+}
+{
+  const p = join(tmp, "fast-split-proposal");
+  api.create(p);
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "fast", speed: 6, duration: 1 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Cut fast clip", [{ label: "Pause", saved_s: 0.1,
+    ops: [{ op: "remove_range", id: "fast", start: 0.65, end: 0.75 }] }], "agent");
+  const split = await api.apply(p, [{ op: "split_clip", id: "fast", at: 16 / 30 }], { revision: base.revision });
+  const item = api.proposalList(p).proposals[0].items[0];
+  const accepted = await api.proposalAccept(p, split.revision, q.proposal_id, undefined, "human");
+  check("a frame-derived split of a fast clip keeps an untouched proposal reviewable",
+    item.previews?.[0]?.clip === split.results[0].right && accepted.accepted.join() === "1" && accepted.revision === split.revision + 1, { item, accepted });
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);

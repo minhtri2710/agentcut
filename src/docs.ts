@@ -175,6 +175,13 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 - "Done" requires evidence: a contact sheet or preview frame you looked at + the render result JSON.
 - Project folder must sit on a filesystem supporting hard links (APFS, NTFS, ext4; not exFAT/FAT -> \`unsupported_fs\`). Media may live anywhere. Unwritable folder -> \`not_writable\`.
 
+## Human review
+- \`propose(project, revision, summary, items)\` dry-runs each \`{label, saved_s, ops}\` at that revision and queues it without editing. CLI: \`agentcut propose --summary TEXT --items JSON --revision N --author NAME\`.
+- \`proposal_list\` shows pending items, verdicts and cut previews. \`proposal_accept\` / \`proposal_skip\` take the proposal \`id\`, current \`revision\`, and optional \`items\` list of item IDs (omit for all pending). CLI: \`agentcut proposal_accept ID --items '["1"]' --revision N --author NAME\`. Accept applies the eligible items in one undoable batch. Simple source cuts retarget only when there is an unambiguous matching clip; other items become stale after a revision change. After partial acceptance, finish reviewing cuts for that source clip before making other timeline edits. An intervening edit makes those cuts stale because a replacement can reuse a surviving clip's ID and source span.
+- \`apply_ops\` queues a proposal instead of editing when it removes more than \`settings.review_over\` seconds (default 30) or splits into more than \`settings.review_pieces\` pieces (default 20). A result with \`proposed\` leaves the revision unchanged. \`confirm: true\` (CLI \`apply --confirm\`) explicitly bypasses review.
+- Retry a nonempty write with the same \`request_id\` (CLI \`apply --request-id ID\`) to get its original result. Applied requests are recorded in history; queued requests are retained in their proposal.
+- In the web UI, open **Proposals** to jump to cut boundaries, load transcript context and accept or skip. On a focused item: Shift+P previews, Shift+A accepts, Shift+S skips. \`proposal_lessons\` exposes past verdicts and source ranges so agents can avoid suggesting rejected cuts again.
+
 ## Errors & Feedback
 - Errors: \`{"ok":false,"error":{"code","message","hint","path","issues?"}}\` — hints usually give the exact fix. Unknown fields/args and out-of-range numbers are refused, never silently ignored or clamped.
 - Help improve AgentCut: when anything is slow, confusing, missing or broken, call \`report_feedback\` (CLI: \`agentcut feedback add kind=... title=...\`; kinds: bug, missing_feature, friction, performance, docs, idea, praise). Local store: \`~/.agentcut/feedback\`.

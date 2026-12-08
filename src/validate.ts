@@ -117,6 +117,10 @@ export function validate(tl: Timeline, o: ValidateOpts = {}): Issue[] {
     issues.push({ level: "warning", path: `$.${k}`, message: `unknown top-level key '${k}' (ignored)` });
   const st = tl.settings || {};
   checkFields(st, SETTINGS_FIELDS, "$.settings", issues, "settings");
+  if (st.review_over !== undefined && (!Number.isFinite(st.review_over) || st.review_over < 0))
+    issues.push({ level: "error", path: "$.settings.review_over", message: "review_over must be non-negative seconds", hint: "30 (default)" });
+  if (st.review_pieces !== undefined && (!Number.isInteger(st.review_pieces) || st.review_pieces < 0))
+    issues.push({ level: "error", path: "$.settings.review_pieces", message: "review_pieces must be a non-negative integer", hint: "20 (default)" });
   colorIssue(st.background, "$.settings.background", issues);
   if (st.effects != null && !Array.isArray(st.effects)) issues.push({ level: "error", path: "$.settings.effects", message: "effects must be a list", hint: `effects: ${Object.keys(EFFECTS).join(", ")}` });
   else (st.effects || []).forEach((f: any, fi: number) => {
