@@ -143,7 +143,7 @@ function rampRuns(kfs: any[], dur: number, fps: number, sr: number) {
 }
 
 /** `signal` stops the running ffmpeg and rejects with signal.reason. */
-export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal, sidechain?: [number, number][]): Promise<string> {
+export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal, sidechain?: [number, number][], codec: "pcm_s16le" | "pcm_f32le" = "pcm_s16le"): Promise<string> {
   (await needFfmpeg());
   resolve(tl);
   const T = Math.max(0.04, totalDuration(tl));
@@ -265,7 +265,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
         post.push(`loudnorm=${target}:measured_I=${meas.input_i}:measured_TP=${meas.input_tp}:measured_LRA=${meas.input_lra}:measured_thresh=${meas.input_thresh}:offset=${meas.target_offset}:linear=true,aresample=${sr}`);
     }
     post.push(`atrim=start=${t0}:end=${t1},asetpts=PTS-STARTPTS`);
-    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), "-ac", "2", "-ar", String(sr), "-c:a", "pcm_s16le", outWav], { signal });
+    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), "-ac", "2", "-ar", String(sr), "-c:a", codec, outWav], { signal });
     if (r.status !== 0) throw new EditError(`audio loudness pass failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
   } finally {
     try { unlinkSync(raw); } catch { /* ignore */ }

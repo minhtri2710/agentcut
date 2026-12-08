@@ -83,7 +83,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
     const voice = voiceSpans(tl);
     const bakeAudio = async (slice: Timeline, a: number, b: number) => {
       const { file, temp, asset } = media(".wav");
-      await buildAudio(slice, temp, a / rate.fps, b / rate.fps, signal, voice);
+      await buildAudio(slice, temp, a / rate.fps, b / rate.fps, signal, voice, "pcm_f32le");
       assets[asset] = { path: file, kind: "audio", duration: (b - a) / rate.fps, has_audio: true };
       return { file, asset };
     };

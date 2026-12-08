@@ -548,6 +548,29 @@ console.log("caption sources and subtitle export");
     /<asset-clip[^>]* name="notYet" start="0s" duration="17\/10s"[^>]*\/>/.test(xml) && !xml.includes("<fadeOut"), result);
 }
 {
+  const project = join(tmp, "bake-boosted-cutoff-fade");
+  const tone = join(m, "boost.wav");
+  ff("-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*1000*t):s=48000:d=3", tone);
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "set_settings", duration: 1.7, loudness: null },
+    { op: "add_clip", id: "picture", track: "main", src: G, duration: 1.7 },
+    { op: "add_clip", id: "boosted", track: "voice", src: tone, duration: 3, volume: 4, fade_out: 2 },
+  ], { revision: c.revision });
+  const out = join(tmp, "boosted-cutoff-fade.fcpxml"), result = await api.exportTimeline(project, { out, bake: true });
+  const wav = result.baked?.find((b) => b.id === "boosted");
+  const pcm = wav && spawnSync("ffmpeg", ["-v", "error", "-i", wav.file, "-f", "f32le", "-acodec", "pcm_f32le", "-"]).stdout;
+  const peak = (start: number, end: number) => {
+    let max = 0;
+    if (pcm) for (let i = start * 8; i < Math.min(end * 8, pcm.length); i += 4)
+      max = Math.max(max, Math.abs(pcm.readFloatLE(i)));
+    return max;
+  };
+  const before = peak(0, 4800), nearEnd = peak(76800, 79200);
+  check("baking a boosted partial fade preserves peaks above full scale without clipping",
+    !!wav && wav.end_frame === 51 && before > 1.1 && nearEnd > 0.7 && nearEnd < 0.9, { before, nearEnd, result });
+}
+{
   const project = join(tmp, "bake-ntsc-audio-split");
   const c = api.create(project, { width: 160, height: 90, fps: 29.97 });
   const split = await api.apply(project, [
