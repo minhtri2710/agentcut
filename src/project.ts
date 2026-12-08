@@ -198,7 +198,6 @@ const leftover = new Map<string, { token: string; retry?: ReturnType<typeof setI
  *  no timer runs meanwhile) or by a retry every second, which does not keep this process alive (once it exits, its dead pid makes the lock
  *  reclaimable by the next AgentCut run). */
 function release(file: string, token: string, waitMs: number) {
-  forget(file);
   const left = { token } as { token: string; retry?: ReturnType<typeof setInterval> };
   leftover.set(file, left);
   try { whileHeld(() => dropLeftover(file), Date.now() + waitMs, IN_USE_CODES); return; }
