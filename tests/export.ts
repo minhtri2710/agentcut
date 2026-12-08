@@ -3,6 +3,7 @@
 // Optional real roundtrip: AGENTCUT_OTIO_PY=/path/to/python (with `pip install opentimelineio otio-fcpx-xml-adapter`)
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -421,6 +422,25 @@ console.log("local publish kit and chapters");
     { title: "Played", start: 0.1, end: 0.2 }, { title: "Muted clip", start: 1.1, end: 1.2 }, { title: "Muted track", start: 2.1, end: 2.2 },
   ] });
   check("muted audio-only clips and tracks cannot contribute outline chapters", out.text === "0:00 Played\n" && out.removed.join() === "1,2" && !out.youtube_ready, out);
+}
+
+{
+  const pub = join(tmp, "padded-poster");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 3 },
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
+    { op: "add_clip", track: "overlay", type: "shape", shape: "rect", fill: "red", size: [32, 32], x: 24, y: 24, until_end: true },
+  ], { revision: c.revision });
+  const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, poster: { time: 2, text: "Title" } });
+  const frame = spawnSync("ffmpeg", ["-v", "error", "-ss", "2", "-i", join(kit.output, "video.mp4"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+  const img = await loadImage(readFileSync(join(kit.output, "poster.png")));
+  const ctx = createCanvas(img.width, img.height).getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const posterCorner = [...ctx.getImageData(24, 24, 1, 1).data].slice(0, 3);
+  const offset = 3 * (24 * img.width + 24), videoCorner = [...frame.stdout.subarray(offset, offset + 3)];
+  check("poster title does not extend an until_end layer into padded video", frame.status === 0 && videoCorner.join() === "0,0,0"
+    && posterCorner.join() === "0,0,0" && ctx.getImageData(0, 40, 320, 100).data.some((v, i) => i % 4 === 0 && v > 200), { posterCorner, videoCorner });
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);

@@ -9,7 +9,7 @@ import { expandPreset, TEXT_PRESETS } from "./presets.ts";
 import { type Project, refuseSource, requireRevision } from "./project.ts";
 import { storeZip } from "./publish-zip.ts";
 import { writeFile, writeNewDir } from "./safe-write.ts";
-import { clone, type Timeline } from "./schema.ts";
+import { type Clip, clone, type Timeline } from "./schema.ts";
 import { captionCues, cuesInRange, formatCues } from "./subtitles.ts";
 
 export interface PublishRequest {
@@ -79,10 +79,8 @@ export async function publishKit(p: Project, o: PublishRequest, signal?: AbortSi
   await writeNewDir(output, async (temp) => {
     const draw = attachPrepared(p.absolutized(tl), p.root);
     await loadCanvas();
-    const { renderFrame } = await import("./render.ts");
     const { renderVideo } = await import("./encode.ts");
-    const still = poster.text ? posterTimeline(draw, duration, poster.text, poster.preset ?? "title_bold") : clone(draw);
-    writeFile(join(temp, files.poster), await renderFrame(still, p.root, time, 1, false, "png"), p.root);
+    writeFile(join(temp, files.poster), await renderPoster(draw, p.root, time, duration, poster), p.root);
     signal?.throwIfAborted();
     const video = await renderVideo(draw, p.root, join(temp, files.video), { signal, progress: progress && ((d, n) => progress(d * 0.95, n)), fontDirs: [join(p.root, "fonts")] });
     warnings = video.warnings;
@@ -95,15 +93,16 @@ export async function publishKit(p: Project, o: PublishRequest, signal?: AbortSi
   return { output, ...manifest, ...(o.zip ? { zip: join(output, "publish-kit.zip") } : {}), ...(warnings ? { warnings } : {}) };
 }
 
-function posterTimeline(tl: Timeline, duration: number, text: string, preset: string) {
-  const still = clone(tl);
-  const id = (ids: Set<string>) => { let name = "publish-poster"; while (ids.has(name)) name += "_"; return name; };
-  still.tracks.push({
-    id: id(new Set(still.tracks.map((t) => t.id))),
-    clips: [{ ...expandPreset("text", preset, text, {}), enter: undefined, exit: undefined, type: "text", text, start: 0, duration,
-      id: id(new Set(still.tracks.flatMap((t) => t.clips.map((c) => c.id)))) }],
-  });
-  return still;
+async function renderPoster(tl: Timeline, root: string, time: number, duration: number, { text, preset = "title_bold" }: NonNullable<PublishRequest["poster"]>) {
+  const { encodeStill, Layer, Renderer } = await import("./render.ts");
+  const r = new Renderer(clone(tl), root);
+  try {
+    if (text) {
+      const c: Clip = { ...expandPreset("text", preset, text, {}), enter: undefined, exit: undefined, type: "text", text, start: 0, duration, id: "publish-poster" };
+      r.layers.push(new Layer(r, { id: c.id, clips: [c] }, c));
+    }
+    return encodeStill(await r.frame(time), "png");
+  } finally { await r.close(); }
 }
 
 const clock = (seconds: number) => {
