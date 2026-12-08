@@ -59,6 +59,7 @@ interface Placed {
   speed: number;
   sampleRate?: number;                // audio-only items in a baked handoff use the audio sample clock
   sampleEndFrame?: number;            // quantized endpoint, converted directly without adding fractional frames
+  clippedFadeOut?: boolean;
   video: boolean; audio: boolean;      // which components of the source are used
   volume: number; enabled: boolean;
 }
@@ -265,6 +266,12 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "disco
       if (e <= s) continue;
       const p = place(c, tr, s, e);
       if (!p) continue;
+      if (fmt === "fcpxml" && p.sampleRate && c.fade_out && e < end) {
+        p.clippedFadeOut = true;
+        const fadeStart = Math.round(Math.max(0, clipDur(c) - Number(c.fade_out)) * sampleRate);
+        if (Math.round(p.dur * sampleRate / rate.fps) > fadeStart)
+          skipped.push({ id: c.id, type: "fade_out", reason: "project ends during the audio fade-out; shortening the clip would move the fade earlier" });
+      }
       if (c.transition && normAnim(c.transition, 0.5)) skipped.push({ id: c.id, type: "transition", reason: "transitions are only exported on the primary (magnetic) storyline" });
       placed.push(p);
       exported.add(c.id);
@@ -411,7 +418,7 @@ export function exportFcpxml(tl: Timeline, o: { name?: string; bakedHandoff?: bo
     const blend = c.opacity !== undefined && Number(c.opacity) !== 1 ? X("adjust-blend", { amount: String(Number(c.opacity)) }) : null;
     const vol = () => {
       const fades = [c.fade_in ? X("fadeIn", { type: "easeIn", duration: time(Number(c.fade_in) * rate.fps) }) : null,
-        c.fade_out ? X("fadeOut", { type: "easeOut", duration: time(Number(c.fade_out) * rate.fps) }) : null];
+        c.fade_out && !p.clippedFadeOut ? X("fadeOut", { type: "easeOut", duration: time(Number(c.fade_out) * rate.fps) }) : null];
       if (p.volume === 1 && !fades.some(Boolean)) return null;
       return X("adjust-volume", { amount: p.volume === 1 ? undefined : db(p.volume) }, fades.some(Boolean) ? X("param", { name: "amount" }, ...fades) : null);
     };

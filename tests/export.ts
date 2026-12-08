@@ -525,6 +525,29 @@ console.log("caption sources and subtitle export");
     /<asset-clip[^>]* name="bed" start="0s" duration="169\/100s"/.test(fcp) && !fcp.includes('name="outside"'), audio);
 }
 {
+  const project = join(tmp, "bake-cutoff-fade");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "set_settings", duration: 1.7, loudness: null },
+    { op: "add_clip", id: "graphic", track: "main", type: "color", color: "blue", duration: 2 },
+    { op: "add_clip", id: "partial", track: "voice", src: MU, at: 0, duration: 3, fade_out: 2 },
+    { op: "add_clip", id: "notYet", track: "voice", src: MU, at: 0, duration: 3, fade_out: 1 },
+  ], { revision: c.revision });
+  const out = join(tmp, "cutoff-fade.fcpxml"), result = await api.exportTimeline(project, { out, bake: true });
+  const wav = result.baked?.find((b) => b.id === "partial");
+  const { buildAudio } = await import("../src/audio.ts");
+  const p = new Project(project), tl = p.absolutized(p.load());
+  const voice = tl.tracks.find((tr) => tr.id === "voice")!;
+  voice.clips = voice.clips.filter((clip) => clip.id === "partial");
+  const reference = await buildAudio(tl, join(tmp, "cutoff-fade-reference.wav"), 0, 1.7);
+  const pcm = (file: string) => spawnSync("ffmpeg", ["-v", "error", "-i", file, "-f", "s16le", "-acodec", "pcm_s16le", "-"]).stdout;
+  const expected = pcm(reference);
+  const xml = readFileSync(out, "utf8");
+  check("a cutoff preserves the original fade clock and keeps audio native when the fade has not started",
+    !!wav && wav.end_frame === 51 && wav.file.endsWith(".wav") && expected.length === 81600 * 4 && pcm(wav.file).equals(expected) &&
+    /<asset-clip[^>]* name="notYet" start="0s" duration="17\/10s"[^>]*\/>/.test(xml) && !xml.includes("<fadeOut"), result);
+}
+{
   const project = join(tmp, "bake-ntsc-audio-split");
   const c = api.create(project, { width: 160, height: 90, fps: 29.97 });
   const split = await api.apply(project, [
