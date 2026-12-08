@@ -742,16 +742,17 @@ console.log("review: the black-frame scan remembers each source frame and reads 
     check(HWACCEL ? "a source of hardware-decode size is drawn on every scan (macOS: its decoder may fall back mid-scan)" : "a source of hardware-decode size is remembered where no hardware decoder reads it",
       !first.black.length && !again.black.length && (HWACCEL ? again.stats.memo === 0 && again.stats.rendered === 10 : again.stats.memo === 10 && again.stats.rendered === 0), { hw: HWACCEL, first: first.stats, again: again.stats });
   }
-  { // a file replaced while the scan draws: what it drew is not saved under the new file's key
-    const src = join(m, "mid-scan.mp4");
-    dark4(src);
-    const rc = await build("mid_scan", [vid({ duration: 2, speed: 2 }, src)]);
+  { // a linked source redirected before its decoder opens and still redirected at the save: what it drew is not saved under the first target's key
+    const bright = join(m, "link-bright.mp4"), darkF = join(m, "link-dark.mp4"), link = join(m, "link.mp4");
+    bright4(bright); dark4(darkF);
+    symlinkSync(bright, link);
+    const lc = await build("link_swap", [gap(1), vid({ duration: 2, speed: 2 }, link)]);
     let swapped = false;
-    const stats: any = {};
-    const during: any = await api.review(rc.d, { stats, progress: (done: number, total: number) => { if (done === total && !swapped) { swapped = true; bright4(src); } } } as any);
-    const after = await scan(rc.d);
-    check("a source replaced during the scan is drawn again on the next one, not answered by what the scan drew from the old file",
-      swapped && during.findings.some((f: any) => f.type === "black_frames") && !after.black.length && after.stats.memo === 0 && after.stats.rendered === 10, { swapped, stats, after });
+    const during: any = await api.review(lc.d, { stats: {}, progress: () => { if (!swapped) { swapped = true; rmSync(link); symlinkSync(darkF, link); } } } as any);
+    rmSync(link); symlinkSync(bright, link);
+    const after = await scan(lc.d);
+    check("a link pointed at another file mid-scan and pointed back is drawn again, not answered by the other file's samples",
+      swapped && during.findings.some((f: any) => f.type === "black_frames") && !after.black.some(([s]) => s >= 1) && after.stats.memo === 0, { swapped, after: after.stats, black: after.black });
   }
   { // a remembered value larger than the picture is not a sample of it
     const { saveDarkMemo } = await import("../src/cache.ts");
