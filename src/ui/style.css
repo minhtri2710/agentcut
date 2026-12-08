@@ -43,7 +43,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 @media (max-width:1240px){#main{grid-template-columns:300px minmax(0,1fr) 300px}}
 #panel-toggle,#compact-proposals,#compact-proposals-close{display:none}
 @media (max-width:1100px){
-  #main{grid-template-columns:60px minmax(270px,1fr) clamp(280px,32vw,300px);overflow-x:auto}
+  #main{--side-width:clamp(280px,32vw,300px);grid-template-columns:60px minmax(270px,1fr) var(--side-width);overflow-x:auto;position:relative}
   #left{position:relative;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
   #compact-proposals,#compact-proposals-close{display:inline-flex}
   #panel-toggle{display:block;padding:6px 2px;border:0;border-bottom:1px solid var(--line);background:var(--panel);color:var(--accent);font:inherit;font-size:10px;cursor:pointer;overflow-wrap:anywhere}
@@ -51,6 +51,16 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
   #left[data-open="false"] #lpanel{display:none}
   #lpanel{position:absolute;z-index:5;top:0;bottom:0;left:100%;width:min(290px,calc(100vw - 60px));border:1px solid var(--line);background:var(--panel2);box-shadow:6px 0 18px #0008}
   .proposal-head{display:flex;align-items:center;justify-content:space-between}
+}
+@media (min-width:620px) and (max-width:1100px){
+  #left[data-proposals="true"]{position:static}
+  #left[data-proposals="true"] #lpanel{left:auto;right:0;width:var(--side-width)}
+  #left[data-proposals="true"] ~ #side{visibility:hidden}
+}
+@media (max-width:619px){
+  #main{--proposal-height:min(40%,164px)}
+  #left[data-proposals="true"] #lpanel{top:auto;height:var(--proposal-height)}
+  #left[data-proposals="true"] ~ #viewer{height:calc(100% - var(--proposal-height))}
 }
 
 /* the tool rail: an icon over its name, CapCut's top strip turned on its side */

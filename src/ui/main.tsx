@@ -133,7 +133,7 @@ function Left() {
   }, [focusProposal]);
   const showTab = (id: string) => { st.tab = id; if (compactPanels()) st.panelOpen = "rail"; changed(); };
   return (
-    <aside id="left" data-open={open} onKeyDown={(e) => {
+    <aside id="left" data-open={open} data-proposals={open && proposal} onKeyDown={(e) => {
       if (e.key === "Escape" && !e.defaultPrevented && !browserKey(e) && open && compactPanels()) {
         e.preventDefault(); closeCompactPanel();
       }

@@ -1288,7 +1288,11 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
     try {
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
-      await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 }]);
+      const { width, height } = load().settings;
+      await applyLatest(dir, [
+        { op: "add_clip", track: "overlay", src: talk, id: "talk", at: 20, duration: 3 },
+        { op: "set_settings", width: 180, height: 320 },
+      ]);
       await until("talk seen", atRev(load().revision));
       const talkAsset = clipOf(load(), "talk").asset;
       const proposalApi = await import("../src/api.ts"), proposalRev = load().revision;
@@ -1313,6 +1317,18 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
         await until("queued proposal", `$("proposals").textContent.includes("Agent cut shortlist")`) && load().revision === proposalRev);
       await click("#proposals li:first-child .proposal-buttons button");
       check("proposal preview jumps to the cut", Math.abs(await nowT() - 21) < 0.02);
+      await viewport(700, 768);
+      const visiblePortrait = `(() => {
+        const img = $("frame"), frame = img.getBoundingClientRect(), panel = $("lpanel").getBoundingClientRect();
+        return img.complete && img.naturalHeight > img.naturalWidth && frame.height > 0 && panel.width > 0 &&
+          panel.left >= frame.right && document.elementFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2) === img;
+      })()`;
+      await click("#proposals li:first-child .proposal-buttons button:nth-child(2)");
+      const endVisible = await until("visible portrait at end", `$("time").textContent === "21.40 s" && ${visiblePortrait}`);
+      await click("#proposals li:first-child .proposal-buttons button");
+      check("at 700×768 both cut boundaries keep the portrait frame visible with Proposals open",
+        endVisible && await until("visible portrait at start", `$("time").textContent === "21.00 s" && ${visiblePortrait}`));
+      await viewport(1024, 768);
       await click("#proposals aside button");
       check("proposal preview can load transcript at both boundaries",
         await until("cut words", `$("proposals").querySelector("aside").textContent.includes("one two three")`));
@@ -1335,7 +1351,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
           $("msg").textContent === ${JSON.stringify(t("proposalQueued"))} && $("f-duration").value === "3" &&
           !Array.from($("f-duration").closest(".frow").querySelectorAll('[role="status"]')).some(e => e.textContent === "Saved")`) &&
         load().revision === guard.revision && clipOf(load(), "talk").duration === 3, await js(`$("msg").textContent`));
-      await applyLatest(dir, [{ op: "set_settings", review_over: 30 }]);
+      await applyLatest(dir, [{ op: "set_settings", review_over: 30, width, height }]);
       await until("guard setting restored", atRev(load().revision));
       await page("Emulation.setEmulatedMedia", { features: [] });
       await viewport(1440);
