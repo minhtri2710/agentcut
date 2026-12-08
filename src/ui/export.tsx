@@ -63,6 +63,7 @@ export function Out() {
   if (!o) return <div id="out" />;
   const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
   const mp4 = o.url && name.toLowerCase().endsWith(".mp4") ? o.url : null;
+  const playable = mp4 && (r.codec !== "hevc" || !!document.createElement("video").canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'));
   return (
     <div id="out" className="isec">
       {o.progress !== undefined && <ProgressBar id="prog" label={t("render")} max={1} value={o.progress} hasValueLabel />}
@@ -71,9 +72,10 @@ export function Out() {
           {mp4 ? <>
             <div>{t("output", name)}</div>
             <div className="row wrap">
-              <Button id="view-output" size="sm" label={t("viewInEditor")} isDisabled={!!st.play} onClick={() => { stopPlay(); setViewing(mp4); }} />
+              {playable && <Button id="view-output" size="sm" label={t("viewInEditor")} isDisabled={!!st.play} onClick={() => { stopPlay(); setViewing(mp4); }} />}
               <a href={mp4} download={name}>{ico(Download)} {t("downloadMP4")}</a>
             </div>
+            {!playable && <div className="mut">{t("hevcPlaybackUnsupported")}</div>}
             <Dialog id="render-player" isOpen={viewing === mp4} width={640} onOpenChange={(open) => { if (!open) setViewing(null); }}>
               <DialogHeader title={name} onOpenChange={(open) => { if (!open) setViewing(null); }} />
               {viewing === mp4 && <video id="render-video" src={mp4} controls playsInline preload="metadata" aria-label={name} />}
