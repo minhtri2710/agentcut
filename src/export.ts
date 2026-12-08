@@ -19,6 +19,11 @@ import { writeFile } from "./safe-write.ts";
 export interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
 export type InterchangeFormat = "fcpxml" | "otio";
 
+export function handoffFindings(tl: Timeline, format: InterchangeFormat) {
+  const { skipped, approximated } = buildPlan(tl, format);
+  return [...skipped, ...approximated];
+}
+
 // ------------------------------------------------------------------ time
 interface Rate { fps: number; num: number; den: number; ntsc: boolean } // frameDuration = num/den seconds
 export function rateOf(fps: unknown): Rate {

@@ -4,7 +4,7 @@
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, failures, ff, removeTmp } from "./harness.ts";
@@ -343,6 +343,70 @@ console.log("caption sources and subtitle export");
     check("an unreadable srt is a named error with the path in the hint", (!holder || held === "ready") && lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
       { code: lockErr?.code, message: lockErr?.message, hint: lockErr?.hint, ...(holder && { held }) });
   }
+}
+
+{
+  const project = join(tmp, "bake");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", id: "native", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "graphic", track: "overlay", type: "color", color: "#ff0000", size: [80, 46], at: 0.5, duration: 1 },
+  ], { revision: c.revision });
+  const raw = (input: string | Buffer, args = []) => spawnSync("ffmpeg", [
+    "-v", "error", "-threads", "1", ...args, "-i", typeof input === "string" ? input : "pipe:0", "-frames:v", "1",
+    "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+  ], { input: Buffer.isBuffer(input) ? input : undefined }).stdout;
+  const ref = raw((await api.frameImage(project, 0.5, { scale: 1, format: "png" })).data);
+  const offset = (x: number, y: number) => 4 * (y * 160 + x);
+  for (const format of ["fcpxml", "otio"]) {
+    const out = join(tmp, "baked." + format), result = await api.exportTimeline(project, { out, bake: true });
+    const bake = result.baked?.[0], text = readFileSync(out, "utf8");
+    check(format + " keeps native media and uses a ProRes file for the baked frame range", result.baked?.length === 1 && bake?.id === "graphic"
+      && bake.start_frame === 15 && bake.end_frame === 45 && result.skipped.length === 0 && text.includes("green.mp4") && text.includes("bake-1.mov"), result);
+    if (bake) {
+      const layer = raw(bake.file);
+      const center = offset(80, 45), corner = offset(2, 2);
+      check(format + " bakes the visual and transparent surround (within ProRes tolerance)", layer.length === 160 * 90 * 4
+        && layer[center + 3] >= 254 && layer[corner + 3] <= 1
+        && [0, 1, 2].every((k) => Math.abs(layer[center + k] - ref[center + k]) <= 4), { layer: [...layer.subarray(center, center + 4)], reference: [...ref.subarray(center, center + 4)] });
+    }
+  }
+  const aborted = new AbortController();
+  aborted.abort(new Error("cancel bake"));
+  await api.exportTimeline(project, { out: join(tmp, "aborted.otio"), bake: true, signal: aborted.signal })
+    .then(() => check("aborted bake should refuse", false), (e) => check("aborted bake is rejected", e.message === "cancel bake"));
+  const bad = join(tmp, "directory.otio");
+  mkdirSync(bad);
+  await api.exportTimeline(project, { out: bad, bake: true }).then(() => check("directory output should refuse", false), (e) =>
+    check("failed publication removes the baked sidecar and staging files", e.code === "unsafe_path" && !readdirSync(tmp).some((f) => f.startsWith("directory.otio.media"))));
+}
+{
+  const project = join(tmp, "bake-context");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", id: "clean", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "voiceover", track: "voice", src: MU, at: 0.5, duration: 0.5 },
+    { op: "add_clip", id: "score", track: "music", src: MU, at: 0, duration: 2 },
+    { op: "add_effect", type: "vignette", start: 0.5, duration: 0.5 },
+  ], { revision: c.revision });
+  const out = join(tmp, "context.otio"), result = await api.exportTimeline(project, { out, bake: true });
+  const span = result.baked?.find((x) => x.id === "settings"), bus = result.baked?.find((x) => x.id === "music");
+  check("bakes only the global effect's frame window and the ducked bus, preserving native media", span?.start_frame === 15 && span.end_frame === 30
+    && bus?.start_frame === 0 && bus.end_frame === 60 && bus.reasons.some((f) => f.type === "duck")
+    && result.skipped.length === 0 && readFileSync(out, "utf8").includes("green.mp4"), result);
+}
+{
+  const project = join(tmp, "bake-primary-audio");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", id: "primary-sound", track: "main", src: MU, duration: 1 },
+    { op: "add_clip", id: "native-picture", track: "main", src: G, duration: 1 },
+  ], { revision: c.revision });
+  const out = join(tmp, "primary-audio.otio"), result = await api.exportTimeline(project, { out, bake: true });
+  const bus = result.baked?.find((x) => x.id === "primary-sound");
+  const otio = readFileSync(out, "utf8");
+  check("bakes the primary storyline's audio into its own lane without moving the next native clip", bus?.start_frame === 0 &&
+    bus.end_frame === 30 && !result.approximated.length && otio.includes("bake-1.wav") && otio.includes("green.mp4"), result);
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);

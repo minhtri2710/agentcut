@@ -87,6 +87,14 @@ const raw = (path: string, o: { method?: string; host?: string; body?: unknown; 
 const jget = async (path: string, o?: any) => { const r = await raw(path, o); return { status: r.status, j: JSON.parse(r.body.toString()) }; };
 
 check("bound to 127.0.0.1", ui.url.startsWith("http://127.0.0.1:"));
+{
+  const revision = (await api.info(dir)).revision, ops = [{ op: "save_template", name: "Opening", ids: ["main#0"] }];
+  const stale = await jget("/api/ops", { method: "POST", body: { revision: revision - 1, ops } });
+  const saved = await jget("/api/ops", { method: "POST", body: { revision, ops } });
+  const listed = await jget("/api/templates");
+  check("UI library saves only the stamped selection and records the page as author", stale.j.error?.code === "conflict" && saved.j.ok && saved.j.revision === revision
+    && listed.j.templates.length === 1 && listed.j.templates[0].id === saved.j.results[0].id && listed.j.templates[0].author === "you");
+}
 const page = await raw("/");
 const assetUrls = [...page.body.toString().matchAll(/\/assets\/app\.[0-9a-f]{12}\.(?:css|js)/g)].map((m) => m[0]);
 const pageJs = await raw(assetUrls.find((u) => u.endsWith(".js"))!), pageCss = await raw(assetUrls.find((u) => u.endsWith(".css"))!);

@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
+import type { Timeline } from "../src/model.ts";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-compound-"));
@@ -449,6 +450,38 @@ console.log("retimed compound: the warning names only what plays now but is not 
   is("clips outside the visible nested range [in, in + duration x speed] are not counted", warned(top(cmp("RC", [trk("n", [vid("a", { start: 10 }), cap("c", { start: 10 })])]))), []);
   is("a clip inside that range is counted only because the speed widens it", warned(top(cmp("RC", [trk("n", [vid("a", { start: 3 })])]))), ["RC:audio"]);
   is("the range starts at the compound's in", warned(top(cmp("RC", [trk("n", [vid("a", { start: 0 })])], { in: 5 }))), []);
+}
+
+{
+  const source = join(tmp, "template-source"), dest = join(tmp, "template-dest");
+  api.create(source, { width: 320, height: 180 }); api.create(dest, { width: 320, height: 180 });
+  const init = await applyLatest(source, [
+    { op: "add_clip", track: "main", id: "picture", src: join(m, "a.mp4"), duration: 2 },
+    { op: "detach_audio", id: "picture" },
+    { op: "add_clip", track: "overlay", id: "overlay1", type: "shape", shape: "circle", at: 0.5, duration: 1 },
+    { op: "make_compound", ids: ["overlay1"], id: "inner" },
+  ]);
+  const save = { op: "save_template", name: "Intro", ids: ["picture", "inner"] };
+  check("save_template is refused with a stale revision or another edit", await rejects(() => api.apply(source, [save], { revision: init.revision - 1 }), "conflict")
+    && await rejects(() => applyLatest(source, [save, { op: "add_marker", t: 0 }]), "bad_batch"));
+  await applyLatest(source, [save], { dryRun: true });
+  check("a dry-run template save writes nothing", !api.listTemplates().length);
+  const saved = await applyLatest(source, [save]);
+  const template = saved.results[0].id;
+  check("saving a named template does not edit the project", saved.revision === init.revision && api.listTemplates()[0]?.id === template);
+  const range = await applyLatest(source, [{ op: "save_template", name: "Slice", start: 0.5, end: 1.5 }]);
+  const inserted = await applyLatest(dest, [
+    { op: "insert_template", template, index: 0 },
+    { op: "insert_template", template, track: "overlay", at: 4 },
+    { op: "insert_template", template: range.results[0].id, index: 0 },
+  ]);
+  const tl: Timeline = (await api.info(dest, "json")).timeline;
+  const cs = tl.tracks.flatMap((t) => t.clips).filter((c) => c.type === "compound");
+  const nested = [...M.allClips(tl.tracks)], links = nested.filter((c) => c.type === "audio").every((c) => nested.some((v) => v.id === c.attach_to && v.asset === c.asset));
+  check("templates insert at a time or index with fresh nested IDs and linked audio", inserted.errors === 0 && cs.length === 3 && links && nested.filter((c) => c.type === "audio").length === 3
+    && new Set(nested.map((c) => c.id)).size === nested.length && Object.keys(tl.assets).length === 1 && cs[0].in === 0.5 && cs[0].duration === 1 && cs[2].start === 4);
+  api.undo(dest, 1, inserted.revision);
+  check("undo removes inserted compounds but keeps the library", (await api.info(dest)).duration === 0 && api.listTemplates().length === 2);
 }
 
 console.log(failures() ? `\n${failures()} FAILED` : "\nall compound checks passed");

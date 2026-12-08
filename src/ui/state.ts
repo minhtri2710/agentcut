@@ -29,6 +29,7 @@ export const st = {
   rendering: false,
   exporting: false, // the export dialog is open
   template: null as string | null, // the template whose dialog is open
+  templateName: "",
   sheeting: false,
   out: null as Out | null,
   consent: null as ApiError | null, // the model download the dialog asks about

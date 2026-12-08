@@ -419,6 +419,9 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
+  const ls = await callL("list_templates", {});
+  const ins = await callL("apply_ops", { revision: li.json.revision, ops: [{ op: "insert_template", template: "elsewhere" }] });
+  check("locked MCP cannot read or insert from the global template library", ls.json.error?.code === "forbidden" && ins.json.error?.code === "forbidden", { list: ls.json, insert: ins.json });
   await cLocked.close();
   for (const project of [undefined, ""]) { // a lock with no project to lock to fails closed: the server does not start
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };

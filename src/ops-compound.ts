@@ -1,7 +1,7 @@
 // Compound clips (Final Cut "compound clip" / CapCut "group"): make_compound, expand_compound.
 import {
   allClips, type Clip, clipDur, clipEnd, clipStart, EditError, fieldsFor, findClip, hasSourceTime, isRetimed, iterClips, newId, normAnim, parseTime, resolve, round6,
-  type Timeline, type Track, unfollow,
+  PAIR, playsFrom, type Timeline, type Track, unfollow,
   reposition,
 } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
@@ -19,6 +19,36 @@ const IDENTITY: Record<string, unknown> = { opacity: 1, blend: "normal", scale: 
 const layerProps = (c: Clip, magnetic: boolean) => [...LAYER_PROPS, ...(magnetic ? [] : ["transition"])]
   .filter((k) => c[k] != null && c[k] !== false && c[k] !== IDENTITY[k] && (typeof c[k] !== "object" || Object.keys(c[k]).length > 0));
 const gap = (d: number): Clip => ({ id: "", type: "gap", duration: round6(Math.max(0.001, d)) });
+
+export function snapshotCompound(tl: Timeline, name: string, selected: Set<string> | null, range?: [number, number]): Clip {
+  const clips = tl.tracks.flatMap((tr) => tr.clips);
+  const picked = clips.filter((c) => selected ? selected.has(c.id) : clipStart(c) < range![1] && clipEnd(c) > range![0]);
+  if (!picked.length) throw new EditError("no clips in the template selection", "empty", "select at least one clip, or a range that overlaps a clip");
+  const ids = new Set(picked.map((c) => c.id));
+  const pictures = new Map(picked.filter((c) => c.type === "video").map((c) => [c.id, c.asset]));
+  if (selected) for (const c of clips) if (c.type === "audio" && c.attach_to && pictures.has(c.attach_to) && pictures.get(c.attach_to) === c.asset) ids.add(c.id);
+  const members = clips.filter((c) => ids.has(c.id));
+  const start = range?.[0] ?? members.reduce((a, c) => Math.min(a, clipStart(c)), Infinity);
+  const end = range?.[1] ?? members.reduce((a, c) => Math.max(a, clipEnd(c)), 0);
+  const origin = members.reduce((a, c) => Math.min(a, clipStart(c)), start);
+  const tracks = tl.tracks.flatMap((tr) => {
+    const clips = tr.clips.flatMap((c, i) => {
+      if (!ids.has(c.id)) return [];
+      const n = structuredClone(c);
+      n.start = round6(clipStart(c) - origin);
+      delete n.until_end; delete n.group;
+      if (n.attach_to && !ids.has(n.attach_to)) detach(n);
+      unfollow([n], (id) => !ids.has(id));
+      if (n.transition && !ids.has(playsFrom(tr, i, PAIR)?.id ?? "")) delete n.transition;
+      return [n];
+    });
+    if (!clips.length) return [];
+    const nested: Track = { id: tr.id, kind: tr.kind, clips };
+    for (const k of TRACK_PROPS) if (tr[k] !== undefined) nested[k] = tr[k];
+    return [nested];
+  });
+  return { id: "", name, type: "compound", in: round6(start - origin), duration: round6(end - start), tracks };
+}
 
 /** Pin a magnetic clip's transition to its resolved overlap td, so a neighbour with another duration cannot move it. */
 function pin(c: Clip | undefined, td: number) {

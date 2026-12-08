@@ -141,14 +141,14 @@ function rampRuns(kfs: any[], dur: number, fps: number, sr: number) {
 }
 
 /** `signal` stops the running ffmpeg and rejects with signal.reason. */
-export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal): Promise<string> {
+export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal, sidechain?: [number, number][]): Promise<string> {
   (await needFfmpeg());
   resolve(tl);
   const T = Math.max(0.04, totalDuration(tl));
   t1 ??= T;
   const sr = Number(tl.settings.sample_rate ?? 48000), fps = Number(tl.settings.fps);
   const srcs = audioSources(tl);
-  const voice = voiceSpans(tl).sort((a, b) => a[0] - b[0]);
+  const voice = (sidechain?.map(([a, b]): [number, number] => [a, b]) ?? voiceSpans(tl)).sort((a, b) => a[0] - b[0]);
   const merged: [number, number][] = [];
   for (const [s, e] of voice) { const l = merged[merged.length - 1]; if (l && s - l[1] < 0.5) l[1] = Math.max(l[1], e); else merged.push([s, e]); }
   const args = ["-v", "error", "-y", "-nostdin"];

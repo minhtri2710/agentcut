@@ -1230,6 +1230,15 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       lens.every((d: number, i: number) => mainOf(after)[i].duration === d) && added.length === 1 && added[0].duration === 2.5 && Math.abs(added[0].start - endS) < 1e-6 && Math.abs(music(after)[0].start - endS) < 1e-6,
       { lens, now: mainOf(after).map((c: any) => c.duration), added, endS, music: music(after) });
     await until("slideshow seen", atRev(load().revision));
+    await clickClip(mainOf(load())[0].id);
+    await typeIn(`$("saved-template-name")`, "Reusable opening");
+    await js(`$("saved-template-name").form.requestSubmit()`);
+    check("a selection saves as a timeline template without editing the project", await until("saved template", `!!document.querySelector("[data-saved-template]")`) && load().revision === revS + 1);
+    await click("[data-saved-template]");
+    check("a saved template can be inserted as a compound from the panel", await untilFile((tl) => tl.revision === revS + 2 && mainOf(tl).some((c: any) => c.type === "compound" && c.name === "Reusable opening")));
+    await until("saved insertion seen", atRev(load().revision));
+    await click("#undo");
+    await untilFile((tl) => tl.revision === revS + 3);
     await click("#tab-media");
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back

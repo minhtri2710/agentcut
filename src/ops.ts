@@ -19,6 +19,7 @@ import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
+import { registerTemplateOps } from "./timeline-templates.ts";
 
 const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
@@ -1014,6 +1015,7 @@ export interface OpHelpers {
 const helpers: OpHelpers = { op, PREFIX, parseAt, place, resolveRef, ensureTrack, splitAt, trackEnd, addClip, importAsset, refuseAttachedMagnetic };
 registerEditOps(helpers);
 registerCompoundOps(helpers);
+registerTemplateOps(helpers);
 registerAudioOps(helpers);
 registerVisionOps(helpers);
 

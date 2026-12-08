@@ -78,7 +78,8 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
   - Every history-writing call requires the last-read revision (CLI --revision N; MCP revision; init/create_project return 0; dry runs, read-only calls and prepare do not). Stale revision -> code "conflict" naming who changed what (details.changes); nothing changes. undo needs no revision only while project.json is damaged.
   - Undo and redo stacks each keep at most 100 entries; when a write drops older entries, the result reports history_dropped and history_hint.
   - Every history entry records an author (1-64 plain chars; "you" and "unknown" are reserved). CLI requires --author NAME or $AGENTCUT_AUTHOR (dry-run and prepare included); MCP uses its declared client name (fallback "mcp"); UI uses "you". history/undo/redo list {label, author, movedBy?}.
-- Hand-off to a human editor: export_timeline (CLI: agentcut export -o edit.fcpxml | edit.otio; MCP format=fcpxml|otio). Exports cuts, in-points, crossfades, constant speed, titles, connected clips, and volume (FCPXML only; OTIO keeps volume as metadata). Report result.skipped and result.approximated to the human.
+- Hand-off to a human editor: export_timeline (CLI: agentcut export -o edit.fcpxml|edit.otio [--bake]; MCP format=fcpxml|otio, bake=true). Native cuts and clips remain editable. Baking uses ProRes 4444 with alpha for visual layers and WAV for affected audio tracks. On an opaque canvas, cross-layer blends and whole-frame effects use composite overlays above the original tracks; on a transparent canvas they still need manual handoff. Keep the adjacent media folder; result.baked lists files, reasons and half-open frame ranges. Check skipped and approximated for anything still missing.
+- In Templates, name a selection and choose Save as template. Free tracks insert at the playhead; a storyline inserts before the next clip, or at the end.
 `.trim(),
 
   vocabulary: `
@@ -133,6 +134,8 @@ For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topi
 ## Fastest path: templates
 {"op":"apply_template","name":"promo","media":["/abs/a.mp4","/abs/b.jpg","/abs/c.mp4"],"hook":"Ra mắt sản phẩm","points":["Nhẹ hơn 30%","Pin 2 ngày"],"cta":"Mua ngay","music":"/abs/song.mp3"}
 Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities.templates\`). Expand into normal clips; on a non-empty timeline they append a new section after main. \`capabilities.engines\` lists usable transcription, TTS and vision engines.
+
+Reusable timeline sections: send {"op":"save_template","name":"Intro","ids":["main#0","txt1"]} alone with the project's revision and author, or use start/end instead of ids. Saving does not edit the project. Find its id with list_templates (CLI: agentcut templates), then send {"op":"insert_template","template":"<id>","track":"main","index":0} (use at on a free track). The editable compound links original media rather than copying it.
 
 ## Workflow that works
 1. \`create_project\` (CLI: \`agentcut init DIR --preset reels\`) -> returns \`revision: 0\`. Pass your last-read revision on every write (\`apply_ops\`, \`undo\`, \`redo\`; CLI also requires \`--author NAME\` or \`$AGENTCUT_AUTHOR\`). Stale revision -> \`conflict\` naming who changed what; reload and resend.
