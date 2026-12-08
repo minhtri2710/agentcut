@@ -586,6 +586,9 @@ console.log("caption sources and subtitle export");
   const before = peak(0, 4800), nearEnd = peak(76800, 79200);
   check("baking a boosted partial fade preserves peaks above full scale without clipping",
     !!wav && wav.end_frame === 51 && before > 1.1 && nearEnd > 0.7 && nearEnd < 0.9, { before, nearEnd, result });
+  const header = wav && readFileSync(wav.file).subarray(0, 16);
+  check("a small float WAV stays RIFF but reserves space for RF64 sizes",
+    header?.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8) === "WAVEJUNK", header);
 }
 {
   const project = join(tmp, "bake-ntsc-audio-split");
