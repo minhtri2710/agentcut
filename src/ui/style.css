@@ -58,6 +58,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
   #left[data-proposals="true"] ~ #side{visibility:hidden}
 }
 @media (max-width:619px){
+  #app:has(#left[data-proposals="true"]){--tl-h:clamp(96px,calc(100vh - 350px),310px)}
   #main{--proposal-height:min(40%,164px)}
   #left[data-proposals="true"] #lpanel{top:auto;height:var(--proposal-height)}
   #left[data-proposals="true"] ~ #viewer{height:calc(100% - var(--proposal-height))}

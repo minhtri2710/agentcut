@@ -1321,13 +1321,19 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const visiblePortrait = `(() => {
         const img = $("frame"), frame = img.getBoundingClientRect(), panel = $("lpanel").getBoundingClientRect();
         return img.complete && img.naturalHeight > img.naturalWidth && frame.height > 0 && panel.width > 0 &&
-          panel.left >= frame.right && document.elementFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2) === img;
+          (panel.left >= frame.right || panel.top >= frame.bottom) &&
+          document.elementFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2) === img;
       })()`;
       await click("#proposals li:first-child .proposal-buttons button:nth-child(2)");
       const endVisible = await until("visible portrait at end", `$("time").textContent === "21.40 s" && ${visiblePortrait}`);
       await click("#proposals li:first-child .proposal-buttons button");
       check("at 700×768 both cut boundaries keep the portrait frame visible with Proposals open",
         endVisible && await until("visible portrait at start", `$("time").textContent === "21.00 s" && ${visiblePortrait}`));
+      await viewport(600, 500);
+      await click("#proposals li:first-child .proposal-buttons button:nth-child(2)");
+      check("at 600×500 seeking still shows the portrait frame above the scrollable proposal drawer",
+        await until("visible portrait above short drawer", `$("time").textContent === "21.40 s" && ${visiblePortrait} &&
+          $("frame").offsetHeight >= 50 && $("proposals").scrollHeight > $("proposals").clientHeight`));
       await viewport(1024, 768);
       await click("#proposals aside button");
       check("proposal preview can load transcript at both boundaries",

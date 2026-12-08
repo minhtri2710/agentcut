@@ -4,7 +4,7 @@ export const PAGE = [
   "<!doctype html>",
   "<html lang=\"en\"><head><meta charset=\"utf-8\"><title>AgentCut</title>",
   "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-  "<link rel=\"stylesheet\" href=\"/assets/app.50eacc876f70.css\">",
+  "<link rel=\"stylesheet\" href=\"/assets/app.678aac7452a2.css\">",
   "<script defer src=\"/assets/app.2b7f0e565ca0.js\"></script></head>",
   "<body>",
   "<div id=\"app\"></div>",
@@ -12,7 +12,7 @@ export const PAGE = [
   "",
 ].join("\n");
 export const ASSETS: Record<string, string> = {
-  "app.50eacc876f70.css": [
+  "app.678aac7452a2.css": [
   "/* Copyright (c) Meta Platforms, Inc. and affiliates. */",
   "",
   "/**",
@@ -2941,6 +2941,7 @@ export const ASSETS: Record<string, string> = {
   "  #left[data-proposals=\"true\"] ~ #side{visibility:hidden}",
   "}",
   "@media (max-width:619px){",
+  "  #app:has(#left[data-proposals=\"true\"]){--tl-h:clamp(96px,calc(100vh - 350px),310px)}",
   "  #main{--proposal-height:min(40%,164px)}",
   "  #left[data-proposals=\"true\"] #lpanel{top:auto;height:var(--proposal-height)}",
   "  #left[data-proposals=\"true\"] ~ #viewer{height:calc(100% - var(--proposal-height))}",
