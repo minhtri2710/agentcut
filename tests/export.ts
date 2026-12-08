@@ -3,7 +3,7 @@
 // Optional real roundtrip: AGENTCUT_OTIO_PY=/path/to/python (with `pip install opentimelineio otio-fcpx-xml-adapter`)
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -326,19 +326,22 @@ console.log("caption sources and subtitle export");
   try { parseSrt(asDir); } catch (e) { dirErr = e; }
   check("a directory given as the srt is a named error with the path in the hint, not an internal one", dirErr?.code === "bad_media" && dirErr.hint?.includes(asDir), { code: dirErr?.code, hint: dirErr?.hint });
   {
-    // unreadable whoever runs it, root included: on POSIX a symlink loop (ELOOP); Windows, whose symlinks need a privilege, denies reading to
-    // everyone (S-1-1-0) with an ACL entry
+    // unreadable whoever runs it, root and an administrator included: on POSIX a symlink loop (ELOOP); on Windows, whose symlinks need a
+    // privilege, another process holds a lock on its bytes, so the read fails. Not a deny ACL, nor a handle with no sharing: libuv opens
+    // with backup semantics, and with an administrator's backup privilege enabled (Git Bash) both were read; a byte-range lock is checked at the read
     const locked = join(tmp, "locked.srt");
-    let deny;
+    let holder: ReturnType<typeof spawn> | undefined, held = "";
     if (process.platform === "win32") {
       writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
-      deny = spawnSync("icacls", [locked, "/deny", "*S-1-1-0:(R)"], { encoding: "utf8" });
+      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'ReadWrite', 'ReadWrite'); $h.Lock(0, 1MB); 'ready'; [void][Console]::In.ReadLine()"], { env: { ...process.env, AC_HOLD: locked }, stdio: ["pipe", "pipe", "inherit"] });
+      holder = h;
+      held = await new Promise<string>((r) => { let out = ""; h.stdout!.on("data", (d) => { out += d; if (out.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
     } else { symlinkSync("loop.srt", locked); symlinkSync("locked.srt", join(tmp, "loop.srt")); }
     let lockErr: any;
     try { parseSrt(locked); } catch (e) { lockErr = e; }
-    check("an unreadable srt is a named error with the path in the hint", lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
-      { code: lockErr?.code, hint: lockErr?.hint, ...(deny && { icacls: { status: deny.status, out: deny.stdout, err: deny.stderr || deny.error?.message } }) });
-    if (process.platform === "win32") spawnSync("icacls", [locked, "/reset"], { stdio: "ignore" }); // so the temp dir can be removed
+    if (holder) { const h = holder; h.stdin!.end(); await new Promise((res) => (h.exitCode !== null ? res(0) : h.once("exit", res))); }
+    check("an unreadable srt is a named error with the path in the hint", (!holder || held === "ready") && lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
+      { code: lockErr?.code, message: lockErr?.message, hint: lockErr?.hint, ...(holder && { held }) });
   }
 }
 
