@@ -527,15 +527,16 @@ export async function roughCut(project: string | undefined, input: unknown, sign
   const [track, index] = M.findClip(tl, c.id);
   if (track.locked) throw new M.EditError(`clip '${c.id}' is on a locked track`, "locked", "unlock the track before planning cuts");
   cuttable(tl, c, "rough_cut");
+  const speed = Number(c.speed ?? 1), start = M.clipStart(c), end = M.clipEnd(c), min = 0.001 * Math.max(1, 1 / speed);
+  const sourceStyle = { ...style, max_silence: style.max_silence * speed, keep_silence: style.keep_silence * speed, breath: style.breath * speed };
   const path = p.abs(a.path), source = AN.transcriptIdentity(path), options = transcriptOpts(o);
   const { value: t } = await AN.cachedTranscript(p, path, options, signal, source);
-  const silences = await AN.transcriptSilences(p, path, style.noise_db, style.max_silence, signal);
+  const silences = await AN.transcriptSilences(p, path, sourceStyle.noise_db, sourceStyle.max_silence, signal);
   if (AN.transcriptIdentity(path) !== source) throw new M.EditError("the transcript source changed during analysis", "stale_source", "rerun rough_cut for the current media");
   const mapped = clipWords(c, t.words), first = mapped.findIndex((w) => w.on), last = mapped.findLastIndex((w) => w.on);
-  const speed = Number(c.speed ?? 1), start = M.clipStart(c), end = M.clipEnd(c), min = 0.001 * Math.max(1, 1 / speed);
   const sourceIn = M.parseTime(c.in ?? 0), sourceOut = sourceIn + M.clipDur(c) * speed;
   const candidates = detectCuts(t.words, Math.max(0, first), last,
-    silences.map(([a, b]) => [Math.max(a, sourceIn), Math.min(b, sourceOut)]), style);
+    silences.map(([a, b]) => [Math.max(a, sourceIn), Math.min(b, sourceOut)]), sourceStyle);
   const ordered = candidates.map((cut) => {
     const ws = clipWords(c, [{ text: cut.label, start: cut.start, end: cut.end }]);
     const { start: at, end: to } = cutWords(c, ws, 0, 0, 6);

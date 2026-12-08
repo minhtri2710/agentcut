@@ -356,6 +356,12 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const trimmed = (await call6("rough_cut", { id: "trimmed-pause", model })).json;
   check("rough_cut leaves a pause alone when the clip plays less than max_silence",
     trimmed.ok && trimmed.cuts.length === 0 && trimmed.ops.length === 0, trimmed);
+  const slow = join(tmp, "slow-pause.wav");
+  ff("-f", "lavfi", "-i", "aevalsrc=if(between(t\\,1\\,2.2)\\,0\\,0.1*sin(2000*t)):d=4", slow);
+  await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "voice", src: slow, id: "slow-pause", at: 0, in: 0.5, duration: 4, speed: 0.5 }] });
+  const slowed = (await call6("rough_cut", { id: "slow-pause", model })).json;
+  check("rough_cut measures the pause threshold and breath margins in timeline seconds at half speed",
+    slowed.ok && slowed.ops.length === 1 && Math.abs(slowed.ops[0].start - 1.4) < 0.01 && Math.abs(slowed.ops[0].end - 3) < 0.01, slowed);
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));
