@@ -129,7 +129,7 @@ export function partSibling(file: string, base?: string): string {
  *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, encode.ts sweepParts); others stay where they are. */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
-    try { rmSync(path, { recursive: true, force: true }); return; }
+    try { rmSync(path, { recursive: true, force: true }); live.delete(path); return; }
     catch (e: any) {
       if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
         notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
