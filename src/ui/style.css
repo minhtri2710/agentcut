@@ -121,6 +121,8 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .prop>label{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prop .pval{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:8px;align-items:center}
 .prop .pval.one{grid-template-columns:minmax(0,1fr)}
+.field-feedback{grid-column:1/-1;color:var(--mut);font-size:11px;overflow-wrap:anywhere}
+.field-feedback button{margin:3px 6px 0 0}
 .pnum{width:100%;box-sizing:border-box;height:24px;background:var(--raised);color:var(--color-text-primary);border:1px solid transparent;border-radius:4px;padding:0 6px;font-size:11px;text-align:right}
 .pnum:focus{outline:none;border-color:var(--accent)}.pnum:disabled{opacity:.45}
 .pnum::-webkit-inner-spin-button{display:none}.pnum:invalid{border-color:var(--color-text-error,#f87171)}

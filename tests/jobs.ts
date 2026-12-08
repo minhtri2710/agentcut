@@ -640,8 +640,9 @@ R.Renderer.prototype.frame = async function (...a) { const v = await draw.apply(
   fakeBin(r1bBin, "ffmpeg", `const fs = await import("node:fs");
 const args = process.argv.slice(2), encoder = args.includes("rawvideo") && args.includes("pipe:0");
 if (encoder && process.env.R1B_ENC === "deaf") {
-  fs.writeFileSync(args.at(-1), "");
+  // the handler before the part file: the test stops the server once it sees the part, so a stop in between would end this stand-in at once
   process.on("SIGTERM", () => fs.appendFileSync(process.env.R1B_ENC_LOG, "ignored SIGTERM\\n"));
+  fs.writeFileSync(args.at(-1), "");
   process.stdin.resume();
   setInterval(() => {}, 60_000);
 } else {
@@ -690,9 +691,10 @@ process.stdin.on("end", stall);
   fakeBin(r1bPhaseBin, "ffmpeg", `${ARGS}const line = args.join(" ");
 const mark = line.includes("mov_text") ? ${JSON.stringify(muxMark)} : /\\.part-[^/\\\\]*\\.wav$/.test(args.at(-1)) ? ${JSON.stringify(audMark)} : null; // the audio-only encode, writing its part
 if (mark) {
+  // the handler before the mark: the test stops the server once it sees the mark, so a stop in between would end this stand-in at once
+  process.on("SIGTERM", () => fs.appendFileSync(mark, "ignored SIGTERM\\n"));
   fs.writeFileSync(args.at(-1), "");
   fs.writeFileSync(mark, "");
-  process.on("SIGTERM", () => fs.appendFileSync(mark, "ignored SIGTERM\\n"));
   setInterval(() => {}, 60_000);
 } else {
 ${passThrough(realBin("ffmpeg"))}
