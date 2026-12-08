@@ -14,6 +14,8 @@ process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set 
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
 const { FrameSource, TIE_BIAS } = await import("../src/media.ts");
+const { Project } = await import("../src/project.ts");
+const { Renderer } = await import("../src/render.ts");
 
 const t0 = performance.now();
 
@@ -35,6 +37,14 @@ const W = 160, H = 120;
   const before = await color(0.5), zoomed = await color(2), after = await color(3.5);
   check("video preview centres the off-axis zoom target even when source and canvas aspects match, then returns home",
     before[2] > 180 && zoomed[0] > 180 && zoomed[2] < 50 && after[2] > 180, { before, zoomed, after });
+  const p = new Project(project), renderer = new Renderer(p.absolutized(p.load()), p.root);
+  try {
+    await renderer.frame(2);
+    const layer = renderer.layers[0] as unknown as { photo?: Canvas; viewCanvas?: Canvas };
+    const allocated = !!layer.photo && !!layer.viewCanvas;
+    await renderer.frame(6);
+    check("evicting a finished zoom layer releases its camera canvases", allocated && !layer.photo && !layer.viewCanvas);
+  } finally { await renderer.close(); }
 }
 
 function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canvas {

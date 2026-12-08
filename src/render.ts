@@ -350,6 +350,7 @@ export class Layer {
   close(): Promise<void> {
     for (const c of [this.src?.close(), this.child?.close()]) if (c) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
     this.src = undefined; this.staticFr = undefined; this.child = undefined;
+    this.photo = undefined; this.viewCanvas = undefined;
     return Promise.all(this.closing).then(() => {});
   }
 }
