@@ -1016,7 +1016,7 @@ op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing:
   });
 
 op("restore_range", "Restore one complete removal using its source range on either adjoining clip. Only consecutive pieces of the same cut are joined; unrelated free-track clips stay in place.",
-  { id: "adjacent clip id", start: "source seconds (cut_ranges)", end: "source seconds (cut_ranges)" }, (_p, tl, a) => {
+  { id: "adjacent clip id", start: "source seconds (cut_ranges)", end: "source seconds (cut_ranges)" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     const from = parseTime(a.start, "start"), to = parseTime(a.end, "end");
     const hint = "use the exact source start/end from cut_ranges on an adjoining clip; if the cut pieces were moved or trimmed, undo those edits first";
@@ -1029,6 +1029,13 @@ op("restore_range", "Restore one complete removal using its source range on eith
     };
     const head = matches("head"), tail = matches("tail"), r = head ?? tail;
     if (!r) throw missing();
+    if (c.type === "audio" && c.attach_to) {
+      const v = tl.tracks.flatMap((tr) => tr.clips).find((v) => v.id === c.attach_to && v.type === "video" && v.asset === c.asset);
+      const side = head ? "head" : "tail", vr = v && removalEdge(v, side);
+      if (v && vr && nearCut((vr[1] - vr[0]) / cutSpeed(v), (r[1] - r[0]) / cutSpeed(c)) &&
+        (head ? nearCut(clipStart(v), clipStart(c)) : nearCut(clipEnd(v), clipEnd(c))))
+        return OPS.restore_range.fn(p, tl, { id: v.id, start: vr[0], end: vr[1] });
+    }
     const isSeam = r[2] === "seam", prepend = !!head && !isSeam;
     const li = isSeam && head ? ci - 1 : ci, left = tr.clips[li], right = isSeam ? tr.clips[li + 1] : undefined;
     if (!left || (isSeam && (!right || !sameRemoval(left, right) || cutSpeed(left) !== cutSpeed(right) ||

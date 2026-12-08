@@ -2421,6 +2421,12 @@ console.log("restore_range");
   await run([{ op: "restore_range", id: "line", start: 1, end: 1.5 }]);
   check("restoring a leading cut keeps the anchor and expands detached audio backwards in source time",
     near(part("line").in, 1) && near(part("line").start, 2) && near(part("aud1").in, 1) && near(part(seam).start, 3), part("line"));
+  const second = (await run([{ op: "remove_range", id: seam, start: 3.25, end: 3.5 }])).results[0].segments[1];
+  const sound = api.openProject(q).load().tracks.flatMap((tr) => tr.clips).find((c) => c.attach_to === second)!;
+  await run([{ op: "restore_range", id: sound.id, start: 3.5, end: 4 }]);
+  check("restoring from detached sound also restores the picture and preserves sync",
+    near(part(seam).duration, 0.5) && near(part(second).start, 3.5) && near(part(sound.id).start, 3.5) &&
+    !part(second).cut_ranges.head && !part(sound.id).cut_ranges.head, [part(seam), part(second), part(sound.id)]);
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
