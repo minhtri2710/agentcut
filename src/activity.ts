@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { needFfmpeg } from "./media.ts";
+import { probe } from "./media.ts";
 import { EditError, round6 } from "./model.ts";
 import { spawnChild, stopOnAbort, terminate } from "./proc.ts";
 import { checkDir, writeFile } from "./safe-write.ts";
@@ -69,7 +69,7 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
   const st = statSync(source, { throwIfNoEntry: false, bigint: true });
   if (!st?.isFile()) throw new EditError(`no media file at ${source}`, "not_found", "pass a local video file as src");
   const base = resolve(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"));
-  const key = createHash("sha256").update(JSON.stringify(["activity-v1", source, String(st.ino), String(st.dev), String(st.size), String(st.mtimeNs), String(st.ctimeNs), fps])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify(["activity-v2", source, String(st.ino), String(st.dev), String(st.size), String(st.mtimeNs), String(st.ctimeNs), fps])).digest("hex");
   const file = join(base, "activity", `${key}.json`);
   signal?.throwIfAborted();
   try {
@@ -79,7 +79,9 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
       if (hit.key === key && Array.isArray(hit.regions)) return { source, fps, cached: true, regions: hit.regions as Region[] };
     }
   } catch (e) { if (!(e instanceof Error)) throw e; }
-  await needFfmpeg();
+  const asset = await probe(source);
+  if (asset.kind !== "video") throw new EditError(`activity needs a video: ${source}`, "bad_type", "pass a local video file as src");
+  const start = Number(asset.video_start ?? 0);
   signal?.throwIfAborted();
   const child = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...inp(source), ...VIDEO_MAP,
     "-vf", `setpts=PTS-STARTPTS,fps=${fps},scale=${W}:${H}:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"],
@@ -116,6 +118,10 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
   signal?.throwIfAborted();
   if (status !== 0 || used || !n) throw new EditError(`cannot read activity frames from ${source}${err ? `: ${err.trim()}` : ""}`, "decode_failed", "pass a decodable video at least one sample long or raise fps");
   scan.flush(n / fps);
+  if (start) for (const region of scan.regions) {
+    region.start = round6(region.start + start);
+    region.end = round6(region.end + start);
+  }
   try { writeFile(file, JSON.stringify({ key, regions: scan.regions }), base); }
   catch (e) { if (!(e instanceof EditError && ["not_writable", "unsafe_path", "unsupported_fs"].includes(e.code))) throw e; }
   return { source, fps, cached: false, regions: scan.regions };

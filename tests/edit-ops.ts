@@ -69,6 +69,12 @@ console.log("screen activity and zoom_to");
     !!region && region.start >= 0.5 && region.rect[0] < 0.1 && region.rect[2] < 0.2 && region.end - region.start >= 1.5, first);
   utimesSync(src, 1, 1);
   check("changing the source identity invalidates the activity cache", !(await api.analyze.activity(src)).cached);
+  const late = join(m, "late-screen.mp4");
+  ff("-f", "lavfi", "-i", "anullsrc", "-itsoffset", "2", "-i", src, "-map", "1:v", "-map", "0:a", "-c:v", "copy", "-t", "10", late);
+  const timed = await api.analyze.activity(late);
+  check("activity uses the container clock even when audio starts before video",
+    (await api.probe(late)).video_start === 2 && !!region && near(timed.regions[0]?.start, region.start + 2) &&
+    near(timed.regions[0]?.end, region.end + 2), timed);
   const made = api.create(p, { preset: "720p" });
   const base = await api.apply(p, [{ op: "add_clip", track: "main", id: "screen", src }], { revision: made.revision });
   const picks = await api.suggestZoomOps(p, "screen", { maxPerMinute: 1 });
