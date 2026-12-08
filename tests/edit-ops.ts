@@ -2487,7 +2487,7 @@ for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {
   const p = join(tmp, "partly-accepted-proposal");
   api.create(p);
   const base = await api.apply(p, [{ op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "talk", duration: 5 }], { revision: 0 });
-  const q = await api.propose(p, base.revision, "Review cuts separately", [[1, 2], [3, 4], [0.5, 2.5]].map(([start, end]) => ({
+  const q = await api.propose(p, base.revision, "Review cuts separately", [[1, 2], [3, 4], [0.5, 2.5], [4.25, 4.5]].map(([start, end]) => ({
     label: "Pause", saved_s: end - start, ops: [{ op: "remove_range", id: "talk", start, end }],
   })), "agent");
   const first = await api.proposalAccept(p, base.revision, q.proposal_id, ["1"], "human");
@@ -2496,6 +2496,30 @@ for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {
   check("a reviewed source gap keeps a later cut pending but makes a crossing cut stale",
     row.items[1].previews?.[0]?.start === 2 && row.items[2].stale && second.accepted.join() === "2" &&
     second.stale.join() === "3" && second.revision === first.revision + 1, { row, second });
+  const third = await api.proposalAccept(p, second.revision, q.proposal_id, ["4"], "human");
+  check("successive partial accepts on the same source preserve the remaining safe cuts", third.accepted.join() === "4" &&
+    third.revision === second.revision + 1, third);
+}
+for (const change of ["replace with new id", "replace with reused id", "add unrelated marker"]) {
+  const p = join(tmp, "after-partial-" + change.replaceAll(" ", "-"));
+  api.create(p);
+  const add = { op: "add_clip", track: "main", src: join(m, "a.mp4") };
+  const base = await api.apply(p, [{ ...add, id: "talk", duration: 5 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Review cuts separately", [[1, 2], [3, 4]].map(([start, end]) => ({
+    label: "Pause", saved_s: 1, ops: [{ op: "remove_range", id: "talk", start, end }],
+  })), "agent");
+  const first = await api.proposalAccept(p, base.revision, q.proposal_id, ["1"], "human");
+  const survivor = api.proposalList(p).proposals[0].items[1].previews![0].clip;
+  const edit = change === "add unrelated marker" ? [{ op: "add_marker", t: 0 }] : [
+    { op: "remove_clip", id: survivor },
+    { ...add, id: change === "replace with reused id" ? survivor : "replacement", in: 2, duration: 3 },
+  ];
+  const next = await api.apply(p, edit, { revision: first.revision });
+  const listed = api.proposalList(p).proposals[0].items[1];
+  const file = join(p, "project.json"), before = readFileSync(file, "utf8");
+  const last = await api.proposalAccept(p, next.revision, q.proposal_id, ["2"], "human");
+  check(`pending cut after partial acceptance is stale after ${change}`, listed.stale && !listed.previews &&
+    last.accepted.length === 0 && last.stale.join() === "2" && last.revision === next.revision && readFileSync(file, "utf8") === before, { listed, last });
 }
 {
   const p = join(tmp, "fast-split-proposal");

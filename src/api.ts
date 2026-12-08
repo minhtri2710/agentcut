@@ -251,7 +251,7 @@ export async function proposalAccept(project: string | undefined, revision: numb
   requireRevision(revision);
   p.checkRevision(revision, tl.revision);
   const row = PR.proposal(p, id), selected = PR.select(row, items), plan = PR.plan(p, tl, row, selected);
-  const mark = () => PR.verdicts(p, row, selected, plan.accepted, plan.stale, by);
+  const mark = () => PR.verdicts(p, row, selected, plan.accepted, plan.stale, by, revision + 1);
   let result: M.Dict = { ok: true, project: p.root, revision };
   if (plan.ops.length) {
     if (TEXTY.test(JSON.stringify(plan.ops))) await loadCanvas();

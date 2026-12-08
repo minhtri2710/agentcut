@@ -8,7 +8,7 @@ import { checkDir, ensureDir, writeFile } from "./safe-write.ts";
 
 type Anchor = { src: string; identity: string; start: number; end: number; type: string; speed: number; track: string; head: number; tail: number; peers: string[] };
 type Input = { label: string; saved_s: number; ops: Dict[] };
-type Item = Input & { id: string; anchor?: Anchor; verdict?: "accepted" | "skipped" | "stale"; by?: string };
+type Item = Input & { id: string; anchor?: Anchor; verdict?: "accepted" | "skipped" | "stale"; by?: string; accepted_revision?: number };
 export type Proposal = { id: string; summary: string; author: string; base_revision: number; created_at: number; items: Item[]; request_id?: string; result?: Dict };
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const invalid = (message: string, hint: string) => new EditError(message, "bad_request", hint);
@@ -139,6 +139,16 @@ function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof
   const a = item.anchor;
   if (!a || index.identity(a.src) !== a.identity) return;
   const original = item.ops[0].id;
+  let lastAccepted = -1;
+  const accepted = row.base_revision === tl.revision ? [] : row.items.flatMap((i) => {
+    const cut = i.anchor;
+    if (i.verdict !== "accepted" || i.ops[0].id !== original || cut?.identity !== a.identity || cut.src !== a.src ||
+      cut.speed !== a.speed || cut.track !== a.track || cut.head !== a.head || cut.tail !== a.tail) return [];
+    lastAccepted = Math.max(lastAccepted, i.accepted_revision ?? -1);
+    return [cut];
+  });
+  // A later save can replace a survivor while preserving its ID and source span.
+  if (accepted.length && lastAccepted !== tl.revision) return;
   // Split durations and source offsets round separately; bound their combined error by one frame in source time.
   const eps = Math.min(a.speed / tl.settings.fps, (1 + a.speed) * 1e-6);
   const candidates = (index.bySource.get(a.src) ?? []).flatMap(({ clip: c, track, locked }) => {
@@ -153,11 +163,7 @@ function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof
   if (row.base_revision !== tl.revision && (Math.abs(same.head - a.head) > eps || Math.abs(same.tail - a.tail) > eps)) {
     pieces = candidates.filter(({ c, track, head, tail }) => !a.peers.includes(c.id) && track === a.track && head >= a.head - eps && tail <= a.tail + eps)
       .sort((l, r) => l.head - r.head);
-    const accepted = row.items.flatMap((i) => {
-      const cut = i.anchor;
-      return i.verdict === "accepted" && i.ops[0].id === original && cut?.identity === a.identity && cut.src === a.src &&
-        cut.speed === a.speed && cut.track === a.track && cut.head === a.head && cut.tail === a.tail ? [cut] : [];
-    }).sort((l, r) => l.start - r.start);
+    accepted.sort((l, r) => l.start - r.start);
     const isReviewedGap = (from: number, to: number) => {
       for (const cut of accepted) {
         if (Math.abs(cut.start - from) > eps) continue;
@@ -237,10 +243,14 @@ export function listing(p: Project, tl: Timeline) {
   }) }));
 }
 
-export function verdicts(p: Project, row: Proposal, selected: Item[], accepted: string[], stale: string[], author: string) {
+export function verdicts(p: Project, row: Proposal, selected: Item[], accepted: string[], stale: string[], author: string, acceptedRevision?: number) {
   const current = proposal(p, row.id);
   select(current, selected.map((i) => i.id));
-  const items = current.items.map((i): Item => !selected.some((x) => x.id === i.id) ? i : { ...i, by: author, verdict: accepted.includes(i.id) ? "accepted" : stale.includes(i.id) ? "stale" : "skipped" });
+  const items = current.items.map((i): Item => {
+    if (!selected.some((x) => x.id === i.id)) return i;
+    if (accepted.includes(i.id)) return { ...i, by: author, verdict: "accepted", ...(i.anchor && { accepted_revision: acceptedRevision }) };
+    return { ...i, by: author, verdict: stale.includes(i.id) ? "stale" : "skipped" };
+  });
   store(p, { ...current, items });
   return () => store(p, current);
 }
