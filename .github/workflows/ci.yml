@@ -83,7 +83,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          /c/Windows/System32/whoami.exe /priv | grep -iE 'SeBackup|SeRestore'
+          MSYS_NO_PATHCONV=1 /c/Windows/System32/whoami.exe /priv | grep -iE 'SeBackup|SeRestore'
           bun --no-install scripts/test.ts tests/export.ts
 
       - name: Static, typecheck & invariant gate
