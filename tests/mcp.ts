@@ -343,6 +343,13 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const delayedCues = (await call6("transcript_cues", { id: "delayed", model })).json;
   check("clip transcripts preserve the audio stream's lead-in relative to the picture",
     Math.abs(delayedCues.cues?.[0]?.words[0]?.start - 1.1) < 0.02, delayedCues);
+  const multistream = join(tmp, "multistream.mkv");
+  ff("-i", join(tmp, "a.mp4"), "-i", join(tmp, "talk.wav"), "-itsoffset", "1", "-i", join(tmp, "talk.wav"),
+    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-disposition:a:0", "0", "-disposition:a:1", "default", "-c", "copy", multistream);
+  await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "main", src: multistream, id: "multistream" }] });
+  const multiCues = (await call6("transcript_cues", { id: "multistream", model })).json;
+  check("clip transcripts use the first audio stream even if a later stream is marked default",
+    multiCues.cues?.[0]?.words[0]?.start === 0.2, multiCues);
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));
