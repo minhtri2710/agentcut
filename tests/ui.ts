@@ -210,6 +210,10 @@ check("a frame time at the duration is refused as bad_value", late.status >= 400
 check("every response carries nosniff and a framing restriction", [page, st0, fr].every((r) => r.headers["x-content-type-options"] === "nosniff" && r.headers["x-frame-options"] === "DENY" && String(r.headers["content-security-policy"]).includes("frame-ancestors 'none'")), [page, st0, fr].map((r) => r.headers));
 const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
+const stillAsset = Object.entries(st.j.timeline.assets).find(([, a]: [string, any]) => a.kind === "image")?.[0];
+const stillThumb = await raw(`/api/thumb/${stillAsset}?placeholder`);
+const stillSize = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", "-i", "pipe:0"], { input: stillThumb.body, encoding: "utf8" }).stdout.trim();
+check("still thumbnails are resized JPEGs, not original images", stillThumb.status === 200 && stillThumb.type === "image/jpeg" && stillSize === "160,120", stillSize);
 await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
@@ -226,8 +230,10 @@ await api.closeFrameCache(dir); // its cached decoders hold the media open, and 
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), away = srcAbs + ".away";
   renameSync(srcAbs, away);
   const bt = await raw(`/api/thumb/${vid.asset}?t=2.5`);
+  const placeholder = await raw(`/api/thumb/${vid.asset}?t=2.5&placeholder`);
   renameSync(away, srcAbs);
   check("failed thumbnail -> error status, no long cache", bt.status >= 400 && !String(bt.headers["cache-control"]).includes("max-age"), [bt.status, bt.headers["cache-control"], bt.body.length]);
+  check("failed thumbnail requested by the editor shows an uncached placeholder", placeholder.status === 200 && placeholder.type === "image/svg+xml" && placeholder.headers["cache-control"] === "no-store");
 }
 { // the file behind an asset changes (replaced in place): the next thumbnail is the new picture, and none is cached by the browser
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
@@ -263,7 +269,7 @@ await api.closeFrameCache(dir); // its cached decoders hold the media open, and 
   for (const [f, t] of shots) {
     const [id, a] = assets.find(([, a]) => basename(a.path) === f)!, r = await raw(`/api/thumb/${id}?t=${t}`, { port: tu.port });
     // the picture at t on the container's clock, decoded from the file's start
-    const want = spawnSync("ffmpeg", ["-v", "error", "-copyts", "-i", join(media, f), "-map", "0:V:0", "-ss", String(t + a.container_start), "-frames:v", "1", "-vf", "scale=160:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"]).stdout;
+    const want = spawnSync("ffmpeg", ["-v", "error", "-copyts", "-i", join(media, f), "-map", "0:V:0", "-ss", String(t + a.container_start), "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=jpeg,format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "-"]).stdout;
     got.push([f, t, r.status, r.body.length, want.length, r.body.equals(want)]);
   }
   tu.server.close();

@@ -27,5 +27,8 @@ function pump() {
     frame.classList.add("none"); // no frame for this revision: no stale or empty picture, the state text says why
     $("vstat").textContent = frameFailText(e);
     if (e && e.code === "not_prepared") { st.needPrepare = true; changed(); }
-  }).then(() => { busy = false; pump(); });
+  }).then(() => {
+    if (!st.firstPictureReady) { st.firstPictureReady = true; changed(); }
+    busy = false; pump();
+  });
 }
