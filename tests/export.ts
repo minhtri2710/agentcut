@@ -327,7 +327,7 @@ console.log("caption sources and subtitle export");
   check("a directory given as the srt is a named error with the path in the hint, not an internal one", dirErr?.code === "bad_media" && dirErr.hint?.includes(asDir), { code: dirErr?.code, hint: dirErr?.hint });
   {
     // unreadable whoever runs it, root and an administrator included: on POSIX a symlink loop (ELOOP); on Windows, whose symlinks need a
-    // privilege, another process holds a lock on its bytes, so the read fails (EBUSY). Not a deny ACL, nor a handle with no sharing: libuv opens
+    // privilege, another process holds a lock on its bytes, so the read fails. Not a deny ACL, nor a handle with no sharing: libuv opens
     // with backup semantics, and with an administrator's backup privilege enabled (Git Bash) both were read; a byte-range lock is checked at the read
     const locked = join(tmp, "locked.srt");
     let holder: ReturnType<typeof spawn> | undefined, held = "";
