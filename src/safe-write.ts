@@ -151,7 +151,7 @@ export function liveTemp(path: string): string { live.add(path); return path; }
  *  to the next render's sweep (sweepParts, cache.ts sweepStale), by the dead pid in its name. */
 export function removeLiveTemps(until: number) {
   for (const path of live) {
-    try { whileHeld(() => rmSync(path, { recursive: true, force: true }), until, IN_USE_CODES); }
+    try { rmSync(path, { recursive: true, force: true }); void until; }
     catch (e: any) { notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); the next render removes it`); }
   }
   live.clear();
