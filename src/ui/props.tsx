@@ -58,9 +58,9 @@ function Prop({ c, k, label, min, max, step, def, ro, anim, read = (v) => v, wri
   read?: (v: number) => number; write?: (v: number) => unknown; unit?: string;
 }) {
   const stored = typeof c[k] === "number" ? read(c[k]) : k === "x" || k === "y" ? kfBase(c, k, S().timeline.settings) : def;
-  const field = useFieldDraft(String(stored), (raw) => editOp(c, { [k]: write(draftNum(raw)) }), "update " + c.id);
-  const v = Number(field.text);
   const animated = !!anim && !!(c.keyframes || {})[anim];
+  const field = useFieldDraft(String(stored), (raw) => editOp(c, { [k]: write(draftNum(raw)) }), "update " + c.id, animated);
+  const v = Number(field.text);
   return (
     <div className="prop" data-prop={k}>
       <label>{label}</label>

@@ -8,7 +8,7 @@ import type { ApiError, Op } from "./types.ts";
 
 type Draft = { text: string; base: string; revision: number };
 
-export function useFieldDraft(value: string, build: (raw: string) => Op, label: string) {
+export function useFieldDraft(value: string, build: (raw: string) => Op, label: string, blocked = false) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saved, setSaved] = useState<{ text: string; revision: number } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -21,7 +21,7 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
   };
   const commit = async (keepMine = false, text = draft?.text) => {
     const d = draft ?? (text === undefined ? null : { text, base: current, revision });
-    if (!d || text === undefined || text === current || lock.current || error?.code === "conflict" || (conflict && !keepMine)) return;
+    if (blocked || !d || text === undefined || text === current || lock.current || error?.code === "conflict" || (conflict && !keepMine)) return;
     lock.current = true; setSaving(true); setError(null);
     try {
       const baseRevision = keepMine || (d.revision < revision && d.base === current) ? revision : d.revision;
@@ -46,13 +46,14 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
     discard: () => { setDraft(null); setError(null); },
     feedback: status && <div className="field-feedback">
       <span role="status">{t(status)}</span>
+      {draft && blocked && <div>{t("fieldAnimated")}</div>}
       {conflict && <div>
         <div>{t("fieldMine", draft!.text)}</div><div>{t("fieldRemote", current)}</div>
-        <button type="button" disabled={saving || error?.code === "conflict"} onClick={() => commit(true)}>{t("fieldKeep")}</button>
+        <button type="button" disabled={blocked || saving || error?.code === "conflict"} onClick={() => commit(true)}>{t("fieldKeep")}</button>
         <button type="button" disabled={saving} onClick={() => { setDraft(null); setError(null); }}>{t("fieldUseRemote")}</button>
       </div>}
       {error?.code === "conflict" && <button type="button" disabled={saving} onClick={reload}>{t("fieldReload")}</button>}
-      {draft && !conflict && !saving && error?.code !== "conflict" && <button type="button" onClick={() => commit()}>{t("fieldRetry")}</button>}
+      {draft && !blocked && !conflict && !saving && error?.code !== "conflict" && <button type="button" onClick={() => commit()}>{t("fieldRetry")}</button>}
     </div>,
   };
 }
