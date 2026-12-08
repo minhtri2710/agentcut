@@ -6,11 +6,11 @@ import { fail } from "./messages.ts";
 import { changed, findClip, st, trackOf } from "./state.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip } from "./types.ts";
+import { clamp, dragRect, MIN_RECT, type Grip, type Point } from "./zoom-gesture.ts";
 import { CAMERA_PROPS, hasZoom, zoomMoves, type Rect, type Region, type ZoomMove } from "../zoom-keys.ts";
 
 const scans = new Map<string, Region[] | "loading">();
 const mediaKey = (c: Clip, path: string) => JSON.stringify([c.asset, path]);
-const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 const sec = (value: number) => +value.toFixed(6);
 
 export function ZoomHeat({ clip, path }: { clip: Clip; path: string }) {
@@ -24,8 +24,11 @@ export function ZoomHeat({ clip, path }: { clip: Clip; path: string }) {
   })}</div>;
 }
 
-type Point = [number, number];
 type Draft = ZoomMove & { revision: number; sourceAt: number };
+const grips = [
+  [-1, -1, "nwse"], [0, -1, "ns"], [1, -1, "nesw"], [-1, 0, "ew"],
+  [1, 0, "ew"], [-1, 1, "nesw"], [0, 1, "ns"], [1, 1, "nwse"],
+] as const;
 function point(ev: PointerEvent<SVGSVGElement>, w: number, h: number): Point | undefined {
   const matrix = ev.currentTarget.getScreenCTM();
   if (!matrix) return;
@@ -35,7 +38,7 @@ function point(ev: PointerEvent<SVGSVGElement>, w: number, h: number): Point | u
 
 export function useZoomEditor(stopPlay: () => void) {
   const drafts = useRef(new Map<string, Draft>());
-  const gesture = useRef<{ start: Point; rect: Rect } | null>(null);
+  const gesture = useRef<{ id: number; start: Point; rect: Rect; mode: "draw" | "move" | Grip } | null>(null);
   const [open, setOpen] = useState<string | null>(null), [saving, setSaving] = useState(false);
   const [, bump] = useState(0);
   const c = st.V && !st.path.length && st.sel ? findClip(st.sel) : null;
@@ -85,30 +88,45 @@ export function useZoomEditor(stopPlay: () => void) {
     const [x, y, rw, rh] = draft.rect;
     const dx = ev.key === "ArrowLeft" ? -0.01 : ev.key === "ArrowRight" ? 0.01 : 0;
     const dy = ev.key === "ArrowUp" ? -0.01 : ev.key === "ArrowDown" ? 0.01 : 0;
-    update(ev.shiftKey ? [x, y, clamp(rw + dx, 0.01, 1 - x), clamp(rh + dy, 0.01, 1 - y)] :
+    update(ev.shiftKey ? [x, y, clamp(rw + dx, MIN_RECT, 1 - x), clamp(rh + dy, MIN_RECT, 1 - y)] :
       [clamp(x + dx, 0, 1 - rw), clamp(y + dy, 0, 1 - rh), rw, rh]);
+  };
+  const onDrag = (ev: PointerEvent<SVGSVGElement>) => {
+    const g = gesture.current;
+    if (!g || g.id !== ev.pointerId || !ev.currentTarget.hasPointerCapture(ev.pointerId) || saving) return;
+    const p = point(ev, w, h);
+    if (p) update(dragRect(g.rect, g.start, p, g.mode));
   };
   const overlay = draft && <svg className="zoom-editor" viewBox={`0 0 ${w} ${h}`} tabIndex={0} aria-label={t("zoomRect")}
     aria-describedby="zoom-instructions" onKeyDown={onKeyDown}
     onPointerDown={(ev) => {
-      if (ev.button !== 0 || saving) return;
+      if (ev.button !== 0 || saving || gesture.current) return;
       const pos = point(ev, w, h);
       if (!pos) return;
-      gesture.current = { start: pos, rect: draft.rect };
+      const target = ev.target as SVGElement, grip = target.dataset.grip;
+      const mode = grip === undefined ? (target.classList.contains("zoom-rect") ? "move" : "draw") :
+        [grips[+grip][0], grips[+grip][1]] as const;
+      gesture.current = { id: ev.pointerId, start: pos, rect: draft.rect, mode };
       ev.currentTarget.focus();
       ev.currentTarget.setPointerCapture(ev.pointerId);
     }}
-    onPointerMove={(ev) => {
-      const g = gesture.current, p = g && point(ev, w, h);
-      if (!g || !p || !ev.currentTarget.hasPointerCapture(ev.pointerId)) return;
-      const width = Math.abs(p[0] - g.start[0]), height = Math.abs(p[1] - g.start[1]);
-      if (width >= 0.01 && height >= 0.01) update([Math.min(g.start[0], p[0]), Math.min(g.start[1], p[1]), width, height]);
-    }}
-    onLostPointerCapture={() => { gesture.current = null; }}
-    onPointerCancel={() => { if (gesture.current) update(gesture.current.rect); gesture.current = null; }}>
+    onPointerMove={onDrag} onPointerUp={onDrag}
+    onLostPointerCapture={(ev) => { if (gesture.current?.id === ev.pointerId) gesture.current = null; }}
+    onPointerCancel={(ev) => {
+      if (gesture.current?.id === ev.pointerId) { update(gesture.current.rect); gesture.current = null; }
+    }}>
     <rect width={w} height={h} fill="black" />
     <image href={`/api/thumb/${asset}?t=${draft.sourceAt.toFixed(3)}`} width={w} height={h} />
     <rect className="zoom-rect" x={draft.rect[0] * w} y={draft.rect[1] * h} width={draft.rect[2] * w} height={draft.rect[3] * h} />
+    {grips.map(([gx, gy, cursor], i) => {
+      const [x, y, rw, rh] = draft.rect;
+      const a = x + rw * (gx + 1) / 2, b = y + rh * (gy + 1) / 2;
+      return !gx || !gy ? <line key={i} data-grip={i} className="zoom-edge" style={{ cursor: `${cursor}-resize` }}
+        x1={(gx ? a : x) * w} x2={(gx ? a : x + rw) * w} y1={(gy ? b : y) * h} y2={(gy ? b : y + rh) * h} /> : null;
+    })}
+    {grips.map(([gx, gy, cursor], i) => gx && gy ? <circle key={i} data-grip={i} className="zoom-grip" style={{ cursor: `${cursor}-resize` }}
+      cx={(draft.rect[0] + (gx > 0 ? draft.rect[2] : 0)) * w} cy={(draft.rect[1] + (gy > 0 ? draft.rect[3] : 0)) * h}
+      r={Math.min(w, h) * 0.012} /> : null)}
   </svg>;
   const controls = <div className="zoom-controls">
     {draft ? <>

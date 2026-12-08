@@ -10,6 +10,7 @@ import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
 import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
 import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
+import { dragRect } from "../src/ui/zoom-gesture.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
@@ -98,6 +99,19 @@ const jget = async (path: string, o?: any) => { const r = await raw(path, o); re
 }
 
 check("bound to 127.0.0.1", ui.url.startsWith("http://127.0.0.1:"));
+{
+  const rect: [number, number, number, number] = [0.25, 0.25, 0.5, 0.5];
+  const same = (got: number[], expected: number[]) => got.every((value, i) => Math.abs(value - expected[i]) < 1e-9);
+  check("zoom pointer movement clamps to the picture without changing rectangle size",
+    same(dragRect(rect, [0.5, 0.5], [1, 0], "move"), [0.5, 0, 0.5, 0.5]));
+  check("zoom grips resize only their own edges and cannot cross the opposite edge",
+    same(dragRect(rect, [0.25, 0.25], [1, 0], [-1, -1]), [0.74, 0, 0.01, 0.75]) &&
+    same(dragRect(rect, [0.75, 0.75], [1, 1], [1, 1]), [0.25, 0.25, 0.75, 0.75]) &&
+    same(dragRect(rect, [0.75, 0.5], [1, 0], [1, 0]), [0.25, 0.25, 0.75, 0.5]));
+  check("drawing outside replaces the rectangle, but a pointer click does not",
+    same(dragRect(rect, [0.2, 0.25], [0.1, 0.2], "draw"), [0.1, 0.2, 0.1, 0.05]) &&
+    dragRect(rect, [0, 0], [0, 0], "draw") === rect);
+}
 const page = await raw("/");
 const assetUrls = [...page.body.toString().matchAll(/\/assets\/app\.[0-9a-f]{12}\.(?:css|js)/g)].map((m) => m[0]);
 const pageJs = await raw(assetUrls.find((u) => u.endsWith(".js"))!), pageCss = await raw(assetUrls.find((u) => u.endsWith(".css"))!);

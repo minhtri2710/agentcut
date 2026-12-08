@@ -103,7 +103,9 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #frame.none{display:none}
 .zoom-editor{position:absolute;inset:14px;width:calc(100% - 28px);height:calc(100% - 28px);touch-action:none;cursor:crosshair}
 .zoom-editor:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-.zoom-rect{fill:#38bdf82e;stroke:#7dd3fc;stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.zoom-rect{fill:#38bdf82e;stroke:#7dd3fc;stroke-width:2;vector-effect:non-scaling-stroke;cursor:move}
+.zoom-edge{stroke:transparent;stroke-width:10;vector-effect:non-scaling-stroke;pointer-events:stroke}
+.zoom-grip{fill:#e0f2fe;stroke:#0369a1;stroke-width:2;vector-effect:non-scaling-stroke}
 .zoom-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:4px 10px;border-top:1px solid var(--line);font-size:11px}
 @media(prefers-reduced-motion:reduce){.zoom-controls button{animation:none;transition:none}}
 .vempty{display:flex;flex-direction:column;gap:6px;align-items:center;text-align:center;color:var(--mut);max-width:360px}.vempty b{color:var(--color-text-primary);font-size:14px}

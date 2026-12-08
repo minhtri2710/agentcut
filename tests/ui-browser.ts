@@ -1270,6 +1270,27 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await zoomButton("Save zoom");
     check("editing a zoom in the viewer replaces its rectangle instead of adding a move",
       await untilFile((tl) => tl.revision === draftRev + 3 && targets(tl).length === 1 && Math.abs(targets(tl)[0].zoom_rect[3] - 0.41) < 0.001));
+    await until("keyboard edit revision", atRev(draftRev + 3));
+    await zoomButton("Edit camera zoom");
+    const dragZoom = async (from: [number, number], to: [number, number]) => {
+      const screenPoint = ([x, y]: [number, number]) => js(`(function(){const svg=document.querySelector(".zoom-editor"), b=svg.viewBox.baseVal;
+        const p=new DOMPoint(${x}*b.width,${y}*b.height).matrixTransform(svg.getScreenCTM());return {x:p.x,y:p.y};})()`);
+      await page("Input.dispatchMouseEvent", { type: "mousePressed", ...await screenPoint(from), button: "left", buttons: 1, clickCount: 1 });
+      const end = await screenPoint(to);
+      await page("Input.dispatchMouseEvent", { type: "mouseMoved", ...end, button: "left", buttons: 1 });
+      await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", clickCount: 1 });
+    };
+    const zoomRectIs = (rect: number[]) => js(`(function(){const svg=document.querySelector(".zoom-editor"), r=svg.querySelector(".zoom-rect"), b=svg.viewBox.baseVal;
+      return ${JSON.stringify(rect)}.every((v,i)=>Math.abs(v-r.getAttribute(["x","y","width","height"][i])/(i%2?b.height:b.width))<0.01);})()`);
+    await dragZoom([0.5, 0.5], [0.55, 0.55]);
+    check("dragging inside an existing zoom moves it without resizing", await zoomRectIs([0.36, 0.35, 0.4, 0.41]));
+    await dragZoom([0.76, 0.76], [0.86, 0.86]);
+    check("dragging the bottom-right handle resizes from the opposite corner", await zoomRectIs([0.36, 0.35, 0.5, 0.51]));
+    await dragZoom([0.1, 0.1], [0.28, 0.28]);
+    check("dragging outside the zoom draws a replacement rectangle", await zoomRectIs([0.1, 0.1, 0.18, 0.18]));
+    await zoomButton("Save zoom");
+    check("saving a pointer-edited rectangle updates the same move", await untilFile((tl) =>
+      tl.revision === draftRev + 4 && targets(tl).length === 1 && Math.abs(targets(tl)[0].zoom_rect[0] - 0.1) < 0.01));
     await applyLatest(dir, [{ op: "remove_clip", id: "screen" }]);
     await until("screen clip removed", atRev(load().revision));
     await page("Emulation.setEmulatedMedia", { features: [] });
