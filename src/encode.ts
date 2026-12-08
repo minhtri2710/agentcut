@@ -217,6 +217,7 @@ export interface RenderOpts {
   codec?: Codec | string;
   /** Keep transparency. Default: on when settings.background is fully transparent and the codec/container supports alpha. */
   alpha?: boolean;
+  audioSidechain?: [number, number][];
 }
 
 /** Audio-only export: mix the range and encode it; no frames are rendered. */
@@ -234,7 +235,7 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   sweepParts(output);
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root)); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
   try {
-    const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal);
+    const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal, o.audioSidechain);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), "-map", "0:a", ...fmt.args, "-t", (end - start).toFixed(6), part], { signal: o.signal });
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);
@@ -294,7 +295,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root));
   try {
     const wav = join(tmp, "mix.wav");
-    const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };
+    const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal, o.audioSidechain); };
     const target = gif ? join(tmp, "tmp.mp4") : part;
     if (workers <= 1) {
       await mix(o.signal);

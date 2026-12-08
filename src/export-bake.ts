@@ -107,7 +107,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
       const input = visual ? attachPrepared(slice, root) : attachStems(slice, root);
       const { file, temp, asset } = media(visual ? ".mov" : ".wav");
       const result = await renderVideo(input, root, temp, {
-        start, end, signal, fontDirs: [join(root, "fonts")], ...(visual ? { codec: "prores_4444", alpha: true } : {}),
+        start, end, signal, audioSidechain: voice, fontDirs: [join(root, "fonts")], ...(visual ? { codec: "prores_4444", alpha: true } : {}),
       });
       if (visual && result.frames !== b - a) throw new EditError("baked clip does not match its timeline frame range", "encode_failed", "try exporting without bake");
       assets[asset] = {
