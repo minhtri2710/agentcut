@@ -228,6 +228,22 @@ export function copyFile(src: string, file: string, base?: string) {
   place(tmp, file, () => copyFileSync(src, tmp, constants.COPYFILE_EXCL));
 }
 
+/** Build a new directory out of sight, then publish it with one same-volume rename. */
+export async function writeNewDir(dir: string, make: (temp: string) => Promise<void>, base?: string) {
+  const absent = () => {
+    if (lexists(dir)) throw new EditError(`output already exists: ${dir}`, "output_exists", "choose a new folder for the publish kit");
+  };
+  absent();
+  const temp = tmpSibling(dir, base);
+  try { mkdirSync(temp, { mode: 0o700 }); } catch (e: any) { throw notWritable(e) ?? e; }
+  liveTemp(temp);
+  try {
+    await make(temp);
+    absent();
+    commit(temp, dir);
+  } finally { await removeTemp(temp); }
+}
+
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */
 export function linkRefusal(e: { code?: string }): EditError | null {
   if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS"].includes(e.code ?? "")) return null;

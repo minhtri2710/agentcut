@@ -69,6 +69,18 @@ check("export_timeline to a file with no extension is refused naming the file, n
 await writeLatest(call, "apply_ops", { ops: [{ op: "add_captions", words: [{ text: "Hi", start: 0.2, end: 0.8 }] }] });
 const ec = await call("export_captions", { output: join(tmp, "subs.vtt") });
 check("export_captions vtt", ec.json.ok && ec.json.cues === 1 && readFileSync(join(tmp, "subs.vtt"), "utf8").startsWith("WEBVTT"), ec.json);
+{
+  const project = await call("project_info");
+  const revision = project.json.revision;
+  const copy = { title: "Reviewed", description: "", tags: [] };
+  const invalid = await call("publish_kit", { revision, copy, invent_metrics: true, wait_seconds: 20 });
+  check("MCP lists the publishing tools and rejects unknown publish fields", ["publish_kit", "export_outline"].every((name) => tools.some((x) => x.name === name))
+    && invalid.r.isError && invalid.json.error?.code === "unknown_field" && invalid.json.error.path === "publish_kit.invent_metrics" && !!invalid.json.error.hint, invalid.json);
+  const missing = await call("publish_kit", { copy });
+  const stale = await call("publish_kit", { revision: revision - 1, copy, wait_seconds: 20 });
+  check("MCP publish requires the caller's revision and reports conflicts through jobs", missing.json.error?.code === "missing_revision"
+    && stale.json.status === "failed" && stale.json.error?.code === "conflict", [missing.json, stale.json]);
+}
 const mu = await writeLatest(call, "undo");
 check("undo reports the name the client declared when it connected, as the edit's author and as who undid it", mu.json.undone?.[0]?.author === "agentcut-test" && mu.json.undone[0].movedBy === "agentcut-test" && typeof mu.json.undone[0].label === "string", mu.json);
 { // a client whose declared name is empty or reserved is recorded as "mcp", not refused: it cannot change the name it declared

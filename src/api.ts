@@ -19,6 +19,7 @@ import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
+import type { OutlineRequest, PublishRequest } from "./publish.ts";
 import { writeFile } from "./safe-write.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
@@ -385,6 +386,16 @@ export function exportCaptions(project: string | undefined, o: { out?: string; f
   return { output: out, format, cues: cues.length, duration: +cues[cues.length - 1].end.toFixed(3), clips: [...new Set(cues.map((q) => q.clip))] };
 }
 
+export async function publishKit(project: string | undefined, o: PublishRequest, signal?: AbortSignal, progress?: (done: number, total: number) => void) {
+  const publish = await import("./publish.ts");
+  return publish.publishKit(openProject(project), o, signal, progress);
+}
+
+export async function exportOutline(project: string | undefined, o: OutlineRequest) {
+  const publish = await import("./publish.ts");
+  return publish.exportOutline(openProject(project), o);
+}
+
 /** .png / .webp: one frame at `start`; alpha follows encode.ts isTransparent / flattenIfOpaque, as video does (on with a transparent background, off composites on black). webp is lossless at quality=high. */
 async function renderStill(project: string | undefined, out: string, o: { start?: number | string; end?: number | string; scale?: number; quality?: string; draft?: boolean; codec?: string; alpha?: boolean; subtitles?: boolean; signal?: AbortSignal }) {
   o.signal?.throwIfAborted();
@@ -513,6 +524,7 @@ export function capabilities() {
     matte_models: M.MATTE_MODELS.map((name) => ({ name, approx_mb: M.MATTE_MB[name], cached: modelCached(name), ...(M.MATTE_PINS[name].licence && { licence: M.MATTE_PINS[name].licence }) })),
     engines: { transcribe: AN.transcribeEngine(), tts: AN.ttsProviders(), vision: visionEngine() },
     ops: Object.keys(OPS),
+    publish: { publish_kit: ["video.mp4", "poster.png", "post-copy.json", "manifest.json", "optional .srt/.vtt and store-only .zip"], export_outline: "YouTube chapters from source word anchors" },
   };
 }
 export const schema = () => M.schemaDoc();

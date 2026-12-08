@@ -4,7 +4,7 @@
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, failures, ff, removeTmp } from "./harness.ts";
@@ -343,6 +343,51 @@ console.log("caption sources and subtitle export");
     check("an unreadable srt is a named error with the path in the hint", (!holder || held === "ready") && lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
       { code: lockErr?.code, message: lockErr?.message, hint: lockErr?.hint, ...(holder && { held }) });
   }
+}
+
+console.log("local publish kit and chapters");
+{
+  const pub = join(tmp, "publish");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "add_clip", track: "main", src: A, in: 2, duration: 1, speed: 2 },
+    { op: "add_clip", track: "main", src: A, in: 0.5, duration: 1 },
+    { op: "add_captions", words: [{ text: "Caption", start: 0.15, end: 0.65 }] },
+  ], { revision: c.revision });
+  const p = new Project(pub);
+  const asset = p.load().tracks[0].clips[0].asset!;
+  const outline = { revision: edit.revision, asset, chapters: [
+    { title: "Moved later", start: 0.8, end: 1 }, { title: "Cut", start: 1.6, end: 1.8 }, { title: "Now first", start: 2.8, end: 3 },
+  ] };
+  const out = await api.exportOutline(pub, outline);
+  check("outline drops cut words, reorders surviving chapters and maps speed and trim", out.text === "0:00 Now first\n0:01 Moved later\n"
+    && out.chapters[0].word_time === 0.4 && out.chapters[1].word_time === 1.3 && out.removed.join() === "1" && !out.youtube_ready, out);
+  const req = { revision: edit.revision, output: join(tmp, "deliverable"), copy: { title: "Reviewed title", description: "", tags: ["one"] },
+    poster: { time: "250ms", text: "Poster", preset: "subtitle_box" }, subtitles: "vtt" as const, zip: true };
+  const stale = await api.publishKit(pub, { ...req, revision: c.revision }).catch((e) => e);
+  check("stale kit fails before writing any destination", stale.code === "conflict" && !existsSync(req.output), stale);
+  let concurrent: Promise<unknown> | undefined;
+  const kit = await api.publishKit(pub, req, undefined, () => {
+    concurrent ??= api.apply(pub, [{ op: "add_clip", track: "main", type: "color", color: "black", duration: 2 }], { revision: edit.revision });
+  });
+  await concurrent;
+  const manifest = JSON.parse(readFileSync(join(kit.output, "manifest.json"), "utf8"));
+  const video = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", join(kit.output, "video.mp4")], { encoding: "utf8" });
+  check("all kit artifacts use the accepted revision, even as a later edit lands", p.load().revision === edit.revision + 1 && manifest.revision === edit.revision
+    && manifest.poster.time === 0.25 && video.status === 0 && Number(video.stdout) === 2 && readFileSync(join(kit.output, "subtitles.vtt"), "utf8").includes("Caption"), manifest);
+  check("post copy is verbatim and poster is a PNG", JSON.stringify(JSON.parse(readFileSync(join(kit.output, "post-copy.json"), "utf8"))) === JSON.stringify(req.copy)
+    && readFileSync(join(kit.output, "poster.png")).subarray(1, 4).toString() === "PNG");
+  const zip = readFileSync(kit.zip!);
+  const names: string[] = [];
+  for (let d = zip.readUInt32LE(zip.length - 6); zip.readUInt32LE(d) === 0x02014b50;) {
+    const n = zip.readUInt16LE(d + 28), name = zip.toString("utf8", d + 46, d + 46 + n), l = zip.readUInt32LE(d + 42);
+    const b = l + 30 + zip.readUInt16LE(l + 26), size = zip.readUInt32LE(d + 24);
+    check(`ZIP stores ${name} byte-for-byte`, zip.readUInt16LE(d + 10) === 0 && zip.subarray(b, b + size).equals(readFileSync(join(kit.output, name))));
+    names.push(name); d += 46 + n;
+  }
+  check("ZIP contains exactly the manifest files in sorted order", names.join() === Object.values(manifest.files).sort().join(), names);
+  const exists = await api.publishKit(pub, { ...req, revision: p.load().revision }).catch((e) => e);
+  check("existing kit cannot be replaced or leave a staging directory", exists.code === "output_exists" && !readdirSync(tmp).some((n) => n.startsWith("deliverable.part-")), exists);
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
