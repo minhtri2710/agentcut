@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { probe } from "./media.ts";
-import { EditError, round6 } from "./model.ts";
+import { COLOR_SPACES, EditError, NO_MATRIX, round6 } from "./model.ts";
 import { spawnChild, stopOnAbort, terminate } from "./proc.ts";
 import { checkDir, writeFile } from "./safe-write.ts";
 import type { Rect, Region } from "./zoom-keys.ts";
@@ -79,12 +79,13 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
       if (hit.key === key && Array.isArray(hit.regions)) return { source, fps, cached: true, regions: hit.regions as Region[] };
     }
   } catch (e) { if (!(e instanceof Error)) throw e; }
-  const asset = await probe(source);
+  const asset = await probe(source, { activity: true });
   if (asset.kind !== "video") throw new EditError(`activity needs a video: ${source}`, "bad_type", "pass a local video file as src");
   const start = Number(asset.video_start ?? 0);
+  const matrix = COLOR_SPACES.includes(asset.color_space) || NO_MATRIX.includes(asset.color_space) ? "" : "setparams=colorspace=unknown,";
   signal?.throwIfAborted();
   const child = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...inp(source), ...VIDEO_MAP,
-    "-vf", `setpts=PTS-STARTPTS,fps=${fps},scale=${W}:${H}:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"],
+    "-vf", `${matrix}setpts=PTS-STARTPTS,fps=${fps},scale=${W}:${H}:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"],
     { stdio: ["ignore", "pipe", "pipe"] });
   let err = "";
   child.stderr!.on("data", (b: Buffer) => { if (err.length < 400) err += b.toString("utf8", 0, 400 - err.length); });

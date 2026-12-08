@@ -75,6 +75,13 @@ console.log("screen activity and zoom_to");
   check("activity uses the container clock even when audio starts before video",
     (await api.probe(late)).video_start === 2 && !!region && near(timed.regions[0]?.start, region.start + 2) &&
     near(timed.regions[0]?.end, region.end + 2), timed);
+  const tagged = join(m, "bt2020c-screen.mp4");
+  ff("-i", src, "-c:v", "copy", "-bsf:v", "h264_metadata=matrix_coefficients=10", tagged);
+  const taggedActivity = await api.analyze.activity(tagged);
+  check("activity detects the same changes with a matrix tag the renderer cannot convert",
+    JSON.stringify(taggedActivity.regions) === JSON.stringify(first.regions), taggedActivity);
+  try { await api.probe(tagged); check("activity probing does not bypass render probing validation", false); }
+  catch (e: any) { check("activity probing does not bypass render probing validation", e.code === "bad_media" && e.message.includes("bt2020c"), e.message); }
   const made = api.create(p, { preset: "720p" });
   const base = await api.apply(p, [{ op: "add_clip", track: "main", id: "screen", src }], { revision: made.revision });
   const picks = await api.suggestZoomOps(p, "screen", { maxPerMinute: 1 });
