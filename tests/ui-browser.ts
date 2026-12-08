@@ -140,8 +140,7 @@ const atRev = (n: number) => `$("rev").textContent.indexOf("rev ${n} ") === 0`;
 const node = (id: string) => `[].filter.call(document.querySelectorAll(".clip"), function (n) { return n.dataset.id === ${JSON.stringify(id)}; })[0]`;
 const atTop = `$("crumbs").textContent === "timeline"`;
 const zoomPps = `+$("zoom").getAttribute("aria-valuenow")`; // the pixels per second, except right after a Ctrl+wheel (the slider rounds to whole numbers)
-// (the browser keeps style.left to about 1e-3 px, so this time is exact to about 1e-5 s: rows that compare it use a tolerance well under one frame)
-const nowT = () => js(`(parseFloat($("ph").style.left) - parseFloat(getComputedStyle($("ruler")).marginLeft)) / ${zoomPps}`) as Promise<number>;
+const nowT = () => js(`new DOMMatrixReadOnly(getComputedStyle($("ph")).transform).m41 / ${zoomPps} - parseFloat(getComputedStyle($("ruler")).marginLeft) / ${zoomPps}`) as Promise<number>;
 /** a real click on the ruler at this time: the page seeks there */
 const seekTo = async (sec: number) => {
   const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:${zoomPps}}})()`);
@@ -383,7 +382,21 @@ try {
   await seekTo(0);
   await seekTo(2.5);
   // the playhead's edge is where the page puts the time; the "x.xx s" text is that time rounded
-  check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.left]`));
+  check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.transform]`));
+  await zoomTo(400);
+  const edge = await js(`(() => {
+    const sc = $("scroll"); sc.scrollLeft = 0;
+    return { x: sc.getBoundingClientRect().left + sc.clientWidth - 5, y: $("ruler").getBoundingClientRect().top + 12 };
+  })()`);
+  await page("Input.dispatchMouseEvent", { type: "mousePressed", x: edge.x - 72, y: edge.y, button: "left", buttons: 1, clickCount: 1 });
+  await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: edge.x, y: edge.y, buttons: 1 });
+  const followed = await until("ruler edge scroll", `$("scroll").scrollLeft > 32`);
+  await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...edge, button: "left", clickCount: 1 });
+  check("holding a ruler drag near the right edge moves the timeline without selecting text",
+    followed && await js(`window.getSelection().toString() === ""`));
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(2.5);
 
   // the Apply-ops box: real clicks on the button, batches from the textarea
   const opsBox = async (text: string) => {
@@ -584,6 +597,13 @@ try {
   check("  that render finishes", await until("render done", `!!document.querySelector("#out a") && !__off("render")`, 120_000), await js(`[$("msg").textContent, __off("render")]`));
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await until("marker seen", `${atRev(load().revision)} && !__off("undo")`);
+  const beforeFollow = await nowT();
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(4);
+  await zoomTo(400);
+  const playheadOffset = `($("ph").getBoundingClientRect().left - $("scroll").getBoundingClientRect().left)`;
+  const offscreen = await js(`${playheadOffset} > $("scroll").clientWidth + 32`);
   const rev0 = load().revision;
   await click("#undo");
   check("a mouse click on Undo undoes", await untilFile((tl) => tl.revision > rev0 && !(tl.markers ?? []).some((m: any) => m.t === 0.5)), load().markers);
@@ -591,8 +611,13 @@ try {
   await SPACE();
   check("after that click, Space plays", await until("play started", `$("play").textContent !== "Play" || $("video").style.display !== "none"`), await js(`[document.activeElement.id, $("play").textContent]`));
   check("  the play draft starts the video", await until("playing", `$("play").textContent === "Stop"`, 120_000), await js(`[$("play").textContent, $("msg").textContent]`));
+  check("  Play brings a playhead zoomed beyond the right edge back into view",
+    offscreen && await until("off-screen playhead follows", `${playheadOffset} < $("scroll").clientWidth && $("scroll").scrollLeft > 0`));
   await SPACE();
   check("  and Space stops it", await until("stopped", `$("video").style.display === "none" && $("play").textContent === "Play"`), await js(`[$("video").style.display, $("play").textContent]`));
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(beforeFollow);
   // a stop right after the play started: play() is interrupted. The hook installed with the others pauses the video the moment play() is called (a real Play, a real draft).
   const errsPlay = consoleErrors.length;
   await js(`window.__pauseAfterPlay = true`);
@@ -1021,6 +1046,17 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const log = `[].map.call($("clog").children, function (n) { return n.className + ":" + n.textContent; }).join("|")`;
       check("a chat message shows as sent, then the agent's text, tool call and result, and the end; Send is back", await until("chat done", `${log}.indexOf("Done.") >= 0 && !__off("csend")`, 10_000)
         && /^cuser:what revision\?\|cbot:Looking\.\|ctool:→ project_info \{\}\|ctool:← rev 1\|cbot:It is at rev 1\.\|mut:Done\.$/.test(await js(log)), await js(`${log} + " / " + $("msg").textContent`));
+      await js(`(() => {
+        window.appendChat = (from, to) => {
+          for (let i = from; i <= to; i++) window.__es.at(-1).dispatchEvent(new MessageEvent("chat", { data: JSON.stringify({ kind: "text", text: "Agent update " + i }) }));
+        };
+        window.appendChat(1, 45);
+      })()`);
+      const scrollable = await until("long chat", `$("clog").lastElementChild.textContent === "Agent update 45" && $("clog").scrollHeight > $("clog").clientHeight + 80`);
+      await js(`$("clog").scrollTop = 80; window.appendChat(46, 48)`);
+      check("streaming chat keeps the reading position and contains panel scroll",
+        scrollable && await until("continued chat", `$("clog").lastElementChild.textContent === "Agent update 48" && $("clog").scrollTop === 80`)
+        && await js(`getComputedStyle($("clog")).overscrollBehavior === "contain" && getComputedStyle($("clog")).scrollbarGutter === "stable"`));
     } finally { process.env.PATH = PATH; }
     await click("#tab-media");
   }
@@ -1052,6 +1088,10 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await sleep(400);
       check("  a cleared number, or one only passed through, saves nothing and shows the value again", readFileSync(join(dir, "project.json"), "utf8") === before && await js(`${num}.value`) === "40", await js(`${num}.value`));
     }
+    await js(`(() => { const n = document.querySelector('#sidebody [data-prop="opacity"] .pnum'); n.focus(); __set(n, "60"); })()`);
+    await seekTo(0.4);
+    check("  clicking the ruler commits the focused Opacity draft", await untilFile((tl) => clipOf(tl, "blink")?.opacity === 0.6), clipOf(load(), "blink"));
+    await until("opacity draft saved", atRev(load().revision));
     await seekTo(0.4);
     await js(`document.querySelector('#sidebody [data-prop="scale"] .kfd').click()`);
     check("  and the Scale diamond adds a scale keyframe at the playhead (clip time 0.1 s, the clip's own scale 1)", await untilFile((tl) => JSON.stringify(clipOf(tl, "blink")?.keyframes?.scale) === "[[0.1,1]]"), clipOf(load(), "blink")?.keyframes);
