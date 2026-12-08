@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { clock } from "./view.ts";
 import { IconButton } from "@astryxdesign/core/IconButton";
@@ -36,6 +37,29 @@ const fullScreen = () => { const s = $("stage"); if (document.fullscreenElement)
 
 export function Viewer() {
   const set = st.S?.timeline.settings, empty = !!st.S && !(total() > 0), fps = set ? set.fps : 30;
+  const playing = st.playing;
+  useEffect(() => {
+    if (!playing) return;
+    const video = $<HTMLVideoElement>("video"), sc = $("scroll"), head = $("ph");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let frame = 0, last = performance.now();
+    const track = (now: number) => {
+      if (!video.paused) {
+        const x = LABEL + (playStart + video.currentTime) * st.pps;
+        const width = sc.clientWidth, left = sc.scrollLeft, offset = x - left;
+        const edge = width - (reduced.matches ? 8 : 72);
+        if (offset > edge && offset < width + 32) {
+          const fraction = reduced.matches ? 1 : 1 - Math.exp(-Math.min(32, now - last) / 110);
+          sc.scrollLeft = left + Math.max(1, (offset - edge) * fraction);
+        }
+        head.style.transform = `translate3d(${x}px,0,0)`;
+      }
+      last = now;
+      frame = requestAnimationFrame(track);
+    };
+    frame = requestAnimationFrame(track);
+    return () => cancelAnimationFrame(frame);
+  }, [playing]);
   return (
     <section id="viewer">
       <div className="vhead"><span>{t("player")}</span><span className="grow" /><span className="mono">{set ? set.width + "×" + set.height + " · " + set.fps + " fps" : ""}</span></div>

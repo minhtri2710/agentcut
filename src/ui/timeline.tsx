@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Slider } from "@astryxdesign/core/Slider";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { IconButton } from "@astryxdesign/core/IconButton";
@@ -7,7 +7,7 @@ import { ico } from "./kit.tsx";
 import { ops } from "./api.ts";
 import { drag, kfDrag } from "./drag.ts";
 import { dropEdit } from "./edits.ts";
-import { t } from "./i18n.ts";
+import { getLang, t } from "./i18n.ts";
 import { kfTimes, near, pts } from "./keyframes.ts";
 import { applyLib, LIB_DRAG } from "./library.tsx";
 import { ASSET_DRAG } from "./media.tsx";
@@ -40,9 +40,6 @@ function syncTabStop() {
 /** the zoom's range in px per second: the low end fits a 20 minute timeline in about 1,200 px */
 const ZMIN = 1, ZMAX = 400;
 const clampZoom = (pps: number) => Math.max(ZMIN, Math.min(ZMAX, pps));
-function setZoom(pps: number) { st.pps = pps; changed(); }
-/** the whole timeline fills the visible lanes, from its start */
-function fitZoom() { const sc = $("scroll"); if (st.S && total() > 0) { setZoom(clampZoom((sc.clientWidth - LABEL - 24) / total())); sc.scrollLeft = 0; } }
 
 /** CapCut's edit tools over the timeline, on the selected clip at the playhead: split, delete, duplicate, freeze */
 function Tools() {
@@ -62,10 +59,33 @@ function Tools() {
 }
 
 function rulerDown(ev: MouseEvent) {
-  const at = (e: MouseEvent) => { const b = $("ruler").getBoundingClientRect(); seek((e.clientX - b.left) / st.pps); };
-  at(ev);
-  const up = () => { document.removeEventListener("mousemove", at); document.removeEventListener("mouseup", up); };
-  document.addEventListener("mousemove", at); document.addEventListener("mouseup", up);
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  const sc = $("scroll");
+  let x = ev.clientX, frame = 0, last = performance.now();
+  const at = (edgeScroll: boolean, now: number) => {
+    const box = sc.getBoundingClientRect(), width = sc.clientWidth, left = sc.scrollLeft;
+    const px = Math.max(LABEL, Math.min(width, x - box.left));
+    const edge = px <= LABEL + 32 ? px - LABEL - 32 : Math.max(0, px - width + 32);
+    const dt = Math.min(32, now - last);
+    last = now;
+    if (edgeScroll && edge) sc.scrollLeft = left + edge * dt / 20;
+    const t = (px + sc.scrollLeft - LABEL) / st.pps;
+    if (Math.max(0, Math.min(total(), t)) !== st.t || st.playing) seek(t);
+    return edge !== 0 && left !== sc.scrollLeft;
+  };
+  const update = (now: number) => { frame = at(true, now) ? requestAnimationFrame(update) : 0; };
+  const move = (e: MouseEvent) => {
+    x = e.clientX;
+    if (!frame) { last = performance.now() - 16; frame = requestAnimationFrame(update); }
+  };
+  const up = (e: MouseEvent) => {
+    cancelAnimationFrame(frame);
+    x = e.clientX; at(false, performance.now());
+    document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up);
+  };
+  at(false, last);
+  document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
 }
 
 /** the zone under a press: the trim zones are the painted handles (inside the border) plus the border itself */
@@ -79,9 +99,8 @@ function clipDown(ev: MouseEvent, tr: Track, c: Clip) {
   const target = ev.target as HTMLElement;
   if (ev.shiftKey) {
     ev.preventDefault();
-    if (!st.picked.length && st.sel && st.sel !== c.id) st.picked.push(st.sel);
-    const at = st.picked.indexOf(c.id);
-    if (at >= 0) st.picked.splice(at, 1); else st.picked.push(c.id);
+    const picked = !st.picked.length && st.sel && st.sel !== c.id ? [st.sel] : st.picked;
+    st.picked = picked.includes(c.id) ? picked.filter((id) => id !== c.id) : [...picked, c.id];
     select(st.sel); return;
   }
   if (target.dataset.t !== undefined) return kfDrag(ev, c, +target.dataset.t);
@@ -106,11 +125,12 @@ const laneOver = (e: DragEvent) => { if (!V().nested && e.dataTransfer && [ASSET
 
 /** waveform peaks per asset (and file path: a relinked asset is another sound), fetched once per page */
 const waves = new Map<string, { rate: number; peaks: number[] } | "loading" | "failed">();
+let waveRevision = 0;
 function peaksOf(id: string, path: string) {
   const key = id + "|" + path, w = waves.get(key);
   if (w === undefined) {
     waves.set(key, "loading");
-    fetch("/api/peaks/" + encodeURIComponent(id)).then((r) => r.json()).then((j) => { waves.set(key, j.ok ? { rate: j.rate, peaks: j.peaks } : "failed"); changed(); }, () => { waves.set(key, "failed"); });
+    fetch("/api/peaks/" + encodeURIComponent(id)).then((r) => r.json()).then((j) => { waves.set(key, j.ok ? { rate: j.rate, peaks: j.peaks } : "failed"); waveRevision++; changed(); }, () => { waves.set(key, "failed"); });
   }
   return w && w !== "loading" && w !== "failed" ? w : null;
 }
@@ -199,7 +219,7 @@ function Toggle({ tr, field, on, off, label, ro }: { tr: Track; field: "hidden" 
 const laneH = (tr: Track) => (tr.magnetic ? MAIN_LANE : LANE);
 const TRACK_ICON = (tr: Track) => (tr.kind === "audio" ? Music : tr.id === "text" ? TypeIcon : tr.magnetic ? Magnet : Film);
 
-function Lanes({ W }: { W: number }) {
+const Lanes = memo(function Lanes({ W }: { W: number; redraw: readonly unknown[] }) {
   const tl = S().timeline, v = V(), pps = st.pps;
   const rows = laneRows(v.tracks), firstAudio = rows.findIndex((t) => t.kind === "audio");
   const laneOf: Record<string, number> = {}, top: number[] = [];
@@ -235,27 +255,33 @@ function Lanes({ W }: { W: number }) {
         return [<path key={c.id + "l"} d={"M" + x + " " + y1 + " L" + x + " " + y2} stroke="var(--color-text-warning)" strokeDasharray="3 3" />, <circle key={c.id + "c"} cx={x} cy={y2} r="3" fill="var(--color-text-warning)" />];
       }))}
     </svg>,
-    <div key="ph" id="ph" style={{ left: LABEL + st.t * pps + "px", height: H + 24 + "px" }} />,
   ];
-}
+}, (prev, next) => prev.W === next.W && prev.redraw.every((value, i) => Object.is(value, next.redraw[i])));
 
 export function Timeline() {
   const scroll = useRef<HTMLDivElement>(null);
+  const [, redraw] = useState(0);
+  const setZoom = (pps: number) => { if (pps !== st.pps) { st.pps = pps; redraw((n) => n + 1); } };
   const ae = document.activeElement as HTMLElement | null;
   kept = ae && ae.classList && ae.classList.contains("clip") ? ae.dataset.id ?? null : null;
-  useLayoutEffect(syncTabStop);
+  useLayoutEffect(syncTabStop, [st.V, st.sel]);
   useEffect(() => {
     const sc = scroll.current!;
+    let frame = 0, zoom = 1;
     const wheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      setZoom(clampZoom(st.pps * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      zoom *= e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0; setZoom(clampZoom(st.pps * zoom)); zoom = 1;
+      });
     };
     sc.addEventListener("wheel", wheel, { passive: false });
-    return () => sc.removeEventListener("wheel", wheel);
+    return () => { cancelAnimationFrame(frame); sc.removeEventListener("wheel", wheel); };
   }, []);
   const shown = scroll.current ? scroll.current.clientWidth - LABEL : 0; // the lanes and the ruler fill the box at least
   const W = Math.max((total() + 5) * st.pps, 10 * st.pps, shown);
+  const height = st.S ? laneRows(V().tracks).reduce((h, tr) => h + laneH(tr), 24) : 0;
   return (
     <section id="tl">
       <div id="tbar">
@@ -267,12 +293,16 @@ export function Timeline() {
           <IconButton size="sm" variant="ghost" label={t("zoomOut")} tooltip={t("zoomOut")} icon={ico(ZoomOut)} onClick={() => setZoom(clampZoom(st.pps / 1.5))} />
           <Slider id="zoom" label={t("zoom")} isLabelHidden valueDisplay="none" min={ZMIN} max={ZMAX} step={1} value={Math.round(st.pps)} onChange={(v: number) => setZoom(v)} width={120} />
           <IconButton size="sm" variant="ghost" label={t("zoomIn")} tooltip={t("zoomIn")} icon={ico(ZoomIn)} onClick={() => setZoom(clampZoom(st.pps * 1.5))} />
-          <IconButton id="zfit" size="sm" variant="ghost" label={t("zoomFit")} tooltip={t("zoomFit")} icon={ico(Maximize2)} onClick={fitZoom} />
+          <IconButton id="zfit" size="sm" variant="ghost" label={t("zoomFit")} tooltip={t("zoomFit")} icon={ico(Maximize2)} onClick={() => {
+            const sc = scroll.current!;
+            if (st.S && total() > 0) { setZoom(clampZoom((sc.clientWidth - LABEL - 24) / total())); sc.scrollLeft = 0; }
+          }} />
         </span>
       </div>
       <div id="scroll" ref={scroll}>
         <div id="inner" style={{ width: st.S ? W + LABEL + "px" : "" }}>
-          {st.S ? <Lanes W={W} /> : [<div key="ruler" id="ruler" style={{ marginLeft: LABEL + "px" }} />, <div key="lanes" id="lanes" />, <svg key="links" id="links" />, <div key="ph" id="ph" />]}
+          {st.S ? <Lanes W={W} redraw={[st.S, st.V, st.pps, st.sel, st.picked, st.drag, st.kfDrag, getLang(), waveRevision]} /> : [<div key="ruler" id="ruler" style={{ marginLeft: LABEL + "px" }} />, <div key="lanes" id="lanes" />, <svg key="links" id="links" />]}
+          <div id="ph" style={{ transform: `translate3d(${LABEL + st.t * st.pps}px,0,0)`, height: height + "px" }} />
         </div>
       </div>
     </section>

@@ -140,8 +140,7 @@ const atRev = (n: number) => `$("rev").textContent.indexOf("rev ${n} ") === 0`;
 const node = (id: string) => `[].filter.call(document.querySelectorAll(".clip"), function (n) { return n.dataset.id === ${JSON.stringify(id)}; })[0]`;
 const atTop = `$("crumbs").textContent === "timeline"`;
 const zoomPps = `+$("zoom").getAttribute("aria-valuenow")`; // the pixels per second, except right after a Ctrl+wheel (the slider rounds to whole numbers)
-// (the browser keeps style.left to about 1e-3 px, so this time is exact to about 1e-5 s: rows that compare it use a tolerance well under one frame)
-const nowT = () => js(`(parseFloat($("ph").style.left) - parseFloat(getComputedStyle($("ruler")).marginLeft)) / ${zoomPps}`) as Promise<number>;
+const nowT = () => js(`new DOMMatrixReadOnly(getComputedStyle($("ph")).transform).m41 / ${zoomPps} - parseFloat(getComputedStyle($("ruler")).marginLeft) / ${zoomPps}`) as Promise<number>;
 /** a real click on the ruler at this time: the page seeks there */
 const seekTo = async (sec: number) => {
   const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:${zoomPps}}})()`);
@@ -383,7 +382,21 @@ try {
   await seekTo(0);
   await seekTo(2.5);
   // the playhead's edge is where the page puts the time; the "x.xx s" text is that time rounded
-  check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.left]`));
+  check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.transform]`));
+  await zoomTo(400);
+  const edge = await js(`(() => {
+    const sc = $("scroll"); sc.scrollLeft = 0;
+    return { x: sc.getBoundingClientRect().left + sc.clientWidth - 5, y: $("ruler").getBoundingClientRect().top + 12 };
+  })()`);
+  await page("Input.dispatchMouseEvent", { type: "mousePressed", x: edge.x - 72, y: edge.y, button: "left", buttons: 1, clickCount: 1 });
+  await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: edge.x, y: edge.y, buttons: 1 });
+  const followed = await until("ruler edge scroll", `$("scroll").scrollLeft > 32`);
+  await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...edge, button: "left", clickCount: 1 });
+  check("holding a ruler drag near the right edge moves the timeline without selecting text",
+    followed && await js(`window.getSelection().toString() === ""`));
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(2.5);
 
   // the Apply-ops box: real clicks on the button, batches from the textarea
   const opsBox = async (text: string) => {
