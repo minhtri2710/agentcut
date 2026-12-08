@@ -333,6 +333,15 @@ console.log("timeline without an audible clip: no audio track");
     check(`silent .mp4, ${workers} worker(s): no audio stream, has_audio false, warned, no loudness`, kinds(so(`mute${workers}.mp4`)) === "video" && mute(rs), { k: kinds(so(`mute${workers}.mp4`)), rs });
     check(`silent .mp4, ${workers} worker(s): the QA of the written file finds nothing`, rs.qa?.ok === true && rs.qa.issues.length === 0, rs.qa);
   }
+  {
+    const { draftSheet } = await import("../src/render.ts");
+    const out = so("one-frame-draft.mp4"), start = 1;
+    const rs: any = await api.render(SP, { out, draft: true, start, end: start + 1 / 24, workers: 1 });
+    const times = Array.from({ length: 8 }, (_, i) => +(start + (rs.duration * (i + 0.5)) / 8).toFixed(3));
+    const expected = await draftSheet(openProject(SP).load(), out, times, start, 1, 24);
+    check("draft keeps output QA and a labelled eight-tile sheet from the encoded range, even when all tiles sample one frame",
+      rs.frames === 1 && rs.qa?.ok === true && typeof rs.contact_sheet === "string" && readFileSync(rs.contact_sheet).equals(expected), rs);
+  }
   { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
     const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
     const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
