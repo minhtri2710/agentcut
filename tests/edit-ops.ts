@@ -17,6 +17,31 @@ const { applyOps } = await import("../src/ops.ts");
 const { PAIR, playsFrom } = await import("../src/model.ts");
 const { newTimeline, validate, resolve, canLoop, parseColor, totalDuration } = await import("../src/model.ts");
 
+{
+  const { detectCuts } = await import("../src/rough-cut.ts"), { roughOpts, planShortlist } = await import("../src/transcript-plan.ts");
+  const { refineWords } = await import("../src/refine-words.ts");
+  const texts = ["Ờ,", "thì", "là", "I", "I", "we", "can", "start", "we", "can", "start", "today."];
+  const words = texts.map((text, i) => ({ text, start: i * 0.2 + (i >= 8 ? 0.6 : 0), end: i * 0.2 + 0.16 + (i >= 8 ? 0.6 : 0) }));
+  const cuts = detectCuts(words, 0, words.length - 1, [[3.5, 7.5]], roughOpts({}));
+  check("rough_cut: Vietnamese filler phrases, repeated words and a restarted sequence; long silence retains margins",
+    cuts.some((c) => c.kind === "filler" && c.from === 0 && c.to === 0) && cuts.some((c) => c.kind === "filler" && c.from === 1 && c.to === 2)
+    && cuts.some((c) => c.kind === "stutter" && c.from === 3) && cuts.some((c) => c.kind === "retake" && c.from === 0 && c.to === 7) === false
+    && cuts.some((c) => c.kind === "silence" && c.start === 3.9 && c.end === 7.1), cuts);
+  const repeated = words.slice(5);
+  const retakes = detectCuts(repeated, 0, repeated.length - 1, [], roughOpts({ fillers: [] }));
+  check("rough_cut: an exact normalized prefix at a pause drops the earlier take", retakes.some((c) => c.kind === "retake" && c.from === 0 && c.to === 2), retakes);
+  check("rough_cut: filler and repeat detection can be disabled", !detectCuts(words, 0, words.length - 1, [], roughOpts({ fillers: [], retakes: false })).length);
+  const pcm = new Float32Array(1000).fill(0.12, 200, 400).fill(0.12, 540, 680), raw = [{ text: "one", start: 0.25, end: 0.36 }, { text: "two", start: 0.51, end: 0.72 }];
+  const refined = refineWords(raw, pcm, 1000, 100, -38);
+  check("word refinement finds actual onsets and offsets in PCM without changing raw words or indices",
+    refined[0].start === 0.2 && refined[0].end === 0.4 && refined[1].start === 0.54 && refined[1].end === 0.68 && raw[0].start === 0.25, refined);
+  const cues = [0, 1, 2].map((k) => ({ id: `c${k + 1}`, start: k, end: k + 1, from: k, to: k, text: "test" }));
+  const pick = (start_cue: string, end_cue = start_cue) => ({ start_cue, end_cue, title: start_cue, reason: "test" });
+  const plan = planShortlist(cues, [pick("c3"), pick("c2", "c3"), pick("c1"), pick("c3")]);
+  check("shortlist overlap priority is submission order; surviving segments are in source order",
+    JSON.stringify(plan.accepted.map((x) => x.index)) === "[2,0]" && JSON.stringify(plan.dropped) === '[{"index":1,"overlaps":0},{"index":3,"overlaps":0}]', plan);
+}
+
 const t0 = performance.now();
 const near = (a: unknown, b: number, eps = 1e-3) => typeof a === "number" && Math.abs(a - b) < eps;
 

@@ -19,6 +19,8 @@ import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
+import { clipWords, cutWords } from "./transcript.ts";
+import { checkFingerprint, makeCues, planShortlist, requiredString, speechAsset, speechClip, transcriptOpts } from "./transcript-plan.ts";
 
 const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
@@ -873,7 +875,7 @@ op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats
   });
 
 /** A video/audio clip that keep segments can cut: its source runs forward at one speed, and its detached audio (if any) is one forward piece. Returns that audio. */
-function cuttable(tl: Timeline, c: Clip, opName: string) {
+export function cuttable(tl: Timeline, c: Clip, opName: string) {
   if (c.reverse || c.freeze || c.loop || c.keyframes?.speed) throw new EditError(`${opName} cannot cut '${c.id}': it plays ${c.reverse ? "reversed" : c.freeze ? "a frozen frame" : c.loop ? "looped" : "with a speed ramp"}`, "unsupported", `update_clip id=${c.id} to remove ${c.reverse ? "reverse" : c.freeze ? "freeze" : c.loop ? "loop" : "keyframes.speed"} first`);
   const la = soleAudio(tl, c, opName);
   if (la?.[1].reverse) throw new EditError(`the detached audio '${la[1].id}' of '${c.id}' plays reversed, so it cannot be cut into the same segments`, "reversed_audio", `update_clip id=${la[1].id} set={reverse: null}, or remove_clip id=${la[1].id}`);
@@ -966,6 +968,40 @@ op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing:
     const ids = keepSegments(tl, tr, ci, c, la, segs);
     resolve(tl);
     return { segments: ids, removed_seconds: round6(Math.min(ce, to) - Math.max(cs, from)) };
+  });
+
+const TRANSCRIPT_ARGS = { language: "optional ASR language", model: "optional ASR model", refine: "true or {search_ms,noise_db}" };
+op("remove_words", "Cut the span of an inclusive, zero-based word range (transcript_cues) from a clip using remove_range in the same batch. Indices are in source order and survive trims/splits. Undo to restore.",
+  { id: "clip id", from: "first word index", to: "last word index", fingerprint: "optional transcript_cues fingerprint", ...TRANSCRIPT_ARGS }, (p, tl, a) => {
+    const { c, a: asset } = speechClip(tl, a.id);
+    cuttable(tl, c, "remove_words");
+    const from = a.from, to = a.to;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from)
+      throw new EditError("remove_words needs ordered integer indices", "out_of_range", "give 0 <= from <= to from transcript_cues");
+    const path = p.abs(asset.path), options = transcriptOpts(a);
+    const t = AN.analysis(p, { kind: "clip_transcript", path, options, source: AN.transcriptIdentity(path) });
+    if (a.fingerprint !== undefined) checkFingerprint(a.fingerprint, t.fingerprint);
+    if (to >= t.words.length) throw new EditError(`word ${to} is outside the transcript`, "out_of_range", t.words.length ? `use indices 0 to ${t.words.length - 1} from transcript_cues` : "this transcript has no words");
+    resolve(tl);
+    const endpoints = clipWords(c, [t.words[from], t.words[to]]);
+    if (!endpoints.every((w) => w.on)) throw new EditError(`words ${from} to ${to} are not both played by '${c.id}'`, "out_of_range", "read transcript_cues with this clip id, then use indices with on=true");
+    const { op: _op, ...range } = cutWords(c, endpoints, 0, 1, 6);
+    return OPS.remove_range.fn(p, tl, range);
+  });
+
+op("shortlist_to_ops", "Append reviewed transcript cue ranges for one asset using add_clip. Pass the transcript_cues fingerprint and the same analysis options. First selection wins overlaps; surviving clips are appended in source order. Dry-run first.",
+  { asset: "asset id", fingerprint: "transcript_cues fingerprint", selections: "list of {start_cue,end_cue,title,reason}", track: "default main for video or voice for audio", ...TRANSCRIPT_ARGS },
+  async (p, tl, a) => {
+    const asset = speechAsset(tl, a.asset), track = a.track === undefined ? (asset.kind === "video" ? "main" : "voice") : requiredString(a.track, "track");
+    requiredString(a.fingerprint, "fingerprint", 64);
+    const path = p.abs(asset.path), options = transcriptOpts(a);
+    const t = AN.analysis(p, { kind: "clip_transcript", path, options, source: AN.transcriptIdentity(path) });
+    checkFingerprint(a.fingerprint, t.fingerprint);
+    const plan = planShortlist(makeCues(t.words, t.duration), a.selections);
+    const ops = plan.accepted.map((s) => ({ op: "add_clip", track, asset: a.asset, name: s.title, in: s.start, duration: round6(s.end - s.start) }));
+    const results = [];
+    for (const { op: _op, ...clip } of ops) results.push(await addClip(p, tl, clip));
+    return { ...plan, ops, results };
   });
 
 op("apply_template", "Build a whole video from a template (expands into ordinary ops you can edit afterwards). On a timeline with clips it builds a section after the end of main: its titles, music and beat cuts follow the new clips. Media, audio and visual args take paths or asset ids. Templates: " + Object.keys(TEMPLATES).join(", ") + ".",

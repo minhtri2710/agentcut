@@ -268,7 +268,9 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
   writeFileSync(model, ""); // the engine is a stand-in, but the model path is checked
   spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=5", join(tmp, "talk.wav")]);
   fakeBin(bin, "whisper-cli", `${ARGS}if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");
-if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", after("-l") === "en"
+  ? '{"transcription":[{"text":"um","offsets":{"from":200,"to":300}},{"text":"uh","offsets":{"from":700,"to":800}}]}'
+  : ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
   // this platform's speech engine writes talk.wav (say and espeak-ng: after -o / -w; the PowerShell SAPI script: to AGENTCUT_SAPI_OUT)
   const [speaker, outFlag] = say ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
   fakeBin(bin, speaker, `${ARGS}${say ? `if (args[0] === "-v" && args[1] === "?") { process.stdout.write("Linh                vi_VN    # Xin chào\\n"); process.exit(0); }\n` : ""}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
@@ -286,6 +288,47 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   await call6("create_project", { path: TP, preset: "youtube" });
   const names = (await c6.listTools()).tools.map((t) => t.name);
   check("tts is listed", names.includes("tts"), names);
+  const talk = await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "voice", id: "dialogue", src: join(tmp, "talk.wav") }] });
+  const base = talk.json.revision, before = readFileSync(join(TP, "project.json"), "utf8");
+  const tc = (await call6("transcript_cues", { id: "dialogue", language: "vi", model })).json;
+  const tc2 = (await call6("transcript_cues", { asset: tc.asset, language: "vi", model, offset: 1 })).json;
+  const cap = (await call6("capabilities", {})).json;
+  check("the transcript tools and ops are discoverable; cue and word IDs are stable across views and pages",
+    ["transcript_cues", "rough_cut", "shortlist_to_ops"].every((n) => names.includes(n) && cap.transcript_tools[n])
+    && cap.ops.includes("remove_words") && cap.ops.includes("shortlist_to_ops") && tc.revision === base && tc.cues[0].id === "c1" && tc.cues[0].words[0].index === 0
+    && tc.cues[0].words[0].on === true && tc2.cues.length === 0 && tc2.fingerprint === tc.fingerprint, { tc, tc2 });
+  const refined = (await call6("transcript_cues", { id: "dialogue", language: "vi", model, refine: true })).json;
+  const refined2 = (await call6("transcript_cues", { id: "dialogue", language: "vi", model, refine: { search_ms: 120, noise_db: -38 } })).json;
+  check("equivalent refinement parameters reuse a stable fingerprint distinct from the raw transcript", refined.ok && refined.fingerprint !== tc.fingerprint
+    && refined2.fingerprint === refined.fingerprint && refined.cues[0].words[0].index === 0, { refined, refined2 });
+  const rough = (await call6("rough_cut", { id: "dialogue", model, language: "vi", options: { fillers: ["hi"] } })).json;
+  const edit = { op: "remove_words", id: "dialogue", from: 0, to: 0, fingerprint: tc.fingerprint, model, language: "vi" };
+  const rr = (await call6("apply_ops", { dry_run: true, revision: base, ops: rough.ops })).json;
+  const rw = (await call6("apply_ops", { dry_run: true, revision: base, ops: [edit] })).json;
+  check("rough_cut returns an applicable proposal; remove_words cuts the equivalent span without writing on dry-run",
+    rough.revision === base && rough.cuts[0].reasons[0].kind === "filler" && rr.ok && rw.ok && rw.results[0].segments.length === 2
+    && rr.results[0].removed_seconds === rw.results[0].removed_seconds && readFileSync(join(TP, "project.json"), "utf8") === before, { rough, rr, rw });
+  const broken = (await call6("apply_ops", { revision: base, ops: [edit, { ...edit, to: 99 }] })).json;
+  check("an invalid word index rolls back the entire batch", broken.error?.code === "out_of_range" && readFileSync(join(TP, "project.json"), "utf8") === before, broken);
+  const request = { asset: tc.asset, model, language: "vi", fingerprint: tc.fingerprint, selections: [{ start_cue: "c1", end_cue: "c1", title: "Hook", reason: "standalone" }] };
+  const draft = (await call6("shortlist_to_ops", request)).json;
+  const badCue = (await call6("shortlist_to_ops", { ...request, selections: [{ ...request.selections[0], end_cue: "c9" }], dry_run: false, revision: base })).json;
+  const stale = (await call6("shortlist_to_ops", { ...request, fingerprint: refined.fingerprint, dry_run: false, revision: base })).json;
+  check("cue shortlist dry-runs by default and invalid cues or mismatched fingerprints leave the timeline alone",
+    draft.dry_run && draft.ops[0].op === "add_clip" && draft.ops[0].track === "voice" && draft.revision === base && badCue.error?.code === "out_of_range"
+    && stale.error?.code === "stale_source" && readFileSync(join(TP, "project.json"), "utf8") === before, { draft, badCue, stale });
+  const saved = (await call6("shortlist_to_ops", { ...request, dry_run: false, revision: draft.revision })).json;
+  const conflict = (await call6("shortlist_to_ops", { ...request, dry_run: false, revision: draft.revision })).json;
+  check("the reviewed cue shortlist saves once; replay against the dry-run revision conflicts", saved.ok && saved.revision === base + 1 && conflict.error?.code === "conflict", { saved, conflict });
+  const video = join(tmp, "dialogue.mkv");
+  spawnSync("ffmpeg", ["-v", "error", "-y", "-i", join(tmp, "a.mp4"), "-i", join(tmp, "talk.wav"), "-c", "copy", "-shortest", video]);
+  await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "main", type: "color", color: "#222222", duration: 2 },
+    { op: "add_clip", track: "main", id: "with-transition", src: video, duration: 2, transition: { type: "crossfade", duration: 1 } }] });
+  const transition = (await call6("rough_cut", { id: "with-transition", model, language: "en" })).json;
+  const transitionDry = (await call6("apply_ops", { dry_run: true, revision: transition.revision, ops: transition.ops })).json;
+  check("rough_cut adjusts earlier ops when a later cut shortens the incoming magnetic transition",
+    transition.cuts.length === 2 && transition.ops[0].start === 1.7 && transition.ops[1].start === 1.5 && transitionDry.ok
+    && transitionDry.results.every((x: any) => x.removed_seconds === 0.1), { transition, transitionDry });
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));

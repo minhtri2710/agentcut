@@ -480,6 +480,11 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
       && readFileSync(runs, "utf8").trim().split("\n").length === 1 && readdirSync(join(dir, "previews", "ui", "transcripts")).length === 1, { t1: t1.j, runs: readFileSync(runs, "utf8") });
     const bad = await jget("/api/transcript", { method: "POST", body: { asset: 5 } });
     check("  a request without an asset id is bad_request", bad.status === 400 && bad.j.error.code === "bad_request", bad);
+    const { transcriptCues } = await import("../src/api.ts");
+    const agent = await transcriptCues(dir, { asset: toneId });
+    check("  transcript_cues shares the UI's existing ASR cache with the same stable word order",
+      agent.cues.flatMap((cue) => cue.words).map((w) => `${w.index}:${w.text}`).join(",") === "0:Hi,1:there"
+      && readFileSync(runs, "utf8").trim().split("\n").length === 1, agent);
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
 }
 

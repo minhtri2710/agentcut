@@ -1,13 +1,12 @@
 // `agentcut ui`: local web UI (127.0.0.1 only) to watch and steer a project. Every edit goes through api.apply with the
 // revision the page saw, so a stale page gets a "conflict" instead of overwriting an agent's work. Changes made by other
 // processes (CLI/MCP) are picked up by polling project.json and pushed to the page over Server-Sent Events.
-import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
-import { peaks } from "./analyze.ts";
+import { cachedTranscript, peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { capPreviews } from "./cache.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
@@ -262,15 +261,9 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version and language: whisper takes a while, the page asks again on every open. */
   async function transcript(id: unknown, language: unknown, signal: AbortSignal) {
     if (typeof id !== "string" || (language !== undefined && typeof language !== "string")) throw new EditError("transcript takes {asset: id, language?: code}", "bad_request");
-    const a = asset(id), st = statSync(a.abs, { throwIfNoEntry: false });
-    const file = join(cacheDir, "transcripts", createHash("sha1").update(`${a.abs}|${st?.mtimeMs}|${st?.size}|${language ?? ""}`).digest("hex").slice(0, 24) + ".json");
-    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-    const r = await api.analyze.transcribe(a.abs, language, undefined, undefined, undefined, signal);
-    const out = { language: r.language, words: r.words };
-    ensureDir(root, join(cacheDir, "transcripts"));
-    writeFile(file, JSON.stringify(out), root);
-    capPreviews(p, file);
-    return out;
+    const { value, file, cached } = await cachedTranscript(p, asset(id).abs, { language }, signal);
+    if (!cached) capPreviews(p, file);
+    return { language: value.language, words: value.words };
   }
 
   /** one message to the chat agent: its events go to every page as "chat"; the conversation goes on from the session it reports */

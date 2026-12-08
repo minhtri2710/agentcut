@@ -49,6 +49,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"add_clip","track":"music","src":"/abs/song.mp3","until_end":true,"fade_out":1.5}
 {"op":"add_sequence","track":"main","items":["/a.jpg","/b.jpg"],"defaults":{"duration":2,"transition":"crossfade","motion":"ken_burns"}}
 {"op":"add_captions","transcribe":"/abs/talk.mp4","preset":"tiktok"}                    or words=[...] / srt="..." (see guide captions)
+{"op":"remove_words","id":"vid1","from":12,"to":15}    zero-based indices from transcript_cues; see guide captions for rough_cut and shortlist_to_ops
 {"op":"add_voiceover","text":"Xin chào","voice":"Linh","captions":"tiktok"}             OS / piper / openai:nova (see guide audio)
 {"op":"snap_to_beats","track":"main","beats":"/abs/song.mp3","every":2}                 retime magnetic cuts to beats
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}

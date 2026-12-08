@@ -12,7 +12,7 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, cuttable, opsDoc as opsDocs, OPS } from "./ops.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
@@ -20,6 +20,9 @@ import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
+import { detectCuts, type Cut } from "./rough-cut.ts";
+import { clipWords, cutWords } from "./transcript.ts";
+import { args as speechArgs, bounded, makeCues, requiredString, roughOpts, speechAsset, speechClip, transcriptOpts } from "./transcript-plan.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
 
@@ -495,6 +498,80 @@ export const probe = (path: string) => probeMedia(presolve(path));
 export const fonts = async (q = "", limit = 60) => { await loadCanvas(); return { fonts: listFonts(q, limit) }; };
 export const voices = (lang?: string) => { const r = AN.ttsVoices(); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
 
+const speechFields = ["language", "model", "refine"];
+const speechTools = {
+  transcript_cues: "Read stable source cue IDs, fingerprint and zero-based word indices (use with remove_words or shortlist_to_ops).",
+  rough_cut: "Review deterministic filler, silence, retake and stutter cuts with ready-to-apply remove_range ops.",
+  shortlist_to_ops: "Validate a hand-picked cue shortlist, drop overlaps and dry-run the resulting add_clip ops before applying.",
+};
+
+export async function transcriptCues(project: string | undefined, input: unknown, signal?: AbortSignal) {
+  const o = speechArgs(input, ["asset", "id", "offset", "limit", ...speechFields], "transcript_cues");
+  if ((o.asset === undefined) === (o.id === undefined)) throw new M.EditError("transcript_cues needs one source", "bad_arg", "pass asset for source cues or id for source cues plus clip timing");
+  const offset = bounded(o.offset, "offset", 0, 0, Number.MAX_SAFE_INTEGER, true), limit = bounded(o.limit, "limit", 100, 1, 200, true);
+  const p = openProject(project), tl = p.load(), clip = o.id === undefined ? undefined : speechClip(M.resolve(tl), o.id);
+  const asset = clip?.c.asset ?? o.asset, a = clip?.a ?? speechAsset(tl, asset);
+  const { value: t } = await AN.cachedTranscript(p, p.abs(a.path), transcriptOpts(o), signal);
+  const cues = makeCues(t.words, t.duration), next = offset + limit;
+  const page = cues.slice(offset, next).map((cue) => {
+    const ws = t.words.slice(cue.from, cue.to + 1), timing = clip && clipWords(clip.c, ws);
+    return { ...cue, words: ws.map((w, i) => ({ index: cue.from + i, ...w, ...(timing && { on: timing[i].on, timeline_start: timing[i].t0, timeline_end: timing[i].t1 }) })) };
+  });
+  return { asset, ...(clip && { id: clip.c.id }), revision: tl.revision, fingerprint: t.fingerprint, language: t.language,
+    duration: t.duration, count: cues.length, offset, next_offset: next < cues.length ? next : null, cues: page };
+}
+
+export async function roughCut(project: string | undefined, input: unknown, signal?: AbortSignal) {
+  const o = speechArgs(input, ["id", "options", ...speechFields], "rough_cut"), style = roughOpts(o.options);
+  const p = openProject(project), tl = M.resolve(p.load()), { c, a } = speechClip(tl, o.id);
+  const [track, index] = M.findClip(tl, c.id);
+  if (track.locked) throw new M.EditError(`clip '${c.id}' is on a locked track`, "locked", "unlock the track before planning cuts");
+  cuttable(tl, c, "rough_cut");
+  const path = p.abs(a.path), source = AN.transcriptIdentity(path), options = transcriptOpts(o);
+  const { value: t } = await AN.cachedTranscript(p, path, options, signal, source);
+  const silences = await AN.transcriptSilences(p, path, style.noise_db, style.max_silence, signal);
+  if (AN.transcriptIdentity(path) !== source) throw new M.EditError("the transcript source changed during analysis", "stale_source", "rerun rough_cut for the current media");
+  const mapped = clipWords(c, t.words), first = mapped.findIndex((w) => w.on), last = mapped.findLastIndex((w) => w.on);
+  const candidates = detectCuts(t.words, Math.max(0, first), last, silences, style);
+  const speed = Number(c.speed ?? 1), start = M.clipStart(c), end = M.clipEnd(c), min = 0.001 * Math.max(1, 1 / speed);
+  const ordered = candidates.map((cut) => {
+    const ws = clipWords(c, [{ text: cut.label, start: cut.start, end: cut.end }]);
+    const { start: at, end: to } = cutWords(c, ws, 0, 0, 6);
+    return { cut, start: at, end: to };
+  }).filter((cut) => cut.end - cut.start > 1e-6).sort((a, b) => a.start - b.start || a.end - b.end);
+  const cuts: { start: number; end: number; reasons: Cut[] }[] = [];
+  for (const cut of ordered) {
+    const prev = cuts.at(-1);
+    if (prev && cut.start - prev.end <= min) { prev.end = Math.max(cut.end, prev.end); prev.reasons.push(cut.cut); }
+    else cuts.push({ start: cut.start, end: cut.end, reasons: [cut.cut] });
+  }
+  const head = cuts[0], tail = cuts.at(-1);
+  if (head && head.start - start <= min) head.start = start;
+  if (tail && end - tail.end <= min) tail.end = end;
+  const entire = cuts.length === 1 && head.start === start && head.end === end;
+  const previous = track.magnetic ? track.clips[index - 1] : undefined;
+  const transition = previous && M.normAnim(c.transition, 0.5);
+  const overlap = previous && transition ? Math.min(M.clipDur(previous), transition.duration) : 0;
+  let shift = 0;
+  const ops = entire ? [] : cuts.slice().reverse().map((cut) => {
+    const op = { op: "remove_range", id: c.id, start: M.round6(cut.start + shift), end: M.round6(cut.end + shift) };
+    if (previous && overlap) shift = M.clipEnd(previous) - Math.min(overlap, cut.start - start) - start;
+    return op;
+  });
+  return { id: c.id, revision: tl.revision, fingerprint: t.fingerprint, language: t.language,
+    cuts: cuts.map((cut) => ({ ...cut, saved_seconds: M.round6(cut.end - cut.start) })), ops,
+    ...(entire && { warning: "the proposals cover the whole clip; review cuts individually instead" }) };
+}
+
+export async function shortlistToOps(project: string | undefined, input: unknown, signal?: AbortSignal, author?: string) {
+  const o = speechArgs(input, ["asset", "fingerprint", "selections", "track", "revision", "dry_run", ...speechFields], "shortlist_to_ops");
+  const { revision, dry_run: dry = true, ...fields } = o;
+  if (typeof dry !== "boolean") throw new M.EditError("dry_run must be true or false", "bad_arg", "omit dry_run to preview; set false to save with revision and author");
+  if (revision !== undefined) requireRevision(revision);
+  const { results: [plan], ...result } = await apply(project, { op: "shortlist_to_ops", ...fields }, dry ? { dryRun: true, revision, signal } : { dryRun: false, revision, author, signal });
+  return { ...result, ...plan };
+}
+
 export function capabilities() {
   const pick = (t: Record<string, { doc: string }>) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, v.doc]));
   return {
@@ -513,6 +590,7 @@ export function capabilities() {
     matte_models: M.MATTE_MODELS.map((name) => ({ name, approx_mb: M.MATTE_MB[name], cached: modelCached(name), ...(M.MATTE_PINS[name].licence && { licence: M.MATTE_PINS[name].licence }) })),
     engines: { transcribe: AN.transcribeEngine(), tts: AN.ttsProviders(), vision: visionEngine() },
     ops: Object.keys(OPS),
+    transcript_tools: speechTools,
   };
 }
 export const schema = () => M.schemaDoc();

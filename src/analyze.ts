@@ -1,15 +1,18 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
-import { commit, createFile, removeTemp, tmpSibling } from "./safe-write.ts";
+import { checkDir, commit, createFile, removeTemp, tmpSibling, writeFile } from "./safe-write.ts";
 import type { Project } from "./project.ts";
 import { run } from "./proc.ts";
+import { refineWords } from "./refine-words.ts";
+import type { TranscriptWord } from "./transcript.ts";
 import { has, httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
 
 async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {
@@ -586,16 +589,83 @@ export async function transcribe(path: string, language?: string, model?: string
   } finally { await removeTemp(tmp); }
 }
 
+export type TranscriptOpts = { language?: string; model?: string; refine?: { search_ms: number; noise_db: number } };
+type CachedTranscript = { words: TranscriptWord[]; language: string | null; duration: number; fingerprint: string };
+const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const identity = (path: string) => {
+  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return st?.isFile() ? [path, st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join("|") : null;
+};
+export function transcriptIdentity(path: string) {
+  const key = identity(path);
+  if (!key) throw new EditError(`transcript source not found: ${path}`, "not_found", "relink the asset to a local audio or video file");
+  return key;
+}
+
+function checkTranscriptSource(path: string, expected: string) {
+  if (identity(path) !== expected) throw new EditError("the transcript source changed during analysis", "stale_source", "read transcript_cues again for the current media");
+}
+
+async function speechMemo<T>(p: Project, folder: string, key: string, build: () => Promise<T>) {
+  const dir = join(p.root, folder), file = join(dir, key + ".json");
+  try {
+    checkDir(p.root, dir);
+    if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) return { value: JSON.parse(readFileSync(file, "utf8")) as T, file, cached: true };
+  } catch (e) {
+    if (!(e instanceof SyntaxError) && !(e instanceof EditError) && (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  const value = await build();
+  writeFile(file, JSON.stringify(value), p.root);
+  return { value, file, cached: false };
+}
+
+export async function cachedTranscript(p: Project, path: string, o: TranscriptOpts, signal?: AbortSignal, source = transcriptIdentity(path)) {
+  signal?.throwIfAborted();
+  const engine = asrState(o.model);
+  const key = digest(["transcript-1", source, o.language, o.model, engine, "model" in engine ? identity(engine.model) : null]);
+  const raw = await speechMemo<CachedTranscript>(p, "previews/ui/transcripts", key, async () => {
+    const info = await probe(path);
+    if (!info.has_audio && info.kind !== "audio") throw new EditError(`${path} has no audio`, "no_audio", "choose a media file with speech");
+    const r = await transcribe(path, o.language, o.model, undefined, signal);
+    checkTranscriptSource(path, source);
+    const duration = info.kind === "video" ? Math.min(info.duration ?? 0, info.video_duration ?? Infinity) : info.duration ?? 0;
+    return { words: r.words, language: r.language ?? null, duration, fingerprint: digest([key, r.words]) };
+  });
+  checkTranscriptSource(path, source);
+  if (!o.refine || !raw.value.words.length) return raw;
+  const refined = o.refine, stamp = digest(["word-energy-1", raw.value.fingerprint, refined.search_ms, refined.noise_db]);
+  const result = await speechMemo<CachedTranscript>(p, ".agentcut/cache", stamp, async () => {
+    const rate = 8000, pcm = await decodeMono(path, rate, signal);
+    const words = refineWords(raw.value.words, pcm, rate, refined.search_ms, refined.noise_db);
+    checkTranscriptSource(path, source);
+    return { ...raw.value, words, fingerprint: digest([stamp, words]) };
+  });
+  checkTranscriptSource(path, source);
+  return result;
+}
+
+export async function transcriptSilences(p: Project, path: string, noiseDb: number, minSilence: number, signal?: AbortSignal) {
+  const identity = transcriptIdentity(path), key = digest(["transcript-silence-1", identity, noiseDb, minSilence]);
+  const { value } = await speechMemo(p, ".agentcut/cache", key, async () => {
+    const r = await silence(path, noiseDb, minSilence, signal);
+    checkTranscriptSource(path, identity);
+    return r.silences;
+  });
+  checkTranscriptSource(path, identity);
+  return value;
+}
+
 // ------------------------------------------------------------------ analyses inside apply_ops
 // Ops are synchronous, so an op that needs transcribe, tts, silence or beats asks the Project's memo (`analysis`). A miss throws NeedsAnalysis;
 // api.apply computes it (`compute`, async, with the call's signal), keeps the outcome in the memo and re-runs the batch from a fresh load.
 // A failed analysis is kept as its EditError, so the re-run throws it from the same op and the batch error names that op as before.
 export type Request =
   | { kind: "transcribe"; path: string; language?: string; range?: [number, number] }
+  | { kind: "clip_transcript"; path: string; source: string; options: TranscriptOpts }
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
   | { kind: "beats"; path: string };
-type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
+type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; clip_transcript: CachedTranscript; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the mtime and size it was decoded at (a replaced file
  *  replaces its entry, as probeCache does), so repeated snap_to_beats calls on one server decode a track once. Only `compute` reads it;
@@ -632,6 +702,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   const tmp = r.kind === "tts" ? mkdtempSync(join(tmpdir(), "agentcut-vo-")) : undefined;
   try {
     const value = r.kind === "transcribe" ? await transcribe(r.path, r.language, undefined, r.range, signal)
+      : r.kind === "clip_transcript" ? (await cachedTranscript(p, r.path, r.options, signal, r.source)).value
       : r.kind === "tts" ? await tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal)
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : await cachedBeats(r.path, signal);
