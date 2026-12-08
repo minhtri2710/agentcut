@@ -1236,14 +1236,24 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
   {
     const screen = join(media, "screen.mp4");
     ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=4", "-vf", "drawbox=x=16:y=24:w=48:h=36:c=white:t=fill:enable='lt(mod(t,1),0.5)'", "-pix_fmt", "yuv420p", screen);
-    await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: screen, id: "screen", at: 0 }]);
+    await applyLatest(dir, [
+      { op: "add_track", id: "screen-test" },
+      { op: "add_clip", track: "screen-test", src: screen, id: "screen", at: 0 },
+    ]);
     await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
     await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    await until("screen clip seen", atRev(load().revision));
-    await js(`$("scroll").scrollLeft = 0`);
+    await until("screen clip seen", `${atRev(load().revision)} && !!${node("screen")}`);
+    await js(`$("scroll").scrollTo(0, 0)`);
     await seekTo(0);
     await clickClip("screen");
-    const zoomButton = (label: string) => js(`[...document.querySelectorAll(".zoom-controls button")].find(b => b.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    const zoomControl = (label: string) => `[...document.querySelectorAll(".zoom-controls button")].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+    const zoomDisabled = (button: string) => `(${button}).matches(':disabled,[aria-disabled="true"]')`;
+    const zoomButton = async (label: string) => {
+      const button = zoomControl(label);
+      if (!await until(label, `!!(${button}) && !${zoomDisabled(button)}`))
+        throw new Error(`Missing enabled zoom control "${label}"; selection: ${await js(`$("selinfo").textContent`)}`);
+      await js(`(${button}).click()`);
+    };
     await zoomButton("Analyze activity");
     check("analyzing the clip paints a localized activity heat strip", await until("activity heat", `!!${node("screen")}.querySelector(".zoom-heat span")`));
     await zoomButton("Add camera zoom");
@@ -1258,7 +1268,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await until("external screen edit", atRev(draftRev + 1));
     await zoomButton("Resume zoom draft");
     check("closing the editor keeps the draft, but a stale draft cannot overwrite the new revision",
-      Math.abs(await rectX() - 99.2) < 0.1 && await js(`[...document.querySelectorAll(".zoom-controls button")].find(b=>b.textContent.trim()==="Save zoom").disabled`));
+      Math.abs(await rectX() - 99.2) < 0.1 && await js(zoomDisabled(zoomControl("Save zoom"))));
     await zoomButton("Use current revision");
     await zoomButton("Save zoom");
     const targets = (tl: any) => clipOf(tl, "screen")?.keyframes?.scale?.filter((key: any) => key.zoom_rect) ?? [];
@@ -1291,7 +1301,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await zoomButton("Save zoom");
     check("saving a pointer-edited rectangle updates the same move", await untilFile((tl) =>
       tl.revision === draftRev + 4 && targets(tl).length === 1 && Math.abs(targets(tl)[0].zoom_rect[0] - 0.1) < 0.01));
-    await applyLatest(dir, [{ op: "remove_clip", id: "screen" }]);
+    await applyLatest(dir, [{ op: "remove_track", id: "screen-test" }]);
     await until("screen clip removed", atRev(load().revision));
     await page("Emulation.setEmulatedMedia", { features: [] });
     await viewport(1440);
