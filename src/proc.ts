@@ -148,11 +148,7 @@ function findable(cmd: string, cwd: string | URL | undefined, env: NodeJS.Proces
  *  `detached` are ignored, and no gate is needed: the job object holds a child from its start. */
 export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { group?: boolean } = {}): ChildProcess {
   const { group, ...o } = opts;
-  if (onWindows) { // in this process's job object
-    const ch = spawn(cmd, args, { windowsHide: true, ...o, detached: false });
-    if (ch.pid !== undefined) { running.add(ch); ch.once("exit", () => running.delete(ch)); }
-    return ch;
-  }
+  if (onWindows) return spawn(cmd, args, { windowsHide: true, ...o, detached: false }); // in this process's job object
   const r = guard();
   const io = Array.isArray(o.stdio) ? o.stdio : Array(3).fill(o.stdio ?? "pipe"), gate = io.length; // 3 for every caller (sh redirects fds 0-9 only)
   const gated = findable(cmd, o.cwd, o.env);
@@ -169,10 +165,8 @@ export function spawnChild(cmd: string, args: string[], opts: SpawnOptions & { g
   }
   if (gated) { const go = ch.stdio[gate] as Writable; go.on("error", () => { /* sh is gone: its exit says why */ }); go.end("\n"); }
   r.live++;
-  running.add(ch);
   // an exit handler must never stop this process from running on or exiting: a failed write is noted and makes the reaper lost
   const unlist = () => {
-    running.delete(ch);
     try {
       if (--r.live === 0) ftruncateSync(r.fd, 0); // nothing left to kill: the list starts over
       else writeSync(r.fd, `-${pid}\n`);
@@ -188,18 +182,6 @@ function listFailed(r: Reaper, e: unknown) {
   if (r.lost) return;
   r.lost = true;
   notice(`agentcut: the reaper's child list could not be written (${(e as Error).message}); no more child processes are started`);
-}
-
-/** The children spawnChild started that are still running (a group until it is empty), for killChildren. */
-const running = new Set<ChildProcess>();
-
-/** SIGKILL every child spawnChild started that is still running (a group with its members), at once and without a grace: for a process that
- *  must end now (the MCP server at the end of its stop's budget), so no child goes on writing the files it is about to remove. */
-export function killChildren() {
-  for (const ch of running) {
-    if (groups.get(ch)) try { process.kill(-ch.pid!, "SIGKILL"); continue; } catch { /* the group is gone */ }
-    try { ch.kill("SIGKILL"); } catch { /* already gone */ }
-  }
 }
 
 /** The children started with `group` (POSIX): terminate signals their whole process group until it has been seen empty. */

@@ -682,6 +682,56 @@ process.stdin.on("end", stall);
   // (b) every OS. On Windows the render's own cleanup runs before the exit even so (its encoder is dead at once), so main is green there
   await r1bStall("with the event loop held for 2 s from the stop (seam)", "real", 0, 2000);
 
+  // R1b, other renders with temps of their own, (a)'s seams: the subtitle mux after the output was committed (its sidecar and mux part beside the
+  // output), and an audio-only render (its part and render temp). The stand-in ffmpeg holds that phase (its mark file shows it started), ignores
+  // SIGTERM and ends only by the SIGKILL after its grace; the event loop is held from 1.4 s to 2 s. With an ffmpeg that ends on the stop the render's
+  // own cleanup runs in time (shown: both rows green on main with (b)'s seam alone). POSIX only, as (a): Windows has no SIGTERM to ignore
+  const r1bPhaseBin = join(tmp, "r1b-phase-bin"), muxMark = join(tmp, "r1b-mux.mark"), audMark = join(tmp, "r1b-aud.mark");
+  fakeBin(r1bPhaseBin, "ffmpeg", `${ARGS}const line = args.join(" ");
+const mark = line.includes("mov_text") ? ${JSON.stringify(muxMark)} : /\\.part-[^/\\\\]*\\.wav$/.test(args.at(-1)) ? ${JSON.stringify(audMark)} : null; // the audio-only encode, writing its part
+if (mark) {
+  fs.writeFileSync(args.at(-1), "");
+  fs.writeFileSync(mark, "");
+  process.on("SIGTERM", () => fs.appendFileSync(mark, "ignored SIGTERM\\n"));
+  setInterval(() => {}, 60_000);
+} else {
+${passThrough(realBin("ffmpeg"))}
+}`);
+  const r1bPhase = async (name: string, mark: string, output: string, ops: object[], args: Record<string, unknown>, left: (d: string) => string[]) => {
+    const k = ++r1bN, seamLog = join(tmp, `r1b-stall-${k}.log`), pre = join(tmp, `r1b-stall-${k}.ts`);
+    const out = join(tmp, `phase-out-${k}`), so = join(out, output), P = join(tmp, `proj-term-phase-${k}`);
+    writeFileSync(pre, `import { appendFileSync } from "node:fs";
+let once = false;
+const stall = () => { if (once) return; once = true; setTimeout(() => { appendFileSync(${JSON.stringify(seamLog)}, "stalled\\n"); Bun.sleepSync(600); }, 1400); };
+process.on("SIGTERM", stall);
+process.stdin.on("end", stall);
+`);
+    rmSync(mark, { force: true });
+    const s = mcpProc({ AGENTCUT_UV: fake, PATH: `${r1bPhaseBin}${delimiter}${process.env.PATH}` }, ["--preload", pre]);
+    await s.init();
+    const made = await s.call("create_project", { path: P, preset: "720p" });
+    await s.call("apply_ops", { revision: made.revision, ops });
+    const j = await s.call("render", { output: so, sheet: false, wait_seconds: 0, ...args });
+    const held = await until(() => existsSync(mark), 60_000);
+    const t0 = performance.now();
+    stopServer(s);
+    await until(() => s.exit, 10_000);
+    await sleep(300);
+    const fired = held && existsSync(seamLog) && readFileSync(mark, "utf8").includes("ignored SIGTERM");
+    const seen = { job: j.ok, held, fired, exit: s.exit, after_ms: s.exit ? Math.round(s.exit.at - t0) : null, out: existsSync(out) ? readdirSync(out) : null, tmp: renderTmpLeft(P) };
+    check(`R1b: ${STOP} ${name}, with ffmpeg ignoring its stop and the event loop held from 1.4 s to 2 s (seams): its seams ran`, fired, seen);
+    check(`R1b: ${STOP} ${name}, with ffmpeg ignoring its stop and the event loop held from 1.4 s to 2 s (seams): no part file, no sidecar, no render temp`,
+      j.ok && fired && s.exit?.code === STOP_CODE && !left(out).length && !partsIn(out).length && !renderTmpLeft(P).length, seen);
+  };
+  const tone2 = join(m, "r1b-tone.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", tone2);
+  // the output is committed before the mux: it stays, and only it
+  if (!win) await r1bPhase("during the subtitle mux", muxMark, "out.mp4",
+    [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), at: 0, duration: 2 }, { op: "add_captions", words: [{ text: "one", start: 0, end: 0.5 }, { text: "two", start: 0.5, end: 1 }] }],
+    { subtitles: true, end: 1 }, (d) => (existsSync(d) ? readdirSync(d).filter((f) => f !== "out.mp4") : []));
+  if (!win) await r1bPhase("during an audio-only render", audMark, "out.wav", [{ op: "add_clip", track: "main", src: tone2, at: 0, duration: 2 }], {},
+    (d) => (existsSync(d) ? readdirSync(d) : []));
+
   // R1b, Windows: a file a just-killed child wrote can stay held for a moment, and a delete is refused while it is (EBUSY, EPERM). Another process
   // (PowerShell, opened as tests/export.ts's holder, without its lock) holds the part file open without delete sharing from before the stop; the render's own cleanup gives up on it after its retries (its
   // notice on stderr is the sign the seam ran). (c) the hold ends as soon as that notice is out, inside the stop's budget: the part must still be gone
