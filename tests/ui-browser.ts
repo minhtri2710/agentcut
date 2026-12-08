@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -1247,11 +1247,20 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await until("talk seen", atRev(load().revision));
       const talkAsset = clipOf(load(), "talk").asset;
       const proposalApi = await import("../src/api.ts"), proposalRev = load().revision;
-      await click("#tab-proposals");
+      await viewport(1024, 768);
+      await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+      check("compact proposals are reachable by Tab with the rail hidden", await tabTo('e.id === "compact-proposals"') &&
+        await js(`getComputedStyle($("left")).display === "none" && $("compact-proposals").getAttribute("aria-expanded") === "false"`));
       const proposed = await proposalApi.propose(dir, proposalRev, "Agent cut shortlist", [
         { label: "Pause", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }] },
         { label: "Keep this word", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 22, end: 22.4 }] },
       ], "browser-test");
+      check("the closed compact proposal button shows the live pending count", await until("compact pending badge", `$("compact-proposals").textContent.includes("Proposals (2)")`));
+      await ENTER();
+      check("Enter opens the compact drawer without motion and moves focus inside", await until("focused compact drawer",
+        `document.activeElement.id === "compact-proposals-close" && $("compact-proposals").getAttribute("aria-expanded") === "true" &&
+          $("left").getBoundingClientRect().right <= innerWidth && $("left").getBoundingClientRect().bottom <= innerHeight &&
+          $("left").getAnimations().length === 0`));
       check("proposal panel updates live without changing revision", !!proposed.proposal_id &&
         await until("queued proposal", `$("proposals").textContent.includes("Agent cut shortlist")`) && load().revision === proposalRev);
       await click("#proposals li:first-child .proposal-buttons button");
@@ -1261,6 +1270,13 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
         await until("cut words", `$("proposals").querySelector("aside").textContent.includes("one two three")`));
       await js(`document.querySelector("#proposals li:last-child button").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "S", shiftKey: true, bubbles: true, cancelable: true }));`);
       check("proposal skip shortcut is in-panel and does not edit", await until("skipped", `$("proposals").textContent.includes("Skipped")`) && load().revision === proposalRev);
+      await js(`$("compact-proposals-close").focus()`);
+      await press("Escape", "Escape", 27);
+      check("Escape closes compact proposals and restores focus", await until("compact drawer closed",
+        `document.activeElement.id === "compact-proposals" && $("compact-proposals").getAttribute("aria-expanded") === "false" &&
+          $("compact-proposals").textContent.includes("Proposals (1)") && getComputedStyle($("left")).display === "none"`));
+      await page("Emulation.setEmulatedMedia", { features: [] });
+      await viewport(1440);
       await clickClip("talk");
       await click("#tab-transcript");
       await click("#txgo");

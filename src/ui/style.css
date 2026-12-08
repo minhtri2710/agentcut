@@ -41,7 +41,17 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #left,#side,#viewer{background:var(--panel2);min-height:0;min-width:0}
 #left{display:grid;grid-template-columns:60px minmax(0,1fr)}
 @media (max-width:1240px){#main{grid-template-columns:300px minmax(0,1fr) 300px}}
-@media (max-width:1100px){#main{grid-template-columns:minmax(0,1fr) 300px}#left{display:none}}
+#compact-proposals,#compact-proposals-close{display:none}
+@media (max-width:1100px){
+  #main{grid-template-columns:minmax(0,1fr) 300px;position:relative}
+  #left{display:none}
+  #compact-proposals,#compact-proposals-close{display:inline-flex}
+  #left.proposal-open{display:flex;position:absolute;inset:0 0 0 auto;width:min(340px,100%);z-index:5;box-shadow:-4px 0 16px #0008}
+  #left.proposal-open #rail{display:none}
+  #left.proposal-open ~ #side{visibility:hidden}
+  #left.proposal-open #lpanel{flex:1}
+  #left.proposal-open .phead{display:flex;align-items:center;justify-content:space-between}
+}
 
 /* the tool rail: an icon over its name, CapCut's top strip turned on its side */
 #rail{display:flex;flex-direction:column;gap:2px;padding:6px 4px;border-right:1px solid var(--line);background:var(--panel);overflow:auto}

@@ -2,7 +2,7 @@
 // {0}, {1}... are filled in order by t().
 
 const EN = {
-  proposals: "Proposals", proposalQueued: "Edit sent to Proposals for review; timeline unchanged.",
+  proposals: "Proposals", proposalClose: "Close proposals", proposalQueued: "Edit sent to Proposals for review; timeline unchanged.",
   proposalCount: "{0} items awaiting review", proposalSync: "Syncing proposals…", proposalKeys: "On an item: Shift+P preview, Shift+A accept, Shift+S skip.",
   proposalDone: "{0} reviewed, {1} stale", proposalContext: "Transcript at cut boundaries", proposalStart: "Start", proposalEnd: "End",
   proposalAcceptAll: "Accept all", proposalAccept: "Accept", proposalSkip: "Skip", proposalSaved: "{0} s estimated savings",
@@ -67,7 +67,7 @@ const EN = {
 export type Key = keyof typeof EN;
 
 const VI: Record<Key, string> = {
-  proposals: "Đề xuất", proposalQueued: "Đã gửi chỉnh sửa để duyệt; timeline chưa thay đổi.",
+  proposals: "Đề xuất", proposalClose: "Đóng đề xuất", proposalQueued: "Đã gửi chỉnh sửa để duyệt; timeline chưa thay đổi.",
   proposalCount: "{0} mục đang chờ duyệt", proposalSync: "Đang đồng bộ đề xuất…", proposalKeys: "Trên một mục: Shift+P xem, Shift+A chấp nhận, Shift+S bỏ qua.",
   proposalDone: "{0} đã duyệt, {1} đã lỗi thời", proposalContext: "Lời thoại quanh điểm cắt", proposalStart: "Đầu", proposalEnd: "Cuối",
   proposalAcceptAll: "Chấp nhận tất cả", proposalAccept: "Chấp nhận", proposalSkip: "Bỏ qua", proposalSaved: "Dự kiến tiết kiệm {0} giây",

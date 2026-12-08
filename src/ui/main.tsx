@@ -5,7 +5,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2 } from "lucide-react";
+import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2, X } from "lucide-react";
 import { hist } from "./history.ts";
 import { getLang, setLang, t, type Lang } from "./i18n.ts";
 import { Frame, ico, LangSwitch } from "./kit.tsx";
@@ -40,6 +40,16 @@ function setState(s: State) {
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 
+function proposalLabel() {
+  const count = pending();
+  return t("proposals") + (count ? ` (${count})` : "");
+}
+
+function closeCompactProposals() {
+  st.tab = "media"; changed();
+  $("compact-proposals").focus();
+}
+
 function Header() {
   const S = st.S, last = (l: { label?: string }[]) => l[l.length - 1]?.label || "";
   const errors = S ? S.errors || 0 : 0, warnings = S ? S.warnings || 0 : 0;
@@ -55,6 +65,9 @@ function Header() {
           isDisabled={!!S && !S.history.redo.length} onClick={() => hist("redo")} />
       </span>
       <span className="grow" />
+      <Button id="compact-proposals" size="sm" icon={ico(ListChecks)} label={proposalLabel()}
+        aria-expanded={st.tab === "proposals"} aria-controls="left"
+        onClick={() => { if (st.tab === "proposals") closeCompactProposals(); else { st.tab = "proposals"; changed(); } }} />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
       <LangSwitch onPick={switchLang} />
       <span className="sep" />
@@ -101,7 +114,7 @@ const TABS = [
   { id: "transcript", label: () => t("transcript"), icon: AudioLines, body: Transcript },
   { id: "chat", label: () => t("railAgent"), icon: Bot, body: Chat },
   { id: "review", label: () => t("review"), icon: ListChecks, body: Review },
-  { id: "proposals", label: () => t("proposals") + (pending() ? ` (${pending()})` : ""), icon: ListChecks, body: Proposals },
+  { id: "proposals", label: proposalLabel, icon: ListChecks, body: Proposals },
   { id: "history", label: () => t("history"), icon: HistoryIcon, body: History },
 ];
 
@@ -117,8 +130,18 @@ function railKeys(e: React.KeyboardEvent) {
 
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
+  const proposalOpen = tab.id === "proposals";
+  useLayoutEffect(() => {
+    const close = document.getElementById("compact-proposals-close");
+    if (close?.offsetWidth) close.focus();
+  }, [proposalOpen]);
   return (
-    <aside id="left">
+    <aside id="left" className={proposalOpen ? "proposal-open" : undefined} aria-label={proposalOpen ? t("proposals") : undefined}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !browserKey(e) && document.getElementById("compact-proposals-close")?.offsetWidth) {
+          e.preventDefault(); closeCompactProposals();
+        }
+      }}>
       <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
         {TABS.map((x) => (
           <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
@@ -127,7 +150,8 @@ function Left() {
         ))}
       </nav>
       <div id="lpanel">
-        <div className="phead">{tab.label()}</div>
+        <div className="phead">{tab.label()}{proposalOpen && <IconButton id="compact-proposals-close" size="sm" variant="ghost"
+          icon={ico(X)} label={t("proposalClose")} onClick={closeCompactProposals} />}</div>
         <tab.body />
       </div>
     </aside>
