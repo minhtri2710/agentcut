@@ -39,7 +39,7 @@ function setState(s: State) {
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 
-function Header() {
+function Header({ toolsOpen, toggleTools }: { toolsOpen: boolean; toggleTools: () => void }) {
   const S = st.S, last = (l: { label?: string }[]) => l[l.length - 1]?.label || "";
   const errors = S ? S.errors || 0 : 0, warnings = S ? S.warnings || 0 : 0;
   return (
@@ -53,6 +53,8 @@ function Header() {
         <IconButton id="redo" size="sm" variant="ghost" label={t("redo")} tooltip={t("redoTitle", S ? last(S.history.redo) : "Shift+Cmd/Ctrl+Z")} icon={ico(Redo2)}
           isDisabled={!!S && !S.history.redo.length} onClick={() => hist("redo")} />
       </span>
+      <button id="narrow-templates" className="rbtn" type="button" aria-controls="left" aria-expanded={toolsOpen}
+        onClick={toggleTools}>{t("railTemplates")}</button>
       <span className="grow" />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
       <LangSwitch onPick={switchLang} />
@@ -113,10 +115,14 @@ function railKeys(e: React.KeyboardEvent) {
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());
 }
 
-function Left() {
+function Left({ open, close }: { open: boolean; close: () => void }) {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
   return (
-    <aside id="left">
+    <aside id="left" data-open={open} onKeyDown={(e) => {
+      if (open && e.key === "Escape" && !e.defaultPrevented && !browserKey(e) && $("narrow-templates").getClientRects().length) {
+        e.preventDefault(); e.stopPropagation(); close();
+      }
+    }}>
       <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
         {TABS.map((x) => (
           <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
@@ -134,11 +140,21 @@ function Left() {
 
 function App() {
   const [, redraw] = useState(0);
+  const [toolsOpen, setToolsOpen] = useState(false);
   useLayoutEffect(() => onChange(() => redraw((n) => n + 1)), []);
+  const closeTools = () => {
+    setToolsOpen(false);
+    $("narrow-templates").focus();
+  };
   return (
     <Frame>
-      <Header />
-      <div id="main"><Left /><Viewer /><Side /></div>
+      <Header toolsOpen={toolsOpen} toggleTools={() => {
+        if (toolsOpen) return closeTools();
+        st.tab = "templates";
+        setToolsOpen(true);
+        requestAnimationFrame(() => $("tab-templates").focus());
+      }} />
+      <div id="main"><Left open={toolsOpen} close={closeTools} /><Viewer /><Side /></div>
       <Timeline />
       <Consent />
       <ExportDialog />

@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -1239,6 +1239,34 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await until("saved insertion seen", atRev(load().revision));
     await click("#undo");
     await untilFile((tl) => tl.revision === revS + 3);
+    await until("undo seen", atRev(load().revision));
+    await viewport(1024, 768);
+    await until("compact editor", `innerWidth === 1024 && innerHeight === 768 && !$("left").offsetWidth`);
+    await clickClip(mainOf(load())[0].id);
+    await js(`$("name").parentElement.tabIndex = -1; $("name").parentElement.focus()`);
+    check("1024x768: Templates disclosure is in the tab order", await tabTo(`e.id === "narrow-templates"`, 6));
+    await ENTER();
+    check("1024x768: the overlay opens inside the viewport and focuses Templates",
+      await until("compact Templates", `document.activeElement.id === "tab-templates" && $("narrow-templates").getAttribute("aria-expanded") === "true"
+        && $("left").offsetWidth > 0 && $("left").getBoundingClientRect().bottom <= innerHeight`));
+    check("1024x768: the template name field is keyboard-reachable", await tabTo(`e.id === "saved-template-name"`, 4));
+    await js(`__set($("saved-template-name"), "Compact opening")`);
+    check("1024x768: Save as template is keyboard-reachable", await tabTo(`e.type === "submit" && e.form === $("saved-template-name").form`, 2));
+    await ENTER();
+    const compact = `Array.from(document.querySelectorAll("[data-saved-template]")).find((e) => e.textContent.includes("Compact opening"))`;
+    check("1024x768: a keyboard save updates the library without editing the project", await until("compact saved", `!!${compact}`) && load().revision === revS + 3);
+    await js(`$("saved-template-track").focus()`);
+    check("1024x768: the saved template's Insert action is keyboard-reachable", await tabTo(`e === (${compact})`, 8));
+    await ENTER();
+    check("1024x768: a keyboard insert adds the saved compound", await untilFile((tl) => tl.revision === revS + 4 && mainOf(tl).some((c: any) => c.type === "compound" && c.name === "Compact opening")));
+    await until("compact insert seen", atRev(load().revision));
+    await js(`$("tab-templates").focus()`);
+    await press("Escape", "Escape", 27);
+    check("1024x768: Escape closes the overlay and returns focus", await until("compact closed", `!$("left").offsetWidth && document.activeElement.id === "narrow-templates"`));
+    await viewport(1440);
+    await until("wide left panel", `$("left").offsetWidth > 0 && !$("narrow-templates").offsetWidth`);
+    await click("#undo");
+    await untilFile((tl) => tl.revision === revS + 5);
     await click("#tab-media");
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back

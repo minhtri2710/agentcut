@@ -98,6 +98,12 @@ check("bound to 127.0.0.1", ui.url.startsWith("http://127.0.0.1:"));
 const page = await raw("/");
 const assetUrls = [...page.body.toString().matchAll(/\/assets\/app\.[0-9a-f]{12}\.(?:css|js)/g)].map((m) => m[0]);
 const pageJs = await raw(assetUrls.find((u) => u.endsWith(".js"))!), pageCss = await raw(assetUrls.find((u) => u.endsWith(".css"))!);
+{
+  const css = pageCss.body.toString(), js = pageJs.body.toString();
+  check("the shipped editor has a Templates disclosure for the compact layout (including 1024x768)",
+    /@media\s*\(max-width:\s*1100px\)\s*\{[^@]*#narrow-templates\s*\{\s*display:\s*flex[^@]*#left\[data-open=["']?true["']?\]\s*\{\s*display:\s*grid/.test(css)
+    && js.includes('id:"narrow-templates"') && /"aria-controls":"left","aria-expanded":/.test(js));
+}
 check("page served: a shell naming its stylesheet and script, each served as its type and kept by the browser for good", page.status === 200 && page.headers["cache-control"] === "no-store" && assetUrls.length === 2
   && pageJs.status === 200 && pageJs.type.startsWith("text/javascript") && pageJs.body.toString().includes("EventSource") && pageCss.status === 200 && pageCss.type.startsWith("text/css")
   && [pageJs, pageCss].every((r) => r.headers["cache-control"] === "public, max-age=31536000, immutable"), { assetUrls, page: page.headers, js: pageJs.headers });
