@@ -456,7 +456,7 @@ export async function render(project: string | undefined, o: {
       res.subtitles = { cues: inRange.length, codec: SUB.embedCodec(out) };
     }
     const qa = (async () => {
-      if (out.endsWith(".gif")) return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare
+      if (res.codec === "gif") return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare
       try {
         o.signal?.throwIfAborted();
         res.qa = await AN.outputQa(out, { duration: res.duration, width: res.width, height: res.height, fps: res.fps, has_audio: res.has_audio }, seenVideo(M.resolve(M.clone(tl))), start, o.signal);
@@ -466,7 +466,7 @@ export async function render(project: string | undefined, o: {
     FB.recordEvent({ type: "render", speed_x: res.speed_x, frames: res.frames, width: res.width, height: res.height, workers: res.workers,
       encoder: res.encoder, seconds: res.render_seconds, layers: tl.tracks.reduce((n, t) => n + t.clips.length, 0),
       effects: tl.tracks.some((t) => t.clips.some((c) => c.effects?.length || c.mask || c.fit === "blur")) });
-    if (o.sheet !== false && !out.endsWith(".gif")) {
+    if (o.sheet !== false && res.codec !== "gif") {
       const skipped = "skipped: cancelled after the output was written";
       const loud = res.has_audio && !o.signal?.aborted ? AN.loudness(out, o.signal) : undefined;
       loud?.catch(() => {}); // an abort rejects it while the contact sheet is still being drawn; the await below reports it

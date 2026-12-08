@@ -472,6 +472,9 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("gif: no output QA (resampled on purpose)", gf.qa === undefined, gf.qa);
   check("gif: has_audio false, no no-audible-clips warning", gf.has_audio === false && !gf.warnings?.some((w: string) => /audible/.test(w)), gf);
   check("gif: the result names the gif encoder that wrote it", gf.encoder === "gif", gf.encoder);
+  const up: any = await api.render(SP, { out: so("upper.GIF"), draft: true, end: 1 });
+  check("an upper-case .GIF draft is a gif too: no output QA, no sheet, no sheet error", up.codec === "gif" && up.qa === undefined && !up.qa_error && up.contact_sheet === undefined && !up.contact_sheet_error,
+    { codec: up.codec, qa: up.qa, sheet: up.contact_sheet, err: up.contact_sheet_error });
   const hw: any = await api.render(SP, { out: so("mute-hw.mp4"), fast: true, workers: 1, end: 1, sheet: false });
   check("silent hardware-encode path (fast): no audio stream, has_audio false", kinds(so("mute-hw.mp4")) === "video" && hw.has_audio === false, { k: kinds(so("mute-hw.mp4")), hw });
   check("silent .mp4 keeps the faststart layout", (() => { const b = readFileSync(so("mute1.mp4")); return b.indexOf("moov") > 0 && b.indexOf("moov") < b.indexOf("mdat"); })());
