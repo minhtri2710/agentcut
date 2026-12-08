@@ -151,8 +151,22 @@ function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof
   if (row.base_revision !== tl.revision && (Math.abs(same.head - a.head) > eps || Math.abs(same.tail - a.tail) > eps)) {
     pieces = candidates.filter(({ c, track, head, tail }) => !a.peers.includes(c.id) && track === a.track && head >= a.head - eps && tail <= a.tail + eps)
       .sort((l, r) => l.head - r.head);
+    const accepted = row.items.flatMap((i) => {
+      const cut = i.anchor;
+      return i.verdict === "accepted" && i.ops[0].id === original && cut?.identity === a.identity && cut.src === a.src &&
+        cut.speed === a.speed && cut.track === a.track && cut.head === a.head && cut.tail === a.tail ? [cut] : [];
+    }).sort((l, r) => l.start - r.start);
+    const isReviewedGap = (from: number, to: number) => {
+      for (const cut of accepted) {
+        if (Math.abs(cut.start - from) > eps) continue;
+        from = cut.end;
+        if (Math.abs(from - to) <= eps) return true;
+        if (from > to) return false;
+      }
+      return false;
+    };
     if (pieces.length < 2 || pieces[0] !== same || Math.abs(same.head - a.head) > eps || Math.abs(pieces.at(-1)!.tail - a.tail) > eps ||
-      pieces.some((piece, i) => i > 0 && Math.abs(piece.head - pieces[i - 1].tail) > eps)) return;
+      pieces.some((piece, i) => i > 0 && Math.abs(piece.head - pieces[i - 1].tail) > eps && !isReviewedGap(pieces[i - 1].tail, piece.head))) return;
   }
   const hits = pieces.flatMap(({ c, locked, head, tail }) => {
     if (locked) return [];
