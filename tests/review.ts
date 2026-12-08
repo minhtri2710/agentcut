@@ -582,6 +582,15 @@ console.log("review: history, rendered text contrast and speech pacing");
   check("unchecked pacing stays in the baseline across revisions and is unchanged when checked again",
     hasPause(muted.diff.not_compared) && hasPause(stillMuted.diff.not_compared) && hasPause(unmuted.diff.unchanged)
       && !hasPause(unmuted.diff.new), { muted: muted.diff, stillMuted: stillMuted.diff, unmuted: unmuted.diff });
+  await applyLatest(d, [{ op: "add_captions", id: "partly-covered", words: [
+    { text: "one", start: 1, end: 1.2 }, { text: "two", start: 3.6, end: 4 },
+    { text: "three", start: 6.2, end: 6.4 }, { text: "four", start: 8, end: 8.4 },
+  ] }]);
+  const partial = await api.review(d, { black: false });
+  const captionPauses = partial.findings.filter((f) => f.type === "long_pause" && f.id === "partly-covered");
+  check("caption pacing reports the pause after the transcript-backed clip but neither duplicates nor bridges its coverage",
+    partial.pacing.some((p) => p.clip_id === "partly-covered" && p.source === "captions") &&
+    captionPauses.length === 1 && captionPauses[0].t === 6.4 && captionPauses[0].end === 8, captionPauses);
 }
 
 console.log("review: the black-frame scan remembers each source frame and reads each source once, in order");

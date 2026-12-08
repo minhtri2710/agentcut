@@ -34,7 +34,7 @@ function pacing(words: CWord[], id: string, cuttable: boolean, findings: Finding
 }
 
 export function reviewPacing(tl: Timeline, root: string, findings: Finding[]) {
-  const covered = new Set<string>(), cache = new Map<string, CWord[] | undefined>();
+  const covered: [number, number][] = [], cache = new Map<string, CWord[] | undefined>();
   const reports: { clip_id: string; source: "transcript" | "captions"; windows: PaceWindow[] }[] = [];
   for (const tr of tl.tracks) for (const c of tr.clips) {
     if (tr.muted || c.enabled === false || c.muted || Number(c.volume ?? 1) <= 0 || tr.role === "music" ||
@@ -49,14 +49,31 @@ export function reviewPacing(tl: Timeline, root: string, findings: Finding[]) {
     if (mapped.length < 2) continue;
     const windows = pacing(mapped, c.id, true, findings);
     reports.push({ clip_id: c.id, source: "transcript", windows });
-    for (const tr of tl.tracks) for (const sub of tr.clips)
-      if (sub.type === "captions" && clipStart(sub) < clipEnd(c) && clipEnd(sub) > start) covered.add(sub.id);
+    covered.push([start, clipEnd(c)]);
   }
+  covered.sort((a, b) => a[0] - b[0]);
   for (const tr of tl.tracks) if (!tr.hidden) for (const c of tr.clips) {
-    if (c.type !== "captions" || c.enabled === false || covered.has(c.id)) continue;
+    if (c.type !== "captions" || c.enabled === false) continue;
     const s = clipStart(c), d = clipDur(c);
-    const words = captionWords(c).filter((w) => w.start < d && w.end > 0).map((w) => ({ ...w, start: s + Math.max(0, w.start), end: s + Math.min(d, w.end) }));
-    if (words.length >= 2) reports.push({ clip_id: c.id, source: "captions", windows: pacing(words, c.id, false, findings) });
+    const cut: number[][] = [];
+    let start = s;
+    for (const [a, b] of covered) {
+      if (a >= s + d) break;
+      if (b <= start) continue;
+      if (a > start) cut.push([start - s, a - s, start, 1]);
+      start = b;
+    }
+    if (start < s + d) cut.push([start - s, d, start, 1]);
+    if (!cut.length) continue;
+    const words = captionWords(c), windows: PaceWindow[] = [];
+    let checked = false;
+    for (const segment of cut) {
+      const mapped = wordsOnTimeline(words, [segment]);
+      if (mapped.length < 2) continue;
+      checked = true;
+      windows.push(...pacing(mapped, c.id, false, findings));
+    }
+    if (checked) reports.push({ clip_id: c.id, source: "captions", windows });
   }
   return reports;
 }
