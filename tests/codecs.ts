@@ -361,6 +361,41 @@ console.log("timeline without an audible clip: no audio track");
     check("draft sheet shows the outgoing picture just before a cut and the incoming picture at the frame boundary",
       before[0] > 200 && before[2] < 40 && at[0] < 40 && at[2] > 200, { before, at });
   }
+  { // which contact sheet a draft gets, seen through a stand-in ffmpeg on PATH that logs each call's kind and hands it to the real one:
+    // "pick" is the sheet cut from the encoded draft (one select of frame numbers), "qa" the output QA's freezedetect pass
+    const bin = join(tmp, "sheet-bin"), log = join(tmp, "sheet-calls.log");
+    fakeBin(bin, "ffmpeg", `const fs = await import("node:fs");
+const args = process.argv.slice(2), line = args.join(" "), log = ${JSON.stringify(log)};
+const kind = line.includes("select='eq(n,") ? "pick" : line.includes("freezedetect") ? "qa" : "other";
+fs.appendFileSync(log, kind + "\\n");
+if (kind === "pick" && process.env.SHEET_FAIL) process.exit(1);
+if (kind === "qa" && process.env.SHEET_QA_WAIT) {
+  // the QA pass goes on once the sheet has started, which it can see only when the two run at the same time (bounded at 20 s, then it says so)
+  let saw = false;
+  for (let i = 0; i < 1000 && !(saw = fs.readFileSync(log, "utf8").includes("pick")); i++) await new Promise((r) => setTimeout(r, 20));
+  fs.appendFileSync(log, (saw ? "qa-saw-pick" : "qa-alone") + "\\n");
+}
+${passThrough(realBin("ffmpeg"))}`);
+    const path0 = process.env.PATH;
+    const withStub = async (env: Record<string, string>, run: () => Promise<any>) => {
+      writeFileSync(log, ""); process.env.PATH = `${bin}${delimiter}${path0}`; Object.assign(process.env, env);
+      try { return await run(); } finally { process.env.PATH = path0; for (const k of Object.keys(env)) delete process.env[k]; }
+    };
+    const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+    const DS = join(tmp, "draft-sheet");
+    api.create(DS, { width: W, height: H, fps: 24 });
+    await applyLatest(DS, [{ op: "add_clip", track: "main", src: join(m, "mute.mp4"), at: 0, duration: 2 }]);
+    const failed: any = await withStub({ SHEET_FAIL: "1" }, () => api.render(DS, { out: join(DS, "renders", "fail.mp4"), draft: true, workers: 1, end: 1 }));
+    check("a draft whose sheet cannot be cut from the encoded file falls back to the timeline sheet: a sheet, no sheet error",
+      calls().includes("pick") && typeof failed.contact_sheet === "string" && !failed.contact_sheet_error, { calls: calls(), sheet: failed.contact_sheet, err: failed.contact_sheet_error });
+    const par: any = await withStub({ SHEET_QA_WAIT: "1" }, () => api.render(DS, { out: join(DS, "renders", "par.mp4"), draft: true, workers: 1, end: 1 }));
+    check("a draft runs the output QA while its sheet is cut from the encoded file, and reports both",
+      calls().includes("qa-saw-pick") && par.qa?.ok === true && typeof par.contact_sheet === "string", { calls: calls(), qa: par.qa, sheet: par.contact_sheet });
+    await applyLatest(DS, { op: "set_settings", background: "#00000000" });
+    const al: any = await withStub({}, () => api.render(DS, { out: join(DS, "renders", "alpha.webm"), draft: true, workers: 1, end: 1 }));
+    check("a draft with alpha gets the timeline sheet, not one cut from the encoded file",
+      al.alpha === true && typeof al.contact_sheet === "string" && !calls().includes("pick"), { calls: calls(), alpha: al.alpha, sheet: al.contact_sheet, err: al.contact_sheet_error });
+  }
   { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
     const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
     const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
