@@ -9,14 +9,16 @@ interface Record { revision: number; config: string; findings: Finding[] }
 
 function matches(a: Finding, b: Finding, tolerance: number) {
   if (a.type !== b.type || a.id !== b.id) return false;
+  if (a.type === "low_text_contrast" && a.caption_page_words && b.caption_page_words)
+    return a.caption_page_words.some((word) => b.caption_page_words!.includes(word));
   if (a.type === "text_over_face" && a.picture_id && b.picture_id && a.picture_id !== b.picture_id) return false;
   if (a.type.startsWith("validation_") && a.message !== b.message) return false;
   if (a.id && ["text_unsafe", "text_too_short", "shot_too_short", "shot_too_long", "cut_off_beat", "low_text_contrast"].includes(a.type)) return true;
   return Math.min(a.end ?? a.t, b.end ?? b.t) >= Math.max(a.t, b.t) - tolerance;
 }
 
-export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findings: Finding[], contrast: Map<string, [number, number][] | null>,
-  captionPages: Map<string, [number, number][]>, pacing: Set<string>, uncheckedFaces: Map<string, Set<string>>) {
+export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findings: Finding[], contrast: Map<string, Set<string> | null>,
+  visibleCaptionWords: Map<string, Set<string>>, pacing: Set<string>, uncheckedFaces: Map<string, Set<string>>) {
   const config = reviewDigest([o.beats ?? null, o.minShot ?? 0.4, o.maxShot ?? (tl.settings.height > tl.settings.width ? 6 : 12), o.cps ?? 15, o.black !== false, o.contrast !== false]);
   const file = join(root, ".agentcut", "review", "history-v1.json");
   const load = () => {
@@ -37,12 +39,11 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
   }
   const existing = new Set(tl.tracks.flatMap((tr) => tr.clips.map((c) => c.id)));
   for (const f of prior) {
-    const pages = f.id ? contrast.get(f.id) : undefined;
-    const live = f.id ? captionPages.get(f.id) : undefined;
-    const overlaps = ([a, b]: [number, number]) => f.caption_page_span
-      ? Math.min(b, f.caption_page_span[1]) - Math.max(a, f.caption_page_span[0]) > 1e-9 : a <= f.t && f.t < b;
-    const removedPage = live && f.caption_page_span && !live.some(overlaps);
-    const insufficient = f.id && existing.has(f.id) && (f.type === "low_text_contrast" ? !removedPage && pages !== null && !pages?.some(overlaps)
+    const checked = f.id ? contrast.get(f.id) : undefined;
+    const live = f.id ? visibleCaptionWords.get(f.id) : undefined;
+    const surviving = live && f.caption_page_words?.filter((word) => live.has(word));
+    const insufficient = f.id && existing.has(f.id) && (f.type === "low_text_contrast"
+      ? checked !== null && !surviving?.every((word) => checked?.has(word))
       : f.type === "text_over_face" ? (f.picture_id ? uncheckedFaces.get(f.id)?.has(f.picture_id) : uncheckedFaces.has(f.id))
       : (f.type === "slow_stretch" || f.type === "long_pause") && !pacing.has(f.id));
     (insufficient ? diff.not_compared : diff.resolved).push(f);

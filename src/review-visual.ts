@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { FONT_FILE } from "./fonts.ts";
 import type { Finding } from "./inspect.ts";
 import { ffmpegVersion, HWACCEL, HW_DECODE_MIN } from "./media.ts";
-import { EditError, TEXTY, type Timeline } from "./model.ts";
+import { EditError, round6, TEXTY, type Timeline } from "./model.ts";
 import type { Layer, Renderer, TextSample } from "./render.ts";
 import { checkDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
@@ -110,7 +110,7 @@ async function image(root: string, file: string, cv: Canvas, written: string[]) 
 
 interface VisualMemo {
   findings: Finding[];
-  checked: [string, [number, number][] | null][];
+  checked: [string, string[] | null][];
 }
 
 export async function reviewFrames(r: Renderer, findings: Finding[], enabled: boolean, black: Promise<Finding[]>, key?: string, signal?: AbortSignal) {
@@ -118,20 +118,29 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
   const requested = new Map<number, Set<string>>();
   const layers = r.layers.filter((L) => TEXTY.has(L.type));
   const layerById = new Map(layers.map((L) => [L.c.id, L]));
-  const captionPages = new Map<string, [number, number][]>();
+  const captionPages = new Map<string, { a: number; b: number; words: string[] }[]>();
+  const visibleCaptionWords = new Map<string, Set<string>>();
   for (const L of layers) if (enabled && L.type === "captions") {
-    captionPages.set(L.c.id, L.spans.map(([a, b]): [number, number] => [L.start + Math.max(0, a), L.start + Math.min(L.dur, b)])
-      .filter(([a, b]) => b - a > 1e-9));
+    const cin = Number(L.c._caption_in) || 0;
+    const pages = L.spans.flatMap(([start, end], i) => {
+      const a = Math.max(0, start), b = Math.min(L.dur, end);
+      if (b - a <= 1e-9) return [];
+      const words = L.pages[i].map((j) => L.words[j]).filter((w) => w.end > 0 && w.start < L.dur)
+        .map((w) => JSON.stringify([round6(cin + w.start), round6(cin + w.end), w.text]));
+      return [{ a, b, words }];
+    });
+    captionPages.set(L.c.id, pages);
+    visibleCaptionWords.set(L.c.id, new Set(pages.flatMap((p) => p.words)));
   }
   const samples = (L: Layer) => (L.type === "text" ? [0.2, 0.5, 0.8].map((p) => L.dur * p) :
-    L.spans.map(([a, b]) => Math.max(0, a) + (Math.min(L.dur, b) - Math.max(0, a)) * 0.5).filter((t) => t >= 0 && t < L.dur));
+    (captionPages.get(L.c.id) ?? []).map(({ a, b }) => (a + b) * 0.5));
   const candidates = enabled ? layers.flatMap((L) => samples(L).map((t) => [rtime(L.start + t), L.c.id] as const)).sort((a, b) => a[0] - b[0]) : [];
   for (let i = 0, n = Math.min(candidates.length, LIMIT); i < n; i++) {
     const [t, id] = candidates[Math.floor(i * candidates.length / n)], q = rtime(Math.round(t * r.fps) / r.fps);
     if (!requested.has(q)) requested.set(q, new Set());
     requested.get(q)!.add(id);
   }
-  const memokey = key && requested.size ? reviewDigest([key, "contrast-v5"]) : undefined;
+  const memokey = key && requested.size ? reviewDigest([key, "contrast-v6"]) : undefined;
   const file = join(r.root, ".agentcut", "cache", "review-frames.json");
   const imageDir = join(r.root, "previews", "review"), written: string[] = [];
   const saved = memokey ? readReviewFile<{ key: string; memo: VisualMemo }>(r.root, file) : undefined;
@@ -163,12 +172,13 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
       const ratio = read();
       if (ratio === undefined) continue;
       const L = layerById.get(id)!;
-      const span = captionPages.get(id)?.find(([a, b]) => a <= t && t < b);
+      const local = t - L.start;
+      const page = captionPages.get(id)?.find(({ a, b }) => a <= local && local < b);
       if (L.type !== "captions") checked.set(id, null);
-      else if (span) {
-        const pages = checked.get(id) ?? [];
-        pages.push(span);
-        checked.set(id, pages);
+      else if (page) {
+        const words = checked.get(id) ?? [];
+        words.push(...page.words);
+        checked.set(id, words);
       }
       if (ratio >= 4.5 || (best.get(id)?.ratio ?? Infinity) <= ratio) continue;
       const file = pathAt(t, id, crop);
@@ -179,7 +189,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
         cv.getContext("2d").drawImage(frame, ...crop, 0, 0, crop[2], crop[3]);
       }
       best.set(id, { ratio, image: cv, finding: { type: "low_text_contrast", id, t: rounded(t), ratio: +ratio.toFixed(2),
-        ...(span && { caption_page_span: span }),
+        ...(page?.words.length && { caption_page_words: page.words }),
         message: `${id} has low text contrast (~${ratio.toFixed(1)}:1) against the picture`,
         hint: "try a dark background box, contrasting stroke or shadow, then review again",
         evidence: { clip_id: id, t: rounded(t), path: canWrite ? file : null, kind: "crop" } } });
@@ -207,6 +217,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     f.evidence = { clip_id: id, t: rounded(at), path: frames.get(at) ?? null, kind: "preview" };
   }
   findings.push(...memo!.findings);
-  return { written, checked: new Map(memo!.checked), captionPages, clips: memo!.checked.map(([id]) => id), candidates: enabled ? layers.length : 0,
+  return { written, checked: new Map(memo!.checked.map(([id, words]) => [id, words && new Set(words)])), visibleCaptionWords,
+    clips: memo!.checked.map(([id]) => id), candidates: enabled ? layers.length : 0,
     samples: [...requested.values()].reduce((n, ids) => n + ids.size, 0) };
 }

@@ -35,8 +35,10 @@ export function shiftKfs(c: Clip, e: number, srtHint = "give the clip 'words' (s
   if (!e) return;
   if (c.type === "captions" && !c.words?.length && c.srt)
     throw new EditError(`captions '${c.id}' come from srt, whose times cannot be moved by this edit`, "bad_type", srtHint);
-  if (c.type === "captions" && Array.isArray(c.words))
+  if (c.type === "captions" && Array.isArray(c.words)) {
+    c._caption_in = round6((Number(c._caption_in) || 0) - e);
     c.words = c.words.map(normWord).filter((w: any) => w.end + e > 0).map((w: any) => ({ ...w, start: round6(w.start + e), end: round6(w.end + e) }));
+  }
   if (c.type === "captions" && Array.isArray(c.timed_for?.cut)) // the recorded cut is relative to the clip's start, as the words are
     c.timed_for = { ...c.timed_for, cut: c.timed_for.cut.map((r: any) => (Array.isArray(r) ? [r[0], r[1], round6(r[2] + e), r[3]] : r)) };
   if (Array.isArray(c.effects)) { // an effect with no start/duration covers the whole clip and stays

@@ -70,7 +70,7 @@ export interface ReviewOpts {
 export interface Finding {
   type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string; wpm?: number; ratio?: number;
   picture_id?: string;
-  caption_page_span?: [number, number];
+  caption_page_words?: string[];
   evidence?: { clip_id: string | null; t: number; path: string | null; kind: "preview" | "crop" };
   fix?: { op: string; id: string; start: number; end: number };
 }
@@ -169,12 +169,12 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
     const visual = reviewFrames(r, out, o.contrast !== false, black, key, o.signal);
     const [result] = await Promise.allSettled([visual, black]); // reap both compositors even if either fails
     if (result.status === "rejected") throw result.reason;
-    const { written, checked, captionPages, ...contrast } = result.value;
+    const { written, checked, visibleCaptionWords, ...contrast } = result.value;
     o.signal?.throwIfAborted();
     out.sort((a, b) => a.t - b.t);
     const counts: Record<string, number> = {};
     for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
-    const diff = rememberReview(tl, root, o, out, checked, captionPages, new Set(pacing.map((p) => p.clip_id)), uncheckedPairs);
+    const diff = rememberReview(tl, root, o, out, checked, visibleCaptionWords, new Set(pacing.map((p) => p.clip_id)), uncheckedPairs);
     return { revision: tl.revision, clean: !out.length, findings: out, counts, diff, suggestions: reviewSuggestions(tl, root, T, diff), pacing, written,
       checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false,
         faces: faceChecks, contrast: { ...contrast, enabled: o.contrast !== false } } };
