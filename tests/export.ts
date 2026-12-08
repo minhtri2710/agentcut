@@ -525,6 +525,23 @@ console.log("caption sources and subtitle export");
     /<asset-clip[^>]* name="bed" start="0s" duration="169\/100s"/.test(fcp) && !fcp.includes('name="outside"'), audio);
 }
 {
+  const project = join(tmp, "bake-cutoff-no-sidecar");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "set_settings", duration: 1.7 },
+    { op: "add_clip", id: "picture", track: "main", src: G, duration: 1.7 },
+    { op: "add_clip", id: "bed", track: "music", src: MU, duration: 14 },
+  ], { revision: c.revision });
+  const native = join(tmp, "uncut-bed.otio"), baked = join(tmp, "cut-bed.otio");
+  const noBake = await api.exportTimeline(project, { out: native });
+  const withBake = await api.exportTimeline(project, { out: baked, bake: true });
+  const bedFrames = (file: string) => JSON.parse(readFileSync(file, "utf8")).tracks.children
+    .find((tr: any) => tr.name === "music").children[0].source_range.duration.value;
+  check("a baked handoff honors the cutoff even when it hides the only source overrun and no sidecar is needed",
+    noBake.approximated.some((f) => f.id === "bed" && f.type === "source_length") && bedFrames(native) === 420 &&
+    withBake.baked?.length === 0 && withBake.approximated.length === 0 && bedFrames(baked) === 51, withBake);
+}
+{
   const project = join(tmp, "bake-cutoff-fade");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [

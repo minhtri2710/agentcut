@@ -58,7 +58,8 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
   signal?.throwIfAborted();
   refuseSource(root, tl, out);
   const findings = handoffFindings(tl, format);
-  if (!findings.length) return { ...exportTimeline(tl, format, out, root), baked: [] };
+  const hasCutoff = Boolean(tl.settings.duration);
+  if (!findings.length) return { ...exportTimeline(tl, format, out, root, hasCutoff), baked: [] };
   const pieces = piecesOf(tl, findings);
   const rate = rateOf(tl.settings.fps);
   const frame = (sec: number) => Math.round(sec * rate.fps + 1e-9);
@@ -196,7 +197,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
       }), ...extra,
     ] };
     if (baked.length) { commit(staging, target); published = true; }
-    const result = exportTimeline(output, format, out, root, baked.length > 0);
+    const result = exportTimeline(output, format, out, root, hasCutoff || baked.length > 0);
     linked = true;
     const skipped = result.skipped.flatMap((f) => {
       if (!composites.has(f.id) || f.type !== "fields") return [f];
