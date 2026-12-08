@@ -595,6 +595,11 @@ console.log("review: history, rendered text contrast and speech pacing");
   check("caption pacing reports the pause after the transcript-backed clip but neither duplicates nor bridges its coverage",
     partial.pacing.some((p) => p.clip_id === "partly-covered" && p.source === "captions") &&
     captionPauses.length === 1 && captionPauses[0].t === 6.4 && captionPauses[0].end === 8, captionPauses);
+  await applyLatest(d, [{ op: "trim_clip", id: "partly-covered", duration: 8.1 }]);
+  const clipped = await api.review(d, { black: false });
+  const clippedPauses = clipped.findings.filter((f) => f.type === "long_pause" && f.id === "partly-covered");
+  check("a caption word still counts for pacing when its visible tail trim falls before its midpoint",
+    clippedPauses.length === 1 && clippedPauses[0].t === 6.4 && clippedPauses[0].end === 8, clippedPauses);
 }
 
 console.log("review: the black-frame scan remembers each source frame and reads each source once, in order");

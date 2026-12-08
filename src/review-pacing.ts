@@ -55,20 +55,21 @@ export function reviewPacing(tl: Timeline, root: string, findings: Finding[]) {
   for (const tr of tl.tracks) if (!tr.hidden) for (const c of tr.clips) {
     if (c.type !== "captions" || c.enabled === false) continue;
     const s = clipStart(c), d = clipDur(c);
-    const cut: number[][] = [];
+    const cut: [number, number][] = [];
     let start = s;
     for (const [a, b] of covered) {
       if (a >= s + d) break;
       if (b <= start) continue;
-      if (a > start) cut.push([start - s, a - s, start, 1]);
+      if (a > start) cut.push([start - s, a - s]);
       start = b;
     }
-    if (start < s + d) cut.push([start - s, d, start, 1]);
+    if (start < s + d) cut.push([start - s, d]);
     if (!cut.length) continue;
     const words = captionWords(c), windows: PaceWindow[] = [];
     let checked = false;
-    for (const segment of cut) {
-      const mapped = wordsOnTimeline(words, [segment]);
+    for (const [a, b] of cut) {
+      const mapped = words.filter((w) => w.start < b && w.end > a)
+        .map((w) => ({ ...w, start: s + Math.max(a, w.start), end: s + Math.min(b, w.end) }));
       if (mapped.length < 2) continue;
       checked = true;
       windows.push(...pacing(mapped, c.id, false, findings));
