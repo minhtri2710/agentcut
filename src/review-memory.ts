@@ -42,8 +42,8 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
       : (f.type === "slow_stretch" || f.type === "long_pause") && !pacing.has(f.id));
     (insufficient ? diff.not_compared : diff.resolved).push(f);
   }
-  const record = { revision: tl.revision, config, findings };
-  if (!same || JSON.stringify(same.findings) !== JSON.stringify(findings)) {
+  const record = { revision: tl.revision, config, findings: [...findings, ...diff.not_compared] };
+  if (!same || JSON.stringify(same.findings) !== JSON.stringify(record.findings)) {
     try {
       const dir = ensureDir(root, dirname(file));
       withLock(join(dir, "lock"), () => {

@@ -568,6 +568,17 @@ console.log("review: history, rendered text contrast and speech pacing");
   check("pacing uses a cached transcript without an ASR run and maps media trim and speed to timeline time",
     r.pacing.some((p) => p.clip_id === "speech" && p.source === "transcript")
     && pause?.id === "speech" && pause.t === 1 && pause.end === 3.6 && pause.fix?.op === "remove_range" && !!pause.evidence?.path, r);
+  const setMuted = (muted: boolean) => applyLatest(d, [{ op: "update_clip", id: "speech", set: { muted } }]);
+  const hasPause = (issues: typeof r.findings) => issues.some((f) => f.type === "long_pause" && f.id === "speech");
+  await setMuted(true);
+  const muted = await api.review(d, { black: false });
+  await applyLatest(d, [{ op: "add_marker", t: 1 }]);
+  const stillMuted = await api.review(d, { black: false });
+  await setMuted(false);
+  const unmuted = await api.review(d, { black: false });
+  check("unchecked pacing stays in the baseline across revisions and is unchanged when checked again",
+    hasPause(muted.diff.not_compared) && hasPause(stillMuted.diff.not_compared) && hasPause(unmuted.diff.unchanged)
+      && !hasPause(unmuted.diff.new), { muted: muted.diff, stillMuted: stillMuted.diff, unmuted: unmuted.diff });
 }
 
 console.log("review: the black-frame scan remembers each source frame and reads each source once, in order");
