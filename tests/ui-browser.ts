@@ -217,7 +217,9 @@ try {
   const tks = load().tracks as any[];
   check("lanes follow the tracks as CapCut lays them out: picture tracks above, the top layer first, the audio tracks below", JSON.stringify(await js(`[].map.call(document.querySelectorAll(".lane"), function (l) { return l.dataset.track; })`)) ===
     JSON.stringify(tks.filter((t) => t.kind !== "audio").reverse().concat(tks.filter((t) => t.kind === "audio")).map((t) => t.id)));
-  const stripTimes = await js(`(${node("vid1")}.style.backgroundImage.match(/\\?t=[0-9.]+/g) || []).join()`);
+  const stripTiles = `${node("vid1")}.querySelectorAll(".clip-thumbs img")`;
+  await until("thumbnail strip", `${stripTiles}.length > 0`);
+  const stripTimes = await js(`Array.from(${stripTiles}, tile => new URL(tile.src).searchParams.get("t")).map(t => "?t=" + t).join()`);
   check("a video clip shows a thumbnail strip: one frame per tile, at the source time each tile plays", stripTimes === "?t=0.50,?t=1.50,?t=2.00", stripTimes);
   check("viewer shows a rendered frame", await until("frame", `$("frame").src.indexOf("blob:") === 0 && $("frame").naturalWidth > 0`));
   const lang = (l: string) => js(`$("lang").querySelector('[data-value="${l}"]').click()`);
