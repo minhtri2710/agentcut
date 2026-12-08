@@ -19,7 +19,7 @@ import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
-import { setZoom, zoomRect } from "./ops-zoom.ts";
+import { cameraFlips, remapZoomFocus, setZoom, zoomRect } from "./ops-zoom.ts";
 import { CAMERA_PROPS, hasZoom } from "./zoom-keys.ts";
 
 const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
@@ -453,7 +453,9 @@ op("update_clip", "Merge fields into a clip: set {field: value}; null deletes. S
     if (typeof patch.start === "string") patch.start = parseAt(tl, patch.start);
     if ("duration" in patch && !("match_duration" in patch)) ownDuration(c);
     const s0 = Number(c.speed ?? 1) || 1, d0 = clipDur(c);
+    const flips = "filters" in patch && !("keyframes" in patch) && hasZoom(c.keyframes?.scale) ? cameraFlips(c.filters) : undefined;
     deepMerge(c, patch);
+    if (flips) remapZoomFocus(c, flips);
     lengthOnce(c);
     if ("speed" in patch) retime(tl, c, s0, d0, patch);
     if (patch.attach_to) refuseAttachedMagnetic(c, tr);

@@ -53,6 +53,12 @@ const W = 160, H = 120;
   check("zooming to the source's left picks the same content after hflip",
     mirroredPixel[0] > 180 && mirroredPixel[2] < 50 && mirrored.results[1].keyframes.scale.some((key: any) => key.zoom_rect?.[0] === 0),
     mirroredPixel);
+  const unflipped = await api.apply(project, [{ op: "update_clip", id: "screen", set: { filters: null } }], { revision: mirrored.revision });
+  const unflippedPixel = await color(2);
+  check("removing hflip keeps an existing zoom on its source target", unflippedPixel[0] > 180 && unflippedPixel[2] < 50, unflippedPixel);
+  await api.apply(project, [{ op: "update_clip", id: "screen", set: { filters: [{ type: "hflip" }] } }], { revision: unflipped.revision });
+  const reflippedPixel = await color(2);
+  check("adding hflip keeps an existing zoom on its source target", reflippedPixel[0] > 180 && reflippedPixel[2] < 50, reflippedPixel);
 }
 
 function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canvas {

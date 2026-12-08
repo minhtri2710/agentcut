@@ -11,6 +11,25 @@ export function zoomRect(value: unknown): Rect {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+export function cameraFlips(filters: Clip["filters"]): [boolean, boolean] {
+  let x = false, y = false;
+  for (const filter of Array.isArray(filters) ? filters : []) {
+    const type = typeof filter === "string" ? filter : filter?.type;
+    if (type === "hflip") x = !x;
+    if (type === "vflip") y = !y;
+  }
+  return [x, y];
+}
+
+export function remapZoomFocus(c: Clip, previous: [boolean, boolean]) {
+  const current = cameraFlips(c.filters);
+  for (const [i, prop] of ["focus_x", "focus_y"].entries()) {
+    if (current[i] === previous[i] || !c.keyframes[prop]) continue;
+    c.keyframes[prop] = c.keyframes[prop].map((key: any) => Array.isArray(key) ?
+      [key[0], 1 - Number(key[1]), ...key.slice(2)] : { ...key, v: 1 - Number(key.v ?? key.value ?? 0) });
+  }
+}
+
 export function zoomWindow(tl: Timeline, c: Clip): [number, number] {
   const asset = tl.assets[c.asset];
   if (c.type !== "video" || (c.fit ?? "cover") !== "cover" || c.crop || !asset?.width || !asset?.height)
@@ -41,12 +60,7 @@ export function setZoom(tl: Timeline, c: Clip, move: ZoomMove) {
   const home: Camera = [1, clamp(Number(c.focus?.[0] ?? 0.5), view[0] / 2, 1 - view[0] / 2),
     clamp(Number(c.focus?.[1] ?? 0.5), view[1] / 2, 1 - view[1] / 2)];
   const keys = CAMERA_PROPS.map(() => [] as { t: number; v: number; ease: string; zoom_rect?: Rect; zoom_hold?: boolean }[]);
-  let flipX = false, flipY = false;
-  for (const filter of c.filters ?? []) {
-    const type = typeof filter === "string" ? filter : filter.type;
-    if (type === "hflip") flipX = !flipX;
-    if (type === "vflip") flipY = !flipY;
-  }
+  const [flipX, flipY] = cameraFlips(c.filters);
   function push(t: number, camera: Camera, meta: { zoom_rect?: Rect; zoom_hold?: boolean } = {}) {
     t = round6(t);
     keys.forEach((points, i) => {
