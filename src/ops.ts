@@ -1022,6 +1022,7 @@ registerVisionOps(helpers);
 // ---------------------------------------------------------------- runner
 /** Other names an op is called by: the op runs as its own name, with the same args and result. */
 const ALIASES: Record<string, string> = { ripple_delete: "remove_clip" };
+export const resolveOpName = (name: unknown) => typeof name === "string" && name ? own(ALIASES, name) ?? name : undefined;
 
 /** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip). */
 /** `magnetic`: the tracks' magnetic flags before the op, so a track the op turns magnetic or not compares its clips by the same rule on both sides. */
@@ -1052,8 +1053,9 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
   const work = structuredClone(tl);
   const results: Dict[] = [];
   for (const [i, o] of ops.entries()) {
-    if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
-    const name: string = own(ALIASES, o.op) ?? o.op, def = own(OPS, name);
+    const name = o && typeof o === "object" ? resolveOpName(o.op) : undefined;
+    if (!name) throw new EditError(`ops[${i}] must be an object with a string 'op' field`, "bad_op", "use an op name from ops_reference", `ops[${i}]`);
+    const def = own(OPS, name);
     if (!def) { const s = suggest(o.op, Object.keys(OPS)); throw new EditError(`ops[${i}]: unknown op '${o.op}'`, "unknown_op", `${s ? `did you mean '${s}'? ` : ""}ops: ${Object.keys(OPS).join(", ")}`, `ops[${i}]`); }
     try {
       const { op: _n, ...args } = o;

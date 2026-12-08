@@ -12,7 +12,7 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, opsDoc as opsDocs, OPS, resolveOpName } from "./ops.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
@@ -149,7 +149,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
   if (!o.dryRun) { checkAuthor(o.author); requireRevision(o.revision); } // before any analysis or font work: a call with no identity or no revision does nothing
-  if (list.length > 1 && list.some((op) => op?.op === "save_template"))
+  if (list.length > 1 && list.some((op) => resolveOpName(op?.op) === "save_template"))
     throw new M.EditError("save_template must be sent alone", "bad_batch", "save a committed selection in its own call");
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();

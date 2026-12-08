@@ -11,6 +11,7 @@ import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
 import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
+import { resolveOpName } from "./ops.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
@@ -162,7 +163,10 @@ export function buildServer() {
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
       revision: REV },
   }, wrap((a, signal) => {
-    if (lockedRoot) for (const o of a.ops) if (o.op === "save_template" || o.op === "insert_template") requireUnlocked(o.op);
+    if (lockedRoot) for (const o of a.ops) {
+      const name = resolveOpName(o.op);
+      if (name === "save_template" || name === "insert_template") requireUnlocked(name);
+    }
     return api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal });
   }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
