@@ -780,6 +780,37 @@ console.log("review: the black-frame scan remembers each source frame and reads 
   const mx = await scan(mixed.d);
   check("clips off the fast path (a speed change) are drawn by the renderer, the rest from the memo even under a title, and the findings are the renderer's",
     mx.stats.memo + mx.stats.read === 10 && mx.stats.rendered === 10 && same(mx.black, await renderOnly(mixed.d)), mx.stats);
+  const mx2 = await scan(mixed.d);
+  check("an unchanged mixed scan also reuses all of the composited samples",
+    mx2.stats.frames === 0 && mx2.stats.rendered === 0 && mx2.stats.memo === 20 && same(mx2.black, mx.black), mx2);
+
+  const changed = await build("changed_composite", [gap(2)]);
+  const beforeChange = await scan(changed.d), memoHit = await scan(changed.d);
+  await applyLatest(changed.d, [{ op: "set_settings", background: "#ffffff" }]);
+  const afterChange = await scan(changed.d);
+  check("a canvas setting invalidates cached composite brightness",
+    same(beforeChange.black, memoHit.black, [[0, 2]]) && memoHit.stats.rendered === 0 &&
+    afterChange.stats.rendered === 10 && !afterChange.black.length, { beforeChange, memoHit, afterChange });
+
+  const compositeSrc = join(m, "swap-composite.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=4", "-pix_fmt", "yuv420p", compositeSrc);
+  const cs = await build("source_composite", [vid({ duration: 2, speed: 2 }, compositeSrc)]);
+  const cs1 = await scan(cs.d), cs2 = await scan(cs.d);
+  ff("-f", "lavfi", "-i", "color=c=0x050505:s=320x240:r=24:d=4", "-pix_fmt", "yuv420p", compositeSrc);
+  const cs3 = await scan(cs.d);
+  check("replacing a media file invalidates cached composite brightness without an edit",
+    !cs1.black.length && cs2.stats.memo === 10 && cs3.stats.memo === 0 && cs3.stats.rendered === 10 &&
+    same(cs3.black, [[0, 2]], await renderOnly(cs.d)), { cs1, cs2, cs3 });
+
+  const manifest = join(m, "source.ffconcat");
+  writeFileSync(manifest, "ffconcat version 1.0\nfile swap-composite.mp4\nduration 4\n");
+  const concat = await build("concat_composite", [vid({ duration: 2, speed: 2 }, manifest)]);
+  const concatDark = await scan(concat.d);
+  ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=4", "-pix_fmt", "yuv420p", compositeSrc);
+  const concatBright = await scan(concat.d);
+  check("concat brightness is rescanned when a segment changes but the manifest doesn't",
+    same(concatDark.black, [[0, 2]]) && concatBright.stats.memo === 0 && concatBright.stats.rendered === 10 && !concatBright.black.length,
+    { concatDark, concatBright });
 
   // the black check judges the picture under text and captions: their layers are left out of the scan
   const txt = (extra: object = {}) => ({ op: "add_clip", track: "text", text: "TITLE", font_size: 150, at: 0, duration: 3, ...extra });
