@@ -2427,6 +2427,15 @@ console.log("restore_range");
   check("restoring from detached sound also restores the picture and preserves sync",
     near(part(seam).duration, 0.5) && near(part(second).start, 3.5) && near(part(sound.id).start, 3.5) &&
     !part(second).cut_ranges.head && !part(sound.id).cut_ranges.head, [part(seam), part(second), part(sound.id)]);
+
+  const extended = (await run([{ op: "remove_range", id: "line", start: 2.5, end: 2.75 }])).results[0].segments[1];
+  await run([{ op: "remove_range", id: "line", start: 2.25, end: 2.5 }]);
+  check("extending a free-track cut keeps the remaining pieces at the seam without moving unrelated clips",
+    near(part(extended).start, 2.25) && near(part("other").start, 4), [part(extended), part("other")]);
+  await run([{ op: "restore_range", id: extended, start: 1.5, end: 2.5 }]);
+  check("the merged cut restores both removals and their detached sound",
+    near(part("line").duration, 0.75) && near(part("aud1").duration, 0.75) && near(part(extended).start, 2.75) &&
+    !part(extended).cut_ranges.head, [part("line"), part("aud1"), part(extended)]);
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);

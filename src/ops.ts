@@ -890,6 +890,16 @@ const cutIn = (c: Clip) => parseTime(c.in ?? 0);
 const cutOut = (c: Clip) => cutIn(c) + clipDur(c) * cutSpeed(c);
 const removalEdge = (c: Clip, side: CutSide) => cutEdge(c, side, side === "head" ? cutIn(c) : cutOut(c));
 
+function followingCutPieces(tr: Track, at: number): Clip[] {
+  const first = tr.clips[at], pieces: Clip[] = [];
+  for (let i = at + 1; i < tr.clips.length; i++) {
+    const c = tr.clips[i];
+    if (!sameRemoval(first, c) || !nearCut(clipEnd(tr.clips[i - 1]), clipStart(c))) break;
+    pieces.push(c);
+  }
+  return pieces;
+}
+
 function recordCuts(tl: Timeline, tr: Track, c: Clip, pieces: Clip[], prev?: Clip, next?: Clip, detached?: true) {
   if (!pieces.length) return;
   const previous = c.cut_ranges?.asset === c.asset ? c.cut_ranges : undefined;
@@ -928,6 +938,8 @@ function recordCuts(tl: Timeline, tr: Track, c: Clip, pieces: Clip[], prev?: Cli
 function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnType<typeof soleAudio>, segs: number[][]): string[] {
   const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
   const prev = tr.clips[ci - 1], next = tr.clips[ci + 1];
+  const tail = next && !tr.magnetic && removalEdge(c, "tail");
+  const following = tail && tail[2] === "seam" && sameRange(tail, removalEdge(next, "head")) ? followingCutPieces(tr, ci) : [];
   tr.clips.splice(ci, 1);
   let t = clipStart(c);
   const ids: string[] = [];
@@ -974,6 +986,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
     });
     recordCuts(tl, atr, au, atr.clips.slice(ai, at), before, after);
   }
+  if (following.length && !nearCut(t, clipEnd(c))) shiftClips(tl, tr, following, t - clipEnd(c));
   return ids;
 }
 
@@ -1074,12 +1087,7 @@ op("restore_range", "Restore one complete removal using its source range on eith
       }
     }
     if (!tr.magnetic) {
-      const shift: Clip[] = [];
-      for (let i = li + 1; i < tr.clips.length; i++) {
-        const x = tr.clips[i], prev = tr.clips[i - 1];
-        if (!sameRemoval(left, x) || !nearCut(clipEnd(prev), clipStart(x))) break;
-        shift.push(x);
-      }
+      const shift = followingCutPieces(tr, li);
       if (shift.length) shiftClips(tl, tr, shift, added);
     }
     grow(left, added, side, r);
