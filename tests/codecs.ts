@@ -342,6 +342,25 @@ console.log("timeline without an audible clip: no audio track");
     check("draft keeps output QA and a labelled eight-tile sheet from the encoded range, even when all tiles sample one frame",
       rs.frames === 1 && rs.qa?.ok === true && typeof rs.contact_sheet === "string" && readFileSync(rs.contact_sheet).equals(expected), rs);
   }
+  {
+    const { draftSheet } = await import("../src/render.ts");
+    const C = join(tmp, "draft-cut"), start = 1, fps = 25, cut = start + 1 / fps;
+    api.create(C, { width: W, height: H, fps });
+    await applyLatest(C, [
+      { op: "add_clip", track: "main", type: "color", color: "#ff0000", duration: cut },
+      { op: "add_clip", track: "main", type: "color", color: "#0000ff", duration: 1 },
+    ]);
+    const out = join(C, "renders", "cut.mp4");
+    const rs: any = await api.render(C, { out, draft: true, start, end: start + 2 / fps, workers: 1 });
+    const sheet = await draftSheet(openProject(C).load(), out, [cut - 0.001, cut], start, rs.frames, fps);
+    const rgb = (x: number) => {
+      const r = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", `format=rgb24,crop=1:1:${x}:100`, "-f", "rawvideo", "-"], { input: sheet });
+      return [...r.stdout];
+    };
+    const before = rgb(150), at = rgb(454);
+    check("draft sheet shows the outgoing picture just before a cut and the incoming picture at the frame boundary",
+      before[0] > 200 && before[2] < 40 && at[0] < 40 && at[2] > 200, { before, at });
+  }
   { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
     const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
     const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);

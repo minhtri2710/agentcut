@@ -698,7 +698,7 @@ export async function contactSheet(tl: Timeline, root: string, times: number[], 
 
 /** Sample the committed draft in one decode, not eight new timeline composites. */
 export async function draftSheet(tl: Timeline, out: string, times: number[], start: number, frames: number, fps: number, signal?: AbortSignal) {
-  const indices = times.map((t) => Math.min(frames - 1, Math.max(0, Math.round((t - start) * fps))));
+  const indices = times.map((t) => Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8))));
   const unique = [...new Set(indices)], { W, H } = tileSize(tl, 300), bytes = W * H * 4;
   const pick = unique.map((i) => `eq(n,${i})`).join("+");
   const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(out), ...VIDEO_MAP, "-an",
