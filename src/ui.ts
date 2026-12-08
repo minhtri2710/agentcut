@@ -14,7 +14,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { CHAT_CLIS, type ChatCli, chatEngine, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { libraryStill } from "./library.ts";
-import { AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
+import { alphaDecoder, AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
 import { run } from "./proc.ts";
@@ -119,12 +119,13 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const a = asset(path.slice("/api/thumb/".length));
       const image = a.kind === "image", requested = Math.max(0, Number(url.searchParams.get("t")) || 0);
       const t = image ? 0 : requested;
-      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}`; // the file changing (relinked, or replaced in place) is a new picture
-      if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, a.kind === "video" ? (a as Dict as VideoFacts) : undefined, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
+      const alpha = a.alpha === true, facts = a.kind === "video" ? (a as Dict as VideoFacts) : undefined;
+      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}|${alpha}`; // the file changing (relinked, or replaced in place) is a new picture
+      if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, alpha, facts, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
       try {
-        const jpg = await thumbs.get(key);
-        res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-cache" });
-        return res.end(jpg);
+        const thumb = await thumbs.get(key);
+        res.writeHead(200, { "content-type": alpha ? "image/png" : "image/jpeg", "cache-control": "no-cache" });
+        return res.end(thumb);
       } catch (e) {
         if (!url.searchParams.has("placeholder")) throw e;
         res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store", "content-security-policy": "sandbox; frame-ancestors 'none'" });
@@ -529,14 +530,17 @@ function pipe(rs: ReturnType<typeof createReadStream>, res: ServerResponse) {
   rs.pipe(res);
 }
 
-function thumbnail(abs: string, t: number, facts?: VideoFacts, fps?: number | null): Promise<Buffer> {
+function thumbnail(abs: string, t: number, alpha: boolean, facts?: VideoFacts, fps?: number | null): Promise<Buffer> {
   return limitThumb(async () => {
     const ss = seekArgs(t, facts, fps);
+    const decoder = alphaDecoder(facts?.codec, alpha, abs);
+    const scale = "scale=160:160:force_original_aspect_ratio=decrease:force_divisible_by=2";
+    const filter = alpha ? scale + ",format=rgba" : scale + ":out_range=jpeg,format=yuvj420p";
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(new Error(`thumbnail timed out for ${abs}`)), THUMB_TIMEOUT_MS);
     timer.unref?.();
     try {
-      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ss.input, ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=jpeg,format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "-"],
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ss.input, ...(decoder ? ["-c:v", decoder] : []), ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", filter, "-f", "image2pipe", "-c:v", alpha ? "png" : "mjpeg", "-"],
         { binary: true, maxBuffer: 4 << 20, signal: ctl.signal });
       if (r.status === 0 && r.stdout.length) return r.stdout;
       throw new Error(`thumbnail failed for ${abs}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ""}`);

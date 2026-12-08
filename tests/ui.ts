@@ -223,6 +223,15 @@ const stillAsset = Object.entries(st.j.timeline.assets).find(([, a]: [string, an
 const stillThumb = await raw(`/api/thumb/${stillAsset}?placeholder`);
 const stillSize = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", "-i", "pipe:0"], { input: stillThumb.body, encoding: "utf8" }).stdout.trim();
 check("still thumbnails are resized JPEGs, not original images", stillThumb.status === 200 && stillThumb.type === "image/jpeg" && stillSize === "160,120", stillSize);
+{
+  const logo = join(media, "logo.png");
+  ff("-f", "lavfi", "-i", "color=c=black@0.0:s=320x240,format=rgba,drawbox=x=120:y=80:w=80:h=80:color=white:t=fill:replace=1", "-frames:v", "1", logo);
+  await applyLatest(dir, [{ op: "import_media", id: "logo", path: logo }]);
+  const thumb = await raw("/api/thumb/logo");
+  const mask = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "-"], { input: thumb.body }).stdout;
+  check("alpha thumbnails preserve transparent corners and the opaque logo", thumb.status === 200 && thumb.type === "image/png" &&
+    mask.length === 160 * 120 && mask[0] === 0 && mask[60 * 160 + 80] === 255, [thumb.status, thumb.type, mask.length]);
+}
 await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
