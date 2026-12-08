@@ -1102,7 +1102,7 @@ function keepPlaced(prior: Timeline, work: Timeline) {
 
 export type EditImpact = { seconds: number; pieces: number };
 export type PrepareOp = (op: Dict, timeline: Timeline, index: number) => Dict;
-const shrinks = new Set(["remove_clip", "remove_track", "remove_asset", "trim_clip", "update_clip", "replace_timeline", "j_cut", "l_cut", "snap_to_beats"]);
+const shrinks = new Set(["remove_clip", "remove_track", "remove_asset", "trim_clip", "update_clip", "replace_timeline", "j_cut", "l_cut", "roll_edit", "slide_clip", "snap_to_beats"]);
 const durations = (tl: Timeline) => new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, clipDur(c)] as const)));
 
 function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, prepare?: PrepareOp): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {

@@ -2468,6 +2468,14 @@ for (const replacement of ["new-id", "original"]) {
       listed === join(m, "a.mp4") && tl.assets.a?.path === join(m, "a.mp4"), { listed, assets: tl.assets });
   } finally { process.chdir(cwd); }
 }
+for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {
+  const p = join(tmp, "guard-" + op);
+  api.create(p);
+  const base = await api.apply(p, ["a", "b", "c"].map((id) => ({ op: "add_clip", track: "main", type: "color", color: "black", id, duration: 50 })), { revision: 0 });
+  const queued = await api.apply(p, [{ op, id, by: 31 }], { revision: base.revision });
+  check(`${op} queues a 31-second source trim even though total timeline length does not change`,
+    !!queued.proposed && queued.impact.seconds === 31 && api.proposalList(p).revision === base.revision, queued);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
