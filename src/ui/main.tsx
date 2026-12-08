@@ -21,22 +21,12 @@ import { History, Review } from "./review.tsx";
 import { pending, Proposals, refreshProposals } from "./proposals.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
-import { clearStateless, fail } from "./messages.ts";
-import { $, changed, findClip, onChange, refreshView, select, st } from "./state.ts";
+import { fail } from "./messages.ts";
+import { $, changed, onChange, st } from "./state.ts";
+import { setState } from "./sync.ts";
 import { Timeline } from "./timeline.tsx";
-import type { State } from "./types.ts";
 import { requestFrame } from "./frame.ts";
 import { Viewer } from "./viewer.tsx";
-
-function setState(s: State) {
-  st.S = s; clearStateless();
-  refreshView();
-  st.picked = st.picked.filter((id) => findClip(id));
-  const c = st.sel && findClip(st.sel);
-  if (!c) select(null);
-  else if ($<HTMLTextAreaElement>("insp").value === st.inspBase) select(st.sel); // refresh unless the user is editing
-  changed(); requestFrame();
-}
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 

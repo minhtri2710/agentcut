@@ -333,6 +333,72 @@ console.log("timeline without an audible clip: no audio track");
     check(`silent .mp4, ${workers} worker(s): no audio stream, has_audio false, warned, no loudness`, kinds(so(`mute${workers}.mp4`)) === "video" && mute(rs), { k: kinds(so(`mute${workers}.mp4`)), rs });
     check(`silent .mp4, ${workers} worker(s): the QA of the written file finds nothing`, rs.qa?.ok === true && rs.qa.issues.length === 0, rs.qa);
   }
+  {
+    const { draftSheet } = await import("../src/render.ts");
+    const out = so("one-frame-draft.mp4"), start = 1;
+    const rs: any = await api.render(SP, { out, draft: true, start, end: start + 1 / 24, workers: 1 });
+    const times = Array.from({ length: 8 }, (_, i) => +(start + (rs.duration * (i + 0.5)) / 8).toFixed(3));
+    const expected = await draftSheet(openProject(SP).load(), out, times, start, 1, 24);
+    check("draft keeps output QA and a labelled eight-tile sheet from the encoded range, even when all tiles sample one frame",
+      rs.frames === 1 && rs.qa?.ok === true && typeof rs.contact_sheet === "string" && readFileSync(rs.contact_sheet).equals(expected), rs);
+  }
+  {
+    const { draftSheet } = await import("../src/render.ts");
+    const C = join(tmp, "draft-cut"), start = 1, fps = 25, cut = start + 1 / fps;
+    api.create(C, { width: W, height: H, fps });
+    await applyLatest(C, [
+      { op: "add_clip", track: "main", type: "color", color: "#ff0000", duration: cut },
+      { op: "add_clip", track: "main", type: "color", color: "#0000ff", duration: 1 },
+    ]);
+    const out = join(C, "renders", "cut.mp4");
+    const rs: any = await api.render(C, { out, draft: true, start, end: start + 2 / fps, workers: 1 });
+    const sheet = await draftSheet(openProject(C).load(), out, [cut - 0.001, cut], start, rs.frames, fps);
+    const rgb = (x: number) => {
+      const r = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", `format=rgb24,crop=1:1:${x}:100`, "-f", "rawvideo", "-"], { input: sheet });
+      return [...r.stdout];
+    };
+    const before = rgb(150), at = rgb(454);
+    check("draft sheet shows the outgoing picture just before a cut and the incoming picture at the frame boundary",
+      before[0] > 200 && before[2] < 40 && at[0] < 40 && at[2] > 200, { before, at });
+  }
+  { // which contact sheet a draft gets, seen through a stand-in ffmpeg on PATH that logs each call's kind and hands it to the real one:
+    // "pick" is the sheet cut from the encoded draft (one select of frame numbers), "qa" the output QA's freezedetect pass
+    const bin = join(tmp, "sheet-bin"), log = join(tmp, "sheet-calls.log");
+    fakeBin(bin, "ffmpeg", `const fs = await import("node:fs");
+const args = process.argv.slice(2), line = args.join(" "), log = ${JSON.stringify(log)};
+const kind = line.includes("select='eq(n,") ? "pick" : line.includes("freezedetect") ? "qa" : "other";
+fs.appendFileSync(log, kind + "\\n");
+if (kind === "pick" && process.env.SHEET_FAIL) process.exit(1);
+if (kind === "qa" && process.env.SHEET_QA_WAIT) {
+  // the QA pass goes on once the sheet has started, which it can see only when the two run at the same time (bounded at 20 s, then it says so)
+  let saw = false;
+  for (let i = 0; i < 1000 && !(saw = fs.readFileSync(log, "utf8").includes("pick")); i++) await new Promise((r) => setTimeout(r, 20));
+  fs.appendFileSync(log, (saw ? "qa-saw-pick" : "qa-alone") + "\\n");
+}
+${passThrough(realBin("ffmpeg"))}`);
+    const path0 = process.env.PATH;
+    const withStub = async (env: Record<string, string>, run: () => Promise<any>) => {
+      writeFileSync(log, ""); process.env.PATH = `${bin}${delimiter}${path0}`; Object.assign(process.env, env);
+      try { return await run(); } finally { process.env.PATH = path0; for (const k of Object.keys(env)) delete process.env[k]; }
+    };
+    const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+    const DS = join(tmp, "draft-sheet");
+    api.create(DS, { width: W, height: H, fps: 24 });
+    await applyLatest(DS, [{ op: "add_clip", track: "main", src: join(m, "mute.mp4"), at: 0, duration: 2 }]);
+    const failed: any = await withStub({ SHEET_FAIL: "1" }, () => api.render(DS, { out: join(DS, "renders", "fail.mp4"), draft: true, workers: 1, end: 1 }));
+    check("a draft whose sheet cannot be cut from the encoded file reports contact_sheet_error and no sheet (no other sheet in its place)",
+      calls().includes("pick") && failed.contact_sheet === undefined && /could not read contact sheet frames/.test(failed.contact_sheet_error ?? "") && failed.qa?.ok === true,
+      { calls: calls(), sheet: failed.contact_sheet, err: failed.contact_sheet_error, qa: failed.qa });
+    const nosheet: any = await api.render(DS, { out: join(DS, "renders", "nosheet.mp4"), draft: true, workers: 1, end: 1, sheet: false });
+    check("a draft with sheet:false still reports the output QA", nosheet.qa?.ok === true && !nosheet.qa_error && nosheet.contact_sheet === undefined, { qa: nosheet.qa, err: nosheet.qa_error });
+    const par: any = await withStub({ SHEET_QA_WAIT: "1" }, () => api.render(DS, { out: join(DS, "renders", "par.mp4"), draft: true, workers: 1, end: 1 }));
+    check("a draft runs the output QA while its sheet is cut from the encoded file, and reports both",
+      calls().includes("qa-saw-pick") && par.qa?.ok === true && typeof par.contact_sheet === "string", { calls: calls(), qa: par.qa, sheet: par.contact_sheet });
+    await applyLatest(DS, { op: "set_settings", background: "#00000000" });
+    const al: any = await withStub({}, () => api.render(DS, { out: join(DS, "renders", "alpha.webm"), draft: true, workers: 1, end: 1 }));
+    check("a draft with alpha gets the timeline sheet, not one cut from the encoded file",
+      al.alpha === true && typeof al.contact_sheet === "string" && !calls().includes("pick"), { calls: calls(), alpha: al.alpha, sheet: al.contact_sheet, err: al.contact_sheet_error });
+  }
   { // the joined file keeps exact frame times: every frame lasts the same and starts at k / fps (rounded segment timestamps made some ffmpeg builds read 24.012 fps)
     const j = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts,duration:stream=time_base", "-of", "json", so("mute2.mp4")], { encoding: "utf8" }).stdout);
     const [num, den] = j.streams[0].time_base.split("/").map(Number), pts = j.packets.map((p: any) => +p.pts).sort((a: number, b: number) => a - b);
@@ -406,6 +472,9 @@ console.log("timeline without an audible clip: no audio track");
   check("gif: no output QA (resampled on purpose)", gf.qa === undefined, gf.qa);
   check("gif: has_audio false, no no-audible-clips warning", gf.has_audio === false && !gf.warnings?.some((w: string) => /audible/.test(w)), gf);
   check("gif: the result names the gif encoder that wrote it", gf.encoder === "gif", gf.encoder);
+  const up: any = await api.render(SP, { out: so("upper.GIF"), draft: true, end: 1 });
+  check("an upper-case .GIF draft is a gif too: no output QA, no sheet, no sheet error", up.codec === "gif" && up.qa === undefined && !up.qa_error && up.contact_sheet === undefined && !up.contact_sheet_error,
+    { codec: up.codec, qa: up.qa, sheet: up.contact_sheet, err: up.contact_sheet_error });
   const hw: any = await api.render(SP, { out: so("mute-hw.mp4"), fast: true, workers: 1, end: 1, sheet: false });
   check("silent hardware-encode path (fast): no audio stream, has_audio false", kinds(so("mute-hw.mp4")) === "video" && hw.has_audio === false, { k: kinds(so("mute-hw.mp4")), hw });
   check("silent .mp4 keeps the faststart layout", (() => { const b = readFileSync(so("mute1.mp4")); return b.indexOf("moov") > 0 && b.indexOf("moov") < b.indexOf("mdat"); })());
