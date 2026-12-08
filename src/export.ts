@@ -19,8 +19,10 @@ import { writeFile } from "./safe-write.ts";
 export interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
 export type InterchangeFormat = "fcpxml" | "otio";
 
+export const firstSampleFrame = (sec: number, fps: number) => Math.ceil((sec - 1e-9) * fps);
+
 export function handoffFindings(tl: Timeline, format: InterchangeFormat) {
-  const { skipped, approximated } = buildPlan(tl, format);
+  const { skipped, approximated } = buildPlan(tl, format, true);
   return [...skipped, ...approximated];
 }
 
@@ -76,9 +78,10 @@ const DROPPED: Record<string, string> = {
   stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
 
-function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
+function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false): Plan {
   const rate = rateOf(tl.settings?.fps);
   const F = (sec: number) => Math.round(sec * rate.fps + 1e-9);
+  const boundary = sampleBounds ? (sec: number) => firstSampleFrame(sec, rate.fps) : F;
   const skipped: Skipped[] = [], approximated: Skipped[] = [];
   const exported = new Set<string>();
   const assets = tl.assets || {};
@@ -158,7 +161,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   if (tl.settings?.duration) total = F(parseTime(tl.settings.duration));
   if (main) {
     const cs = main.clips || [];
-    const S = cs.map((c) => F(clipStart(c))), E = cs.map((c) => F(clipStart(c) + clipDur(c)));
+    const S = cs.map((c) => boundary(clipStart(c))), E = cs.map((c) => boundary(clipStart(c) + clipDur(c)));
     // raw overlaps (frames) between consecutive clips; cut at the overlap midpoint
     const ov = cs.map((c, i) => (i > 0 ? Math.max(0, E[i - 1] - S[i]) : 0));
     const cutStart = cs.map((_, i) => S[i] + Math.floor(ov[i] / 2));
@@ -216,7 +219,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     const placed: Placed[] = [];
     for (const c of tr.clips || []) {
       if (c.type === "gap") continue;
-      const s = F(clipStart(c)), e = F(clipStart(c) + clipDur(c));
+      const s = boundary(clipStart(c)), e = boundary(clipStart(c) + clipDur(c));
       if (e <= s) continue;
       const p = place(c, tr, s, e);
       if (!p) continue;

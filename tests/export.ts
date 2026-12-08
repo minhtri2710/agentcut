@@ -396,6 +396,19 @@ console.log("caption sources and subtitle export");
     && result.skipped.length === 0 && readFileSync(out, "utf8").includes("green.mp4"), result);
 }
 {
+  const project = join(tmp, "bake-fractional");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", track: "main", src: G, duration: 1 },
+    { op: "add_clip", id: "fractional", track: "overlay", type: "color", color: "red", at: 0.01, duration: 0.095 },
+    { op: "add_clip", id: "short", track: "overlay", type: "color", color: "blue", at: 0.028, duration: 0.008 },
+  ], { revision: c.revision });
+  const result = await api.exportTimeline(project, { out: join(tmp, "fractional.otio"), bake: true });
+  check("baked windows contain exactly the sampled frames, including a one-frame layer with rounded-equal endpoints",
+    JSON.stringify(result.baked?.map(({ id, start_frame, end_frame }) => [id, start_frame, end_frame])) ===
+    JSON.stringify([["fractional", 1, 4], ["short", 1, 2]]), result);
+}
+{
   const project = join(tmp, "bake-primary-audio");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [

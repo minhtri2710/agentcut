@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { audioSources, buildAudio, voiceSpans } from "./audio.ts";
 import { loadCanvas } from "./canvas.ts";
-import { exportTimeline, handoffFindings, rateOf, type InterchangeFormat, type Skipped } from "./export.ts";
+import { exportTimeline, firstSampleFrame, handoffFindings, rateOf, type InterchangeFormat, type Skipped } from "./export.ts";
 import { allClips, clipEnd, clipStart, type Asset, type Clip, EditError, normAnim, parseColor, parseTime, playsFrom, totalDuration, type Timeline, type Track, VISUAL_TYPES } from "./model.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import { refuseSource } from "./project.ts";
@@ -62,6 +62,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
   const pieces = piecesOf(tl, findings);
   const rate = rateOf(tl.settings.fps);
   const frame = (sec: number) => Math.round(sec * rate.fps + 1e-9);
+  const boundary = (sec: number) => firstSampleFrame(sec, rate.fps);
   const limit = frame(totalDuration(tl));
   const { renderVideo } = await import("./encode.ts");
   await loadCanvas();
@@ -96,11 +97,12 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
     }
     for (const { tr, clips, reasons } of pieces) {
       signal?.throwIfAborted();
-      const a = frame(Math.min(...clips.map(clipStart))), b = Math.min(limit, frame(Math.max(...clips.map(clipEnd))));
+      const visual = !tr.hidden && tr.kind !== "audio" && clips.some(drawn);
+      const bound = visual ? boundary : frame;
+      const a = bound(Math.min(...clips.map(clipStart))), b = Math.min(limit, bound(Math.max(...clips.map(clipEnd))));
       if (a >= b) continue;
       const start = a / rate.fps, end = b / rate.fps;
       const slice = isolated(tl, { ...tr, muted: tr.muted || buses.has(tr), duck: undefined }, clips, end, rate.fps);
-      const visual = !tr.hidden && tr.kind !== "audio" && clips.some(drawn);
       if (!visual && !audioSources(slice).length) continue;
       const input = visual ? attachPrepared(slice, root) : attachStems(slice, root);
       const { file, temp, asset } = media(visual ? ".mov" : ".wav");
@@ -135,11 +137,11 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
         const flash = fx.type === "flash";
         const start = parseTime(fx.start ?? 0) + (flash ? Math.max(0, parseTime(fx.at ?? 0)) : 0);
         const duration = flash ? parseTime(fx.duration ?? 0.25) + Math.min(0, parseTime(fx.at ?? 0)) : fx.duration === undefined ? Infinity : parseTime(fx.duration);
-        const a = Math.max(0, Math.ceil(start * rate.fps - 1e-9)), b = Math.min(limit, Math.ceil((start + duration) * rate.fps - 1e-9));
+        const a = Math.max(0, boundary(start)), b = Math.min(limit, boundary(start + duration));
         if (a < b) windows.push({ a, b, reasons: new Set(globals) });
       }
       for (const { clip, reason } of blends) {
-        const a = Math.max(0, Math.ceil(clipStart(clip) * rate.fps - 1e-9)), b = Math.min(limit, Math.ceil(clipEnd(clip) * rate.fps - 1e-9));
+        const a = Math.max(0, boundary(clipStart(clip))), b = Math.min(limit, boundary(clipEnd(clip)));
         if (a < b) windows.push({ a, b, reasons: new Set([reason]) });
       }
       windows.sort((a, b) => a.a - b.a);
