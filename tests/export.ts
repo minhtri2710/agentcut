@@ -427,6 +427,23 @@ console.log("caption sources and subtitle export");
     JSON.stringify([["fractional", 1, 4], ["short", 1, 2]]), result);
 }
 {
+  const project = join(tmp, "bake-off-frame-cuts");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", id: "baked1", track: "main", type: "color", color: "red", duration: 0.51 },
+    { op: "add_clip", id: "native1", track: "main", src: G, duration: 0.51 },
+    { op: "add_clip", id: "baked2", track: "main", type: "color", color: "blue", duration: 0.51 },
+    { op: "add_clip", id: "native2", track: "main", src: G, duration: 0.51 },
+  ], { revision: c.revision });
+  const out = join(tmp, "off-frame-cuts.otio");
+  const result = await api.exportTimeline(project, { out, bake: true });
+  const story = JSON.parse(readFileSync(out, "utf8")).tracks.children[0].children;
+  const clips = story.map((c: any) => [c.OTIO_SCHEMA, c.name, c.source_range?.duration?.value]);
+  check("off-frame hard cuts abut in both directions between baked and native footage",
+    JSON.stringify(clips) === JSON.stringify([["Clip.2", "baked1", 16], ["Clip.2", "native1", 15], ["Clip.2", "baked2", 15], ["Clip.2", "native2", 15]])
+    && result.baked?.length === 2, { clips, result });
+}
+{
   const project = join(tmp, "bake-nested-duck");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [

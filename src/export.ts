@@ -104,7 +104,6 @@ function layerOrderedLanes(placed: Placed[]) {
 function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false, orderedLayers = false): Plan {
   const rate = rateOf(tl.settings?.fps);
   const F = (sec: number) => Math.round(sec * rate.fps + 1e-9);
-  const boundary = sampleBounds ? (sec: number) => firstSampleFrame(sec, rate.fps) : F;
   const skipped: Skipped[] = [], approximated: Skipped[] = [];
   const exported = new Set<string>();
   const assets = tl.assets || {};
@@ -182,6 +181,8 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false, o
   let total = 0;
   for (const tr of tracks) for (const c of tr.clips || []) if (c.enabled !== false || tr === main) total = Math.max(total, F(clipStart(c) + clipDur(c)));
   if (tl.settings?.duration) total = F(parseTime(tl.settings.duration));
+  const limit = total;
+  const boundary = sampleBounds ? (sec: number) => Math.min(limit, firstSampleFrame(sec, rate.fps)) : F;
   if (main) {
     const cs = main.clips || [];
     const S = cs.map((c) => boundary(clipStart(c))), E = cs.map((c) => boundary(clipStart(c) + clipDur(c)));
@@ -336,7 +337,7 @@ const ROLE: Record<string, string> = { voice: "dialogue", dialogue: "dialogue", 
 
 // ------------------------------------------------------------------ FCPXML 1.10
 export function exportFcpxml(tl: Timeline, o: { name?: string; orderedLayers?: boolean } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "fcpxml", false, o.orderedLayers);
+  const plan = buildPlan(tl, "fcpxml", o.orderedLayers, o.orderedLayers);
   const { rate, skipped, approximated } = plan;
   // FCP convention: keep the timebase denominator (e.g. 6700/3000s), whole seconds as "Ns"
   const T = (frames: number) => { const u = Math.round(frames) * rate.num; return !u ? "0s" : u % rate.den === 0 ? `${u / rate.den}s` : `${u}/${rate.den}s`; };
@@ -480,7 +481,7 @@ export function exportFcpxml(tl: Timeline, o: { name?: string; orderedLayers?: b
 
 // ------------------------------------------------------------------ OpenTimelineIO (JSON)
 export function exportOtio(tl: Timeline, o: { name?: string; orderedLayers?: boolean } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "otio", false, o.orderedLayers);
+  const plan = buildPlan(tl, "otio", o.orderedLayers, o.orderedLayers);
   const { rate, skipped, approximated } = plan;
   const R = rate.fps;
   const RT = (v: number) => ({ OTIO_SCHEMA: "RationalTime.1", rate: R, value: v });
