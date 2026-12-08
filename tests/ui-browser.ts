@@ -1065,6 +1065,10 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await sleep(400);
       check("  a cleared number, or one only passed through, saves nothing and shows the value again", readFileSync(join(dir, "project.json"), "utf8") === before && await js(`${num}.value`) === "40", await js(`${num}.value`));
     }
+    await js(`(() => { const n = document.querySelector('#sidebody [data-prop="opacity"] .pnum'); n.focus(); __set(n, "60"); })()`);
+    await seekTo(0.4);
+    check("  clicking the ruler commits the focused Opacity draft", await untilFile((tl) => clipOf(tl, "blink")?.opacity === 0.6), clipOf(load(), "blink"));
+    await until("opacity draft saved", atRev(load().revision));
     await seekTo(0.4);
     await js(`document.querySelector('#sidebody [data-prop="scale"] .kfd').click()`);
     check("  and the Scale diamond adds a scale keyframe at the playhead (clip time 0.1 s, the clip's own scale 1)", await untilFile((tl) => JSON.stringify(clipOf(tl, "blink")?.keyframes?.scale) === "[[0.1,1]]"), clipOf(load(), "blink")?.keyframes);

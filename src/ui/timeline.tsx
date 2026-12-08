@@ -61,6 +61,7 @@ function Tools() {
 function rulerDown(ev: MouseEvent) {
   if (ev.button !== 0) return;
   ev.preventDefault();
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   const sc = $("scroll");
   let x = ev.clientX, frame = 0, last = performance.now();
   const at = (edgeScroll: boolean, now: number) => {
