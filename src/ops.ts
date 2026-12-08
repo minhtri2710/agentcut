@@ -1110,6 +1110,14 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, pr
   const results: Dict[] = [];
   let splitPieces: WeakSet<Clip> | undefined;
   const markSplit: MarkSplit | undefined = impact && ((source, pieces) => {
+    if (splitPieces && pieces.length === 1 && source.type === "compound") {
+      const copies = allClips(pieces[0].tracks ?? []);
+      for (const child of allClips(source.tracks ?? [])) {
+        const copy = copies.next();
+        if (copy.done) break;
+        if (splitPieces.has(child)) splitPieces.add(copy.value);
+      }
+    }
     if (pieces.length < 2 && !splitPieces?.has(source)) return;
     splitPieces ??= new WeakSet();
     for (const piece of pieces) splitPieces.add(piece);

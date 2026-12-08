@@ -2418,6 +2418,12 @@ console.log("proposals");
   const queued = await api.apply(p, splits, { revision: base.revision });
   check("twenty splits of the same clip queue exactly 21 final pieces", !!queued.proposed && queued.revision === base.revision &&
     queued.impact.pieces === 21 && queued.impact.seconds === 0, queued);
+  const group = { op: "make_compound", id: "review-group", ids: Array.from({ length: 21 }, (_, i) => "main#" + i) };
+  for (const tail of [[group], [group, { op: "expand_compound", id: group.id }]]) {
+    const grouped = await api.apply(p, [...splits, ...tail], { revision: base.revision });
+    check(`grouped splits still count 21 pieces after ${tail.at(-1)!.op}`, !!grouped.proposed &&
+      grouped.revision === base.revision && grouped.impact.pieces === 21, grouped);
+  }
   const applied = await api.apply(p, splits.slice(0, 11), { revision: base.revision });
   check("eleven descending splits leave twelve clips and apply under the default limit",
     !applied.proposed && applied.revision === base.revision + 1 && applied.results?.length === 11 &&
