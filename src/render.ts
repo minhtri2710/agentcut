@@ -13,7 +13,7 @@ import {
   type Clip, css, type Dict, EditError, isOpaqueClip, normAnim, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
   TEXTY, type Track, type VideoFacts, VISUAL_TYPES,
 } from "./model.ts";
-import { captionPages, captionWords, type CWord, maxWidthPx, pageSpans, renderText, splitWords, textMargin, TextStyle, widestWord } from "./text.ts";
+import { captionPages, captionWords, type CWord, maxWidthPx, pageSpans, renderText, splitWords, textMargin, type TextPass, TextStyle, widestWord } from "./text.ts";
 
 setCanvas(Skia);
 
@@ -26,6 +26,7 @@ type GlobalCompositeOperation = string;
 const even = (v: number) => Math.max(2, 2 * Math.round(v / 2));
 
 interface Frame { canvas?: Canvas; buf?: Buffer; w: number; h: number; under?: { img: Canvas; w: number; h: number }; static?: boolean }
+export type TextSample = (layer: Layer, backing: Canvas, glyphs: Canvas, rect: [number, number, number, number], opacity: number) => (() => void) | undefined;
 
 const toCanvas = (buf: Buffer, w: number, h: number) => {
   const cv = createCanvas(w, h);
@@ -133,6 +134,13 @@ export class Layer {
     await this.media().readAt(this.srcOffset(tl));
   }
 
+  reviewSamples(times: number[]) {
+    if (this.type !== "video" || this.ramp || this.c.reverse || this.c.freeze || this.c.loop) return;
+    const offsets = times.filter((t) => this.start - 1e-9 <= t && t < this.end - 1e-9)
+      .map((t) => this.srcOffset(t - this.start));
+    if (offsets.length >= 2) this.media().reviewSamples(offsets);
+  }
+
   /** Project px a text box adds around its wrapped text (outline, padding, shadow or glow, pill) as review measures it, at reviewScale. */
   ring(highlightBg?: string): number {
     const { W0, H0 } = this.r, k = reviewScale(W0);
@@ -166,7 +174,7 @@ export class Layer {
     return this.style;
   }
 
-  async frame(tl: number, m: A.Mods): Promise<Frame | null> {
+  async frame(tl: number, m: A.Mods, pass?: TextPass): Promise<Frame | null> {
     const c = this.c, r = this.r;
     switch (this.type) {
       case "video": case "image": {
@@ -207,10 +215,10 @@ export class Layer {
         const vc = m.chars === null ? null : Math.floor(m.chars * n + 1e-6);
         const nw = splitWords(text).length;
         const vw = m.words === null ? null : Math.ceil(m.words * nw - 1e-6);
-        const cv = this.cache.getOr(`t${vc}|${vw}`, () => renderText(text, st, mw, { visibleChars: vc, visibleWords: vw }));
+        const cv = this.cache.getOr(`${pass ?? ""}t${vc}|${vw}`, () => renderText(text, st, mw, { visibleChars: vc, visibleWords: vw, pass }));
         return { canvas: cv, w: cv.width, h: cv.height };
       }
-      case "captions": { const cv = this.captionFrame(tl, m); return cv ? { canvas: cv, w: cv.width, h: cv.height } : null; }
+      case "captions": { const cv = this.captionFrame(tl, m, pass); return cv ? { canvas: cv, w: cv.width, h: cv.height } : null; }
       case "shape": { const cv = this.cache.getOr("shape", () => this.drawShape()); return { canvas: cv, w: cv.width, h: cv.height }; }
       case "color": { const cv = this.cache.getOr("color", () => this.drawColor()); return { canvas: cv, w: cv.width, h: cv.height }; }
       case "compound": { // the child's canvas is reused every frame: never static/mutable, so effects copy it
@@ -249,7 +257,7 @@ export class Layer {
     return { canvas: fg, w, h, under: { img: tiny, w: bw, h: bh } };
   }
 
-  private captionFrame(tl: number, m: A.Mods): Canvas | null {
+  private captionFrame(tl: number, m: A.Mods, pass?: TextPass): Canvas | null {
     const c = this.c, words = this.words, pages = this.pages;
     if (!words.length) return null;
     const cur = this.spans.findIndex(([s, e]) => s <= tl && tl < e);
@@ -267,12 +275,12 @@ export class Layer {
       const w = words[pg[j]];
       const since = tl - w.start;
       if (since < 0.12) m.scale *= 0.8 + 0.2 * ease("back_out", since / 0.12);
-      return this.cache.getOr(`w${cur}|${j}`, () => renderText(w.text, st, mw, { activeWord: c.highlight_color ? 0 : null, highlightColor: c.highlight_color }));
+      return this.cache.getOr(`${pass ?? ""}w${cur}|${j}`, () => renderText(w.text, st, mw, { activeWord: c.highlight_color ? 0 : null, highlightColor: c.highlight_color, pass }));
     }
     if (tl - pageStart < 0.1) m.scale *= 0.92 + 0.08 * ease("ease_out", (tl - pageStart) / 0.1);
-    if (style === "reveal") { const vis = (active ?? 0) + 1; return this.cache.getOr(`r${cur}|${vis}`, () => renderText(text, st, mw, { visibleWords: vis })); }
-    if (style === "line") return this.cache.getOr(`l${cur}`, () => renderText(text, st, mw));
-    return this.cache.getOr(`k${cur}|${active}`, () => renderText(text, st, mw, { activeWord: active, highlightColor: c.highlight_color ?? "#FFD60A", highlightBg: c.highlight_bg }));
+    if (style === "reveal") { const vis = (active ?? 0) + 1; return this.cache.getOr(`${pass ?? ""}r${cur}|${vis}`, () => renderText(text, st, mw, { visibleWords: vis, pass })); }
+    if (style === "line") return this.cache.getOr(`${pass ?? ""}l${cur}`, () => renderText(text, st, mw, { pass }));
+    return this.cache.getOr(`${pass ?? ""}k${cur}|${active}`, () => renderText(text, st, mw, { activeWord: active, highlightColor: c.highlight_color ?? "#FFD60A", highlightBg: c.highlight_bg, pass }));
   }
 
   private drawShape(): Canvas {
@@ -436,7 +444,7 @@ export class Renderer {
     return d > 0 ? [spec.type, d, spec.ease || "ease_in_out"] : null;
   }
 
-  async frame(t: number, guides = false): Promise<Canvas> {
+  async frame(t: number, guides = false, sample?: { ids: Set<string>; text: TextSample }): Promise<Canvas> {
     const { ctx, W, H } = this;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; ctx.filter = "none";
@@ -490,7 +498,14 @@ export class Renderer {
       if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
       if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
       const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable
+      let sampled: (() => void) | undefined;
+      if (sample?.ids.has(c.id) && !this.tl.settings.effects?.length && !overlay && !tr && !L.next.length &&
+        blend === "normal" && !rot && !fx.length && !m.masks.length && !c.mask && !c.radius && !c.border && blur < 0.5 && sx > 0 && sy > 0) {
+        const backing = (await L.frame(tl, m, "backing"))?.canvas, glyphs = (await L.frame(tl, m, "glyphs"))?.canvas;
+        if (backing && glyphs) sampled = sample.text(L, backing, glyphs, [cx - fr.w * sx / 2, cy - fr.h * sy / 2, fr.w * sx, fr.h * sy], Math.min(1, opacity));
+      }
       this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
+      sampled?.();
       if (overlay) this.overlay(overlay);
     }
     const gfx = this.tl.settings.effects;

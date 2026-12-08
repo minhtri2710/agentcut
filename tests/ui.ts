@@ -519,6 +519,15 @@ check("SSE reported the job", await waitJob(job.id));
   check("  and redo with steps 2 brings both back", back.j.done === 2 && labels().includes("h1") && labels().includes("h2"), back.j);
   const rv = await jget("/api/review", { method: "POST", body: {} });
   check("/api/review answers review's findings and the revision it read", rv.j.ok && Array.isArray(rv.j.findings) && typeof rv.j.clean === "boolean" && rv.j.revision === (await api.info(dir)).revision, rv.j);
+  await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Brief", at: 0.1, duration: 0.12, id: "review-api-brief" }]);
+  const withFinding = await jget("/api/review", { method: "POST", body: {} });
+  const evidence = withFinding.j.diff.new.find((f: any) => f.id === "review-api-brief" && f.type === "text_too_short")?.evidence;
+  check("review endpoint returns a diff and a server-served evidence thumbnail", evidence?.clip_id === "review-api-brief"
+    && evidence.t === 0.1 && /^\/files\/previews\/review\/[a-f0-9]+\.jpg$/.test(evidence.url) && (await raw(evidence.url)).type === "image/jpeg", evidence);
+  await applyLatest(dir, [{ op: "remove_clip", id: "review-api-brief" }]);
+  const resolved = await jget("/api/review", { method: "POST", body: {} });
+  check("review endpoint keeps resolved evidence from the prior snapshot", resolved.j.diff.previous_revision === withFinding.j.revision
+    && resolved.j.diff.resolved.some((f: any) => f.id === "review-api-brief" && f.evidence?.url === evidence?.url), resolved.j.diff);
 }
 { // the export dialog: a format from the list, the file named by the server in renders/, the result with its QA
   const bad = await jget("/api/render", { method: "POST", body: { format: ".txt" } }), path = await jget("/api/render", { method: "POST", body: { format: "../x.mp4" } });

@@ -42,6 +42,13 @@ const ap = await call("apply_ops", { revision: created.json.revision, ops: [
   { op: "add_clip", track: "text", text: "Hello MCP", attach_to: "main#0", offset: 0.2, match_duration: true, preset: "neon" },
 ] });
 check("apply_ops", ap.json.ok && ap.json.results[0].added.length === 2, ap.json);
+const reviewed = await call("review", { black_frames: false, contrast: false, min_shot: 3 });
+const shot = reviewed.json.diff?.new.find((f: any) => f.type === "shot_too_short");
+check("review tool returns the checked revision, stored diff, evidence and tool suggestions",
+  reviewed.json.ok && reviewed.json.revision === ap.json.revision && shot?.evidence?.path.endsWith(".jpg")
+  && reviewed.json.suggestions.some((s: any) => s.tool === "preview_frame"), reviewed.json);
+const reviewBad = await call("review", { contrast_typo: false });
+check("review tool refuses unknown options", reviewBad.r.isError === true, reviewBad.json);
 const dry = await call("apply_ops", { ops: [{ op: "add_marker", t: 1 }], dry_run: true });
 check("apply_ops names the project root, dry run included", ap.json.project === created.json.project && dry.json.dry_run && dry.json.project === created.json.project, { ap: ap.json.project, dry: dry.json.project, created: created.json.project });
 const bad = await call("apply_ops", { revision: ap.json.revision, ops: [{ op: "add_clip", text: "x", enter: "fly_in" }] });

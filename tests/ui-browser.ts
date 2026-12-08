@@ -966,6 +966,18 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("Run review lists the findings, a text too short to read among them", await until("findings", `!!${short}`, 60_000), await js(`$("review").textContent.slice(0, 300)`));
     await js(`${short}.click()`);
     check("  clicking a finding selects its clip and seeks to its time", await until("finding selected", `$("selinfo").textContent.indexOf("blink on ") === 0`) && Math.abs(await nowT() - 0.3) < 0.02, await js(`[$("selinfo").textContent, $("time").textContent]`));
+    check("  new finding shows a loaded evidence thumbnail", await until("evidence thumbnail",
+      `${short}.dataset.status === "new" && ${short}.querySelector("img").naturalWidth > 0`));
+    await js(`$("insp").value += " "; ${short}.querySelector("button").focus()`);
+    await press("Enter", "Enter", 36);
+    check("  evidence is keyboard accessible", await js(`document.activeElement === ${short}.querySelector("button")`) && Math.abs(await nowT() - 0.3) < 0.02);
+    check("  seeking back to the selected finding preserves the clip JSON draft", await js(`$("insp").value.endsWith(" ")`));
+    await js(`$("insp").value = $("insp").value.trimEnd()`);
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { duration: 1.2 } }]);
+    await until("blink extended", atRev(load().revision));
+    await click("#runreview");
+    check("  the next review keeps the old thumbnail on the resolved finding", await until("resolved blink",
+      `${short}?.dataset.status === "resolved" && ${short}.querySelector("img").naturalWidth > 0`, 60_000));
     await applyLatest(dir, [{ op: "add_marker", t: 0.41, label: "p1" }]);
     await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }]);
     await until("markers seen", atRev(load().revision));

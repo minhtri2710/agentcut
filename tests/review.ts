@@ -499,6 +499,59 @@ console.log("review: a cancelled review stops, progress is reported, findings do
   check("a review cancelled before it starts, with a text layer to measure, fails with aborted", (await api.review(RP, { signal: pre.signal }).catch((x) => x))?.code === "aborted");
 }
 
+console.log("review: history, rendered text contrast and speech pacing");
+{
+  const d = join(tmp, "review-memory");
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", color: "#ffffff", duration: 8 },
+    { op: "add_clip", track: "text", text: "White on white", id: "title", duration: 7, y: "35%" },
+    { op: "add_clip", track: "text", text: "B", id: "blink-review", at: 7, duration: 0.2 },
+    { op: "add_captions", id: "spoken", style: "line", color: "#ffffff", background: "#000000", words: [
+      { text: "one", start: 0.5, end: 1.2 }, { text: "two", start: 3.2, end: 4 }, { text: "three", start: 5, end: 6 },
+    ] },
+  ]);
+  const a = await api.review(d, { black: false });
+  const contrast = a.findings.find((f) => f.type === "low_text_contrast" && f.id === "title");
+  check("first review returns crop evidence and marks findings new, without a timeline write",
+    !!contrast?.evidence?.path && contrast.evidence.kind === "crop" && contrast.evidence.clip_id === "title"
+    && readFileSync(contrast.evidence.path).subarray(0, 2).equals(Buffer.from([0xff, 0xd8]))
+    && a.diff.previous_revision === null && a.diff.new.length === a.findings.length && a.revision === (await api.info(d)).revision, a);
+  const evidence = new Set(a.findings.flatMap((f) => f.evidence?.path ? [basename(f.evidence.path)] : []));
+  const images = readdirSync(join(d, "previews", "review"));
+  check("review writes only evidence it returns, not superseded crops or unflagged samples", images.length === evidence.size && images.every((f) => evidence.has(f)), images);
+  check("caption box protects glyph contrast and their word timing reports slow speech and pauses",
+    !a.findings.some((f) => f.type === "low_text_contrast" && f.id === "spoken")
+    && a.pacing.some((p) => p.source === "captions" && p.windows.some((w) => w.wpm < 100))
+    && a.findings.some((f) => f.type === "long_pause" && f.t === 1.2 && f.end === 3.2), a);
+  const suggestion = a.suggestions.find((s) => s.finding === "low_text_contrast");
+  check("contrast fix is an applicable project- and revision-scoped op", suggestion?.tool === "apply_ops" &&
+    (suggestion.args as any).project === d && (suggestion.args as any).revision === a.revision, suggestion);
+  if (suggestion) await applyLatest(d, (suggestion.args as any).ops);
+  const b = await api.review(d, { black: false });
+  check("review persists the previous revision and resolves a contrast issue without forgetting existing findings",
+    b.revision === a.revision + 1 && b.diff.previous_revision === a.revision && b.diff.resolved.some((f) => f.id === "title" && f.type === "low_text_contrast")
+    && b.diff.unchanged.some((f) => f.id === "blink-review" && f.type === "text_too_short")
+    && !b.findings.some((f) => f.id === "title" && f.type === "low_text_contrast"), b);
+  const disabled = await api.review(d, { black: false, contrast: false });
+  check("different review coverage is not used as a comparison baseline", disabled.diff.previous_revision === null && !disabled.checked.contrast.enabled, disabled.diff);
+}
+{
+  const d = join(tmp, "review-transcript");
+  api.create(d, { width: 320, height: 240, fps: 30 });
+  await applyLatest(d, [{ op: "add_clip", track: "main", src: join(m, "av.mp4"), id: "speech", in: 0.5, speed: 0.5, duration: 6 }]);
+  const files = await import("../src/transcript-cache.ts");
+  const paths = files.transcriptFiles(d, join(m, "av.mp4"), "en")!;
+  files.saveTranscript(d, paths, { language: "en", words: [
+    { text: "one", start: 0.75, end: 1.0 }, { text: "two", start: 2.3, end: 2.55 }, { text: "three", start: 2.75, end: 3.0 },
+  ] });
+  const r = await api.review(d, { black: false });
+  const pause = r.findings.find((f) => f.type === "long_pause");
+  check("pacing uses a cached transcript without an ASR run and maps media trim and speed to timeline time",
+    r.pacing.some((p) => p.clip_id === "speech" && p.source === "transcript")
+    && pause?.id === "speech" && pause.t === 1 && pause.end === 3.6 && pause.fix?.op === "remove_range" && !!pause.evidence?.path, r);
+}
+
 console.log("review: the black-frame scan remembers each source frame and reads each source once, in order");
 {
   const { Project } = await import("../src/project.ts");

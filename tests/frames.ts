@@ -207,6 +207,20 @@ for (const [name, plain, aac, src, tl] of [["25 fps", v25.plain, v25.aac, 25, 24
   row(`${name} source on a ${tl} fps timeline, in-points at phases 0, .3, .5, .77 of a slot and at the file's start, video only and with AAC: fresh reads, a stream read in order and the rule agree`, bad);
 }
 row("a file whose container starts at 10 s (video and AAC): fresh, streamed and the rule agree at 24 and 30", [...await sweep("nz24", nz25, 24, [1], PHASES, SLOTS), ...await sweep("nz30", nz25, 30, [1], [0, 0.5], SLOTS)]);
+{
+  const rate = 30, offset = 1.015, slots = [5, 31, 103, 215, 300];
+  const regular = await source(nz25, rate, offset), sparse = await source(nz25, rate, offset);
+  try {
+    sparse.reviewSamples(slots.map((k) => k / rate));
+    const match: boolean[] = [];
+    for (const k of slots) {
+      const expected = await regular.readAt(k / rate);
+      const equal = (await sparse.readAt(k / rate)).equals(expected) && (await sparse.readAt(k / rate)).equals(expected);
+      match.push(equal && ((sparse as any).sparse?.last === k) === (k <= 103));
+    }
+    check("review's sparse decoder matches normal reads, warm rereads and a held tail with fractional trim and nonzero container start", match.every(Boolean), match);
+  } finally { await Promise.all([regular.close(), sparse.close()]); }
+}
 check("the probe records the container's start (10 s, less the AAC priming)", Math.abs((await api.probe(nz25)).container_start - 10) < 0.05 &&(await api.probe(v25.plain)).container_start === 0, [(await api.probe(nz25)).container_start, (await api.probe(v25.plain)).container_start]);
 
 console.log("millisecond containers, NTSC rates, ties and the highest timeline rate");

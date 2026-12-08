@@ -1,7 +1,6 @@
 // `agentcut ui`: local web UI (127.0.0.1 only) to watch and steer a project. Every edit goes through api.apply with the
 // revision the page saw, so a stale page gets a "conflict" instead of overwriting an agent's work. Changes made by other
 // processes (CLI/MCP) are picked up by polling project.json and pushed to the page over Server-Sent Events.
-import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
@@ -20,6 +19,7 @@ import { own } from "./own.ts";
 import { run } from "./proc.ts";
 import { Project, UI_AUTHOR } from "./project.ts";
 import { copyFile, ensureDir, linkRefusal, notWritable, removeTemp, writeFile } from "./safe-write.ts";
+import { loadTranscript, saveTranscript, transcriptFiles } from "./transcript-cache.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
 const MIME: Record<string, string> = {
@@ -155,7 +155,14 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, body.language, gone.signal)) });
-      if (path === "/api/review") return json(res, 200, { ok: true, revision: p.load().revision, ...(await api.review(root, { signal: gone.signal })) });
+      if (path === "/api/review") {
+        const r = await api.review(root, { signal: gone.signal });
+        const withUrl = (f: typeof r.findings[number]) => ({ ...f, evidence: f.evidence && { ...f.evidence,
+          url: f.evidence.path?.startsWith(join(root, "previews", "review") + sep) ? fileUrl(f.evidence.path) : null } });
+        const { new: added, resolved, unchanged, not_compared } = r.diff;
+        return json(res, 200, { ok: true, ...r, findings: r.findings.map(withUrl),
+          diff: { ...r.diff, new: added.map(withUrl), resolved: resolved.map(withUrl), unchanged: unchanged.map(withUrl), not_compared: not_compared.map(withUrl) } });
+      }
       if (path === "/api/sheet") {
         const r = await api.sheet(root, { count: Number(body.count ?? 12), cols: 4, tileWidth: 320, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
         return json(res, 200, { ok: true, ...r, url: fileUrl(r.image) });
@@ -262,14 +269,15 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version and language: whisper takes a while, the page asks again on every open. */
   async function transcript(id: unknown, language: unknown, signal: AbortSignal) {
     if (typeof id !== "string" || (language !== undefined && typeof language !== "string")) throw new EditError("transcript takes {asset: id, language?: code}", "bad_request");
-    const a = asset(id), st = statSync(a.abs, { throwIfNoEntry: false });
-    const file = join(cacheDir, "transcripts", createHash("sha1").update(`${a.abs}|${st?.mtimeMs}|${st?.size}|${language ?? ""}`).digest("hex").slice(0, 24) + ".json");
-    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
+    const a = asset(id), files = transcriptFiles(root, a.abs, language);
+    const cached = files && loadTranscript(root, files.exact);
+    if (cached) return cached;
     const r = await api.analyze.transcribe(a.abs, language, undefined, undefined, undefined, signal);
     const out = { language: r.language, words: r.words };
-    ensureDir(root, join(cacheDir, "transcripts"));
-    writeFile(file, JSON.stringify(out), root);
-    capPreviews(p, file);
+    if (files && transcriptFiles(root, a.abs, language)?.latest === files.latest) {
+      saveTranscript(root, files, out);
+      capPreviews(p, files.exact);
+    }
     return out;
   }
 
