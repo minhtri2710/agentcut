@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import type { Finding, ReviewOpts } from "./inspect.ts";
-import { EditError, type Timeline } from "./model.ts";
+import { clipDur, EditError, type Timeline } from "./model.ts";
 import { withLock } from "./project.ts";
 import { readReviewFile, reviewDigest, writeReviewFile } from "./review-visual.ts";
 import { ensureDir, notWritable } from "./safe-write.ts";
@@ -34,10 +34,12 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
     if (match < 0) diff.new.push(f);
     else { prior.splice(match, 1); diff.unchanged.push(f); }
   }
-  const existing = new Set(tl.tracks.flatMap((tr) => tr.clips.map((c) => c.id)));
+  const existing = new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, c] as const)));
   for (const f of prior) {
     const pages = f.id ? contrast.get(f.id) : undefined;
-    const insufficient = f.id && existing.has(f.id) && (f.type === "low_text_contrast" ? pages !== null && !pages?.some(([a, b]) => a <= f.t && f.t < b)
+    const clip = f.id ? existing.get(f.id) : undefined;
+    const trimmedPage = clip?.type === "captions" && f.caption_page_start !== undefined && clipDur(clip) <= f.caption_page_start;
+    const insufficient = clip && f.id && (f.type === "low_text_contrast" ? !trimmedPage && pages !== null && !pages?.some(([a, b]) => a <= f.t && f.t < b)
       : f.type === "text_over_face" ? (f.picture_id ? uncheckedFaces.get(f.id)?.has(f.picture_id) : uncheckedFaces.has(f.id))
       : (f.type === "slow_stretch" || f.type === "long_pause") && !pacing.has(f.id));
     (insufficient ? diff.not_compared : diff.resolved).push(f);

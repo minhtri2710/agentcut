@@ -556,6 +556,10 @@ console.log("review: history, rendered text contrast and speech pacing");
     a.findings.some(low) && b.checked.contrast.clips.includes("pages") && b.checked.contrast.samples === 80
       && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && warm.diff.not_compared.some(low),
     { initial: a.findings.filter(low), coverage: b.checked.contrast, deferred: b.diff.not_compared.filter(low), warm: warm.diff.not_compared.filter(low) });
+  await applyLatest(d, [{ op: "trim_clip", id: "pages", trim_end: 1 }]);
+  const trimmed = await api.review(d, opts);
+  check("tail trimming off the previously flagged caption page resolves its deferred contrast finding",
+    trimmed.diff.resolved.some(low) && !trimmed.diff.not_compared.some(low), trimmed.diff.resolved.filter(low));
 }
 {
   const d = join(tmp, "review-transcript");
