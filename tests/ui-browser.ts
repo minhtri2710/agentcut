@@ -1046,6 +1046,17 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const log = `[].map.call($("clog").children, function (n) { return n.className + ":" + n.textContent; }).join("|")`;
       check("a chat message shows as sent, then the agent's text, tool call and result, and the end; Send is back", await until("chat done", `${log}.indexOf("Done.") >= 0 && !__off("csend")`, 10_000)
         && /^cuser:what revision\?\|cbot:Looking\.\|ctool:→ project_info \{\}\|ctool:← rev 1\|cbot:It is at rev 1\.\|mut:Done\.$/.test(await js(log)), await js(`${log} + " / " + $("msg").textContent`));
+      await js(`(() => {
+        window.appendChat = (from, to) => {
+          for (let i = from; i <= to; i++) window.__es.at(-1).dispatchEvent(new MessageEvent("chat", { data: JSON.stringify({ kind: "text", text: "Agent update " + i }) }));
+        };
+        window.appendChat(1, 45);
+      })()`);
+      const scrollable = await until("long chat", `$("clog").lastElementChild.textContent === "Agent update 45" && $("clog").scrollHeight > $("clog").clientHeight + 80`);
+      await js(`$("clog").scrollTop = 80; window.appendChat(46, 48)`);
+      check("streaming chat keeps the reading position and contains panel scroll",
+        scrollable && await until("continued chat", `$("clog").lastElementChild.textContent === "Agent update 48" && $("clog").scrollTop === 80`)
+        && await js(`getComputedStyle($("clog")).overscrollBehavior === "contain" && getComputedStyle($("clog")).scrollbarGutter === "stable"`));
     } finally { process.env.PATH = PATH; }
     await click("#tab-media");
   }

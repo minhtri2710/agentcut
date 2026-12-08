@@ -53,6 +53,8 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #lpanel{display:flex;flex-direction:column;min-height:0;min-width:0}
 .phead{padding:12px 12px 0;font-size:13px;font-weight:600}
 .pbody{display:flex;flex-direction:column;gap:10px;padding:10px 12px 12px;min-height:0;flex:1;overflow:auto}
+#rail,.pbody,#clog,#sidebody{overscroll-behavior:contain}
+.pbody:not(#chat),#clog,#sidebody{scrollbar-gutter:stable}
 
 /* media pool */
 #mimport>:first-child{flex:1;min-width:0}

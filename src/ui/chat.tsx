@@ -9,15 +9,18 @@ import { api } from "./api.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
-import { changed, st } from "./state.ts";
+import { st } from "./state.ts";
 import type { ApiError, Dict } from "./types.ts";
+
+let redrawChat = () => {};
 
 /** an event of the chat agent's run (the server's "chat" event): kept in the log; a user message starts a run, done ends it */
 export function onChatEvent(e: Dict) {
+  if (e.kind === "session") return;
   if (e.kind === "user") st.chat.busy = true;
   if (e.kind === "done") st.chat.busy = false;
-  if (e.kind !== "session") st.chat.log.push(e);
-  changed();
+  st.chat.log.push(e);
+  redrawChat();
 }
 
 function Entry({ e }: { e: Dict }) {
@@ -30,9 +33,20 @@ function Entry({ e }: { e: Dict }) {
 
 export function Chat() {
   const [msg, setMsg] = useState("");
-  useEffect(() => { fetch("/api/chat").then((r) => r.json()).then((j) => { st.chat.engine = j; st.chat.busy = j.busy; st.chat.cli = j.cli ?? j.clis[0] ?? null; changed(); }); }, []);
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    let frame = 0, mounted = true;
+    redrawChat = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; redraw((n) => n + 1); });
+    };
+    fetch("/api/chat").then((r) => r.json()).then((j) => {
+      if (!mounted) return;
+      st.chat.engine = j; st.chat.busy = j.busy; st.chat.cli = j.cli ?? j.clis[0] ?? null; redrawChat();
+    });
+    return () => { mounted = false; cancelAnimationFrame(frame); redrawChat = () => {}; };
+  }, []);
   const eng = st.chat.engine;
-  const newChat = () => api("/api/chat/reset").then(() => { st.chat.log = []; changed(); }, (e: ApiError) => fail(e));
+  const newChat = () => api("/api/chat/reset").then(() => { st.chat.log = []; redrawChat(); }, (e: ApiError) => fail(e));
   if (!eng) return <div id="chat" className="pbody" />; // no form before the CLI to send is known
   if (!eng.available) return <div id="chat" className="pbody"><EmptyState isCompact icon={ico(Bot)} title={t("chat")} description={t("chatMissing", eng.hint)} /></div>;
   const send = (ev: React.FormEvent<HTMLFormElement>) => {
