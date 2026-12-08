@@ -215,7 +215,6 @@ function inRange(name: string, v: unknown, lo: number, hi = Infinity, o: { whole
 
 /** One rendered frame as encoded bytes (no file written). */
 export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean; signal?: AbortSignal } = {}): Promise<FrameResult> {
-  o.signal?.throwIfAborted();
   const p = openProject(project);
   const tl = p.load();
   if (o.reuse) {
