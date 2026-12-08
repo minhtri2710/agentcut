@@ -1127,6 +1127,11 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     check("keeping the draft saves it at the latest revision", await untilFile((tl) => tl.tracks.some((tr: any) => tr.clips.some((c: any) => c.id === "blink" && c.text === "My draft"))));
     await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { text: "Blinked" } }]);
     await until("restored text", `${atRev(load().revision)} && $("f-text").value === "Blinked"`);
+    await js(`$("f-background").focus(); __set($("f-background"), "red");`);
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { background: { color: "blue", padding: 12 } } }]);
+    check("changing a simple field into a structured value retains the draft and shows the conflict",
+      await until("structured field conflict", `${atRev(load().revision)} && $("f-background").value === "red" && $("cform").textContent.includes("Latest value: {")`));
+    await js(`Array.from($("cform").querySelectorAll("button")).find(b => b.textContent === "Use latest value").click()`);
     const before = readFileSync(join(dir, "project.json"), "utf8");
     await js(`$("msg").className = ""`);
     await setF("f-opacity", "2");

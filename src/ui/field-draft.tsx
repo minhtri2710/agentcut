@@ -42,7 +42,7 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
   };
   const status = saving ? "fieldSaving" : error ? "fieldFailed" : draft ? "fieldUnsaved" : saved ? "fieldSaved" : null;
   return {
-    text: draft?.text ?? current, edit, commit, saving,
+    text: draft?.text ?? current, edit, commit, saving, hasDraft: !!draft,
     discard: () => { setDraft(null); setError(null); },
     feedback: status && <div className="field-feedback">
       <span role="status">{t(status)}</span>

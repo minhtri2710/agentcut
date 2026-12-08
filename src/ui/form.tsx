@@ -29,8 +29,9 @@ function commit(c: Clip, k: string, types: string[], raw: string, wrap = (v: unk
 }
 
 /** a text field that commits when the edit is done (Enter or leaving it), and only when the text changed */
-function TextField({ c, id, label, value, ro, build }: { c: Clip; id: string; label: string; value: string; ro: boolean; build: (raw: string) => Record<string, unknown> }) {
-  const field = useFieldDraft(value, (raw) => ({ op: "update_clip", id: c.id, set: build(raw) }), "update " + c.id);
+function TextField({ c, id, label, value, ro, build }: { c: Clip; id: string; label: string; value: unknown; ro: boolean; build: (raw: string) => Record<string, unknown> }) {
+  const field = useFieldDraft(shown(value), (raw) => ({ op: "update_clip", id: c.id, set: build(raw) }), "update " + c.id);
+  if (!field.hasDraft && value !== null && typeof value === "object") return <span className="mut">{t("jsonEdit")}</span>;
   const done = () => field.commit();
   return <><TextInput id={id} size="sm" label={label} isLabelHidden value={field.text} isDisabled={ro || field.saving} hasSpellCheck={false} onChange={field.edit} onBlur={done} onEnter={done} />{field.feedback}</>;
 }
@@ -47,8 +48,8 @@ function Field({ c, k, types, doc, ro, value, wrap }: { c: Clip; k: string; type
     const on = k === "enabled" || (k === "loop" && c.type === "lottie"); // fields that are on unless set false: unchecking writes false, checking drops the field
     input = <CheckboxInput id={id} size="sm" label={k} isLabelHidden isDisabled={ro} value={on ? value !== false : value === true} onChange={(x) => onSet(x ? (on ? "" : "true") : (on ? "false" : ""))} />;
   }
-  else if (types.some((x) => x === "number" || x === "string" || x === "boolean") && !(value !== null && typeof value === "object"))
-    input = <TextField c={c} id={id} label={k} value={shown(value)} ro={ro} build={(raw) => (wrap ?? ((v) => ({ [k]: v })))(fieldValue(types, raw))} />;
+  else if (types.some((x) => x === "number" || x === "string" || x === "boolean"))
+    input = <TextField c={c} id={id} label={k} value={value} ro={ro} build={(raw) => (wrap ?? ((v) => ({ [k]: v })))(fieldValue(types, raw))} />;
   else input = <span className="mut">{value === undefined ? t("jsonOnly") : t("jsonEdit")}</span>; // an object or list: edited in the JSON tab
   return <div className="frow" title={doc}><label htmlFor={id}>{k}</label>{input}</div>;
 }
