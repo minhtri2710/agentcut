@@ -67,8 +67,9 @@
 - [x] pin-release-forget - no row pins forget(file) at the start of release() (kind: ship) (done 2026-12-07)
   Reviewer Low on #122: moving forget(file) leaves every row green (mut-122-no-forget-first.log).
   Removed instead of pinned: withLock reaches release() only after dropLeftover has dropped this process's record of the lock (a delete refused as in use leaves the file, so the lock is not taken), so the call found no record to drop. Only a third party deleting a live process's lock in that gap could leave one.
-- [ ] pin-real-download-off - no row pins realDownload = false (kind: ship) (noted 2026-12-05)
+- [x] pin-real-download-off - no row pins realDownload = false (kind: ship) (done 2026-12-08)
   Reviewer Low on #95: setting it to true leaves every row green (mut-95-download-on.log).
+  Pinned by #151: a real row asks for silueta, outside TEST_MODELS, with a fetch that counts and fails; with AGENTCUT_TEST_VISION_MODELS it must be model_not_cached with no fetch (red with realDownload = true: 3 fetches).
 - [x] ui-templates - UI: templates in the Library (kind: ship) (done 2026-11-25)
   Slice. The Library gains a Templates section: pick a template, fill its args (media from the media pool, text fields), apply = one apply_template batch with the revision rule.
   Acceptance: every template in capabilities.templates is listed with its args; applying adds its clips in one undoable step; a missing required arg shows the validation message; ui + ui-browser checks.

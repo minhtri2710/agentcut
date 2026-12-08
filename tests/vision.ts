@@ -1594,6 +1594,18 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
     const tk = (await applyPrep(real.K, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0, tracker: "kcf" }]))[0], end = (await clip(real.K, "shp1")).keyframes.x.at(-1);
     return [near(end[1], (40 + end[0] * 130 + 40) * 3, 40), { tk, end }];
   }],
+  // with AGENTCUT_TEST_VISION_MODELS the rows run on the models it gives and download nothing: a model outside TEST_MODELS is model_not_cached,
+  // fetch never called; without it, the rows may download, so the same model is fetched. fetch is a stand-in that counts and fails: no network
+  ["real: a model the models dir does not hold is never downloaded when AGENTCUT_TEST_VISION_MODELS is given (model_not_cached, no fetch); without it, fetched", async () => {
+    const was = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = (async () => { fetches++; throw new Error("no network in this row"); }) as unknown as typeof fetch;
+    let code: string | undefined;
+    try { await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, model: "silueta", root: real.Q }), undefined, undefined, realDownload); }
+    catch (e: any) { code = e.code; } finally { globalThis.fetch = was; }
+    const given = !!process.env.AGENTCUT_TEST_VISION_MODELS;
+    return [given ? code === "model_not_cached" && fetches === 0 : code === "model_download_failed" && fetches > 0, { given, code, fetches }];
+  }],
   ["real: video matte produced under the models dir layout and cached", async () => {
     await apply(real.Q, [{ op: "remove_background", id: "vid1" }]);
     const mt: any = await api.prepare(real.Q, { allowDownload: realDownload }), again = await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, root: real.Q }));
