@@ -556,6 +556,12 @@ console.log("review: history, rendered text contrast and speech pacing");
     a.findings.some(low) && b.checked.contrast.clips.includes("pages") && b.checked.contrast.samples === 80
       && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && warm.diff.not_compared.some(low),
     { initial: a.findings.filter(low), coverage: b.checked.contrast, deferred: b.diff.not_compared.filter(low), warm: warm.diff.not_compared.filter(low) });
+  await applyLatest(d, [{ op: "trim_clip", id: "pages", trim_start: 2 },
+    { op: "add_clip", track: "text", text: "Other samples", at: 2, duration: 2, y: "25%" }]);
+  const head = await api.review(d, opts);
+  check("head trimming keeps an unsampled surviving caption page deferred at its original timeline time",
+    head.checked.contrast.samples === 80 && head.diff.not_compared.some(low) && !head.diff.resolved.some(low),
+    { coverage: head.checked.contrast, deferred: head.diff.not_compared.filter(low), resolved: head.diff.resolved.filter(low) });
   await applyLatest(d, [{ op: "trim_clip", id: "pages", trim_end: 1 }]);
   const trimmed = await api.review(d, opts);
   check("tail trimming off the previously flagged caption page resolves its deferred contrast finding",

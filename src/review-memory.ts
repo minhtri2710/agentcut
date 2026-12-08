@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import type { Finding, ReviewOpts } from "./inspect.ts";
-import { clipDur, EditError, type Timeline } from "./model.ts";
+import { EditError, type Timeline } from "./model.ts";
 import { withLock } from "./project.ts";
 import { readReviewFile, reviewDigest, writeReviewFile } from "./review-visual.ts";
 import { ensureDir, notWritable } from "./safe-write.ts";
@@ -15,7 +15,8 @@ function matches(a: Finding, b: Finding, tolerance: number) {
   return Math.min(a.end ?? a.t, b.end ?? b.t) >= Math.max(a.t, b.t) - tolerance;
 }
 
-export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findings: Finding[], contrast: Map<string, [number, number][] | null>, pacing: Set<string>, uncheckedFaces: Map<string, Set<string>>) {
+export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findings: Finding[], contrast: Map<string, [number, number][] | null>,
+  captionPages: Map<string, [number, number][]>, pacing: Set<string>, uncheckedFaces: Map<string, Set<string>>) {
   const config = reviewDigest([o.beats ?? null, o.minShot ?? 0.4, o.maxShot ?? (tl.settings.height > tl.settings.width ? 6 : 12), o.cps ?? 15, o.black !== false, o.contrast !== false]);
   const file = join(root, ".agentcut", "review", "history-v1.json");
   const load = () => {
@@ -34,12 +35,14 @@ export function rememberReview(tl: Timeline, root: string, o: ReviewOpts, findin
     if (match < 0) diff.new.push(f);
     else { prior.splice(match, 1); diff.unchanged.push(f); }
   }
-  const existing = new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, c] as const)));
+  const existing = new Set(tl.tracks.flatMap((tr) => tr.clips.map((c) => c.id)));
   for (const f of prior) {
     const pages = f.id ? contrast.get(f.id) : undefined;
-    const clip = f.id ? existing.get(f.id) : undefined;
-    const trimmedPage = clip?.type === "captions" && f.caption_page_start !== undefined && clipDur(clip) <= f.caption_page_start;
-    const insufficient = clip && f.id && (f.type === "low_text_contrast" ? !trimmedPage && pages !== null && !pages?.some(([a, b]) => a <= f.t && f.t < b)
+    const live = f.id ? captionPages.get(f.id) : undefined;
+    const overlaps = ([a, b]: [number, number]) => f.caption_page_span
+      ? Math.min(b, f.caption_page_span[1]) - Math.max(a, f.caption_page_span[0]) > 1e-9 : a <= f.t && f.t < b;
+    const removedPage = live && f.caption_page_span && !live.some(overlaps);
+    const insufficient = f.id && existing.has(f.id) && (f.type === "low_text_contrast" ? !removedPage && pages !== null && !pages?.some(overlaps)
       : f.type === "text_over_face" ? (f.picture_id ? uncheckedFaces.get(f.id)?.has(f.picture_id) : uncheckedFaces.has(f.id))
       : (f.type === "slow_stretch" || f.type === "long_pause") && !pacing.has(f.id));
     (insufficient ? diff.not_compared : diff.resolved).push(f);
