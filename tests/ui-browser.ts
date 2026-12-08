@@ -1045,6 +1045,12 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await clickClip("blink");
     // CapCut's Basic tab: a labelled number per property and a keyframe diamond beside each animatable one
     await until("basic tab", `$("selinfo").textContent.indexOf("blink on ") === 0 && !!document.querySelector('#sidebody [data-prop="opacity"] .pnum')`);
+    await viewport(700, 768);
+    check("the opacity slider has dragging room at 700 px", await js(`(() => {
+      const row = document.querySelector('[data-prop="opacity"]');
+      return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
+    })()`));
+    await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)
       const fits = `(function(){var n=document.querySelector("#side nav"), w=0; [].forEach.call(document.querySelectorAll("[id^=itab-]"), function (t) { w += t.getBoundingClientRect().width; }); return w <= n.getBoundingClientRect().width;})()`;
