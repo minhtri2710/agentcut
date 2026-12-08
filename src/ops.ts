@@ -46,11 +46,57 @@ function parseAt(tl: Timeline, v: unknown): number {
 
 // ---------------------------------------------------------------- media
 /** The existing file `path` names: absolute, or relative to the current directory or the project. */
+function mediaPath(p: Project, path: string): string {
+  const src = absPath(path), fallback = presolve(p.root, path);
+  return !existsSync(src) && existsSync(fallback) ? fallback : src;
+}
+
 function mediaSource(p: Project, path: string): string {
-  let src = absPath(path);
-  if (!existsSync(src) && existsSync(join(p.root, path))) src = join(p.root, path);
+  const src = mediaPath(p, path);
   if (!existsSync(src)) throw new EditError(`file not found: ${path}`, "not_found", "use an absolute path, or a path relative to the current directory or the project folder");
   return src;
+}
+
+export function bindOpPaths(p: Project, tl: Timeline, op: Dict): Dict {
+  if (!op || typeof op !== "object") return op;
+  const media = (v: unknown) => typeof v === "string" && v ? mediaPath(p, v) : v;
+  const file = (v: unknown) => typeof v === "string" && v ? absPath(v) : v;
+  const assetOrFile = (v: unknown) => typeof v === "string" && !own(tl.assets, v) ? media(v) : v;
+  const fields = (args: Dict, keys: string[], path: (v: unknown) => unknown) => {
+    const out = { ...args };
+    for (const key of keys) if (Object.hasOwn(out, key)) out[key] = path(out[key]);
+    return out;
+  };
+  const captions = (args: Dict) => fields(fields(args, ["srt"], file), ["transcribe"], assetOrFile);
+  const clip = (a: Dict) => {
+    const out = fields(fields(a, ["src"], media), ["srt"], file);
+    if (Array.isArray(out.filters)) out.filters = out.filters.map((f: Dict) => f?.type === "lut" ? fields(f, ["path"], file) : f);
+    return out;
+  };
+  switch (op.op) {
+    case "import_media": case "relink_asset": return fields(op, ["path"], media);
+    case "add_clip": return clip(op);
+    case "update_clip": {
+      const bind = (a: Dict) => fields(fields(a, ["src"], media), ["srt"], file);
+      return op.set && typeof op.set === "object" && !Array.isArray(op.set) ? { ...op, set: bind(op.set) } : bind(op);
+    }
+    case "add_sequence": return { ...op,
+      ...(op.defaults && { defaults: clip(op.defaults) }),
+      ...(Array.isArray(op.items) && { items: op.items.map((it: Dict | string) => typeof it === "string" ? media(it) : it && clip(it)) }) };
+    case "add_captions": return captions(op);
+    case "add_voiceover": return op.captions && typeof op.captions === "object" && !Array.isArray(op.captions)
+      ? { ...op, captions: captions(op.captions) } : op;
+    case "snap_to_beats": return fields(op, ["beats"], assetOrFile);
+    case "apply_template": {
+      const template = own(TEMPLATES, op.name), out = { ...op };
+      for (const [k, spec] of Object.entries(template?.args ?? {})) {
+        if (spec.kind === "media" && Array.isArray(out[k])) out[k] = out[k].map(assetOrFile);
+        else if (Object.hasOwn(out, k) && (spec.kind === "visual" || spec.kind === "audio")) out[k] = assetOrFile(out[k]);
+      }
+      return out;
+    }
+    default: return op;
+  }
 }
 
 /** The asset record of the media file `src`, probed first so that a file that is not media leaves nothing in media/; copy puts it into media/ (staged, dropped with a batch that is not saved). */

@@ -2451,6 +2451,23 @@ for (const replacement of ["new-id", "original"]) {
   check(`a replacement from the same source is stale (id: ${replacement})`, listed.stale && accepted.stale.join() === "1" &&
     accepted.accepted.length === 0 && accepted.revision === next.revision, { listed, accepted });
 }
+{
+  const p = join(tmp, "proposal-media"), reviewer = join(tmp, "proposal-reviewer"), cwd = process.cwd();
+  api.create(p); mkdirSync(reviewer);
+  copyFileSync(join(m, "b.mp4"), join(reviewer, "a.mp4"));
+  try {
+    process.chdir(m);
+    const q = await api.propose(p, 0, "Import media", [{ label: "Import", saved_s: 0, ops: [
+      { op: "add_clip", track: "main", src: "a.mp4", duration: 1 },
+    ] }], "agent");
+    process.chdir(reviewer);
+    const listed = api.proposalList(p).proposals[0].items[0].ops[0].src;
+    await api.proposalAccept(p, 0, q.proposal_id, undefined, "human");
+    const tl = JSON.parse(readFileSync(join(p, "project.json"), "utf8"));
+    check("a proposal keeps the submitter's media when the reviewer has a different file of the same name",
+      listed === join(m, "a.mp4") && tl.assets.a?.path === join(m, "a.mp4"), { listed, assets: tl.assets });
+  } finally { process.chdir(cwd); }
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

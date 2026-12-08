@@ -12,7 +12,7 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS, type PrepareOp } from "./ops.ts";
+import { applyOps, bindOpPaths, opsDoc as opsDocs, OPS, type PrepareOp } from "./ops.ts";
 import * as PR from "./proposals.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
@@ -142,7 +142,7 @@ type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; sign
  *  An op that needs a transcription, speech, a silence scan or beats throws AN.NeedsAnalysis; the analysis runs here (async, stopped by `signal`),
  *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again: one round per analysis the batch asks for, plus the last.
  *  A conflict ends the call and the analysis with it: the resend runs it again. */
-export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts) {
+export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts, prepare?: PrepareOp) {
   o.signal?.throwIfAborted();
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
@@ -157,7 +157,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   }
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
-  try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
+  try { return await applyRounds(p, list, o, undefined, prepare); } finally { await AN.release(p); }
 }
 
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
@@ -223,7 +223,11 @@ export async function propose(project: string | undefined, revision: number | un
   requireRevision(revision);
   const tl = p.load();
   p.checkRevision(revision, tl.revision);
-  for (const item of list) await apply(p.root, item.ops, { dryRun: true, revision, signal });
+  for (const item of list) {
+    const bound = item.ops.slice();
+    await apply(p.root, item.ops, { dryRun: true, revision, signal }, (op, work, i) => bound[i] = bindOpPaths(p, work, op));
+    item.ops = bound;
+  }
   signal?.throwIfAborted();
   const row = PR.build(p, tl, title, by, list);
   return p.locked(() => {
