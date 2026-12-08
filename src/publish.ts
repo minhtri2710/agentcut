@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve as absolute } from "node:path";
+import { audioSources } from "./audio.ts";
 import { loadCanvas } from "./canvas.ts";
 import { emptyTimeline, outsideTimeline, playedCut, resolve, totalDuration, wordsOnTimeline } from "./layout.ts";
 import { attachPrepared } from "./ops-vision.ts";
@@ -122,9 +123,7 @@ export function exportOutline(p: Project, o: OutlineRequest) {
   });
   const tl = snapshot(p, o.revision, o.output);
   if (!own(tl.assets, o.asset)) throw new EditError(`unknown asset '${o.asset}'`, "not_found", "pass an asset ID from project_info");
-  const { cut, unmapped } = playedCut(tl, o.asset, (track, clip) =>
-    (clip.type !== "audio" && track.kind !== "audio")
-    || (!track.muted && !clip.muted && Number(track.volume ?? 1) * Number(clip.volume ?? 1) > 0));
+  const { cut, unmapped } = playedCut(tl, o.asset, new Set(audioSources(tl).map(({ clip }) => clip)));
   const duration = totalDuration(tl);
   const words = wordsOnTimeline(chapters, cut).filter((w) => w.start < duration);
   if (!words.length) throw new EditError("no chapter words survive the edited timeline", "empty", "choose words from a played, forward clip with constant speed");

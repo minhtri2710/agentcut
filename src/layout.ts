@@ -10,12 +10,13 @@ export const clipEnd = (c: Clip) => clipStart(c) + clipDur(c);
 export const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
 
 /** How the clips of a resolved timeline play the sound of one asset: `cut` lists [in, out, start, speed] (ms), ordered by start; `unmapped` names non-linear clips. */
-export function playedCut(tl: Timeline, asset: string, include?: (track: Track, clip: Clip) => boolean): { cut: number[][]; unmapped: string[] } {
+export function playedCut(tl: Timeline, asset: string, audible?: ReadonlySet<Clip>): { cut: number[][]; unmapped: string[] } {
   const cut: number[][] = [], unmapped: string[] = [], ms = (x: number) => +x.toFixed(3);
-  for (const [track, , , c] of iterClips(tl)) {
+  for (const [, , , c] of iterClips(tl)) {
     if (c.enabled === false) continue;
     if (c.type === "compound") { if ([...allClips(c.tracks ?? [])].some((x) => (x.type === "video" || x.type === "audio") && x.asset === asset)) unmapped.push(c.id); continue; }
-    if ((c.type !== "video" && c.type !== "audio") || c.asset !== asset || (include && !include(track, c)) || linkedAudio(tl, c).length) continue;
+    if ((c.type !== "video" && c.type !== "audio") || c.asset !== asset) continue;
+    if (audible ? !audible.has(c) : linkedAudio(tl, c).length) continue;
     if (c.reverse || c.freeze || c.loop || c.keyframes?.speed) { unmapped.push(c.id); continue; }
     const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
     cut.push([ms(cin), ms(cin + clipDur(c) * speed), ms(clipStart(c)), speed]);

@@ -425,6 +425,28 @@ console.log("local publish kit and chapters");
 }
 
 {
+  const pub = join(tmp, "detached-outline");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const detached = await api.apply(pub, [
+    { op: "add_clip", track: "main", src: A, id: "speaker", duration: 2 },
+    { op: "detach_audio", id: "speaker", track: "voice" },
+  ], { revision: c.revision });
+  const tracks = new Project(pub).load().tracks;
+  const asset = tracks[0].clips[0].asset!, audio = tracks.find((t) => t.id === "voice")!.clips[0].id;
+  const shifted = await api.apply(pub, [{ op: "update_clip", id: audio, offset: 1 }], { revision: detached.revision });
+  const chapters = [{ title: "Speech", start: 0.8, end: 0.9 }];
+  const voice = await api.exportOutline(pub, { revision: shifted.revision, asset, chapters });
+  check("outline uses the shifted detached take when only the detached audio plays", voice.chapters.length === 1 && voice.chapters[0].word_time === 1.8, voice);
+  const switched = await api.apply(pub, [
+    { op: "update_track", id: "voice", muted: true },
+    { op: "update_clip", id: "speaker", muted: false },
+  ], { revision: shifted.revision });
+  const embedded = await api.exportOutline(pub, { revision: switched.revision, asset, chapters });
+  check("outline falls back to audible embedded audio even while the muted take remains linked", embedded.chapters.length === 1
+    && embedded.chapters[0].word_time === 0.8 && embedded.removed.length === 0, embedded);
+}
+
+{
   const pub = join(tmp, "padded-poster");
   const c = api.create(pub, { width: 320, height: 180, fps: 12 });
   const edit = await api.apply(pub, [
