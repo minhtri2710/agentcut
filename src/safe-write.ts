@@ -129,15 +129,32 @@ export function partSibling(file: string, base?: string): string {
  *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, encode.ts sweepParts); others stay where they are. */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
-    try { rmSync(path, { recursive: true, force: true }); return; }
+    try { rmSync(path, { recursive: true, force: true }); live.delete(path); return; }
     catch (e: any) {
       if (wait > 800 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) {
         notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
-        return;
+        return; // still listed: a stopping server tries it once more (removeLiveTemps)
       }
       await new Promise((r) => setTimeout(r, wait));
     }
   }
+}
+
+/** Temps of renders (part files, scratch folders), each listed until its own removeTemp has removed it: removeLiveTemps removes them when this
+ *  process must end before that (the MCP server at the end of its stop's budget), or tries again one that removeTemp gave up on. A part already
+ *  committed is no longer at its path, and its removeTemp unlists it. */
+const live = new Set<string>();
+/** List `path` (made by the caller) for removeLiveTemps; its removeTemp unlists it. */
+export function liveTemp(path: string): string { live.add(path); return path; }
+/** Remove every listed temp now, synchronously, for a process about to exit (its children killed first). On Windows a file a just-killed child
+ *  held can stay busy for a moment: that is retried while Date.now() is before `until` (whileHeld); one still held is named on stderr and left
+ *  to the next render's sweep (sweepParts, cache.ts sweepStale), by the dead pid in its name. */
+export function removeLiveTemps(until: number) {
+  for (const path of live) {
+    try { whileHeld(() => rmSync(path, { recursive: true, force: true }), until, IN_USE_CODES); }
+    catch (e: any) { notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); the next render removes it`); }
+  }
+  live.clear();
 }
 
 /** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
