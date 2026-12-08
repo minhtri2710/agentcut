@@ -1,7 +1,7 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
@@ -2470,8 +2470,9 @@ for (const replacement of ["new-id", "original"]) {
     const listed = api.proposalList(p).proposals[0].items[0].ops[0].src;
     await api.proposalAccept(p, 0, q.proposal_id, undefined, "human");
     const tl = JSON.parse(readFileSync(join(p, "project.json"), "utf8"));
+    const source = realpathSync(join(m, "a.mp4"));
     check("a proposal keeps the submitter's media when the reviewer has a different file of the same name",
-      listed === join(m, "a.mp4") && tl.assets.a?.path === join(m, "a.mp4"), { listed, assets: tl.assets });
+      realpathSync(listed) === source && realpathSync(tl.assets.a.path) === source, { listed, assets: tl.assets });
   } finally { process.chdir(cwd); }
 }
 for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {

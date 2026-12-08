@@ -1249,8 +1249,11 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const proposalApi = await import("../src/api.ts"), proposalRev = load().revision;
       await viewport(1024, 768);
       await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-      check("compact proposals are reachable by Tab with the rail hidden", await tabTo('e.id === "compact-proposals"') &&
-        await js(`getComputedStyle($("left")).display === "none" && $("compact-proposals").getAttribute("aria-expanded") === "false"`));
+      await until("compact breakpoint", `innerWidth === 1024 && innerHeight === 768 && !!$("compact-proposals").offsetWidth`);
+      await js(`$("undo").focus()`);
+      check("compact proposals are reachable by Tab with the rail hidden", await tabTo('e.id === "compact-proposals"', 3) &&
+        await js(`getComputedStyle($("left")).display === "none" && $("compact-proposals").getAttribute("aria-expanded") === "false"`),
+        await js(`[document.activeElement.id, getComputedStyle($("left")).display, $("compact-proposals").getAttribute("aria-expanded")]`));
       const proposed = await proposalApi.propose(dir, proposalRev, "Agent cut shortlist", [
         { label: "Pause", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }] },
         { label: "Keep this word", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 22, end: 22.4 }] },
