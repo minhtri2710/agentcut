@@ -323,6 +323,25 @@ const waitRev = (rev: number) => waitEvent((e) => e.event === "state" && e.data.
 const waitJob = (id: string) => waitEvent((e) => e.event === "job" && e.data.id === id && e.data.status === "done");
 check("SSE sends the current state on connect", await waitRev(r0 + N));
 {
+  const project = join(tmp, "guarded-inspector");
+  api.create(project);
+  const seed = await api.apply(project, [{ op: "add_clip", track: "main", id: "long", type: "color", color: "red", duration: 50 }], { revision: 0 });
+  const editor = await startUi(project, { port: 0 });
+  try {
+    const op = { op: "update_clip", id: "long", set: { duration: 10 } };
+    const sent = await jget("/api/ops", { method: "POST", port: editor.port, body: { ops: [op], label: "update long", revision: seed.revision } });
+    const state = await jget("/api/state", { port: editor.port });
+    const list = await jget("/api/proposals", { port: editor.port });
+    check("an inspector duration edit can queue for review without saving the new value",
+      sent.status === 200 && !!sent.j.proposed && sent.j.revision === seed.revision &&
+      state.j.revision === seed.revision && state.j.timeline.tracks[0].clips[0].duration === 50 &&
+      list.j.proposals[0]?.id === sent.j.proposed && list.j.proposals[0].items[0].ops[0].set.duration === 10, { sent, list });
+  } finally {
+    editor.server.closeAllConnections?.();
+    await new Promise((ok) => editor.server.close(ok));
+  }
+}
+{
   const before = (await jget("/api/proposals")).j;
   await waitEvent((e) => e.event === "proposals");
   const offset = events.length;

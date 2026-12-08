@@ -1291,6 +1291,20 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       check("Escape closes compact proposals and restores focus", await until("compact drawer closed",
         `document.activeElement.id === "compact-proposals" && $("compact-proposals").getAttribute("aria-expanded") === "false" &&
           $("compact-proposals").textContent.includes("Proposals (1)") && getComputedStyle($("left")).display === "none"`));
+      const guard = await applyLatest(dir, [{ op: "set_settings", review_over: 1 }]);
+      await until("guard setting seen", atRev(guard.revision));
+      await clickClip("talk");
+      await click("#itab-more");
+      await until("duration field", `$("f-duration")?.value === "3"`);
+      await typeIn('$("f-duration")', "1");
+      check("a guarded inspector edit opens the compact proposals drawer without reporting Saved",
+        await until("inspector edit queued", `$("compact-proposals").getAttribute("aria-expanded") === "true" &&
+          $("proposals")?.textContent.includes("Review edit batch: 2 s removed") &&
+          $("msg").textContent === ${JSON.stringify(t("proposalQueued"))} && $("f-duration").value === "3" &&
+          !Array.from($("f-duration").closest(".frow").querySelectorAll('[role="status"]')).some(e => e.textContent === "Saved")`) &&
+        load().revision === guard.revision && clipOf(load(), "talk").duration === 3, await js(`$("msg").textContent`));
+      await applyLatest(dir, [{ op: "set_settings", review_over: 30 }]);
+      await until("guard setting restored", atRev(load().revision));
       await page("Emulation.setEmulatedMedia", { features: [] });
       await viewport(1440);
       await clickClip("talk");
