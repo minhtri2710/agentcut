@@ -10,7 +10,7 @@ import { type Project, refuseSource, requireRevision } from "./project.ts";
 import { storeZip } from "./publish-zip.ts";
 import { writeFile, writeNewDir } from "./safe-write.ts";
 import { clone, type Timeline } from "./schema.ts";
-import { captionCues, formatCues } from "./subtitles.ts";
+import { captionCues, cuesInRange, formatCues } from "./subtitles.ts";
 
 export interface PublishRequest {
   revision: number;
@@ -64,12 +64,13 @@ export async function publishKit(p: Project, o: PublishRequest, signal?: AbortSi
   signal?.throwIfAborted();
   const tl = snapshot(p, o.revision, o.output);
   const duration = totalDuration(tl);
-  if (!(Math.round(duration * tl.settings.fps) > 0)) throw emptyTimeline("there is no video frame to publish");
+  const frames = Math.round(duration * tl.settings.fps);
+  if (!(frames > 0)) throw emptyTimeline("there is no video frame to publish");
   const time = poster.time === undefined ? Math.floor(duration * tl.settings.fps / 2) / tl.settings.fps : parseTime(poster.time);
   if (!(time >= 0 && time < duration)) throw outsideTimeline(tl, duration, `poster.time ${time}s is outside the timeline`, "poster.time");
   const subtitle = o.subtitles;
-  const cues = subtitle ? captionCues(tl) : [];
-  if (subtitle && !cues.length) throw new EditError("the timeline has no caption cues", "empty", "add captions or omit subtitles");
+  const cues = subtitle ? cuesInRange(captionCues(tl), 0, frames / tl.settings.fps) : [];
+  if (subtitle && !cues.length) throw new EditError("the publish video has no caption cues", "empty", "add captions within the output range or omit subtitles");
   const output = o.output ? absolute(o.output) : join(p.root, "renders", `publish-r${tl.revision}-${randomUUID()}`);
   refuseSource(p.root, tl, output);
   const files = { video: "video.mp4", poster: "poster.png", copy: "post-copy.json", ...(subtitle ? { subtitles: `subtitles.${subtitle}` } : {}), manifest: "manifest.json" };

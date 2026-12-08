@@ -347,6 +347,22 @@ console.log("caption sources and subtitle export");
 
 console.log("local publish kit and chapters");
 {
+  const pub = join(tmp, "short-publish");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 1.03 },
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
+    { op: "add_captions", max_words: 1, words: [{ text: "Crossing", start: 0.5, end: 1.2 }, { text: "Beyond", start: 1.4, end: 1.8 }] },
+  ], { revision: c.revision });
+  for (const subtitles of ["srt", "vtt"] as const) {
+    const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, subtitles });
+    const sidecar = readFileSync(join(kit.output, `subtitles.${subtitles}`), "utf8"), sep = subtitles === "srt" ? "," : ".";
+    const video = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", join(kit.output, "video.mp4")], { encoding: "utf8" });
+    check(`publish ${subtitles} truncates a crossing cue at the encoded frame boundary and drops a later cue`, video.status === 0 && Number(video.stdout) === 1
+      && sidecar.includes(`00:00:00${sep}500 --> 00:00:01${sep}000\nCrossing`) && !sidecar.includes("Beyond"), sidecar);
+  }
+}
+{
   const pub = join(tmp, "publish");
   const c = api.create(pub, { width: 320, height: 180, fps: 12 });
   const edit = await api.apply(pub, [
