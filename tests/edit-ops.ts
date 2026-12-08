@@ -2496,6 +2496,18 @@ for (const [op, id] of [["roll_edit", "a"], ["slide_clip", "b"]]) {
     row.items[1].previews?.[0]?.start === 2 && row.items[2].stale && second.accepted.join() === "2" &&
     second.stale.join() === "3" && second.revision === first.revision + 1, { row, second });
 }
+{
+  const p = join(tmp, "fast-split-proposal");
+  api.create(p);
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", src: join(m, "a.mp4"), id: "fast", speed: 6, duration: 1 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Cut fast clip", [{ label: "Pause", saved_s: 0.1,
+    ops: [{ op: "remove_range", id: "fast", start: 0.65, end: 0.75 }] }], "agent");
+  const split = await api.apply(p, [{ op: "split_clip", id: "fast", at: 16 / 30 }], { revision: base.revision });
+  const item = api.proposalList(p).proposals[0].items[0];
+  const accepted = await api.proposalAccept(p, split.revision, q.proposal_id, undefined, "human");
+  check("a frame-derived split of a fast clip keeps an untouched proposal reviewable",
+    item.previews?.[0]?.clip === split.results[0].right && accepted.accepted.join() === "1" && accepted.revision === split.revision + 1, { item, accepted });
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

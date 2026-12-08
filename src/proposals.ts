@@ -138,7 +138,9 @@ function sourceCut(c: Clip, a: Anchor, head: number, tail: number): Dict | undef
 function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof cutIndex>) {
   const a = item.anchor;
   if (!a || index.identity(a.src) !== a.identity) return;
-  const original = item.ops[0].id, eps = 1e-6;
+  const original = item.ops[0].id;
+  // Split durations and source offsets round separately; bound their combined error by one frame in source time.
+  const eps = Math.min(a.speed / tl.settings.fps, (1 + a.speed) * 1e-6);
   const candidates = (index.bySource.get(a.src) ?? []).flatMap(({ clip: c, track, locked }) => {
     const speed = Number(c.speed ?? 1);
     if (speed !== a.speed || c.type !== a.type) return [];
