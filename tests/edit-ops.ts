@@ -2437,6 +2437,28 @@ console.log("restore_range");
     near(part("line").duration, 0.75) && near(part("aud1").duration, 0.75) && near(part(extended).start, 2.75) &&
     !part(extended).cut_ranges.head, [part("line"), part("aud1"), part(extended)]);
 }
+{
+  const q = join(tmp, "repeat-removal-j-cut");
+  api.create(q, { preset: "720p" });
+  const run = (ops: any[]) => applyLatest(q, ops);
+  const first = await run([
+    { op: "add_clip", id: "picture", track: "overlay", src: join(m, "a.mp4"), at: 0, in: 1, duration: 4 },
+    { op: "remove_range", id: "picture", start: 1, end: 2 },
+  ]);
+  const right = first.results[1].segments[1];
+  await run([{ op: "j_cut", id: right, seconds: 0.75 }]);
+  const load = () => api.openProject(q).load();
+  const before = load();
+  let error: any;
+  try { await run([{ op: "remove_range", id: "picture", start: 0.25, end: 1 }]); }
+  catch (e) { error = e; }
+  check("a repeat free-track removal that would desync a J-cut is refused atomically",
+    error?.code === "out_of_range" && /shorten the J-cut lead/.test(error?.hint) && JSON.stringify(load()) === JSON.stringify(before), error);
+  await run([{ op: "remove_range", id: "picture", start: 0.75, end: 1 }]);
+  const clips = load().tracks.flatMap((tr) => tr.clips), picture = clips.find((c) => c.id === right), sound = clips.find((c) => c.attach_to === right);
+  check("a repeat removal that brings the lead exactly to zero preserves sync",
+    near(picture?.start, 0.75) && near(sound?.start, 0) && near(sound?.in, 2.25), [picture, sound]);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

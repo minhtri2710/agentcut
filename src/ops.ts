@@ -986,7 +986,16 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
     });
     recordCuts(tl, atr, au, atr.clips.slice(ai, at), before, after);
   }
-  if (following.length && !nearCut(t, clipEnd(c))) shiftClips(tl, tr, following, t - clipEnd(c));
+  if (following.length && !nearCut(t, clipEnd(c))) {
+    shiftClips(tl, tr, following, t - clipEnd(c));
+    const moved = new Map(following.filter((p) => p.type === "video").map((p) => [p.id, p]));
+    if (moved.size) for (const sound of allClips(tl.tracks)) {
+      const picture = sound.type === "audio" && sound.attach_to ? moved.get(sound.attach_to) : undefined;
+      if (picture && sound.asset === picture.asset && clipStart(picture) + parseTime(sound.offset ?? 0) < -1e-6)
+        throw new EditError(`the removal would move the detached audio '${sound.id}' of '${picture.id}' before timeline 0`, "out_of_range",
+          `remove a shorter range or shorten the J-cut lead on '${sound.id}' before repeating the removal`);
+    }
+  }
   return ids;
 }
 
