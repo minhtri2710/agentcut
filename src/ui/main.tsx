@@ -105,16 +105,23 @@ function railKeys(e: React.KeyboardEvent) {
 
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
+  const [open, setOpen] = useState(false);
+  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); };
   return (
-    <aside id="left">
-      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
+    <aside id="left" data-open={open} onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.defaultPrevented && open && matchMedia("(max-width:1100px)").matches) {
+        setOpen(false); $("panel-toggle").focus();
+      }
+    }}>
+      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "closePanels" : "openPanels")}</button>
+      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) setOpen(true); }}>
         {TABS.map((x) => (
-          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
+          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
           </button>
         ))}
       </nav>
-      <div id="lpanel">
+      <div id="lpanel" role="tabpanel" aria-labelledby={"tab-" + tab.id}>
         <div className="phead">{tab.label()}</div>
         <tab.body />
       </div>

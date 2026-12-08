@@ -214,7 +214,8 @@ function inRange(name: string, v: unknown, lo: number, hi = Infinity, o: { whole
 }
 
 /** One rendered frame as encoded bytes (no file written). */
-export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean } = {}): Promise<FrameResult> {
+export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean; signal?: AbortSignal } = {}): Promise<FrameResult> {
+  o.signal?.throwIfAborted();
   const p = openProject(project);
   const tl = p.load();
   if (o.reuse) {
@@ -222,7 +223,7 @@ export async function frameImage(project: string | undefined, t: number | string
     try { scale = scaleOf(o.scale, 0.5); }
     catch { return frameImage(project, t, { ...o, reuse: false }); }
     return renderCachedFrame({
-      p, tl, scale, t, guides: !!o.guides, format: o.format ?? "jpeg", drawable, renderMod,
+      p, tl, scale, t, guides: !!o.guides, format: o.format ?? "jpeg", signal: o.signal, drawable, renderMod,
     });
   }
   p.requireValid(tl);
