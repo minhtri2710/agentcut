@@ -6,9 +6,11 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Download, ExternalLink } from "lucide-react";
+import { api } from "./api.ts";
 import { t } from "./i18n.ts";
-import { startRender } from "./jobs.ts";
+import { startPublish, startRender } from "./jobs.ts";
 import { ico, Num, numOf } from "./kit.tsx";
+import { fail } from "./messages.ts";
 import { changed, st } from "./state.ts";
 import type { Dict } from "./types.ts";
 import { seek } from "./viewer.tsx";
@@ -33,10 +35,17 @@ function request(f: { format: string; codec: string; quality: string; from: numb
 export function ExportDialog() {
   const [format, setFormat] = useState(".mp4"), [codec, setCodec] = useState(""), [quality, setQuality] = useState("standard");
   const [from, setFrom] = useState<number | null>(null), [to, setTo] = useState<number | null>(null), [subs, setSubs] = useState(false);
+  const [mode, setMode] = useState<"video" | "publish">("video");
+  const [title, setTitle] = useState(""), [description, setDescription] = useState(""), [tags, setTags] = useState("");
+  const [posterTime, setPosterTime] = useState(""), [posterText, setPosterText] = useState("");
+  const [sidecar, setSidecar] = useState("");
+  const job = st.publish === "starting" ? null : st.publish;
+  const building = st.publish === "starting" || job?.status === "running";
   return (
     <Dialog id="export" isOpen={st.exporting} onOpenChange={(o) => { if (!o) close(); }} purpose="form" width={460}>
       <DialogHeader title={t("exportTitle")} onOpenChange={(o) => { if (!o) close(); }} />
-      <form className="eform" onSubmit={(e) => { e.preventDefault(); close(); startRender(request({ format, codec, quality, from, to, subs })); }}>
+      <Selector id="export-mode" label={t("exportMode")} value={mode} onChange={(x) => setMode(x === "publish" ? "publish" : "video")} options={[{ value: "video", label: t("videoFile") }, { value: "publish", label: t("publishKit") }]} />
+      {mode === "video" ? <form className="eform" onSubmit={(e) => { e.preventDefault(); close(); startRender(request({ format, codec, quality, from, to, subs })); }}>
         <Selector id="eformat" label={t("format")} value={format} onChange={(x) => setFormat(x!)} options={FORMATS.map((x) => ({ value: x, label: x.slice(1) }))} />
         <div className="row2">
           <Selector id="ecodec" label={t("codec")} value={codec} isDisabled={format !== ".mp4"} onChange={(x) => setCodec(x!)} options={[{ value: "", label: "h264" }, { value: "hevc", label: "hevc" }]} />
@@ -51,7 +60,35 @@ export function ExportDialog() {
           <Button label={t("cancel")} onClick={close} />
           <Button id="ego" type="submit" variant="primary" icon={ico(Download)} label={t("exportGo")} />
         </div>
-      </form>
+      </form> : <form className="eform publish-form" onSubmit={(e) => {
+        e.preventDefault();
+        if (building || !title.trim()) return;
+        startPublish({
+          copy: { title, description, tags: tags.split(",").map((x) => x.trim()).filter(Boolean) },
+          poster: { time: posterTime.trim() || undefined, text: posterText.trim() || undefined },
+          subtitles: sidecar || undefined,
+        });
+      }}>
+        <div className="mut">{t("publishHint")}</div>
+        <label>{t("publishTitle")}<input id="publish-title" value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
+        <label>{t("publishDescription")}<textarea id="publish-description" value={description} onChange={(e) => setDescription(e.target.value)} rows={3} /></label>
+        <label>{t("publishTags")}<input id="publish-tags" value={tags} onChange={(e) => setTags(e.target.value)} /></label>
+        <div className="row2">
+          <label>{t("posterTime")}<input id="poster-time" value={posterTime} onChange={(e) => setPosterTime(e.target.value)} placeholder={t("posterDefault")} /></label>
+          <Button id="poster-playhead" label={t("usePlayhead")} isDisabled={!st.S?.duration} onClick={() => {
+            if (st.S) setPosterTime(String(Math.min(st.t, Math.max(0, st.S.duration - 1 / st.S.timeline.settings.fps))));
+          }} />
+        </div>
+        <label>{t("posterText")}<input id="poster-text" value={posterText} onChange={(e) => setPosterText(e.target.value)} /></label>
+        <Selector id="publish-subtitles" label={t("publishSubtitles")} value={sidecar} onChange={(x) => setSidecar(x ?? "")} options={[{ value: "", label: t("publishNone") }, { value: "srt", label: "SRT" }, { value: "vtt", label: "VTT" }]} />
+        {building && <ProgressBar id="publish-progress" label={t("publishBuilding")} max={1} value={job?.progress ?? 0} />}
+        {job?.error && <div role="status">{job.error.message}{job.error.hint && ` · ${job.error.hint}`}</div>}
+        {job?.url && <a id="publish-download" href={job.url} download>{t("publishDownload", job.result?.revision)}</a>}
+        <div className="dactions">
+          {job?.status === "running" && <Button label={t("cancel")} onClick={() => { api(`/api/jobs/${job.id}/cancel`).catch(fail); }} />}
+          <Button id="publish-build" type="submit" variant="primary" icon={ico(Download)} label={t("publishBuild")} isDisabled={building || !title.trim() || !st.S?.duration} />
+        </div>
+      </form>}
     </Dialog>
   );
 }

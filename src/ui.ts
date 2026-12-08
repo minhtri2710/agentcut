@@ -26,7 +26,7 @@ const MIME: Record<string, string> = {
   ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska", ".gif": "image/gif",
   ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".json": "application/json",
   ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
-  ".fcpxml": "application/xml", ".otio": "application/json",
+  ".fcpxml": "application/xml", ".otio": "application/json", ".zip": "application/zip",
 };
 /** The largest file /api/upload takes, in MB: AGENTCUT_UPLOAD_MAX_MB, default 4096 (a long 4K phone or camera clip), 0 = no limit. A drop past it is
  *  refused, so one wrong file cannot fill the disk the project is on; a file of any size can still be imported by its path. */
@@ -173,6 +173,19 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         return json(res, 200, { ok: true, ...(await api.placedAt(root, String(body.id), t)) });
       }
       if (path === "/api/render") return json(res, 200, { ok: true, ...render(body) });
+      if (path === "/api/publish-kit") {
+        if (Object.hasOwn(body, "output") || Object.hasOwn(body, "zip"))
+          throw new EditError("the publish panel always writes a new ZIP under renders/", "unknown_field", "omit output and zip");
+        let last = 0;
+        const job = runner.start({
+          kind: "publish_kit",
+          run: (progress, signal) => api.publishKit(root, { ...body, zip: true } as Parameters<typeof api.publishKit>[1], signal, progress),
+          onProgress: (j) => { if (Date.now() - last > 200) { last = Date.now(); broadcast("job", j); } },
+          onDone: (j, r) => { j.url = fileUrl((r as Awaited<ReturnType<typeof api.publishKit>>).zip!); broadcast("job", j); },
+          onError: (j) => broadcast("job", j),
+        });
+        return json(res, 200, { ok: true, ...job.record });
+      }
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(body.allow_download === true) });
     }
     json(res, 404, { ok: false, error: { code: "not_found", message: `${req.method} ${path}` } });

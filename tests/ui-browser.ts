@@ -939,6 +939,26 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await js(`[$("msg").textContent, $("out").textContent.slice(0, 300)]`));
     await lang("en");
   }
+  {
+    await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    await click("#exportb");
+    await pick(`$("export-mode")`, "Publish kit");
+    await typeIn(`$("publish-title")`, "Reviewed in browser");
+    await typeIn(`$("publish-tags")`, "local, video");
+    await click("#poster-playhead");
+    check("publish panel picks the current playhead and fits inside the viewport", await js(`$("poster-time").value !== "" && $("export").getBoundingClientRect().bottom <= innerHeight`));
+    await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await until("publish closed", `!$("export").open`);
+    await click("#exportb");
+    check("publish draft survives Escape and reopening the dialog", await until("publish draft", `$("publish-title")?.value === "Reviewed in browser" && $("publish-tags").value === "local, video"`));
+    await typeIn(`$("poster-time")`, "0.25s");
+    await click("#publish-build");
+    check("publish panel links the completed local ZIP for download", await until("publish download", `$("publish-download")?.hasAttribute("download") && $("publish-download").href.endsWith("/publish-kit.zip")`, 120_000));
+    await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await viewport(1440);
+  }
   console.log("review and history panels");
   {
     await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Blink", at: 0.3, duration: 0.2, id: "blink" }]);
