@@ -463,6 +463,7 @@ export class FrameSource {
   private passEnd = Infinity; // a loop clip: the last slot of the pass the running stream reads (Infinity: it is the un-sought looping stream, which wraps by itself)
   private dry = false; // a loop clip: the running stream ended before its pass did, so the slots up to the pass's end hold `hold`
   private hold: Buffer | null = null;
+  private sparse?: { slots: number[]; next: number; last: number; frame?: Buffer };
   constructor(private o: SourceOpts) {
     if (!Number.isFinite(o.rate) || o.rate <= 0) throw new EditError(`frame rate must be a number > 0, got ${JSON.stringify(o.rate)}`, "bad_media", "check the asset's fps in project.json");
     // a pass of a loop ends at the picture's length: without it there is no slot where a pass ends (a freeze reads no pass)
@@ -534,7 +535,7 @@ export class FrameSource {
    *  A stream whose first frame is later than its slot grid (a read with no seek, or a seek in a format whose seek can land after the target) is filled back with that frame,
    *  from a whole number of slots before the slot, which keeps the grid's phase. A loop clip's stream reads the pass of its first slot and no loop, except `unsought`: a read from the file's start
    *  (no seek, so ffmpeg's loop restarts at 0) that carries on through the passes after. */
-  private args(k: number, mode: "stream" | "still" | "tail" | "reach", at?: number, unsought = false): string[] {
+  private args(k: number, mode: "stream" | "still" | "tail" | "reach", at?: number, unsought = false, samples?: number[]): string[] {
     // still: the first frame only, as a forward clip (a freeze holds the frame the clip's first slot shows). tail: the clip read to the end of the picture without looping,
     // from at most two slots before it, whose last frame is the one a running clip holds there. reach: the still at source time `at` (default: a loop clip's in-point inside one pass),
     // with no wrap, to see whether the file really holds that stretch.
@@ -551,18 +552,21 @@ export class FrameSource {
     const slots = reverse // reverse buffers the whole segment, so it always streams from its start and keeps the slots of the clip
       ? [`trim=start=${(-0.25 / r).toFixed(6)}:end=${((Math.round((o.segLen ?? 1) * r) - 0.25) / r).toFixed(6)}`, "reverse"]
       : [`trim=start=${((k - 0.25) / r).toFixed(6)}`];
+    // The fps filter's time base is one tick per slot. Select on those exact ticks before scaling.
     a.push("-noaccurate_seek", "-copyts", ...(sought ? ["-ss", ss.toFixed(6)] : []), ...this.input, "-an", "-sn",
-      "-vf", ["settb=1/1000000", `setpts=PTS+(${shift.toFixed(6)})/TB`, `fps=${r}${mode === "tail" ? `:${FPS_END}` : ""}${fill}`, ...slots, ...this.vf].join(","));
+      "-vf", ["settb=1/1000000", `setpts=PTS+(${shift.toFixed(6)})/TB`, `fps=${r}${mode === "tail" ? `:${FPS_END}` : ""}${fill}`, ...slots,
+        ...(samples ? [`select='${samples.map((n) => `eq(pts,${n})`).join("+")}'`] : []), ...this.vf].join(","));
     if (reverse) a.push("-to", ((o.segLen ?? 1) - 0.25 / r).toFixed(6));
     a.push("-fps_mode", "passthrough");
     if (mode === "still" || mode === "reach") a.push("-frames:v", "1");
+    else if (samples) a.push("-frames:v", String(samples.length));
     return [...a, "-f", "rawvideo", "-pix_fmt", "rgba", "-"];
   }
 
   /** The in-point the tail is read from: the clip's own, or two slots before the end of the picture when the clip starts later (its grid holds no slot of the picture then). */
   private tailIn(end: number) { return Math.max(0, Math.min(this.o.srcIn ?? 0, end - 2 / this.o.rate)); }
 
-  private spawnAt(k: number) {
+  private spawnAt(k: number, samples?: number[]) {
     this.stop();
     this.passEnd = Infinity; this.dry = false; this.hold = null;
     let unsought = false;
@@ -571,7 +575,7 @@ export class FrameSource {
       unsought = k === this.passStart(n) && this.fillsPass();
       if (!unsought) this.passEnd = this.passStart(n + 1) - 1;
     }
-    this.proc = this.ffmpeg(this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought));
+    this.proc = this.ffmpeg(this.args(this.o.reverse ? 0 : k, "stream", undefined, unsought, samples));
     const proc = this.proc;
     if (!this.lengthCheck) { this.lengthCheck = this.checkLoopLength(); this.lengthCheck.catch(() => {}); } // awaited by readAt; this keeps a read that fails first from leaving it unhandled
     // Decoder text printed before the first frame is out belongs to the frames decoded ahead of the first slot (after a seek into a format whose seek can land mid-GOP, they miss their references)
@@ -700,9 +704,38 @@ export class FrameSource {
     const o = this.o;
     if (o.kind === "image") return (this.still ??= (await this.decodeStill())!);
     if (o.freeze) return (this.still ??= await this.frozenFrame());
+    if (this.sparse) {
+      const frame = await this.readSample(Math.max(0, Math.round(u * o.rate)));
+      if (frame) return frame;
+    }
     const frame = await this.readFrame(u);
     await this.lengthCheck; // started beside the first spawn: no frame of a loop source is handed out before its length is known to hold
     return frame;
+  }
+
+  /** Filter out unrequested slots before scaling or piping RGBA. Only used by the review compositor. */
+  reviewSamples(offsets: number[]) {
+    const o = this.o;
+    if (this.proc || o.kind !== "video" || this.hw || o.reverse || o.loop || o.freeze || o.filters?.length || !seeksBefore(o.facts!.format)) return;
+    const slots = [...new Set(offsets.map((u) => Math.max(0, Math.round(u * o.rate))))].sort((a, b) => a - b);
+    if (slots.length >= 2 && slots.length <= 128) this.sparse = { slots, next: 0, last: -1 };
+  }
+
+  private async readSample(k: number) {
+    const sample = this.sparse!;
+    if (k === sample.last) return sample.frame;
+    if (k === sample.slots[sample.next]) {
+      if (!this.stream || (k - sample.last) / this.o.rate > 5) {
+        let end = sample.next + 1;
+        while (end < sample.slots.length && (sample.slots[end] - sample.slots[end - 1]) / this.o.rate <= 5) end++;
+        this.spawnAt(k, sample.slots.slice(sample.next, end));
+      }
+      const frame = await this.stream!.read();
+      if (frame) { sample.last = k; sample.next++; return sample.frame = frame; }
+    }
+    // A missing sample (e.g. past the picture's end) uses the ordinary decode and tail rules.
+    this.stop();
+    this.sparse = undefined;
   }
 
   private async readFrame(u: number): Promise<Buffer> {

@@ -7,7 +7,7 @@ import { EditError, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "no-contrast", "allow-download"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
@@ -23,7 +23,7 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              (undo needs no revision only while project.json is damaged; prepare takes none)
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
 Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
-Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
+Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--no-contrast] [--quiet]
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
 Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
              separate_audio need; preview and render fail with code not_prepared until it ran, audio-only renders only for missing stems)
@@ -241,7 +241,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
       case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides }); break;
       case "captions": case "export-captions": res = api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined }); break;
-      case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
+      case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], contrast: !f["no-contrast"], signal,
         progress }); break;
       case "audio": res = await api.audioCheck(P, { source: f.source ?? pos[0], spectrogram: f.spectrogram, start: f.start, end: f.end, width: num(f.width, "--width"), minSilence: num(f["min-silence"], "--min-silence"), out: f.output, signal }); break;
       case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width") }); break;

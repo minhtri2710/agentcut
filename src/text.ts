@@ -122,7 +122,8 @@ export function layout(text: string, style: TextStyle, maxWidth: number) {
   return { lines, width: Math.max(1, ...lines.map((l) => l.w)), lh, asc, glyphH: asc + desc, count: idx };
 }
 
-export interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
+export type TextPass = "backing" | "glyphs";
+export interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string; pass?: TextPass }
 
 const bgPad = (style: TextStyle) => (style.bg ? (style.bg.padding !== undefined ? Number(style.bg.padding) * style.k : 0.35 * style.size) : 0);
 
@@ -147,7 +148,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   const W = Math.ceil(L.width + 2 * margin + 2), H = Math.ceil(textH + 2 * margin + 2);
   const cv = createCanvas(W, H);
   const ctx = cv.getContext("2d");
-  if (bg) {
+  if (bg && o.pass !== "glyphs") {
     const r = bg.radius !== undefined ? Number(bg.radius) * style.k : 0.2 * style.size;
     ctx.fillStyle = css(bg.color ?? "#000000aa");
     ctx.beginPath();
@@ -186,7 +187,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
       }
       let color = fill;
       if (o.activeWord != null && w.i === o.activeWord) {
-        if (hlBg) {
+        if (hlBg && o.pass !== "glyphs") {
           const p = 0.12 * style.size;
           ctx.fillStyle = hlBg;
           ctx.beginPath();
@@ -207,6 +208,10 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
       } else mode === "fill" ? ctx.fillText(r.s, r.x, r.y) : ctx.strokeText(r.s, r.x, r.y);
     }
   };
+  if (o.pass === "glyphs") {
+    drawRuns("fill", "white");
+    return cv;
+  }
   ctx.lineWidth = style.strokeW * 2;
   if (gl) {
     ctx.save(); ctx.shadowColor = gl.color; ctx.shadowBlur = gl.blur;
@@ -215,11 +220,12 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   }
   if (sh) {
     ctx.save(); ctx.shadowColor = sh.color; ctx.shadowBlur = sh.blur; ctx.shadowOffsetX = sh.x; ctx.shadowOffsetY = sh.y;
+    if (o.pass === "backing") { ctx.translate(W * 2, 0); ctx.shadowOffsetX -= W * 2; }
     if (style.strokeW) drawRuns("stroke"); else drawRuns("fill");
     ctx.restore();
   }
   if (style.strokeW) drawRuns("stroke");
-  drawRuns("fill");
+  if (o.pass !== "backing") drawRuns("fill");
   return cv;
 }
 

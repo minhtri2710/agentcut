@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -966,6 +966,46 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("Run review lists the findings, a text too short to read among them", await until("findings", `!!${short}`, 60_000), await js(`$("review").textContent.slice(0, 300)`));
     await js(`${short}.click()`);
     check("  clicking a finding selects its clip and seeks to its time", await until("finding selected", `$("selinfo").textContent.indexOf("blink on ") === 0`) && Math.abs(await nowT() - 0.3) < 0.02, await js(`[$("selinfo").textContent, $("time").textContent]`));
+    check("  new finding shows a loaded evidence thumbnail", await until("evidence thumbnail",
+      `${short}.dataset.status === "new" && ${short}.querySelector("img").naturalWidth > 0`));
+    await js(`$("insp").value += " "; ${short}.querySelector("button").focus()`);
+    await press("Enter", "Enter", 36);
+    check("  evidence is keyboard accessible", await js(`document.activeElement === ${short}.querySelector("button")`) && Math.abs(await nowT() - 0.3) < 0.02);
+    check("  seeking back to the selected finding preserves the clip JSON draft", await js(`$("insp").value.endsWith(" ")`));
+    await js(`$("insp").value = $("insp").value.trimEnd()`);
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { duration: 1.2 } }]);
+    await until("blink extended", atRev(load().revision));
+    await click("#runreview");
+    check("  the next review keeps the old thumbnail on the resolved finding", await until("resolved blink",
+      `${short}?.dataset.status === "resolved" && ${short}.querySelector("img").naturalWidth > 0`, 60_000));
+    await click("#tab-media");
+    await viewport(1024, 768);
+    await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await until("compact review shown", `innerWidth === 1024 && innerHeight === 768 && $("compactreview").offsetWidth > 0 && $("left").offsetWidth === 0`);
+    await js(`$("compactreview").focus()`);
+    await ENTER();
+    check("  at 1024×768 the Review button opens the same findings and focuses Run review",
+      await until("compact review open", `$("compactreview").getAttribute("aria-expanded") === "true" && $("left").offsetWidth > 0 &&
+        document.activeElement === $("runreview") && ${short}.dataset.status === "resolved" && document.documentElement.scrollWidth <= innerWidth`));
+    await press("Escape", "Escape", 27);
+    check("  Escape closes compact Review and returns keyboard focus to its button",
+      await until("compact review closed", `$("compactreview").getAttribute("aria-expanded") === "false" && $("left").offsetWidth === 0 && document.activeElement === $("compactreview")`));
+    await page("Emulation.setEmulatedMedia", { features: [] });
+    await viewport(1440);
+    await click("#tab-review");
+    await clickClip("rb1");
+    await click("#itab-more");
+    await until("rb1 inspector", `$("selinfo").textContent.startsWith("rb1 on ") && !!$("f-opacity")`);
+    await typeIn(`$("f-opacity")`, "2");
+    await until("rejected opacity", `$("msg").className === "err" && $("msg").textContent.includes("opacity") && $("cform").textContent.includes("Save failed")`);
+    await seekTo(0.6);
+    await js(`${short}.querySelector("button").click()`);
+    check("  Review seeks without discarding a rejected inspector field draft", Math.abs(await nowT() - 0.3) < 0.02 &&
+      await js(`$("selinfo").textContent.startsWith("rb1 on ") && $("f-opacity").value === "2" && $("msg").textContent.includes("before selecting another clip")`));
+    await typeIn(`$("f-opacity")`, "");
+    await js(`${short}.querySelector("button").click()`);
+    check("  clearing the field draft lets Review select the finding's clip", await until("finding selected after clearing field", `$("selinfo").textContent.startsWith("blink on ")`));
+    await click("#itab-basic");
     await applyLatest(dir, [{ op: "add_marker", t: 0.41, label: "p1" }]);
     await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }]);
     await until("markers seen", atRev(load().revision));

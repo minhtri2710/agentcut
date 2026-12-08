@@ -333,8 +333,8 @@ export async function motion(project: string | undefined, o: { start?: number | 
   return { images, strips: r.strips };
 }
 
-/** Editorial lint with times: unsafe/short text, text over faces, shot lengths, off-beat cuts, black frames + validation warnings. */
-export async function review(project: string | undefined, o: { beats?: number[] | string; minShot?: number; maxShot?: number; cps?: number; black?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) {
+/** Editorial lint with versioned findings, evidence and suggested next calls. */
+export async function review(project: string | undefined, o: { beats?: number[] | string; minShot?: number; maxShot?: number; cps?: number; black?: boolean; contrast?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) {
   inRange("min_shot", o.minShot, 0);
   inRange("max_shot", o.maxShot, 0, Infinity, { open: true });
   inRange("cps", o.cps, 0, Infinity, { open: true });
@@ -345,7 +345,9 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   p.requireValid(tl);
   const { review: rv } = await inspectMod();
   const beats = typeof o.beats === "string" && o.beats !== "music" ? o.beats.split(",").map((x) => M.parseTime(x)) : o.beats as number[] | "music" | undefined;
-  return rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues });
+  const { written, ...result } = await rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues });
+  if (written.length) CACHE.capPreviews(p, ...written);
+  return result;
 }
 
 const INTERCHANGE: Record<string, "fcpxml" | "otio"> = { ".fcpxml": "fcpxml", ".otio": "otio" };

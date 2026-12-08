@@ -6,21 +6,30 @@ import { api } from "./api.ts";
 import { hist } from "./history.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
-import { fail } from "./messages.ts";
-import { changed, findClip, openPath, select, st } from "./state.ts";
+import { fail, show } from "./messages.ts";
+import { changed, findClip, inspectorDirty, openPath, select, st } from "./state.ts";
 import type { ApiError, Dict, HistoryEntry } from "./types.ts";
 import { seek } from "./viewer.tsx";
 
 function runReview() {
-  st.review = { busy: true }; changed();
-  api("/api/review").then((r) => { st.review = { busy: false, result: r }; changed(); }, (e: ApiError) => { st.review = null; changed(); fail(e); });
+  const previous = st.review?.result;
+  st.review = { busy: true, result: previous }; changed();
+  api("/api/review").then((r) => { st.review = { busy: false, result: r }; changed(); }, (e: ApiError) => {
+    st.review = { busy: false, result: previous }; changed(); fail(e);
+  });
 }
 
 /** a finding: the playhead goes to its time, and its clip (on the timeline, not inside a compound) is selected */
 function goTo(f: Dict) {
+  const time = f.evidence?.t ?? f.t, clip = f.evidence?.clip_id ?? f.id;
+  if (time !== undefined) seek(time);
+  if (!clip || (!st.path.length && clip === st.sel)) return;
+  if (inspectorDirty()) {
+    show("err", t("reviewDraft"));
+    return;
+  }
   if (st.path.length) openPath([]);
-  if (f.t !== undefined) seek(f.t);
-  if (f.id && findClip(f.id)) select(f.id);
+  if (findClip(clip)) select(clip);
 }
 
 export function Review() {
@@ -30,16 +39,23 @@ export function Review() {
       <div className="row">
         <Button id="runreview" size="sm" variant="primary" icon={ico(ListChecks)} label={rv && rv.busy ? t("reviewing") : t("runReview")} isLoading={!!(rv && rv.busy)} isDisabled={!st.S} onClick={runReview} />
       </div>
-      {r && <div className="mut">{(r.clean ? t("clean") : t("findingsN", r.findings.length)) + " · " + t("forRevision", r.revision)}{st.S && st.S.revision !== r.revision ? " · " + t("staleReview") : ""}</div>}
+      {r && <div className="mut" role="status">{(r.clean ? t("clean") : t("findingsN", r.findings.length)) + " · " + t("forRevision", r.revision)}{st.S && st.S.revision !== r.revision ? " · " + t("staleReview") : ""}</div>}
       {r && r.clean && <EmptyState isCompact icon={ico(CircleCheck)} title={t("clean")} />}
       {r && (
         <ul id="findings">
-          {r.findings.map((f: Dict, i: number) => (
-            <li key={i} data-type={f.type} onClick={() => goTo(f)} title={f.hint || ""}>
-              <div className="row"><Badge variant="warning" label={f.type} /><span className="mut mono">{(f.t !== undefined ? f.t.toFixed(2) + " s" : "") + (f.id ? " · " + f.id : "")}</span></div>
-              <div>{f.message}</div>
+          {(["new", "unchanged", "resolved", "not_compared"] as const).flatMap((status) => r.diff[status].map((f: Dict, i: number) => (
+            <li key={status + i} data-type={f.type} data-status={status} onClick={() => goTo(f)}>
+              <button type="button" className="review-finding" title={f.hint || ""}>
+                {f.evidence?.url && <img src={f.evidence.url} alt="" loading="lazy" />}
+                <span className="review-detail">
+                  <span className="row"><Badge variant={status === "resolved" ? "success" : "warning"} label={f.type} />
+                    <span className="mut">{t(status === "new" ? "reviewNew" : status === "resolved" ? "reviewResolved" : status === "unchanged" ? "reviewUnchanged" : "reviewNotCompared")}</span></span>
+                  <span className="mut mono">{(f.t !== undefined ? f.t.toFixed(2) + " s" : "") + (f.evidence?.clip_id ? " · " + f.evidence.clip_id : "")}</span>
+                  <span>{f.message}</span>
+                </span>
+              </button>
             </li>
-          ))}
+          )))}
         </ul>
       )}
     </div>

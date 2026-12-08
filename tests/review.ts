@@ -499,6 +499,145 @@ console.log("review: a cancelled review stops, progress is reported, findings do
   check("a review cancelled before it starts, with a text layer to measure, fails with aborted", (await api.review(RP, { signal: pre.signal }).catch((x) => x))?.code === "aborted");
 }
 
+console.log("review: history, rendered text contrast and speech pacing");
+{
+  const d = join(tmp, "review-memory");
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", color: "#ffffff", duration: 8 },
+    { op: "add_clip", track: "text", text: "White on white", id: "title", duration: 7, y: "35%" },
+    { op: "add_clip", track: "text", text: "B", id: "blink-review", at: 7, duration: 0.2 },
+    { op: "add_captions", id: "spoken", style: "line", color: "#ffffff", background: "#000000", words: [
+      { text: "one", start: 0.5, end: 1.2 }, { text: "two", start: 3.2, end: 4 }, { text: "three", start: 5, end: 6 },
+    ] },
+  ]);
+  const a = await api.review(d, { black: false });
+  const contrast = a.findings.find((f) => f.type === "low_text_contrast" && f.id === "title");
+  check("first review returns crop evidence and marks findings new, without a timeline write",
+    !!contrast?.evidence?.path && contrast.evidence.kind === "crop" && contrast.evidence.clip_id === "title"
+    && readFileSync(contrast.evidence.path).subarray(0, 2).equals(Buffer.from([0xff, 0xd8]))
+    && a.diff.previous_revision === null && a.diff.new.length === a.findings.length && a.revision === (await api.info(d)).revision, a);
+  const evidence = new Set(a.findings.flatMap((f) => f.evidence?.path ? [basename(f.evidence.path)] : []));
+  const images = readdirSync(join(d, "previews", "review"));
+  check("review writes only evidence it returns, not superseded crops or unflagged samples", images.length === evidence.size && images.every((f) => evidence.has(f)), images);
+  check("caption box protects glyph contrast and their word timing reports slow speech and pauses",
+    !a.findings.some((f) => f.type === "low_text_contrast" && f.id === "spoken")
+    && a.pacing.some((p) => p.source === "captions" && p.windows.some((w) => w.wpm < 100))
+    && a.findings.some((f) => f.type === "long_pause" && f.t === 1.2 && f.end === 3.2), a);
+  const suggestion = a.suggestions.find((s) => s.finding === "low_text_contrast");
+  check("contrast fix is an applicable project- and revision-scoped op", suggestion?.tool === "apply_ops" &&
+    (suggestion.args as any).project === d && (suggestion.args as any).revision === a.revision, suggestion);
+  if (suggestion) await applyLatest(d, (suggestion.args as any).ops);
+  const b = await api.review(d, { black: false });
+  check("review persists the previous revision and resolves a contrast issue without forgetting existing findings",
+    b.revision === a.revision + 1 && b.diff.previous_revision === a.revision && b.diff.resolved.some((f) => f.id === "title" && f.type === "low_text_contrast")
+    && b.diff.unchanged.some((f) => f.id === "blink-review" && f.type === "text_too_short")
+    && !b.findings.some((f) => f.id === "title" && f.type === "low_text_contrast"), b);
+  const disabled = await api.review(d, { black: false, contrast: false });
+  check("different review coverage is not used as a comparison baseline", disabled.diff.previous_revision === null && !disabled.checked.contrast.enabled, disabled.diff);
+}
+{
+  const d = join(tmp, "review-caption-pages");
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  const words = [{ text: "Repeat", start: 0.5, end: 1 }, { text: "Repeat", start: 2.5, end: 3 }];
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", color: "#b0b0b0", duration: 2 },
+    { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 2, id: "second" },
+    { op: "add_captions", id: "repeat", words, duration: 4, max_words: 1, style: "line", color: "#ffffff",
+      stroke: { color: "#ffffff", width: 1 }, font_size: 64, y: "50%" },
+  ]);
+  const opts = { black: false };
+  const low = (f: { type: string; id?: string }) => f.type === "low_text_contrast" && f.id === "repeat";
+  const first = await api.review(d, opts);
+  await applyLatest(d, [{ op: "update_clip", id: "second", set: { color: "#ffffff" } }]);
+  const second = await api.review(d, opts);
+  check("a worse second caption page does not resolve the first failing page, even with identical text",
+    first.findings.filter(low).length === 1 && second.findings.filter(low).length === 2 &&
+      second.diff.unchanged.filter(low).length === 1 && second.diff.new.filter(low).length === 1 && !second.diff.resolved.some(low),
+    { first: first.findings.filter(low), second: second.findings.filter(low), resolved: second.diff.resolved.filter(low) });
+  await applyLatest(d, [{ op: "update_clip", id: "repeat", set: { words: words.map((w) => ({ ...w, start: w.start + 0.3, end: w.end + 0.3 })) } }]);
+  const retimed = await api.review(d, opts);
+  check("retiming every word keeps both same-text caption page failures unchanged",
+    retimed.diff.unchanged.filter(low).length === 2 && !retimed.diff.new.some(low) && !retimed.diff.resolved.some(low),
+    { unchanged: retimed.diff.unchanged.filter(low), resolved: retimed.diff.resolved.filter(low) });
+}
+{
+  const d = join(tmp, "review-caption-budget");
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  const word = (i: number) => ({ text: "Word", start: i, end: i + 0.5 });
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", id: "backdrop", color: "#ffffff", duration: 81 },
+    { op: "add_captions", id: "pages", style: "line", color: "#ffffff", stroke: { color: "#ffffff", width: 1 },
+      font_size: 64, y: "50%", duration: 81, max_words: 1, words: [word(80)] },
+  ]);
+  const opts = { black: false };
+  const a = await api.review(d, opts);
+  await applyLatest(d, [{ op: "update_clip", id: "backdrop", set: { color: "#000000" } },
+    { op: "update_clip", id: "pages", set: { words: Array.from({ length: 81 }, (_, i) => word(i)) } }]);
+  const b = await api.review(d, opts);
+  const low = (f: { type: string; id?: string; t: number }) => f.type === "low_text_contrast" && f.id === "pages" && f.t >= 80;
+  const warm = await api.review(d, opts);
+  check("an unsampled caption page is not resolved by checking other pages, including on a warm review",
+    a.findings.some(low) && b.checked.contrast.clips.includes("pages") && b.checked.contrast.samples === 80
+      && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && warm.diff.not_compared.some(low),
+    { initial: a.findings.filter(low), coverage: b.checked.contrast, deferred: b.diff.not_compared.filter(low), warm: warm.diff.not_compared.filter(low) });
+  await applyLatest(d, [{ op: "move_clip", id: "pages", at: 100 }]);
+  const moved = await api.review(d, opts);
+  check("moving the captions leaves the unsampled page deferred even when none of its old timeline position is visible",
+    moved.checked.contrast.samples === 80 && moved.diff.not_compared.some(low) && !moved.diff.resolved.some(low),
+    { coverage: moved.checked.contrast, deferred: moved.diff.not_compared.filter(low), resolved: moved.diff.resolved.filter(low) });
+  await applyLatest(d, [{ op: "trim_clip", id: "pages", trim_start: 2 },
+    { op: "add_clip", track: "text", text: "Other samples", at: 102, duration: 2, y: "25%" }]);
+  const head = await api.review(d, opts);
+  check("head trimming keeps the moved unsampled page deferred after its word times are shifted",
+    head.checked.contrast.samples === 80 && head.diff.not_compared.some(low) && !head.diff.resolved.some(low),
+    { coverage: head.checked.contrast, deferred: head.diff.not_compared.filter(low), resolved: head.diff.resolved.filter(low) });
+  await applyLatest(d, [{ op: "trim_clip", id: "pages", trim_end: 1 }]);
+  const trimmed = await api.review(d, opts);
+  check("tail trimming off the previously flagged caption page resolves its deferred contrast finding",
+    trimmed.diff.resolved.some(low) && !trimmed.diff.not_compared.some(low), trimmed.diff.resolved.filter(low));
+}
+{
+  const d = join(tmp, "review-transcript");
+  api.create(d, { width: 320, height: 240, fps: 30 });
+  await applyLatest(d, [{ op: "add_clip", track: "main", src: join(m, "av.mp4"), id: "speech", in: 0.5, speed: 0.5, duration: 6 }]);
+  const files = await import("../src/transcript-cache.ts");
+  const paths = files.transcriptFiles(d, join(m, "av.mp4"), "en")!;
+  files.saveTranscript(d, paths, { language: "en", words: [
+    { text: "one", start: 0.75, end: 1.0 }, { text: "two", start: 2.3, end: 2.55 }, { text: "three", start: 2.75, end: 3.0 },
+  ] });
+  const r = await api.review(d, { black: false });
+  const pause = r.findings.find((f) => f.type === "long_pause");
+  check("pacing uses a cached transcript without an ASR run and maps media trim and speed to timeline time",
+    r.pacing.some((p) => p.clip_id === "speech" && p.source === "transcript")
+    && pause?.id === "speech" && pause.t === 1 && pause.end === 3.6 && pause.fix?.op === "remove_range" && !!pause.evidence?.path, r);
+  const setMuted = (muted: boolean) => applyLatest(d, [{ op: "update_clip", id: "speech", set: { muted } }]);
+  const hasPause = (issues: typeof r.findings) => issues.some((f) => f.type === "long_pause" && f.id === "speech");
+  await setMuted(true);
+  const muted = await api.review(d, { black: false });
+  await applyLatest(d, [{ op: "add_marker", t: 1 }]);
+  const stillMuted = await api.review(d, { black: false });
+  await setMuted(false);
+  const unmuted = await api.review(d, { black: false });
+  check("unchecked pacing stays in the baseline across revisions and is unchanged when checked again",
+    hasPause(muted.diff.not_compared) && hasPause(stillMuted.diff.not_compared) && hasPause(unmuted.diff.unchanged)
+      && !hasPause(unmuted.diff.new), { muted: muted.diff, stillMuted: stillMuted.diff, unmuted: unmuted.diff });
+  await applyLatest(d, [{ op: "add_captions", id: "partly-covered", words: [
+    { text: "one", start: 1, end: 1.2 }, { text: "two", start: 3.6, end: 4 },
+    { text: "three", start: 6.2, end: 6.4 }, { text: "four", start: 8, end: 8.4 },
+  ] }]);
+  const partial = await api.review(d, { black: false });
+  const captionPauses = partial.findings.filter((f) => f.type === "long_pause" && f.id === "partly-covered");
+  check("caption pacing reports the pause after the transcript-backed clip but neither duplicates nor bridges its coverage",
+    partial.pacing.some((p) => p.clip_id === "partly-covered" && p.source === "captions") &&
+    captionPauses.length === 1 && captionPauses[0].t === 6.4 && captionPauses[0].end === 8, captionPauses);
+  await applyLatest(d, [{ op: "trim_clip", id: "partly-covered", duration: 8.1 }]);
+  const clipped = await api.review(d, { black: false });
+  const clippedPauses = clipped.findings.filter((f) => f.type === "long_pause" && f.id === "partly-covered");
+  check("a caption word still counts for pacing when its visible tail trim falls before its midpoint",
+    clippedPauses.length === 1 && clippedPauses[0].t === 6.4 && clippedPauses[0].end === 8, clippedPauses);
+}
+
 console.log("review: the black-frame scan remembers each source frame and reads each source once, in order");
 {
   const { Project } = await import("../src/project.ts");

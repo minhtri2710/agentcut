@@ -2,6 +2,7 @@
 import { createCanvas } from "@napi-rs/canvas";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
+import { join } from "node:path";
 import * as AN from "./analyze.ts";
 import { loadDarkMemo, saveDarkMemo } from "./cache.ts";
 import { ffmpegVersion, HWACCEL, HW_DECODE_MIN, type FrameSource } from "./media.ts";
@@ -10,6 +11,9 @@ import {
 } from "./model.ts";
 import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, reviewScale, tileSize } from "./render.ts";
 import { cachedFaces } from "./ops-vision.ts";
+import { rememberReview, reviewSuggestions } from "./review-memory.ts";
+import { reviewPacing } from "./review-pacing.ts";
+import { readReviewFile, reviewFrames, reviewFrameKey, writeReviewFile } from "./review-visual.ts";
 import { safeZones } from "./safe.ts";
 import { VERSION } from "./version.ts";
 
@@ -61,11 +65,18 @@ export async function motionStrips(tl: Timeline, root: string, windows: Window[]
 
 // ------------------------------------------------------------------ review
 export interface ReviewOpts {
-  beats?: number[] | "music"; minShot?: number; maxShot?: number; cps?: number; black?: boolean; issues?: Issue[]; signal?: AbortSignal;
+  beats?: number[] | "music"; minShot?: number; maxShot?: number; cps?: number; black?: boolean; contrast?: boolean; issues?: Issue[]; signal?: AbortSignal;
   progress?: (done: number, total: number) => void; // black-frame samples taken of all to take
   stats?: ScanStats; // filled with how the black-frame samples were answered
 }
-export interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string } // text_ids: black_frames only, the text and captions clips over the stretch
+export interface Finding {
+  type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string; wpm?: number; ratio?: number;
+  picture_id?: string;
+  caption_page_words?: string[];
+  caption_page_key?: string;
+  evidence?: { clip_id: string | null; t: number; path: string | null; kind: "preview" | "crop" };
+  fix?: { op: string; id: string; start: number; end: number };
+}
 
 /** Beat times on the timeline: explicit list, "music" (analyse the music-role tracks' clips), else markers named beat*. */
 async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: AbortSignal): Promise<{ beats: number[]; from: string }> {
@@ -86,6 +97,7 @@ async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: Abor
 
 /** Review a resolved, absolutized timeline. Returns findings sorted by time. */
 export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
+  o.signal?.throwIfAborted();
   resolve(tl);
   const W = tl.settings.width, H = tl.settings.height, T = totalDuration(tl), fps = Number(tl.settings.fps) || 30;
   const out: Finding[] = [];
@@ -124,7 +136,6 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
   // text: reading time + safe area (boxes measured by the renderer's own layout at a small scale)
   const cps = o.cps ?? 15;
   const r = new Renderer(structuredClone(tl), root, reviewScale(W));
-  let faceChecks: { clips: number; unchecked?: { id: string; reason: string }[] } = { clips: 0 };
   try {
     const z = safeZones(W, H), [sx, sy, sw, sh] = z.title, tol = Math.max(0.5, 1 / r.k); // the preview is drawn at scale k with its height rounded to an even size: a box edge is known to one preview pixel
     const texts = r.layers.filter((L) => TEXTY.has(L.type));
@@ -154,16 +165,43 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
         }
       }
     }
-    faceChecks = await textOverFaces(tl, root, r, texts, out, o.signal);
+    const { uncheckedPairs, ...faceChecks } = await textOverFaces(tl, root, r, texts, out, o.signal);
+    const key = reviewFrameKey(r);
+    const pacing = reviewPacing(tl, root, out);
+    const black = o.black !== false && T > 0 ? reviewedBlackRuns(r, T, fps, o, key) : Promise.resolve([]);
+    const visual = reviewFrames(r, out, o.contrast !== false, black, key, o.signal);
+    const [result] = await Promise.allSettled([visual, black]); // reap both compositors even if either fails
+    if (result.status === "rejected") throw result.reason;
+    const { written, checked, visibleCaptionWords, ...contrast } = result.value;
+    o.signal?.throwIfAborted();
+    out.sort((a, b) => a.t - b.t);
+    const counts: Record<string, number> = {};
+    for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
+    const diff = rememberReview(tl, root, o, out, checked, visibleCaptionWords, new Set(pacing.map((p) => p.clip_id)), uncheckedPairs);
+    return { revision: tl.revision, clean: !out.length, findings: out, counts, diff, suggestions: reviewSuggestions(tl, root, T, diff), pacing, written,
+      checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false,
+        faces: faceChecks, contrast: { ...contrast, enabled: o.contrast !== false } } };
   } finally { await r.close(); }
+}
 
-  // black frames: sample the composite at low resolution
-  if (o.black !== false && T > 0) for (const f of await blackRuns(tl, root, T, fps, o)) out.push(f);
+const BLACK_STEP = 0.2;
 
-  out.sort((a, b) => a.t - b.t);
-  const counts: Record<string, number> = {};
-  for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
-  return { clean: !out.length, findings: out, counts, checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false, faces: faceChecks } };
+async function reviewedBlackRuns(r: Renderer, duration: number, fps: number, o: ReviewOpts, key?: string) {
+  if (!key || o.stats) return blackRuns(r.tl, r.root, duration, fps, o);
+  const file = join(r.root, ".agentcut", "cache", "review-black.json");
+  const cached = readReviewFile<{ key: string; findings: Finding[] }>(r.root, file);
+  if (cached?.key === key && Array.isArray(cached.findings)) {
+    if (o.progress) {
+      const total = Math.ceil((duration - 1e-6) / BLACK_STEP);
+      for (let n = 1; n <= total; n++) { o.signal?.throwIfAborted(); o.progress(n, total); }
+    }
+    o.signal?.throwIfAborted();
+    return cached.findings;
+  }
+  const findings = await blackRuns(r.tl, r.root, duration, fps, o);
+  o.signal?.throwIfAborted();
+  if (key === reviewFrameKey(r)) writeReviewFile(r.root, file, JSON.stringify({ key, findings }));
+  return findings;
 }
 
 /** A text box is reported over a face when their overlap is at least this share of the smaller box (a small label inside the face counts,
@@ -176,6 +214,7 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
   const trackOf = new Map<string, number>();
   tl.tracks.forEach((tr, i) => { for (const c of tr.clips) trackOf.set(c.id, i); });
   const faces = new Map<string, ReturnType<typeof cachedFaces>>(), unchecked: { id: string; reason: string }[] = [];
+  const uncheckedPairs = new Map<string, Set<string>>();
   for (const L of texts) {
     const ti = trackOf.get(L.c.id);
     if (ti === undefined) continue; // inside a compound
@@ -190,7 +229,11 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
           if ("unchecked" in f) unchecked.push({ id: u.id, reason: f.unchecked });
         }
         const f = faces.get(u.id)!;
-        if ("unchecked" in f) continue;
+        if ("unchecked" in f) {
+          if (!uncheckedPairs.has(L.c.id)) uncheckedPairs.set(L.c.id, new Set());
+          uncheckedPairs.get(L.c.id)!.add(u.id);
+          continue;
+        }
         const hits: { T: number; share: number }[] = [];
         for (let T = a + f.step / 2; T < b; T += f.step) {
           signal?.throwIfAborted();
@@ -205,12 +248,12 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
         }
         if (!hits.length) continue;
         const t0 = hits[0].T, t1 = hits[hits.length - 1].T, most = Math.max(...hits.map((h) => h.share));
-        out.push({ type: "text_over_face", t: r3(t0), end: r3(t1), id: L.c.id, message: `${L.c.id} covers up to ${Math.round(most * 100)}% of the face in ${u.id} (${t0.toFixed(2)}-${t1.toFixed(2)}s)`,
+        out.push({ type: "text_over_face", t: r3(t0), end: r3(t1), id: L.c.id, picture_id: u.id, message: `${L.c.id} covers up to ${Math.round(most * 100)}% of the face in ${u.id} (${t0.toFixed(2)}-${t1.toFixed(2)}s)`,
           hint: `move ${L.c.id} off the face (y / position / margin), or shorten it; check with preview_frame at ${t0.toFixed(2)}` });
       }
     }
   }
-  return { clips: [...faces.values()].filter((f) => !("unchecked" in f)).length, ...(unchecked.length && { unchecked }) };
+  return { clips: [...faces.values()].filter((f) => !("unchecked" in f)).length, ...(unchecked.length && { unchecked }), uncheckedPairs };
 }
 
 /** clip-local times at which a text layer's box is measured: middle (text), each caption page start */
@@ -309,7 +352,7 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
  */
 async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: ReviewOpts): Promise<Finding[]> {
   await hwDecodeWorks(tl); // before the keys are taken: a key names the decoder, and one that fell back at its first read would never be saved
-  const step = 0.2, r = new Renderer(structuredClone(tl), root, Math.min(1, 64 / tl.settings.width), true);
+  const step = BLACK_STEP, r = new Renderer(structuredClone(tl), root, Math.min(1, 64 / tl.settings.width), true);
   const dips: [number, number][] = [];
   for (const tr of visual(tl)) tr.clips.forEach((c, i) => {
     const s = c.transition && playsFrom(tr, i, PAIR) ? normAnim(c.transition, 0.5) : null;
@@ -359,6 +402,10 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
         for (const n of drawn) { o.signal?.throwIfAborted(); stats.memo++; resolved(n, memo.get(n)!); }
       } else {
         memo.clear();
+        if (drawn.length <= 128) {
+          const times = drawn.map((n) => tts[n]);
+          for (const L of r.layers) L.reviewSamples(times);
+        }
         for (const n of drawn) {
           o.signal?.throwIfAborted();
           await r.frame(tts[n]);

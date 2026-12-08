@@ -31,7 +31,9 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 4. LOOK before rendering (previews are JPEG, ~0.1 s/frame):
    - `contact_sheet` (whole video) + `preview_frame` (`guides=true` for 9:16) at the hook, every text and every transition.
    - `scopes` t (luma avg ~0.4-0.6, p90 < 0.95, cast u/v ~0) for exposure/colour.
-   - `review` (editorial lint: safe area, reading speed, shot length, off-beat cuts, black frames, `text_over_face` from cached subject analysis), `audio_check` (waveforms + mix + clipping/silences/ducking), `motion_strip` (10 frames/transition).
+   - `review` checks safe area, reading speed, shots, beats, black frames and cached faces. It returns the snapshot revision, a diff against the last compatible review, evidence paths in previews/review/, and ordered tool suggestions. Review never edits the timeline; apply suggested ops with the usual revision and author.
+   - `low_text_contrast` samples rendered glyphs against their local background (including text boxes and strokes); see checked.contrast for coverage. Disable it with CLI --no-contrast / MCP contrast=false. `slow_stretch` and `long_pause` use cached UI transcripts or caption word times; review never starts transcription. The UI Review panel shows changes and thumbnails; select a finding to jump to it.
+   - `audio_check` (waveforms + mix + clipping/silences/ducking), `motion_strip` (10 frames/transition).
 5. `render` with `draft=true` first, then final. Check `has_audio`, `contact_sheet`, `loudness` (~ -14 LUFS), `qa` (size/fps/duration/audio match + `frozen_picture`), and `warnings`.
    - Formats by extension: `.mp4` (h264|hevc), `.mov` (ProRes; transparent bg `"#00000000"` -> ProRes 4444 alpha), `.webm` (VP9, alpha ok), `.mkv`, `.gif`, audio-only `.wav/.mp3/.m4a/.flac`, or still frame `.png/.webp` at `start`.
    - Human hand-off: `export_timeline` (`.fcpxml` or `.otio`); pass `skipped` and `approximated` to the editor.

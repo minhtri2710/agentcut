@@ -1789,6 +1789,11 @@ console.log("review text_over_face");
   check("review reports the text over the face with its time range, and not the text above it",
     hits.length === 1 && hits[0].id === over && hits[0].t >= 0.5 && hits[0].end <= 2.5 && hits[0].end > hits[0].t && /vid1/.test(hits[0].message) && !!hits[0].hint
       && !hits.some((f: any) => f.id === top) && rv.checked.faces.clips === 1 && !rv.checked.faces.unchecked && nCalls("subject") === c0 + 1, { hits, checked: rv.checked });
+  await apply(F, [{ op: "update_clip", id: "vid1", set: { rotation: 10 } }]);
+  const rotated = await api.review(F, { black: false });
+  check("rotating the pictured clip leaves text-over-face unchecked rather than resolved",
+    rotated.checked.faces.unchecked?.[0]?.id === "vid1" && rotated.diff.not_compared.some((f) => f.type === "text_over_face" && f.id === over)
+      && !rotated.diff.resolved.some((f) => f.type === "text_over_face"), rotated.diff);
   // a cached analysis that decoded no frames: the clip is unchecked, the review itself still runs
   const E = join(tmp, "reel-empty-faces");
   api.create(E, { preset: "reels" });

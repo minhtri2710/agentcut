@@ -40,8 +40,14 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #main{display:grid;grid-template-columns:340px minmax(0,1fr) 320px;min-height:0;min-width:0;gap:1px;background:var(--line)}
 #left,#side,#viewer{background:var(--panel2);min-height:0;min-width:0}
 #left{display:grid;grid-template-columns:60px minmax(0,1fr)}
+#compacttools{display:none}
 @media (max-width:1240px){#main{grid-template-columns:300px minmax(0,1fr) 300px}}
-@media (max-width:1100px){#main{grid-template-columns:minmax(0,1fr) 300px}#left{display:none}}
+@media (max-width:1100px){
+  #main{grid-template-columns:minmax(0,1fr) 300px;position:relative}
+  #compacttools{display:block}
+  #left{display:none}
+  #main[data-tools-open] #left{display:grid;position:absolute;inset:0 auto 0 0;width:min(300px,100%);z-index:5;box-shadow:0 4px 20px #0008}
+}
 
 /* the tool rail: an icon over its name, CapCut's top strip turned on its side */
 #rail{display:flex;flex-direction:column;gap:2px;padding:6px 4px;border-right:1px solid var(--line);background:var(--panel);overflow:auto}
@@ -89,8 +95,12 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 
 /* review and history */
 #findings,#hundo,#hredo{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
-#findings li{background:var(--raised);border-radius:6px;padding:8px 10px;cursor:pointer;display:flex;flex-direction:column;gap:4px;border:1px solid transparent}
-#findings li:hover{border-color:var(--accent)}
+#findings li{background:var(--raised);border-radius:6px;border:1px solid transparent}
+#findings li:hover,#findings li:focus-within{border-color:var(--accent)}
+.review-finding{color:inherit;font:inherit;text-align:start;cursor:pointer;border:0;background:none;width:100%;padding:8px 10px;display:flex;align-items:flex-start;gap:8px}
+.review-finding img{width:64px;height:48px;object-fit:contain;background:var(--surface);border-radius:4px}
+.review-detail{min-width:0;display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere}
+.review-detail .row{flex-wrap:wrap}
 #hundo li,#hredo li{display:flex;gap:8px;align-items:baseline;min-width:0}
 #hundo button,#hredo button{background:transparent;border:0;color:var(--color-text-primary);font:inherit;padding:3px 6px;border-radius:4px;cursor:pointer;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
 #hundo button:hover,#hredo button:hover{background:var(--color-overlay-hover)}#hredo button{color:var(--mut)}
