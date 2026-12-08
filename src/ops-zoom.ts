@@ -41,6 +41,12 @@ export function setZoom(tl: Timeline, c: Clip, move: ZoomMove) {
   const home: Camera = [1, clamp(Number(c.focus?.[0] ?? 0.5), view[0] / 2, 1 - view[0] / 2),
     clamp(Number(c.focus?.[1] ?? 0.5), view[1] / 2, 1 - view[1] / 2)];
   const keys = CAMERA_PROPS.map(() => [] as { t: number; v: number; ease: string; zoom_rect?: Rect; zoom_hold?: boolean }[]);
+  let flipX = false, flipY = false;
+  for (const filter of c.filters ?? []) {
+    const type = typeof filter === "string" ? filter : filter.type;
+    if (type === "hflip") flipX = !flipX;
+    if (type === "vflip") flipY = !flipY;
+  }
   function push(t: number, camera: Camera, meta: { zoom_rect?: Rect; zoom_hold?: boolean } = {}) {
     t = round6(t);
     keys.forEach((points, i) => {
@@ -50,7 +56,9 @@ export function setZoom(tl: Timeline, c: Clip, move: ZoomMove) {
   }
   let from = home;
   list.forEach((z, i) => {
-    const dest = target(z.rect, view), arrived = z.at + z.duration, leave = arrived + z.hold;
+    const [x, y, w, h] = z.rect;
+    const dest = target([flipX ? 1 - x - w : x, flipY ? 1 - y - h : y, w, h], view);
+    const arrived = z.at + z.duration, leave = arrived + z.hold;
     push(z.at, from);
     push(arrived, dest, { zoom_rect: z.rect });
     if (z.hold) push(leave, dest, { zoom_hold: true });

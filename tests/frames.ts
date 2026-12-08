@@ -45,6 +45,14 @@ const W = 160, H = 120;
     await renderer.frame(6);
     check("evicting a finished zoom layer releases its camera canvases", allocated && !layer.photo && !layer.viewCanvas);
   } finally { await renderer.close(); }
+  const mirrored = await api.apply(project, [
+    { op: "update_clip", id: "screen", set: { filters: ["hflip"] } },
+    { op: "zoom_to", id: "screen", rect: [0, 0.35, 0.3, 0.3], at: 1, duration: 0.5, hold: 1 },
+  ], { revision: 1 });
+  const mirroredPixel = await color(2);
+  check("zooming to the source's left picks the same content after hflip",
+    mirroredPixel[0] > 180 && mirroredPixel[2] < 50 && mirrored.results[1].keyframes.scale.some((key: any) => key.zoom_rect?.[0] === 0),
+    mirroredPixel);
 }
 
 function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canvas {
