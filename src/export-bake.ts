@@ -179,7 +179,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
       }), ...extra,
     ] };
     if (baked.length) { commit(staging, target); published = true; }
-    const result = exportTimeline(output, format, out, root);
+    const result = exportTimeline(output, format, out, root, baked.length > 0);
     linked = true;
     const skipped = result.skipped.flatMap((f) => {
       if (!composites.has(f.id) || f.type !== "fields") return [f];

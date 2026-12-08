@@ -396,6 +396,24 @@ console.log("caption sources and subtitle export");
     && result.skipped.length === 0 && readFileSync(out, "utf8").includes("green.mp4"), result);
 }
 {
+  const project = join(tmp, "bake-order");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", track: "main", src: G, duration: 3 },
+    ...[{ id: "first", at: 0, duration: 1 }, { id: "middle", at: 0.5, duration: 2 }, { id: "last", at: 1.5, duration: 1 }]
+      .map((g) => ({ op: "add_clip", track: "overlay", type: "color", color: "red", ...g })),
+  ], { revision: c.revision });
+  const otio = join(tmp, "order.otio"), xml = join(tmp, "order.fcpxml");
+  await api.exportTimeline(project, { out: otio, bake: true });
+  await api.exportTimeline(project, { out: xml, bake: true });
+  const lanes = JSON.parse(readFileSync(otio, "utf8")).tracks.children;
+  const index = (name: string) => lanes.findIndex((l: any) => l.children.some((p: any) => p.name === name));
+  const fcpxml = readFileSync(xml, "utf8"), lane = (name: string) => Number(new RegExp('<asset-clip lane="(\\d+)"[^>]* name="' + name + '"').exec(fcpxml)?.[1]);
+  check("baked layers keep draw order even after a lower lane becomes free", index("first") > 0 && index("middle") > index("first")
+    && index("last") > index("middle") && lane("first") > 0 && lane("middle") > lane("first") && lane("last") > lane("middle"),
+    { otio: ["first", "middle", "last"].map(index), fcpxml: ["first", "middle", "last"].map(lane) });
+}
+{
   const project = join(tmp, "bake-fractional");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [

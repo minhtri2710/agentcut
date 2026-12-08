@@ -78,7 +78,30 @@ const DROPPED: Record<string, string> = {
   stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
 
-function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false): Plan {
+function layerOrderedLanes(placed: Placed[]) {
+  const lanes: Placed[][] = [];
+  const after = (lane: Placed[], start: number) => {
+    let lo = 0, hi = lane.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1, p = lane[mid];
+      if (p.start + p.dur <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  for (const p of placed) {
+    let i = lanes.length - 1;
+    for (; i >= 0; i--) {
+      const hit = lanes[i][after(lanes[i], p.start)];
+      if (hit && hit.start < p.start + p.dur) break;
+    }
+    const lane = (lanes[i + 1] ??= []);
+    lane.splice(after(lane, p.start), 0, p);
+  }
+  return lanes;
+}
+
+function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false, orderedLayers = false): Plan {
   const rate = rateOf(tl.settings?.fps);
   const F = (sec: number) => Math.round(sec * rate.fps + 1e-9);
   const boundary = sampleBounds ? (sec: number) => firstSampleFrame(sec, rate.fps) : F;
@@ -227,6 +250,10 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false): 
       placed.push(p);
       exported.add(c.id);
     }
+    if (orderedLayers && tr.kind !== "audio") {
+      lanesOf.set(ti, layerOrderedLanes(placed));
+      continue;
+    }
     placed.sort((a, b) => a.start - b.start);
     const lanes: Placed[][] = []; // greedy interval colouring: overlapping clips go to extra lanes
     for (const p of placed) {
@@ -237,7 +264,10 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, sampleBounds = false): 
     lanesOf.set(ti, lanes);
   }
   for (const ti of aboveIdx) for (const items of lanesOf.get(ti) ?? []) above.push({ track: tracks[ti], lane: up++, items });
-  for (const ti of [...belowIdx, ...audioIdx]) for (const items of lanesOf.get(ti) ?? []) below.push({ track: tracks[ti], lane: down--, items });
+  for (const ti of [...belowIdx, ...audioIdx]) {
+    const lanes = lanesOf.get(ti) ?? [];
+    for (const items of orderedLayers && tracks[ti].kind !== "audio" ? lanes.slice().reverse() : lanes) below.push({ track: tracks[ti], lane: down--, items });
+  }
   for (const ti of order) {
     const tr = tracks[ti];
     if (ti === mi) { videoLanes.push({ track: tr, lane: 0, items: spine.entries }); continue; }
@@ -305,8 +335,8 @@ const col = (v: unknown, d: [number, number, number, number]) => parseColor(v, d
 const ROLE: Record<string, string> = { voice: "dialogue", dialogue: "dialogue", music: "music", sfx: "effects" };
 
 // ------------------------------------------------------------------ FCPXML 1.10
-export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "fcpxml");
+export function exportFcpxml(tl: Timeline, o: { name?: string; orderedLayers?: boolean } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+  const plan = buildPlan(tl, "fcpxml", false, o.orderedLayers);
   const { rate, skipped, approximated } = plan;
   // FCP convention: keep the timebase denominator (e.g. 6700/3000s), whole seconds as "Ns"
   const T = (frames: number) => { const u = Math.round(frames) * rate.num; return !u ? "0s" : u % rate.den === 0 ? `${u / rate.den}s` : `${u}/${rate.den}s`; };
@@ -449,8 +479,8 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
 }
 
 // ------------------------------------------------------------------ OpenTimelineIO (JSON)
-export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "otio");
+export function exportOtio(tl: Timeline, o: { name?: string; orderedLayers?: boolean } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+  const plan = buildPlan(tl, "otio", false, o.orderedLayers);
   const { rate, skipped, approximated } = plan;
   const R = rate.fps;
   const RT = (v: number) => ({ OTIO_SCHEMA: "RationalTime.1", rate: R, value: v });
@@ -526,11 +556,11 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
 
 // ------------------------------------------------------------------ file output
 /** Write `tl` (resolved + absolutized) as FCPXML or OTIO to `out`; `base` is the project folder when `out` is inside it. */
-export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string) {
+export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string, orderedLayers?: boolean) {
   const f = String(format).toLowerCase();
   let body: string, skipped: Skipped[], approximated: Skipped[], clips: number;
-  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl));
-  else if (f === "otio") ({ json: body, skipped, approximated, clips } = exportOtio(tl));
+  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl, { orderedLayers }));
+  else if (f === "otio") ({ json: body, skipped, approximated, clips } = exportOtio(tl, { orderedLayers }));
   else throw new EditError(`unknown interchange format '${format}'`, "bad_format", "use fcpxml (Final Cut Pro) or otio (DaVinci Resolve / Premiere / Avid)");
   if (base) refuseSource(base, tl, out);
   writeFile(out, body, base);
