@@ -63,7 +63,7 @@ export function Out() {
   if (!o) return <div id="out" />;
   const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
   const mp4 = o.url && name.toLowerCase().endsWith(".mp4") ? o.url : null;
-  const playable = mp4 && (r.codec !== "hevc" || !!document.createElement("video").canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'));
+  const playable = mp4 && (r?.codec !== "hevc" || !!document.createElement("video").canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'));
   return (
     <div id="out" className="isec">
       {o.progress !== undefined && <ProgressBar id="prog" label={t("render")} max={1} value={o.progress} hasValueLabel />}
