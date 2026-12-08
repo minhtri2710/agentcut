@@ -541,7 +541,9 @@ const tree = (pid: number): number[] => descendants(pid, procTable(), process.pl
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
 function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
-  const child = spawn(process.execPath, [...bunArgs, resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [...bunArgs, resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = ""; // kept for the rows that read the server's notices, and passed on as before
+  child.stderr.on("data", (d) => { stderr += d; process.stderr.write(d); });
   let buf = "", id = 0, exit: { code: number | null; signal: string | null; at: number } | null = null;
   const waiting = new Map<number, (m: any) => void>();
   child.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.trim()) { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id); } } });
@@ -550,7 +552,7 @@ function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
   const start = (method: string, params: unknown) => { const i = ++id; const p = new Promise<any>((res) => { waiting.set(i, res); }); child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: i, method, params }) + "\n"); return { id: i, p }; };
   const rpc = (method: string, params: unknown) => start(method, params).p;
   return {
-    child, pid: child.pid!, rpc, start, notify: (method: string, params: unknown) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n"), get exit() { return exit; },
+    child, pid: child.pid!, rpc, start, notify: (method: string, params: unknown) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n"), get exit() { return exit; }, get stderr() { return stderr; },
     init: async () => { await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "jobs-test", version: "1" } }); child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n"); },
     call: async (name: string, args: Record<string, unknown> = {}) => JSON.parse((await rpc("tools/call", { name, arguments: args })).result.content.find((c: any) => c.type === "text").text),
   };
@@ -632,7 +634,8 @@ R.Renderer.prototype.frame = async function (...a) { const v = await draw.apply(
   // R1b, with seams: the server's stop is bounded (SHUTDOWN_MS, 1.9 s), and when it ends no part file and no render temp may be left, even if the
   // render's own cleanup has not run by then. A stand-in ffmpeg's frame encoder stays up after its real ffmpeg is done until it is stopped (the render
   // cannot end before the stop); "deaf", it ignores SIGTERM and stdin EOF and ends only by SIGKILL (1.5 s after the stop, as an encoder still
-  // flushing). A preload holds the event loop from `at` ms after the stop for `ms` ms, as a frame still drawing does. Counted only when the seams fired
+  // flushing). A preload holds the event loop from `at` ms after the stop for `ms` ms, as a frame still drawing does. A row counts only when its seams
+  // ran: one that did not is its own ✗, never a pass
   const r1bBin = join(tmp, "r1b-bin");
   fakeBin(r1bBin, "ffmpeg", `const fs = await import("node:fs");
 const args = process.argv.slice(2), encoder = args.includes("rawvideo") && args.includes("pipe:0");
@@ -667,14 +670,68 @@ process.stdin.on("end", stall);
     stopServer(s);
     await until(() => s.exit, 10_000);
     await sleep(300);
-    // the deaf encoder's own log shows it was stopped and stayed: Windows has no SIGTERM to ignore (a kill there ends it at once)
-    const fired = existsSync(seamLog) && (enc !== "deaf" || win || existsSync(encLog));
+    // the deaf encoder's own log shows it was stopped and stayed
+    const fired = existsSync(seamLog) && (enc !== "deaf" || existsSync(encLog));
     const seen = { job: j.ok, sawPart, fired, exit: s.exit, after_ms: s.exit ? Math.round(s.exit.at - t0) : null, out: existsSync(out) ? readdirSync(out) : null, tmp: renderTmpLeft(P) };
+    check(`R1b: ${STOP} ${name}: its seams ran`, fired, seen);
     check(`R1b: ${STOP} ${name}: no output, no part file, no render temp`,
       j.ok && sawPart && fired && s.exit?.code === STOP_CODE && !existsSync(so) && !partsIn(out).length && !renderTmpLeft(P).length, seen);
   };
-  await r1bStall("with an encoder that ignores its stop and the event loop held from 1.4 s to 2 s (seams)", "deaf", 1400, 600);
+  // (a) POSIX only: Windows has no SIGTERM for an encoder to ignore (the stop's kill there is TerminateProcess, which ends it at once)
+  if (!win) await r1bStall("with an encoder that ignores its stop and the event loop held from 1.4 s to 2 s (seams)", "deaf", 1400, 600);
+  // (b) every OS. On Windows the render's own cleanup runs before the exit even so (its encoder is dead at once), so main is green there
   await r1bStall("with the event loop held for 2 s from the stop (seam)", "real", 0, 2000);
+
+  // R1b, Windows: a file a just-killed child wrote can stay held for a moment, and a delete is refused while it is (EBUSY, EPERM). Another process
+  // (PowerShell, opened as tests/export.ts's holder, without its lock) holds the part file open without delete sharing from before the stop; the render's own cleanup gives up on it after its retries (its
+  // notice on stderr is the sign the seam ran). (c) the hold ends as soon as that notice is out, inside the stop's budget: the part must still be gone
+  // when the server has exited. (d) the hold outlasts the budget: the server exits all the same, names the part in a notice, and the next render of
+  // that output removes it (its pid is dead).
+  if (win) {
+    const r1bHeld = async (k: "c" | "d") => {
+      const out = join(tmp, `held-out-${k}`), so = join(out, "out.mp4"), P = join(tmp, `proj-term-held-${k}`);
+      const s = mcpProc({ AGENTCUT_UV: fake, PATH: `${r1bBin}${delimiter}${process.env.PATH}`, R1B_ENC: "real", R1B_ENC_LOG: join(tmp, `r1b-enc-held-${k}.log`) });
+      await s.init();
+      const made = await s.call("create_project", { path: P, preset: "720p" });
+      await s.call("apply_ops", { revision: made.revision, ops: [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), at: 0, duration: 2 }] });
+      const j = await s.call("render", { output: so, wait_seconds: 0 });
+      const sawPart = await until(() => partsIn(out).length > 0, 30_000);
+      const name = partsIn(out)[0] ?? "", part = join(out, name);
+      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', 'ReadWrite'); 'ready'; [void][Console]::In.ReadLine()"],
+        { env: { ...process.env, AC_HOLD: part }, stdio: ["pipe", "pipe", "inherit"] });
+      const hExit = new Promise<void>((r) => h.on("exit", () => r()));
+      const held = await new Promise<string>((r) => { let o = ""; h.stdout!.on("data", (d) => { o += d; if (o.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
+      const t0 = performance.now();
+      stopServer(s);
+      const noticed = await until(() => s.stderr.includes("could not remove the temp") && s.stderr.includes(name), 10_000);
+      const noticed_ms = Math.round(performance.now() - t0), fired = !!name && held === "ready" && noticed;
+      if (k === "c") {
+        h.stdin!.end(); // the hold ends: the server's stop still has time left
+        await hExit;
+        await until(() => s.exit, 10_000);
+        await sleep(300);
+        const seen = { job: j.ok, sawPart, held, noticed, noticed_ms, exit: s.exit, after_ms: s.exit ? Math.round(s.exit.at - t0) : null, out: existsSync(out) ? readdirSync(out) : null, tmp: renderTmpLeft(P) };
+        check("R1b: stdin EOF with the part file held by another process until the render's cleanup gave up (seam): its seam ran", fired, seen);
+        check("R1b: stdin EOF with the part file held by another process until the render's cleanup gave up (seam): no output, no part file, no render temp",
+          j.ok && fired && s.exit?.code === STOP_CODE && !existsSync(so) && !partsIn(out).length && !renderTmpLeft(P).length, seen);
+      } else {
+        const exited = await until(() => s.exit, 10_000), stillHeld = h.exitCode === null, partLeft = existsSync(part); // the server ends while the part is held
+        h.stdin!.end();
+        await hExit;
+        const s2 = mcpProc({ AGENTCUT_UV: fake });
+        await s2.init();
+        const again = await s2.call("render", { project: P, output: so, wait_seconds: 120 });
+        stopServer(s2);
+        await until(() => s2.exit, 10_000);
+        const seen = { job: j.ok, sawPart, held, noticed, noticed_ms, exit: s.exit, after_ms: s.exit ? Math.round(s.exit.at - t0) : null, stillHeld, partLeft, again: again.status ?? again, out: readdirSync(out) };
+        check("R1b: stdin EOF with the part file held by another process past the server's stop (seam): its seam ran", fired, seen);
+        check("R1b: stdin EOF with the part file held past the server's stop (seam): the server exits while it is held, names it, and the next render removes it",
+          j.ok && fired && exited && s.exit?.code === STOP_CODE && stillHeld && partLeft && again.status === "done" && existsSync(so) && !existsSync(part) && !partsIn(out).length, seen);
+      }
+    };
+    await r1bHeld("c");
+    await r1bHeld("d");
+  }
 }
 
 // ---------------------------------------------------------------- undo / redo history
