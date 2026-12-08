@@ -138,12 +138,24 @@ function sourceCut(c: Clip, a: Anchor, head: number, tail: number): Dict | undef
 function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof cutIndex>) {
   const a = item.anchor;
   if (!a || index.identity(a.src) !== a.identity) return;
-  const original = item.ops[0].id;
-  const hits = (index.bySource.get(a.src) ?? []).flatMap(({ clip: c, track, locked }) => {
+  const original = item.ops[0].id, eps = 1e-6;
+  const candidates = (index.bySource.get(a.src) ?? []).flatMap(({ clip: c, track, locked }) => {
     const speed = Number(c.speed ?? 1);
-    if (locked || speed !== a.speed || c.type !== a.type || (row.base_revision === tl.revision && c.id !== original)) return [];
-    const head = parseTime(c.in ?? 0), tail = head + clipDur(c) * speed, eps = 1e-6;
-    if (c.id !== original && (a.peers.includes(c.id) || track !== a.track || head < a.head - eps || tail > a.tail + eps || (head <= a.head + eps && tail >= a.tail - eps))) return [];
+    if (speed !== a.speed || c.type !== a.type) return [];
+    const head = parseTime(c.in ?? 0), tail = head + clipDur(c) * speed;
+    return [{ c, track, locked, head, tail }];
+  });
+  const same = candidates.find(({ c }) => c.id === original);
+  if (!same) return;
+  let pieces = [same];
+  if (row.base_revision !== tl.revision && (Math.abs(same.head - a.head) > eps || Math.abs(same.tail - a.tail) > eps)) {
+    pieces = candidates.filter(({ c, track, head, tail }) => !a.peers.includes(c.id) && track === a.track && head >= a.head - eps && tail <= a.tail + eps)
+      .sort((l, r) => l.head - r.head);
+    if (pieces.length < 2 || pieces[0] !== same || Math.abs(same.head - a.head) > eps || Math.abs(pieces.at(-1)!.tail - a.tail) > eps ||
+      pieces.some((piece, i) => i > 0 && Math.abs(piece.head - pieces[i - 1].tail) > eps)) return;
+  }
+  const hits = pieces.flatMap(({ c, locked, head, tail }) => {
+    if (locked) return [];
     if (row.base_revision !== tl.revision && (c.attach_to || linkedAudio(tl, c).length)) return [];
     return sourceCut(c, a, head, tail) ?? [];
   });

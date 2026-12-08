@@ -2437,6 +2437,20 @@ console.log("proposals");
     applied.revision === base.revision + 1 && applied.accepted.join() === "1,2,3" && tl.markers.length === 1 &&
     JSON.stringify(tl.tracks[0].clips.slice(2).map((c: any) => [c.in ?? 0, c.duration])) === "[[0,1],[2,3]]", tl.tracks[0].clips);
 }
+for (const replacement of ["new-id", "original"]) {
+  const p = join(tmp, "replacement-proposal-" + replacement);
+  api.create(p);
+  const add = { op: "add_clip", track: "main", src: join(m, "a.mp4") };
+  const base = await api.apply(p, [{ ...add, id: "original", duration: 5 }], { revision: 0 });
+  const q = await api.propose(p, base.revision, "Cut original", [{ label: "Pause", saved_s: 1,
+    ops: [{ op: "remove_range", id: "original", start: 2, end: 3 }] }], "agent");
+  const next = await api.apply(p, [{ op: "remove_clip", id: "original" }, { ...add, id: replacement, in: 1, duration: 3 }],
+    { revision: base.revision, confirm: true });
+  const listed = api.proposalList(p).proposals[0].items[0];
+  const accepted = await api.proposalAccept(p, next.revision, q.proposal_id, undefined, "human");
+  check(`a replacement from the same source is stale (id: ${replacement})`, listed.stale && accepted.stale.join() === "1" &&
+    accepted.accepted.length === 0 && accepted.revision === next.revision, { listed, accepted });
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
