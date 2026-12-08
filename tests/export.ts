@@ -454,15 +454,18 @@ console.log("local publish kit and chapters");
     { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
     { op: "add_clip", track: "overlay", type: "shape", shape: "rect", fill: "red", size: [32, 32], x: 24, y: 24, until_end: true },
   ], { revision: c.revision });
-  const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, poster: { time: 2, text: "Title" } });
+  const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] },
+    poster: { time: 2, text: "Title", preset: "subtitle_box" } });
   const frame = spawnSync("ffmpeg", ["-v", "error", "-ss", "2", "-i", join(kit.output, "video.mp4"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
   const img = await loadImage(readFileSync(join(kit.output, "poster.png")));
   const ctx = createCanvas(img.width, img.height).getContext("2d");
   ctx.drawImage(img, 0, 0);
   const posterCorner = [...ctx.getImageData(24, 24, 1, 1).data].slice(0, 3);
   const offset = 3 * (24 * img.width + 24), videoCorner = [...frame.stdout.subarray(offset, offset + 3)];
+  const rgba = ctx.getImageData(0, 0, img.width, img.height).data;
+  const hasTitleBox = rgba.some((v, i) => i % 4 === 0 && v === 255 && rgba[i + 1] === 214 && rgba[i + 2] === 10);
   check("poster title does not extend an until_end layer into padded video", frame.status === 0 && videoCorner.join() === "0,0,0"
-    && posterCorner.join() === "0,0,0" && ctx.getImageData(0, 40, 320, 100).data.some((v, i) => i % 4 === 0 && v > 200), { posterCorner, videoCorner });
+    && posterCorner.join() === "0,0,0" && hasTitleBox, { posterCorner, videoCorner, hasTitleBox, ffmpegStatus: frame.status, ffmpegError: frame.stderr.toString() });
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
