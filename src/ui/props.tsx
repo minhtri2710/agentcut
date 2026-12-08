@@ -1,6 +1,5 @@
 // The inspector's CapCut tabs: the fields people reach for, grouped (Basic, Audio, Speed, Animation, Colour), each a labelled slider with its number
 // and, for an animatable field, a keyframe diamond. Every edit is the update_clip (or set_keyframes) the JSON tab would send.
-import { useState } from "react";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Slider } from "@astryxdesign/core/Slider";
 import { Switch } from "@astryxdesign/core/Switch";
@@ -10,6 +9,7 @@ import { LOOKS } from "../color.ts";
 import { blendsFrom } from "../pair.ts";
 import { PAIR } from "./view.ts";
 import { api, ops } from "./api.ts";
+import { useFieldDraft } from "./field-draft.tsx";
 import { fail } from "./messages.ts";
 import { t, type Key } from "./i18n.ts";
 import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
@@ -20,6 +20,12 @@ import { dur, start } from "./time.ts";
 import type { Clip, Dict } from "./types.ts";
 
 const set = (c: Clip, s: Dict) => ops([{ op: "update_clip", id: c.id, set: s }], "update " + c.id);
+const editOp = (c: Clip, set: Dict) => ({ op: "update_clip", id: c.id, set });
+const draftNum = (text: string) => {
+  const n = text.trim() ? Number(text) : NaN;
+  if (!Number.isFinite(n)) throw { code: "bad_value", message: t("fieldNumber") };
+  return n;
+};
 
 /** the clip's local time at the playhead, inside the clip */
 const localT = (c: Clip) => { const v = V(); return +Math.max(0, Math.min(dur(c), (st.t - v.off) / v.k - start(c))).toFixed(3); };
@@ -52,17 +58,16 @@ function Prop({ c, k, label, min, max, step, def, ro, anim, read = (v) => v, wri
   read?: (v: number) => number; write?: (v: number) => unknown; unit?: string;
 }) {
   const stored = typeof c[k] === "number" ? read(c[k]) : k === "x" || k === "y" ? kfBase(c, k, S().timeline.settings) : def;
-  const [v, setV] = useState(stored), [seen, setSeen] = useState(stored);
-  if (stored !== seen) { setSeen(stored); setV(stored); } // a new value from the project replaces what the row shows
-  const commit = (x: number) => { if (Number.isFinite(x) && x !== stored) set(c, { [k]: write(x) }); };
   const animated = !!anim && !!(c.keyframes || {})[anim];
+  const field = useFieldDraft(String(stored), (raw) => editOp(c, { [k]: write(draftNum(raw)) }), "update " + c.id, animated);
+  const v = Number(field.text);
   return (
     <div className="prop" data-prop={k}>
       <label>{label}</label>
       <div className="pval">
-        <Slider label={label} isLabelHidden valueDisplay="none" min={min} max={max} step={step} value={Math.max(min, Math.min(max, v))} isDisabled={ro || animated}
-          onChange={(x: number) => setV(x)} onChangeEnd={(x: number) => commit(x)} />
-        <NumEdit label={label} step={step} value={v} digits={3} disabled={ro || animated} onCommit={commit} />
+        <Slider label={label} isLabelHidden valueDisplay="none" min={min} max={max} step={step} value={Math.max(min, Math.min(max, Number.isFinite(v) ? v : stored))} isDisabled={ro || animated || field.saving}
+          onChange={(x: number) => field.edit(String(x))} onChangeEnd={(x: number) => { field.edit(String(x)); field.commit(false, String(x)); }} />
+        <NumEdit label={label} step={step} field={field} disabled={ro || animated} />
       </div>
       {anim ? <KeyDiamond c={c} prop={anim} ro={ro} /> : <span>{unit}</span>}
     </div>
@@ -79,13 +84,12 @@ function Choice({ c, k, label, list, ro, read = (x) => x, write = (x) => x }: { 
   );
 }
 
-/** The number beside a slider: the typed text is a draft committed on blur only when it was edited and reads as a number;
- *  an empty or unreadable draft, or a field only passed through, puts the value back and saves nothing. */
-function NumEdit({ value, digits, step, label, disabled, onCommit }: { value: number; digits: number; step: number; label: string; disabled: boolean; onCommit: (x: number) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return <Num aria-label={label} step={step} value={draft ?? String(+value.toFixed(digits))} disabled={disabled} onKeyDown={blurOnEnter}
-    onChange={(e) => setDraft(e.currentTarget.value)}
-    onBlur={(e) => { const x = e.currentTarget.valueAsNumber, edited = draft !== null; setDraft(null); if (edited && Number.isFinite(x)) onCommit(x); }} />;
+function NumEdit({ field, step, label, disabled }: { field: ReturnType<typeof useFieldDraft>; step: number; label: string; disabled: boolean }) {
+  return <><Num aria-label={label} step={step} value={field.text} disabled={disabled} readOnly={field.saving} onKeyDown={blurOnEnter}
+    onChange={(e) => field.edit(e.currentTarget.value)} onBlur={(e) => {
+      if (!Number.isFinite(e.currentTarget.valueAsNumber)) field.discard();
+      else field.commit();
+    }} />{field.feedback}</>;
 }
 
 /** noise reduction as a switch: on with any strength, the clip's own or its track's; off over a track that sets it is an explicit false */
@@ -232,20 +236,22 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
 
 /** a colour grade number: merged into the grade by update_clip; the look's value (else the neutral one) is the base, and setting it back clears the override */
 function GradeSlider({ c, k, min, max, base, value, ro, label }: { c: Clip; k: string; min: number; max: number; base: number; value: number; ro: boolean; label: string }) {
-  const [v, setV] = useState(value), [seen, setSeen] = useState(value);
-  if (value !== seen) { setSeen(value); setV(value); }
-  const commit = (x: number) => { if (Number.isFinite(x) && x !== value) set(c, { color: { [k]: x === base ? null : +x.toFixed(3) } }); };
+  const field = useFieldDraft(String(value), (raw) => {
+    const x = draftNum(raw);
+    return editOp(c, { color: { [k]: x === base ? null : +x.toFixed(3) } });
+  }, "update " + c.id);
+  const v = Number(field.text);
   return (
     <>
-      <Slider label={label} isLabelHidden valueDisplay="none" min={min} max={max} step={0.01} value={Math.max(min, Math.min(max, v))} isDisabled={ro} onChange={(x: number) => setV(x)} onChangeEnd={commit} />
-      <NumEdit label={label} step={0.01} value={v} digits={2} disabled={ro} onCommit={commit} />
+      <Slider label={label} isLabelHidden valueDisplay="none" min={min} max={max} step={0.01} value={Math.max(min, Math.min(max, Number.isFinite(v) ? v : value))} isDisabled={ro || field.saving}
+        onChange={(x: number) => field.edit(String(x))} onChangeEnd={(x: number) => { field.edit(String(x)); field.commit(false, String(x)); }} />
+      <NumEdit label={label} step={0.01} field={field} disabled={ro} />
     </>
   );
 }
 
 /** a text clip's words: committed when the box is left */
 function TextBox({ c, ro }: { c: Clip; ro: boolean }) {
-  const [v, setV] = useState(String(c.text ?? "")), [seen, setSeen] = useState(c.text);
-  if (c.text !== seen) { setSeen(c.text); setV(String(c.text ?? "")); }
-  return <TextArea label={t("grpText")} isLabelHidden rows={3} value={v} isDisabled={ro} onChange={setV} onBlur={() => { if (v !== c.text) set(c, { text: v }); }} />;
+  const field = useFieldDraft(String(c.text ?? ""), (text) => editOp(c, { text }), "update " + c.id);
+  return <><TextArea label={t("grpText")} isLabelHidden rows={3} value={field.text} isDisabled={ro || field.saving} onChange={field.edit} onBlur={() => field.commit()} />{field.feedback}</>;
 }
