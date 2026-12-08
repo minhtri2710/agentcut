@@ -597,10 +597,11 @@ console.log("render output is atomic");
   await srv.call("apply_ops", { revision: made5.revision, ops: [{ op: "add_clip", track: "main", src: big, at: 0, duration: 5.9 }] });
   const job = await srv.call("render", { output: ko, wait_seconds: 0 });
   const sawPart = await until(() => partsIn(killed).length > 0, 30_000);
+  const t1 = performance.now();
   stopServer(srv);
   await until(() => srv.exit, 10_000);
   await sleep(700);
-  check(`R1b: ${STOP} mid-render: a part file was in progress; afterwards no output, no part file, no render temp`, job.ok && sawPart && !existsSync(ko) && !partsIn(killed).length && !renderTmpLeft(P5).length, { job, sawPart, out: existsSync(killed) ? readdirSync(killed) : null, tmp: renderTmpLeft(P5), exit: srv.exit });
+  check(`R1b: ${STOP} mid-render: a part file was in progress; afterwards no output, no part file, no render temp`, job.ok && sawPart && !existsSync(ko) && !partsIn(killed).length && !renderTmpLeft(P5).length, { job, sawPart, out: existsSync(killed) ? readdirSync(killed) : null, tmp: renderTmpLeft(P5), exit: srv.exit, after_ms: srv.exit ? Math.round(srv.exit.at - t1) : null });
 
   // R1b, with a seam: a frame still being drawn when the stop comes may outlast the server's bounded stop (SHUTDOWN_MS, 1.9 s; a 4K frame on a
   // loaded host). A preload holds every frame after the second for 2.5 s: the render must leave on the stop, not after that frame, so its part
@@ -627,6 +628,53 @@ R.Renderer.prototype.frame = async function (...a) { const v = await draw.apply(
     check(`R1b: ${STOP} while a frame is still being drawn (seam: held 2.5 s, longer than the server's stop): no output, no part file, no render temp`,
       job2.ok && held && srv2.exit?.code === STOP_CODE && !existsSync(so) && !partsIn(out).length && !renderTmpLeft(P5s).length, seen);
   }
+
+  // R1b, with seams: the server's stop is bounded (SHUTDOWN_MS, 1.9 s), and when it ends no part file and no render temp may be left, even if the
+  // render's own cleanup has not run by then. A stand-in ffmpeg's frame encoder stays up after its real ffmpeg is done until it is stopped (the render
+  // cannot end before the stop); "deaf", it ignores SIGTERM and stdin EOF and ends only by SIGKILL (1.5 s after the stop, as an encoder still
+  // flushing). A preload holds the event loop from `at` ms after the stop for `ms` ms, as a frame still drawing does. Counted only when the seams fired
+  const r1bBin = join(tmp, "r1b-bin");
+  fakeBin(r1bBin, "ffmpeg", `const fs = await import("node:fs");
+const args = process.argv.slice(2), encoder = args.includes("rawvideo") && args.includes("pipe:0");
+if (encoder && process.env.R1B_ENC === "deaf") {
+  fs.writeFileSync(args.at(-1), "");
+  process.on("SIGTERM", () => fs.appendFileSync(process.env.R1B_ENC_LOG, "ignored SIGTERM\\n"));
+  process.stdin.resume();
+  setInterval(() => {}, 60_000);
+} else {
+  const c = (await import("node:child_process")).spawn(${JSON.stringify(realBin("ffmpeg"))}, args, { stdio: "inherit" });
+  let stopped = false;
+  for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => { stopped = true; if (c.exitCode !== null || c.signalCode !== null) process.exit(1); c.kill(s); });
+  c.on("exit", (code) => { if (!encoder || stopped) process.exit(code ?? 1); setTimeout(() => process.exit(code ?? 1), 60_000); });
+}`);
+  let r1bN = 0;
+  const r1bStall = async (name: string, enc: "deaf" | "real", at: number, ms: number) => {
+    const k = ++r1bN, seamLog = join(tmp, `r1b-stall-${k}.log`), encLog = join(tmp, `r1b-enc-${k}.log`), pre = join(tmp, `r1b-stall-${k}.ts`);
+    const out = join(tmp, `stall-out-${k}`), so = join(out, "out.mp4"), P = join(tmp, `proj-term-stall-${k}`);
+    writeFileSync(pre, `import { appendFileSync } from "node:fs";
+let once = false;
+const stall = () => { if (once) return; once = true; setTimeout(() => { appendFileSync(${JSON.stringify(seamLog)}, "stalled\\n"); Bun.sleepSync(${ms}); }, ${at}); };
+process.on("SIGTERM", stall);
+process.stdin.on("end", stall);
+`);
+    const s = mcpProc({ AGENTCUT_UV: fake, PATH: `${r1bBin}${delimiter}${process.env.PATH}`, R1B_ENC: enc, R1B_ENC_LOG: encLog }, ["--preload", pre]);
+    await s.init();
+    const made = await s.call("create_project", { path: P, preset: "720p" });
+    await s.call("apply_ops", { revision: made.revision, ops: [{ op: "add_clip", track: "main", src: join(m, "src.mp4"), at: 0, duration: 2 }] });
+    const j = await s.call("render", { output: so, wait_seconds: 0 });
+    const sawPart = await until(() => partsIn(out).length > 0, 30_000);
+    const t0 = performance.now();
+    stopServer(s);
+    await until(() => s.exit, 10_000);
+    await sleep(300);
+    // the deaf encoder's own log shows it was stopped and stayed: Windows has no SIGTERM to ignore (a kill there ends it at once)
+    const fired = existsSync(seamLog) && (enc !== "deaf" || win || existsSync(encLog));
+    const seen = { job: j.ok, sawPart, fired, exit: s.exit, after_ms: s.exit ? Math.round(s.exit.at - t0) : null, out: existsSync(out) ? readdirSync(out) : null, tmp: renderTmpLeft(P) };
+    check(`R1b: ${STOP} ${name}: no output, no part file, no render temp`,
+      j.ok && sawPart && fired && s.exit?.code === STOP_CODE && !existsSync(so) && !partsIn(out).length && !renderTmpLeft(P).length, seen);
+  };
+  await r1bStall("with an encoder that ignores its stop and the event loop held from 1.4 s to 2 s (seams)", "deaf", 1400, 600);
+  await r1bStall("with the event loop held for 2 s from the stop (seam)", "real", 0, 2000);
 }
 
 // ---------------------------------------------------------------- undo / redo history
