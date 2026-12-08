@@ -118,8 +118,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (req.method === "GET" && path.startsWith("/api/thumb/")) {
       const a = asset(path.slice("/api/thumb/".length));
       const image = a.kind === "image", requested = Math.max(0, Number(url.searchParams.get("t")) || 0);
-      const t = image ? 0 : a.duration ? Math.min(requested, Math.max(0, a.duration - 1 / (a.fps || 30))) : requested;
-      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(2)}`; // the file changing (relinked, or replaced in place) is a new picture
+      const t = image ? 0 : requested;
+      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}`; // the file changing (relinked, or replaced in place) is a new picture
       if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, a.kind === "video" ? (a as Dict as VideoFacts) : undefined, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
       try {
         const jpg = await thumbs.get(key);
