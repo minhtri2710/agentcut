@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -941,6 +941,21 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   console.log("review and history panels");
   {
+    await viewport(1024, 768);
+    await js(`location.reload()`);
+    check("at 1024×768 the panels start collapsed and the tools remain accessible",
+      await until("narrow editor loaded with the tools collapsed", `$("panel-toggle")?.getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0 && !!$("rev").textContent`));
+    await click("#panel-toggle");
+    await click("#tab-history");
+    check("at 1024×768 the collapsed rail opens History and Escape returns focus to its toggle",
+      await until("narrow history", `$("panel-toggle").getAttribute("aria-expanded") === "true" && $("history").getBoundingClientRect().width > 0`)
+      && (await press("Escape", "Escape", 27), await until("narrow panel closed", `document.activeElement === $("panel-toggle") && !$("lpanel").getBoundingClientRect().width`)));
+    check("Music is reachable in the timeline at 1024×768", await js(`(() => {
+      const lane = document.querySelector('.lane[data-track="music"]');
+      lane.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return lane.getBoundingClientRect().bottom <= $("scroll").getBoundingClientRect().bottom + 1;
+    })()`));
+    await viewport(1440);
     await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Blink", at: 0.3, duration: 0.2, id: "blink" }]);
     await until("blink seen", atRev(load().revision));
     await click("#tab-media");
@@ -1031,6 +1046,23 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await clickClip("blink");
     // CapCut's Basic tab: a labelled number per property and a keyframe diamond beside each animatable one
     await until("basic tab", `$("selinfo").textContent.indexOf("blink on ") === 0 && !!document.querySelector('#sidebody [data-prop="opacity"] .pnum')`);
+    await viewport(700, 768);
+    check("the opacity slider has dragging room at 700 px", await js(`(() => {
+      const row = document.querySelector('[data-prop="opacity"]');
+      return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
+    })()`));
+    await viewport(360, 768);
+    check("at 360 px the preview keeps its width and the inspector scrolls into view", await js(`(() => {
+      const main = $("main"), viewer = $("viewer");
+      const track = document.querySelector('[data-prop="opacity"] .astryx-slider-track');
+      const previewFits = viewer.getBoundingClientRect().width >= 270 && viewer.getBoundingClientRect().right <= main.getBoundingClientRect().right;
+      track.scrollIntoView({ block: "nearest", inline: "end" });
+      const inspectorFits = main.scrollLeft > 0 && track.getBoundingClientRect().right <= main.getBoundingClientRect().right
+        && track.getBoundingClientRect().width >= 40;
+      main.scrollLeft = 0;
+      return previewFits && inspectorFits;
+    })()`));
+    await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)
       const fits = `(function(){var n=document.querySelector("#side nav"), w=0; [].forEach.call(document.querySelectorAll("[id^=itab-]"), function (t) { w += t.getBoundingClientRect().width; }); return w <= n.getBoundingClientRect().width;})()`;
@@ -1119,6 +1151,19 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await setF("f-text", "Blinked");
     check("a text field edit is update_clip of that field", await untilFile((tl) => clipOf(tl, "blink")?.text === "Blinked"), { clip: clipOf(load(), "blink"), msg: await js(`$("msg").textContent`) });
     await until("text seen", `${atRev(load().revision)} && $("f-text").value === "Blinked"`);
+    await js(`$("f-text").focus(); __set($("f-text"), "My draft");`);
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { text: "Agent edit" } }]);
+    check("live sync retains a focused draft and displays both values on a same-field change",
+      await until("field conflict", `${atRev(load().revision)} && document.activeElement === $("f-text") && $("f-text").value === "My draft" && $("cform").textContent.includes("Latest value: Agent edit")`));
+    await js(`Array.from($("cform").querySelectorAll("button")).find(b => b.textContent === "Keep my value").click()`);
+    check("keeping the draft saves it at the latest revision", await untilFile((tl) => tl.tracks.some((tr: any) => tr.clips.some((c: any) => c.id === "blink" && c.text === "My draft"))));
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { text: "Blinked" } }]);
+    await until("restored text", `${atRev(load().revision)} && $("f-text").value === "Blinked"`);
+    await js(`$("f-background").focus(); __set($("f-background"), "red");`);
+    await applyLatest(dir, [{ op: "update_clip", id: "blink", set: { background: { color: "blue", padding: 12 } } }]);
+    check("changing a simple field into a structured value retains the draft and shows the conflict",
+      await until("structured field conflict", `${atRev(load().revision)} && $("f-background").value === "red" && $("cform").textContent.includes("Latest value: {")`));
+    await js(`Array.from($("cform").querySelectorAll("button")).find(b => b.textContent === "Use latest value").click()`);
     const before = readFileSync(join(dir, "project.json"), "utf8");
     await js(`$("msg").className = ""`);
     await setF("f-opacity", "2");

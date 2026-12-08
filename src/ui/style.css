@@ -41,7 +41,15 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #left,#side,#viewer{background:var(--panel2);min-height:0;min-width:0}
 #left{display:grid;grid-template-columns:60px minmax(0,1fr)}
 @media (max-width:1240px){#main{grid-template-columns:300px minmax(0,1fr) 300px}}
-@media (max-width:1100px){#main{grid-template-columns:minmax(0,1fr) 300px}#left{display:none}}
+#panel-toggle{display:none}
+@media (max-width:1100px){
+  #main{grid-template-columns:60px minmax(270px,1fr) clamp(280px,32vw,300px);overflow-x:auto}
+  #left{position:relative;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  #panel-toggle{display:block;padding:6px 2px;border:0;border-bottom:1px solid var(--line);background:var(--panel);color:var(--accent);font:inherit;font-size:10px;cursor:pointer;overflow-wrap:anywhere}
+  #panel-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  #left[data-open="false"] #lpanel{display:none}
+  #lpanel{position:absolute;z-index:5;top:0;bottom:0;left:100%;width:min(290px,calc(100vw - 60px));border:1px solid var(--line);background:var(--panel2);box-shadow:6px 0 18px #0008}
+}
 
 /* the tool rail: an icon over its name, CapCut's top strip turned on its side */
 #rail{display:flex;flex-direction:column;gap:2px;padding:6px 4px;border-right:1px solid var(--line);background:var(--panel);overflow:auto}
@@ -119,6 +127,8 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .prop>label{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prop .pval{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:8px;align-items:center}
 .prop .pval.one{grid-template-columns:minmax(0,1fr)}
+.field-feedback{grid-column:1/-1;color:var(--mut);font-size:11px;overflow-wrap:anywhere}
+.field-feedback button{margin:3px 6px 0 0}
 .pnum{width:100%;box-sizing:border-box;height:24px;background:var(--raised);color:var(--color-text-primary);border:1px solid transparent;border-radius:4px;padding:0 6px;font-size:11px;text-align:right}
 .pnum:focus{outline:none;border-color:var(--accent)}.pnum:disabled{opacity:.45}
 .pnum::-webkit-inner-spin-button{display:none}.pnum:invalid{border-color:var(--color-text-error,#f87171)}
@@ -162,7 +172,8 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 #tbar>*{flex:none}#tbar>.grow{flex:1}
 .zoom{display:flex;gap:4px;align-items:center;color:var(--mut)}
 #crumbs{white-space:nowrap;font-size:11px;margin-left:6px}#crumbs a{color:var(--color-text-info);cursor:pointer;text-decoration:none}#crumbs .cur{color:#ffd166;font-weight:600}
-#scroll{flex:1;overflow:auto;position:relative;scroll-padding:24px 0 0 var(--label);background:var(--panel)}
+#scroll{flex:1;min-height:0;overflow:auto;position:relative;scroll-padding:24px 0 0 var(--label);background:var(--panel)}
+#scroll:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 #inner{position:relative;min-height:100%}
 #ruler{height:24px;position:sticky;top:0;background:var(--panel);z-index:3;border-bottom:1px solid var(--line);cursor:pointer}
 .tick{position:absolute;top:0;height:100%;border-left:1px solid #3a3d45;font-size:10px;padding:6px 0 0 4px;color:var(--mut);font-family:var(--font-family-code)}
