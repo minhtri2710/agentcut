@@ -473,13 +473,9 @@ export async function render(project: string | undefined, o: {
       try {
         o.signal?.throwIfAborted();
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
-        const fromTimeline = () => contactSheet(drawable(p, tl), p.root, ts, 4, 300);
         const png = o.draft && !res.alpha
-          ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal).catch(() => {
-            o.signal?.throwIfAborted();
-            return fromTimeline();
-          })
-          : await fromTimeline();
+          ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
+          : await contactSheet(drawable(p, tl), p.root, ts, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
