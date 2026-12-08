@@ -717,6 +717,19 @@ process.stdout.write(JSON.stringify({ thrown }) + "\\n");
   }
 }
 
+{ // a stopping MCP server removes the temps of renders whose own cleanup has not run (removeLiveTemps), and only those: a temp its removeTemp
+  // removed is no longer listed, so a file made at that name later (a committed output is renamed away from its part name) is not touched
+  const listed = join(tmp, "live-listed"), done = join(tmp, "live-done");
+  S.liveTemp(listed); S.liveTemp(done);
+  mkdirSync(listed); writeFileSync(done, "part");
+  await S.removeTemp(done);
+  writeFileSync(done, "made again after its own cleanup");
+  S.removeLiveTemps(Date.now());
+  check("removeLiveTemps removes a listed temp whose own cleanup has not run, and leaves one its removeTemp already removed",
+    !existsSync(listed) && existsSync(done), { listed: existsSync(listed), done: existsSync(done) });
+  rmSync(done, { force: true });
+}
+
 { // a temp that is busy for a moment (EBUSY twice, as Windows holds a file after its writer exited) is retried and removed, with no note.
   // The busy rmSync is put in place by a preload, before any module imports node:fs, so safe-write's own import sees it
   const busyPre = join(tmp, "busy-preload.ts"), busyMain = join(tmp, "busy-main.ts"), target = join(tmp, "busy-temp");
