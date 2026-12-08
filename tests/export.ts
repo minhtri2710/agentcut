@@ -406,6 +406,23 @@ console.log("local publish kit and chapters");
   check("existing kit cannot be replaced or leave a staging directory", exists.code === "output_exists" && !readdirSync(tmp).some((n) => n.startsWith("deliverable.part-")), exists);
 }
 
+{
+  const pub = join(tmp, "muted-outline");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 36 },
+    { op: "add_clip", track: "voice", src: MU, in: 0, duration: 1, at: 0 },
+    { op: "add_clip", track: "voice", src: MU, in: 1, duration: 1, at: 12, muted: true },
+    { op: "add_clip", track: "music", src: MU, in: 2, duration: 1, at: 24 },
+    { op: "update_track", id: "music", muted: true },
+  ], { revision: c.revision });
+  const asset = new Project(pub).load().tracks.find((t) => t.id === "voice")!.clips[0].asset!;
+  const out = await api.exportOutline(pub, { revision: edit.revision, asset, chapters: [
+    { title: "Played", start: 0.1, end: 0.2 }, { title: "Muted clip", start: 1.1, end: 1.2 }, { title: "Muted track", start: 2.1, end: 2.2 },
+  ] });
+  check("muted audio-only clips and tracks cannot contribute outline chapters", out.text === "0:00 Played\n" && out.removed.join() === "1,2" && !out.youtube_ready, out);
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
