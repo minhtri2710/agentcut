@@ -367,7 +367,7 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
           memo.set(n, bright);
           resolved(n, bright);
         }
-        if (key && key === compositeKey(r, tts, drawn)) saveDarkMemo(root, key, memo);
+        if (key) saveDarkMemo(root, key, memo); // a file replaced meanwhile has other stats, so this key is never asked for again
       }
     }
   } finally { await r.close(); }

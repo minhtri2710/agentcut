@@ -673,6 +673,97 @@ console.log("review: the black-frame scan remembers each source frame and reads 
     same(concatDark.black, [[0, 2]]) && concatBright.stats.memo === 0 && concatBright.stats.rendered === 10 && !concatBright.black.length,
     { concatDark, concatBright });
 
+
+  // every input a composite sample can be stale on has its own row: each one changes a file in place (no edit) and the next scan must judge the new picture
+  const bright4 = (f: string, size = "320x240") => ff("-f", "lavfi", "-i", `testsrc2=size=${size}:rate=24:duration=4`, "-pix_fmt", "yuv420p", "-preset", "ultrafast", f);
+  const dark4 = (f: string) => ff("-f", "lavfi", "-i", "color=c=0x050505:s=320x240:r=24:d=4", "-pix_fmt", "yuv420p", f);
+  { // a concat clip on the plain path (speed 1): the manifest stays as one of its segments is replaced
+    const seg = join(m, "plain-seg.mp4"), list = join(m, "plain.ffconcat");
+    dark4(seg);
+    writeFileSync(list, "ffconcat version 1.0\nfile plain-seg.mp4\nduration 4\n");
+    const pc = await build("concat_plain", [vid({ duration: 2 }, list)]);
+    const before = await scan(pc.d);
+    bright4(seg);
+    const after = await scan(pc.d);
+    check("a concat clip at speed 1 is read again when a segment changes but the manifest doesn't",
+      same(before.black, [[0, 2]]) && !after.black.length && after.stats.memo === 0, { before, after });
+  }
+  { // a Lottie clip: its file (and any image it reads) is not in the key, so it is never remembered
+    const lot = join(m, "full.json"), lottie = (c: number[]) => writeFileSync(lot, JSON.stringify({ v: "5.7.4", fr: 24, ip: 0, op: 48, w: 320, h: 240, layers: [{ ty: 4, ip: 0, op: 48, st: 0,
+      ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [160, 120] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] } },
+      shapes: [{ ty: "rc", p: { a: 0, k: [0, 0] }, s: { a: 0, k: [320, 240] }, r: { a: 0, k: 0 } }, { ty: "fl", c: { a: 0, k: [...c, 1] }, o: { a: 0, k: 100 } }] }] }));
+    lottie([0.02, 0.02, 0.02]);
+    const lc = await build("lottie_file", [{ op: "add_clip", track: "main", src: lot, duration: 2 }]);
+    const before = await scan(lc.d);
+    lottie([1, 1, 1]);
+    const after = await scan(lc.d);
+    check("a Lottie clip is drawn on every scan: its file changing in place changes the finding",
+      same(before.black, [[0, 2]]) && !after.black.length && after.stats.memo === 0 && after.stats.rendered === 10, { before, after });
+  }
+  { // a background-removal matte re-made at the same path
+    const { matteFor } = await import("../src/ops-vision.ts");
+    const src = join(m, "matte-src.mp4");
+    bright4(src);
+    const mc = await build("matte_file", [vid({ duration: 2 }, src)]);
+    await applyLatest(mc.d, [{ op: "update_clip", id: mc.ids[0], set: { remove_background: true } }]);
+    const pj = new Project(mc.d), t = pj.absolutized(resolve(pj.load())), c = [...allClips(t.tracks)].find((x: any) => x.id === mc.ids[0])!;
+    const job = matteFor(pj.root, t, c, t.assets[c.asset].path);
+    mkdirSync(join(mc.d, ".agentcut", "cache"), { recursive: true });
+    const matte = (colour: string) => ff("-f", "lavfi", "-i", `color=c=${colour}:s=${job.w}x${job.h}:r=24:d=4`, "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", job.file);
+    matte("0x050505");
+    const before = await scan(mc.d);
+    matte("white");
+    const after = await scan(mc.d);
+    check("a matte re-made at the same path invalidates the remembered composite",
+      same(before.black, [[0, 2]]) && !after.black.length && after.stats.memo === 0, { before, after, file: job.file });
+  }
+  { // a lut filter's .cube edited in place
+    const src = join(m, "lut-src.mp4"), cube = join(m, "grade.cube");
+    bright4(src);
+    const lut = (v: (r: number, g: number, b: number) => string) => {
+      const rows: string[] = [];
+      for (const b of [0, 1]) for (const g of [0, 1]) for (const r of [0, 1]) rows.push(v(r, g, b));
+      writeFileSync(cube, `LUT_3D_SIZE 2\n${rows.join("\n")}\n`);
+    };
+    lut(() => "0 0 0");
+    const lc = await build("lut_file", [vid({ duration: 2, filters: [{ type: "lut", path: cube }] }, src)]);
+    const before = await scan(lc.d);
+    lut((r, g, b) => `${r} ${g} ${b}`);
+    const after = await scan(lc.d);
+    check("a lut file edited in place invalidates the remembered composite",
+      same(before.black, [[0, 2]]) && !after.black.length && after.stats.memo === 0, { before, after });
+  }
+  { // a source the hardware decoder reads (macOS, 2560x1440 or more) may fall back to software mid-scan, so its composite is never remembered there
+    const { HWACCEL } = await import("../src/media.ts");
+    const big = join(m, "big.mp4");
+    bright4(big, "2560x1440");
+    const hc = await build("hw_size", [vid({ duration: 2, speed: 2 }, big)]);
+    const first = await scan(hc.d), again = await scan(hc.d);
+    check(HWACCEL ? "a source of hardware-decode size is drawn on every scan (macOS: its decoder may fall back mid-scan)" : "a source of hardware-decode size is remembered where no hardware decoder reads it",
+      !first.black.length && !again.black.length && (HWACCEL ? again.stats.memo === 0 && again.stats.rendered === 10 : again.stats.memo === 10 && again.stats.rendered === 0), { hw: HWACCEL, first: first.stats, again: again.stats });
+  }
+  { // a file replaced while the scan draws: what it drew is not saved under the new file's key
+    const src = join(m, "mid-scan.mp4");
+    dark4(src);
+    const rc = await build("mid_scan", [vid({ duration: 2, speed: 2 }, src)]);
+    let swapped = false;
+    const stats: any = {};
+    const during: any = await api.review(rc.d, { stats, progress: (done: number, total: number) => { if (done === total && !swapped) { swapped = true; bright4(src); } } } as any);
+    const after = await scan(rc.d);
+    check("a source replaced during the scan is drawn again on the next one, not answered by what the scan drew from the old file",
+      swapped && during.findings.some((f: any) => f.type === "black_frames") && !after.black.length && after.stats.memo === 0 && after.stats.rendered === 10, { swapped, stats, after });
+  }
+  { // a remembered value larger than the picture is not a sample of it
+    const { saveDarkMemo } = await import("../src/cache.ts");
+    const pc = await build("partial_memo", [gap(2)]);
+    await scan(pc.d);
+    const dir = join(pc.d, ".agentcut", "cache"), files = readdirSync(dir).filter((f) => f.startsWith("dark-"));
+    const memo = JSON.parse(readFileSync(join(dir, files[0]), "utf8"));
+    saveDarkMemo(pc.d, memo.key, new Map(memo.runs.flatMap(([s, counts]: [number, number[]]) => counts.map((_, i) => [s + i, 1e9]))));
+    const after = await scan(pc.d);
+    check("a remembered composite with a value larger than the picture is drawn again",
+      files.length === 1 && same(after.black, [[0, 2]]) && after.stats.memo === 0 && after.stats.rendered === 10, { files, after: after.stats, black: after.black });
+  }
   // the black check judges the picture under text and captions: their layers are left out of the scan
   const txt = (extra: object = {}) => ({ op: "add_clip", track: "text", text: "TITLE", font_size: 150, at: 0, duration: 3, ...extra });
   const under = (f: any) => /^the footage under the text is black from ~/.test(f.message) && /title card on black/.test(f.hint);
