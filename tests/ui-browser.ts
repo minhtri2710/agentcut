@@ -1050,6 +1050,17 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const row = document.querySelector('[data-prop="opacity"]');
       return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
     })()`));
+    await viewport(360, 768);
+    check("at 360 px the preview keeps its width and the inspector scrolls into view", await js(`(() => {
+      const main = $("main"), viewer = $("viewer");
+      const track = document.querySelector('[data-prop="opacity"] .astryx-slider-track');
+      const previewFits = viewer.getBoundingClientRect().width >= 270 && viewer.getBoundingClientRect().right <= main.getBoundingClientRect().right;
+      track.scrollIntoView({ block: "nearest", inline: "end" });
+      const inspectorFits = main.scrollLeft > 0 && track.getBoundingClientRect().right <= main.getBoundingClientRect().right
+        && track.getBoundingClientRect().width >= 40;
+      main.scrollLeft = 0;
+      return previewFits && inspectorFits;
+    })()`));
     await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)

@@ -4,7 +4,7 @@ export const PAGE = [
   "<!doctype html>",
   "<html lang=\"en\"><head><meta charset=\"utf-8\"><title>AgentCut</title>",
   "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-  "<link rel=\"stylesheet\" href=\"/assets/app.a758734c1ee9.css\">",
+  "<link rel=\"stylesheet\" href=\"/assets/app.2d0615decb1b.css\">",
   "<script defer src=\"/assets/app.704cb20fbb07.js\"></script></head>",
   "<body>",
   "<div id=\"app\"></div>",
@@ -12,7 +12,7 @@ export const PAGE = [
   "",
 ].join("\n");
 export const ASSETS: Record<string, string> = {
-  "app.a758734c1ee9.css": [
+  "app.2d0615decb1b.css": [
   "/* Copyright (c) Meta Platforms, Inc. and affiliates. */",
   "",
   "/**",
@@ -2926,7 +2926,7 @@ export const ASSETS: Record<string, string> = {
   "@media (max-width:1240px){#main{grid-template-columns:300px minmax(0,1fr) 300px}}",
   "#panel-toggle{display:none}",
   "@media (max-width:1100px){",
-  "  #main{grid-template-columns:60px minmax(0,1fr) clamp(280px,32vw,300px)}",
+  "  #main{grid-template-columns:60px minmax(270px,1fr) clamp(280px,32vw,300px);overflow-x:auto}",
   "  #left{position:relative;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}",
   "  #panel-toggle{display:block;padding:6px 2px;border:0;border-bottom:1px solid var(--line);background:var(--panel);color:var(--accent);font:inherit;font-size:10px;cursor:pointer;overflow-wrap:anywhere}",
   "  #panel-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}",
