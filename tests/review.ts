@@ -537,6 +537,26 @@ console.log("review: history, rendered text contrast and speech pacing");
   check("different review coverage is not used as a comparison baseline", disabled.diff.previous_revision === null && !disabled.checked.contrast.enabled, disabled.diff);
 }
 {
+  const d = join(tmp, "review-caption-pages");
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  const words = [{ text: "Repeat", start: 0.5, end: 1 }, { text: "Repeat", start: 2.5, end: 3 }];
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", color: "#b0b0b0", duration: 2 },
+    { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 2, id: "second" },
+    { op: "add_captions", id: "repeat", words, duration: 4, max_words: 1, style: "line", color: "#ffffff",
+      stroke: { color: "#ffffff", width: 1 }, font_size: 64, y: "50%" },
+  ]);
+  const opts = { black: false };
+  const low = (f: { type: string; id?: string }) => f.type === "low_text_contrast" && f.id === "repeat";
+  const first = await api.review(d, opts);
+  await applyLatest(d, [{ op: "update_clip", id: "second", set: { color: "#ffffff" } }]);
+  const second = await api.review(d, opts);
+  check("a worse second caption page does not resolve the first failing page, even with identical text",
+    first.findings.filter(low).length === 1 && second.findings.filter(low).length === 2 &&
+      second.diff.unchanged.filter(low).length === 1 && second.diff.new.filter(low).length === 1 && !second.diff.resolved.some(low),
+    { first: first.findings.filter(low), second: second.findings.filter(low), resolved: second.diff.resolved.filter(low) });
+}
+{
   const d = join(tmp, "review-caption-budget");
   api.create(d, { width: 640, height: 360, fps: 30 });
   const word = (i: number) => ({ text: "Word", start: i, end: i + 0.5 });

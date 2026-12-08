@@ -140,7 +140,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     if (!requested.has(q)) requested.set(q, new Set());
     requested.get(q)!.add(id);
   }
-  const memokey = key && requested.size ? reviewDigest([key, "contrast-v6"]) : undefined;
+  const memokey = key && requested.size ? reviewDigest([key, "contrast-v7"]) : undefined;
   const file = join(r.root, ".agentcut", "cache", "review-frames.json");
   const imageDir = join(r.root, "previews", "review"), written: string[] = [];
   const saved = memokey ? readReviewFile<{ key: string; memo: VisualMemo }>(r.root, file) : undefined;
@@ -180,7 +180,8 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
         words.push(...page.words);
         checked.set(id, words);
       }
-      if (ratio >= 4.5 || (best.get(id)?.ratio ?? Infinity) <= ratio) continue;
+      const findingKey = page ? JSON.stringify([id, page.a, page.b]) : id;
+      if (ratio >= 4.5 || (best.get(findingKey)?.ratio ?? Infinity) <= ratio) continue;
       const file = pathAt(t, id, crop);
       const saved = canWrite && isFile(file);
       let cv: Canvas | undefined;
@@ -188,7 +189,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
         cv = createCanvas(crop[2], crop[3]);
         cv.getContext("2d").drawImage(frame, ...crop, 0, 0, crop[2], crop[3]);
       }
-      best.set(id, { ratio, image: cv, finding: { type: "low_text_contrast", id, t: rounded(t), ratio: +ratio.toFixed(2),
+      best.set(findingKey, { ratio, image: cv, finding: { type: "low_text_contrast", id, t: rounded(t), ratio: +ratio.toFixed(2),
         ...(page?.words.length && { caption_page_words: page.words }),
         message: `${id} has low text contrast (~${ratio.toFixed(1)}:1) against the picture`,
         hint: "try a dark background box, contrasting stroke or shadow, then review again",
