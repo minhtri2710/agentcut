@@ -941,6 +941,21 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   console.log("review and history panels");
   {
+    await viewport(1024, 768);
+    await js(`location.reload()`);
+    check("at 1024×768 the panels start collapsed and the tools remain accessible",
+      await until("narrow editor loaded with the tools collapsed", `$("panel-toggle")?.getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0 && !!$("rev").textContent`));
+    await click("#panel-toggle");
+    await click("#tab-history");
+    check("at 1024×768 the collapsed rail opens History and Escape returns focus to its toggle",
+      await until("narrow history", `$("panel-toggle").getAttribute("aria-expanded") === "true" && $("history").getBoundingClientRect().width > 0`)
+      && (await press("Escape", "Escape", 27), await until("narrow panel closed", `document.activeElement === $("panel-toggle") && !$("lpanel").getBoundingClientRect().width`)));
+    check("Music is reachable in the timeline at 1024×768", await js(`(() => {
+      const lane = document.querySelector('.lane[data-track="music"]');
+      lane.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return lane.getBoundingClientRect().bottom <= $("scroll").getBoundingClientRect().bottom + 1;
+    })()`));
+    await viewport(1440);
     await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Blink", at: 0.3, duration: 0.2, id: "blink" }]);
     await until("blink seen", atRev(load().revision));
     await click("#tab-media");
@@ -1031,6 +1046,23 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await clickClip("blink");
     // CapCut's Basic tab: a labelled number per property and a keyframe diamond beside each animatable one
     await until("basic tab", `$("selinfo").textContent.indexOf("blink on ") === 0 && !!document.querySelector('#sidebody [data-prop="opacity"] .pnum')`);
+    await viewport(700, 768);
+    check("the opacity slider has dragging room at 700 px", await js(`(() => {
+      const row = document.querySelector('[data-prop="opacity"]');
+      return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
+    })()`));
+    await viewport(360, 768);
+    check("at 360 px the preview keeps its width and the inspector scrolls into view", await js(`(() => {
+      const main = $("main"), viewer = $("viewer");
+      const track = document.querySelector('[data-prop="opacity"] .astryx-slider-track');
+      const previewFits = viewer.getBoundingClientRect().width >= 270 && viewer.getBoundingClientRect().right <= main.getBoundingClientRect().right;
+      track.scrollIntoView({ block: "nearest", inline: "end" });
+      const inspectorFits = main.scrollLeft > 0 && track.getBoundingClientRect().right <= main.getBoundingClientRect().right
+        && track.getBoundingClientRect().width >= 40;
+      main.scrollLeft = 0;
+      return previewFits && inspectorFits;
+    })()`));
+    await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)
       const fits = `(function(){var n=document.querySelector("#side nav"), w=0; [].forEach.call(document.querySelectorAll("[id^=itab-]"), function (t) { w += t.getBoundingClientRect().width; }); return w <= n.getBoundingClientRect().width;})()`;
@@ -1264,9 +1296,9 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
       await until("compact breakpoint", `innerWidth === 1024 && innerHeight === 768 && !!$("compact-proposals").offsetWidth`);
       await js(`$("undo").focus()`);
-      check("compact proposals are reachable by Tab with the rail hidden", await tabTo('e.id === "compact-proposals"', 3) &&
-        await js(`getComputedStyle($("left")).display === "none" && $("compact-proposals").getAttribute("aria-expanded") === "false"`),
-        await js(`[document.activeElement.id, getComputedStyle($("left")).display, $("compact-proposals").getAttribute("aria-expanded")]`));
+      check("compact proposals are reachable by Tab with the panel collapsed", await tabTo('e.id === "compact-proposals"', 3) &&
+        await js(`!$("lpanel").offsetWidth && $("tab-media").offsetWidth > 0 && $("compact-proposals").getAttribute("aria-expanded") === "false"`),
+        await js(`[document.activeElement.id, $("lpanel").offsetWidth, $("compact-proposals").getAttribute("aria-expanded")]`));
       const proposed = await proposalApi.propose(dir, proposalRev, "Agent cut shortlist", [
         { label: "Pause", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }] },
         { label: "Keep this word", saved_s: 0.4, ops: [{ op: "remove_range", id: "talk", start: 22, end: 22.4 }] },
@@ -1275,8 +1307,8 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await ENTER();
       check("Enter opens the compact drawer without motion and moves focus inside", await until("focused compact drawer",
         `document.activeElement.id === "compact-proposals-close" && $("compact-proposals").getAttribute("aria-expanded") === "true" &&
-          $("left").getBoundingClientRect().right <= innerWidth && $("left").getBoundingClientRect().bottom <= innerHeight &&
-          $("left").getAnimations().length === 0`));
+          $("lpanel").getBoundingClientRect().right <= innerWidth && $("lpanel").getBoundingClientRect().bottom <= innerHeight &&
+          $("lpanel").getAnimations().length === 0`));
       check("proposal panel updates live without changing revision", !!proposed.proposal_id &&
         await until("queued proposal", `$("proposals").textContent.includes("Agent cut shortlist")`) && load().revision === proposalRev);
       await click("#proposals li:first-child .proposal-buttons button");
@@ -1290,7 +1322,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await press("Escape", "Escape", 27);
       check("Escape closes compact proposals and restores focus", await until("compact drawer closed",
         `document.activeElement.id === "compact-proposals" && $("compact-proposals").getAttribute("aria-expanded") === "false" &&
-          $("compact-proposals").textContent.includes("Proposals (1)") && getComputedStyle($("left")).display === "none"`));
+          $("compact-proposals").textContent.includes("Proposals (1)") && !$("lpanel").offsetWidth`));
       const guard = await applyLatest(dir, [{ op: "set_settings", review_over: 1 }]);
       await until("guard setting seen", atRev(guard.revision));
       await clickClip("talk");

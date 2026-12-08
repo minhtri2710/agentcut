@@ -18,7 +18,7 @@ export function stamped(path: string, body: Dict): Promise<Dict> {
 export const appliedText = (r: Dict) => t("applied", r.revision) + (r.errors ? t("errorsRemain", r.errors) : "") + droppedNote(r);
 
 export function showQueuedProposal() {
-  st.tab = "proposals"; show("ok", t("proposalQueued")); changed();
+  st.tab = "proposals"; st.panelOpen = "proposals"; show("ok", t("proposalQueued")); changed();
 }
 
 /** every edit goes out stamped. Resolves undefined when the edit failed (the error is shown). */

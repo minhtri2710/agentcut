@@ -35,9 +35,12 @@ function proposalLabel() {
   return t("proposals") + (count ? ` (${count})` : "");
 }
 
-function closeCompactProposals() {
-  st.tab = "media"; changed();
-  $("compact-proposals").focus();
+const compactPanels = () => matchMedia("(max-width:1100px)").matches;
+
+function closeCompactPanel() {
+  const focus = st.panelOpen === "proposals" ? "compact-proposals" : "panel-toggle";
+  st.panelOpen = null; changed();
+  $(focus).focus();
 }
 
 function Header() {
@@ -56,8 +59,11 @@ function Header() {
       </span>
       <span className="grow" />
       <Button id="compact-proposals" size="sm" icon={ico(ListChecks)} label={proposalLabel()}
-        aria-expanded={st.tab === "proposals"} aria-controls="left"
-        onClick={() => { if (st.tab === "proposals") closeCompactProposals(); else { st.tab = "proposals"; changed(); } }} />
+        aria-expanded={!!st.panelOpen && st.tab === "proposals"} aria-controls="lpanel"
+        onClick={() => {
+          if (st.panelOpen && st.tab === "proposals") closeCompactPanel();
+          else { st.tab = "proposals"; st.panelOpen = "proposals"; changed(); }
+        }} />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
       <LangSwitch onPick={switchLang} />
       <span className="sep" />
@@ -114,34 +120,36 @@ function railKeys(e: React.KeyboardEvent) {
   const j = e.key === "ArrowDown" ? (i + 1) % n : e.key === "ArrowUp" ? (i - 1 + n) % n : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
   if (j < 0 || browserKey(e)) return;
   e.preventDefault();
-  st.tab = TABS[j].id; changed();
+  st.tab = TABS[j].id; if (compactPanels()) st.panelOpen = "rail"; changed();
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());
 }
 
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
-  const proposalOpen = tab.id === "proposals";
+  const proposal = tab.id === "proposals", open = !!st.panelOpen;
+  const focusProposal = proposal && st.panelOpen === "proposals";
   useLayoutEffect(() => {
-    const close = document.getElementById("compact-proposals-close");
-    if (close?.offsetWidth) close.focus();
-  }, [proposalOpen]);
+    if (focusProposal && compactPanels()) $("compact-proposals-close").focus();
+  }, [focusProposal]);
+  const showTab = (id: string) => { st.tab = id; if (compactPanels()) st.panelOpen = "rail"; changed(); };
   return (
-    <aside id="left" className={proposalOpen ? "proposal-open" : undefined} aria-label={proposalOpen ? t("proposals") : undefined}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && !browserKey(e) && document.getElementById("compact-proposals-close")?.offsetWidth) {
-          e.preventDefault(); closeCompactProposals();
-        }
-      }}>
+    <aside id="left" data-open={open} onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !browserKey(e) && open && compactPanels()) {
+        e.preventDefault(); closeCompactPanel();
+      }
+    }}>
+      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open}
+        onClick={() => { st.panelOpen = open ? null : "rail"; changed(); }}>{t(open ? "closePanels" : "openPanels")}</button>
       <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
         {TABS.map((x) => (
-          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
+          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
           </button>
         ))}
       </nav>
-      <div id="lpanel">
-        <div className="phead">{tab.label()}{proposalOpen && <IconButton id="compact-proposals-close" size="sm" variant="ghost"
-          icon={ico(X)} label={t("proposalClose")} onClick={closeCompactProposals} />}</div>
+      <div id="lpanel" role="tabpanel" aria-labelledby={"tab-" + tab.id}>
+        <div className={proposal ? "phead proposal-head" : "phead"}>{tab.label()}{proposal && <IconButton id="compact-proposals-close" size="sm" variant="ghost"
+          icon={ico(X)} label={t("proposalClose")} onClick={closeCompactPanel} />}</div>
         <tab.body />
       </div>
     </aside>
