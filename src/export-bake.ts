@@ -63,6 +63,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
   const rate = rateOf(tl.settings.fps);
   const frame = (sec: number) => Math.round(sec * rate.fps + 1e-9);
   const boundary = (sec: number) => firstSampleFrame(sec, rate.fps);
+  const audioStart = (sec: number) => Math.max(0, Math.floor((sec + 1e-9) * rate.fps));
   const limit = frame(totalDuration(tl));
   const { renderVideo } = await import("./encode.ts");
   await loadCanvas();
@@ -80,17 +81,21 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
   let published = false, linked = false;
   try {
     const voice = voiceSpans(tl);
+    const bakeAudio = async (slice: Timeline, a: number, b: number) => {
+      const { file, temp, asset } = media(".wav");
+      await buildAudio(slice, temp, a / rate.fps, b / rate.fps, signal, voice);
+      assets[asset] = { path: file, kind: "audio", duration: (b - a) / rate.fps, has_audio: true };
+      return { file, asset };
+    };
     for (const tr of tl.tracks) {
       const reasons = findings.filter((f) => f.id === tr.id && (f.type === "audio_fx" || f.type === "duck"));
       if (!reasons.length) continue;
       const slice = attachStems(isolated(tl, tr, tr.clips, limit / rate.fps, rate.fps), root);
       const src = audioSources(slice);
       if (!src.length) continue;
-      const a = frame(Math.min(...src.map(({ clip }) => clipStart(clip)))), b = Math.min(limit, frame(Math.max(...src.map(({ clip }) => clipEnd(clip)))));
+      const a = audioStart(Math.min(...src.map(({ clip }) => clipStart(clip)))), b = Math.min(limit, boundary(Math.max(...src.map(({ clip }) => clipEnd(clip)))));
       if (a >= b) continue;
-      const { file, temp, asset } = media(".wav");
-      await buildAudio(slice, temp, a / rate.fps, b / rate.fps, signal, voice);
-      assets[asset] = { path: file, kind: "audio", duration: (b - a) / rate.fps, has_audio: true };
+      const { file, asset } = await bakeAudio(slice, a, b);
       buses.set(tr, { id: id("_handoff_bus"), name: tr.name ?? tr.id, role: tr.role, kind: "audio",
         clips: [{ id: id("_handoff_audio"), name: tr.name ?? tr.id, type: "audio", asset, start: a / rate.fps, duration: (b - a) / rate.fps }] });
       baked.push({ id: tr.id, file, start_frame: a, end_frame: b, reasons });
@@ -98,32 +103,44 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
     for (const { tr, clips, reasons } of pieces) {
       signal?.throwIfAborted();
       const visual = !tr.hidden && tr.kind !== "audio" && clips.some(drawn);
-      const bound = visual ? boundary : frame;
-      const a = bound(Math.min(...clips.map(clipStart))), b = Math.min(limit, bound(Math.max(...clips.map(clipEnd))));
+      const from = Math.min(...clips.map(clipStart)), to = Math.max(...clips.map(clipEnd));
+      const a = (visual ? boundary : audioStart)(from), b = Math.min(limit, boundary(to));
       if (a >= b) continue;
       const start = a / rate.fps, end = b / rate.fps;
       const slice = isolated(tl, { ...tr, muted: tr.muted || buses.has(tr), duck: undefined }, clips, end, rate.fps);
       if (!visual && !audioSources(slice).length) continue;
       const input = visual ? attachPrepared(slice, root) : attachStems(slice, root);
-      const { file, temp, asset } = media(visual ? ".mov" : ".wav");
-      const result = await renderVideo(input, root, temp, {
-        start, end, signal, audioSidechain: voice, fontDirs: [join(root, "fonts")], ...(visual ? { codec: "prores_4444", alpha: true } : {}),
-      });
-      if (visual && result.frames !== b - a) throw new EditError("baked clip does not match its timeline frame range", "encode_failed", "try exporting without bake");
-      assets[asset] = {
-        path: file, kind: visual ? "video" : "audio", duration: (b - a) / rate.fps,
-        ...(visual ? { width: Number(result.width), height: Number(result.height), fps: rate.fps, alpha: true } : {}),
-        has_audio: visual ? !!result.has_audio : true,
-      };
       const first = clips[0], type = visual ? "video" : "audio";
+      let audio: { file: string; a: number } | undefined;
+      let file: string, asset: string;
+      if (visual) {
+        const m = media(".mov"); ({ file, asset } = m);
+        const audioA = audioStart(from) < a ? Math.min(a, ...audioSources(input).map(({ clip }) => audioStart(clipStart(clip)))) : a;
+        if (audioA < a) {
+          const wav = await bakeAudio(input, audioA, b);
+          audio = { file: wav.file, a: audioA };
+          extra.push({ id: id("_handoff_audio"), kind: "audio", clips: [{ id: id("_handoff_sound"), name: first.name ?? first.id,
+            type: "audio", asset: wav.asset, start: audioA / rate.fps, duration: (b - audioA) / rate.fps }] });
+        }
+        const picture = audio ? { ...input, tracks: input.tracks.map((t) => ({ ...t, muted: true })) } : input;
+        const result = await renderVideo(picture, root, m.temp, {
+          start, end, signal, audioSidechain: voice, fontDirs: [join(root, "fonts")], codec: "prores_4444", alpha: true,
+        });
+        if (result.frames !== b - a) throw new EditError("baked clip does not match its timeline frame range", "encode_failed", "try exporting without bake");
+        assets[asset] = { path: file, kind: "video", duration: (b - a) / rate.fps,
+          width: Number(result.width), height: Number(result.height), fps: rate.fps, alpha: true, has_audio: !!result.has_audio };
+      } else ({ file, asset } = await bakeAudio(input, a, b));
       const replacement = { id: first.id, name: first.name ?? first.id, type, asset, in: 0, start, duration: end - start };
       if (!visual && tr.magnetic && tr.kind !== "audio") {
         extra.push({ id: id("_handoff_audio"), kind: "audio", clips: [replacement] });
-        replacements.set(first, { id: id("_handoff_gap"), type: "gap", start, duration: end - start });
+        const gapStart = boundary(from) / rate.fps;
+        replacements.set(first, { id: id("_handoff_gap"), type: "gap", start: gapStart, duration: end - gapStart });
       } else replacements.set(first, replacement);
       for (const c of clips.slice(1)) removed.add(c);
       for (const c of clips) baked.push({ id: c.id, file, start_frame: a, end_frame: b, reasons: reasons.some((r) => r.id === c.id)
         ? reasons.filter((r) => r.id === c.id) : [{ id: c.id, type: "transition", reason: "shares a rendered transition with a clip that could not translate natively" }] });
+      if (audio) baked.push({ id: first.id, file: audio.file, start_frame: audio.a, end_frame: b,
+        reasons: [{ id: first.id, type: "audio_timing", reason: "sound starts before the first picture frame; the WAV preserves its sample timing" }] });
     }
     const globals = findings.filter((f) => f.id === "settings" && f.type === "effects");
     const opaque = parseColor(tl.settings.background ?? "#000000")[3] === 255;

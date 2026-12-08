@@ -461,6 +461,29 @@ console.log("caption sources and subtitle export");
   check("a baked compound's music ducks under voice outside the compound", Number.isFinite(before) && before - underVoice > 18, { before, underVoice, result });
 }
 {
+  const project = join(tmp, "bake-subframe-sound");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_clip", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "audible", track: "overlay", src: A, at: 0.01, duration: 1, opacity: 0.5 },
+  ], { revision: c.revision });
+  const { buildAudio } = await import("../src/audio.ts");
+  const p = new Project(project), tl = p.absolutized(p.load());
+  tl.settings.loudness = null;
+  const full = await buildAudio(tl, join(tmp, "subframe-reference.wav"), 0, 1 / 30);
+  const out = join(tmp, "subframe-sound.otio"), result = await api.exportTimeline(project, { out, bake: true });
+  const wave = result.baked?.find((b) => b.file.endsWith(".wav")), picture = result.baked?.find((b) => b.file.endsWith(".mov"));
+  const pcm = (file: string) => spawnSync("ffmpeg", ["-v", "error", "-i", file, "-af", "atrim=end_sample=1600",
+    "-f", "s16le", "-acodec", "pcm_s16le", "-"], { encoding: "buffer" }).stdout;
+  const expected = pcm(full), actual = wave && pcm(wave.file);
+  const videoAudio = picture && spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+    "-of", "csv=p=0", picture.file], { encoding: "utf8" }).stdout;
+  check("sound before the first baked picture frame is retained at the original sample position without a duplicate stream",
+    picture?.start_frame === 1 && wave?.start_frame === 0 && videoAudio === "" && expected.length === 1600 * 4
+    && expected.subarray(480 * 4).some((n) => n !== 0) && !!actual && actual.equals(expected) && readFileSync(out, "utf8").includes("bake-2.wav"),
+    { expected: expected.length, actual: actual?.length, videoAudio, result });
+}
+{
   const project = join(tmp, "bake-primary-audio");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [
