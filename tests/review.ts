@@ -538,21 +538,24 @@ console.log("review: history, rendered text contrast and speech pacing");
 }
 {
   const d = join(tmp, "review-caption-budget");
-  api.create(d, { width: 320, height: 240, fps: 30 });
-  const word = (i: number) => ({ text: "Word", start: i, end: i + 0.3 });
+  api.create(d, { width: 640, height: 360, fps: 30 });
+  const word = (i: number) => ({ text: "Word", start: i, end: i + 0.5 });
   await applyLatest(d, [
-    { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 81 },
-    { op: "add_clip", track: "overlay", type: "color", color: "#ffffff", at: 80, duration: 1 },
-    { op: "add_captions", id: "pages", style: "line", color: "#ffffff", max_words: 1, words: [word(0), word(80)] },
+    { op: "add_clip", track: "main", type: "color", id: "backdrop", color: "#ffffff", duration: 81 },
+    { op: "add_captions", id: "pages", style: "line", color: "#ffffff", stroke: { color: "#ffffff", width: 1 },
+      font_size: 64, y: "50%", duration: 81, max_words: 1, words: [word(80)] },
   ]);
   const opts = { black: false };
   const a = await api.review(d, opts);
-  await applyLatest(d, [{ op: "update_clip", id: "pages", set: { words: Array.from({ length: 81 }, (_, i) => word(i)) } }]);
+  await applyLatest(d, [{ op: "update_clip", id: "backdrop", set: { color: "#000000" } },
+    { op: "update_clip", id: "pages", set: { words: Array.from({ length: 81 }, (_, i) => word(i)) } }]);
   const b = await api.review(d, opts);
   const low = (f: { type: string; id?: string; t: number }) => f.type === "low_text_contrast" && f.id === "pages" && f.t >= 80;
+  const warm = await api.review(d, opts);
   check("an unsampled caption page is not resolved by checking other pages, including on a warm review",
     a.findings.some(low) && b.checked.contrast.clips.includes("pages") && b.checked.contrast.samples === 80
-      && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && (await api.review(d, opts)).diff.not_compared.some(low), b.diff);
+      && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && warm.diff.not_compared.some(low),
+    { initial: a.findings.filter(low), coverage: b.checked.contrast, deferred: b.diff.not_compared.filter(low), warm: warm.diff.not_compared.filter(low) });
 }
 {
   const d = join(tmp, "review-transcript");
