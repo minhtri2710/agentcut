@@ -327,13 +327,13 @@ console.log("caption sources and subtitle export");
   check("a directory given as the srt is a named error with the path in the hint, not an internal one", dirErr?.code === "bad_media" && dirErr.hint?.includes(asDir), { code: dirErr?.code, hint: dirErr?.hint });
   {
     // unreadable whoever runs it, root and an administrator included: on POSIX a symlink loop (ELOOP); on Windows, whose symlinks need a
-    // privilege, another process holds it open with no sharing (EBUSY). Not a deny ACL: libuv opens with backup semantics, so an enabled backup
-    // privilege (an administrator's Git Bash) skips the access check
+    // privilege, another process holds a lock on its bytes, so the read fails (EBUSY). Not a deny ACL, nor a handle with no sharing: libuv opens
+    // with backup semantics, and with an administrator's backup privilege enabled (Git Bash) both were read; a byte-range lock is checked at the read
     const locked = join(tmp, "locked.srt");
     let holder: ReturnType<typeof spawn> | undefined, held = "";
     if (process.platform === "win32") {
       writeFileSync(locked, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
-      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', 'None'); 'ready'; [void][Console]::In.ReadLine()"], { env: { ...process.env, AC_HOLD: locked }, stdio: ["pipe", "pipe", "inherit"] });
+      const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'ReadWrite', 'ReadWrite'); $h.Lock(0, 1MB); 'ready'; [void][Console]::In.ReadLine()"], { env: { ...process.env, AC_HOLD: locked }, stdio: ["pipe", "pipe", "inherit"] });
       holder = h;
       held = await new Promise<string>((r) => { let out = ""; h.stdout!.on("data", (d) => { out += d; if (out.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
     } else { symlinkSync("loop.srt", locked); symlinkSync("locked.srt", join(tmp, "loop.srt")); }
