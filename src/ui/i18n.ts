@@ -49,6 +49,9 @@ const EN = {
   dropHint: "Drop files here to copy them into media/; drag an item onto a track to add it.", uploading: "Uploading {0}…", notUploaded: "; not uploaded: {0}", noAssets: "No media yet.",
   dashHero: "Your projects", railText: "Text", railEffects: "Effects", railTransitions: "Transitions", railFilters: "Filters", railCaptions: "Captions", railTemplates: "Templates", railAgent: "Agent",
   player: "Player", prevFrame: "Previous frame", nextFrame: "Next frame", fullScreen: "Full screen",
+  activityHeat: "Screen activity", activityScan: "Analyze activity", activityLoading: "Analyzing…", activityRegions: "{0} regions",
+  zoomAdd: "Add camera zoom", zoomEdit: "Edit camera zoom", zoomResume: "Resume zoom draft", zoomSave: "Save zoom", zoomClose: "Close editor",
+  zoomRebase: "Use current revision", zoomRect: "Zoom rectangle on source frame", zoomInstructions: "At {0}s · Drag to draw; arrows move, Shift + arrows resize.",
   toolSplit: "Split at the playhead", toolDuplicate: "Duplicate", toolFreeze: "Freeze frame at the playhead", zoomIn: "Zoom in", zoomOut: "Zoom out", zoomFit: "Fit the timeline",
   tabBasic: "Basic", tabAudio: "Audio", tabSpeed: "Speed", tabAnim: "Animation", tabColor: "Adjust", tabMore: "More",
   grpText: "Text", grpTransform: "Transform", grpBlend: "Blend", grpClip: "Clip", grpIn: "In", grpOut: "Out", grpLoop: "Combo", grpTransition: "Transition in", grpLook: "Filter", grpAdjust: "Basic adjust",
@@ -62,6 +65,9 @@ const EN = {
 export type Key = keyof typeof EN;
 
 const VI: Record<Key, string> = {
+  activityHeat: "Hoạt động trên màn hình", activityScan: "Phân tích hoạt động", activityLoading: "Đang phân tích…", activityRegions: "{0} vùng",
+  zoomAdd: "Thêm thu phóng", zoomEdit: "Sửa thu phóng", zoomResume: "Mở lại bản nháp", zoomSave: "Lưu thu phóng", zoomClose: "Đóng trình sửa",
+  zoomRebase: "Dùng phiên bản hiện tại", zoomRect: "Vùng thu phóng trên khung hình gốc", zoomInstructions: "Tại {0}s · Kéo để vẽ; phím mũi tên để di chuyển, Shift + mũi tên để đổi cỡ.",
   untitled: "chưa đặt tên",
   rev: "rev {0} · {1}x{2} @{3}",
   issues: "{0} lỗi, {1} cảnh báo",

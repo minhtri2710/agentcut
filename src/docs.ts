@@ -66,6 +66,9 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - Downloads require explicit consent: models (matte 5-179 MB, face 0.23 MB, Spleeter stems 2 x 39 MB) and Python 3.12/3.13 are fetched only with allow_download=true (CLI: prepare --allow-download / subject --allow-download); otherwise model_not_cached. AgentCut fetches models itself and verifies pinned sha256 + byte size; helper never downloads. Prepare --status lists models_to_download. ORT_DISABLE_TELEMETRY=1 is set on onnxruntime children; uv runs with --no-config (use UV_* env vars).
 - Ops record clip.pending (pending=true, prepare_needed=true) and return immediately. Run prepare (CLI: agentcut prepare --author NAME; MCP: prepare -> job_id, poll render_status, cancel_job to stop). Preview and video render fail fast with not_prepared until prepare finishes (audio-only renders and audio_check need only separate_audio stems).
 - analyze_subject with a project open caches in that project (auto_reframe reuses it for matching range/fps); without a project caches in user cache. Read result.subject (face|saliency|mixed|none) and result.warnings.
+- Screen recordings need only FFmpeg: \`analyze_activity(src, fps=2)\` (CLI: \`agentcut analyze_activity FILE --fps 2\`) returns \`regions: [{start,end,rect,score}]\` in source seconds and normalized picture coordinates. Reads are cached per file version and sample rate (1–12 fps); full-screen changes are ignored. Small cursors may not register.
+- \`suggest_zooms(id, project?, fps?, max_per_minute?, cuts?)\` (CLI: \`agentcut -p PROJECT suggest_zooms ID --cuts '[[5,8]]'\`) returns \`revision\` and \`ops\` without editing. On a forward, constant-speed clip, it prefers the strongest regions, at least 1.5 s per zoom with 8 s between zooms. The suggested frame is at least 30% on each axis; cuts are excluded clip-local [start,end] seconds. The default budget is about one zoom per 45 s (at most two starts in any 60 s).
+- \`zoom_to\` takes exactly one of \`rect: [x,y,w,h]\` or a \`region\` from activity analysis, on an uncropped, cover-fitted video clip. \`at\` is the clip-local ramp start; \`duration\` (0.4 s) is the ramp length each way and \`hold\` (1.5 s) is the time at the target. Nearby moves chain instead of returning home; a later move cannot overlap the previous ramp in or hold. Reuse the same \`at\` to edit a rectangle. This writes scale and focus keyframes; it does not overwrite an existing manual scale/focus animation.
 - Cache: agentcut cache [info] | cache prune [--max-mb N] [--older-than 7d] (MCP: cache) manages .agentcut/cache + previews/ (unreferenced first; previews/ auto-capped by AGENTCUT_PREVIEWS_MAX_MB, default 200). info also counts .agentcut/tmp; prune/render/prepare sweep dead-process scratch there. prune leaves files open in another process (Windows) and lists them in in_use.
 `.trim(),
 
@@ -74,6 +77,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - \`agentcut ui [DIR] [--port 4810]\` serves a local web UI on 127.0.0.1 (on a folder with no project: a dashboard to open, create or duplicate projects; in a project: timeline, viewer, form/JSON inspector, keyframes, compounds, media pool with drag-and-drop upload into media/ up to AGENTCUT_UPLOAD_MAX_MB (default 4096; 0 = no limit; larger files fail with too_large — import by path instead), library of looks/effects/transitions/text/captions/templates with rendered previews, transcript panel with remove_range cuts, review & undo-history panels, EN/VI switch, and an agent chat panel).
 - Chat panel drives a local agent CLI (claude, pi, omp, devin) against an agentcut MCP server locked to the open project (AGENTCUT_LOCK_PROJECT=1).
 - UI edits land in the same project.json with author "you"; always re-read (info / project_info) before planning more edits.
+- For a screen recording, select its clip and choose Analyze activity to show the heat strip. At the playhead choose Add / Edit camera zoom, draw a rectangle on the source frame (arrow keys move it, Shift+arrow keys resize), then Save zoom.
 - Revision, history cap & author rules:
   - Every history-writing call requires the last-read revision (CLI --revision N; MCP revision; init/create_project return 0; dry runs, read-only calls and prepare do not). Stale revision -> code "conflict" naming who changed what (details.changes); nothing changes. undo needs no revision only while project.json is damaged.
   - Undo and redo stacks each keep at most 100 entries; when a write drops older entries, the result reports history_dropped and history_hint.
@@ -93,7 +97,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - layout: position+margin ('8%', or 'x y') or x/y (centre); fit cover|contain|fill|none|blur; size [w,h]; focus [fx,fy] (0..1 after crop); radius; border; shadow; blend; opacity
 - text presets: title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic
 - caption presets: tiktok, bold_pop, pill, clean, reveal, neon (styles: karaoke | word | reveal | line)
-- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y; easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out hold
+- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y; easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out hold smootherstep
 `.trim(),
 };
 
@@ -136,7 +140,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 
 ## Workflow that works
 1. \`create_project\` (CLI: \`agentcut init DIR --preset reels\`) -> returns \`revision: 0\`. Pass your last-read revision on every write (\`apply_ops\`, \`undo\`, \`redo\`; CLI also requires \`--author NAME\` or \`$AGENTCUT_AUTHOR\`). Stale revision -> \`conflict\` naming who changed what; reload and resend.
-2. Inspect inputs first: \`probe_media\`, \`analyze_beats\`, \`analyze_scenes\`, \`analyze_silence\` (\`analyze_subject\` when framing faces).
+2. Inspect inputs first: \`probe_media\`, \`analyze_beats\`, \`analyze_scenes\`, \`analyze_silence\` (\`analyze_subject\` for faces; \`analyze_activity\` and \`suggest_zooms\` for screen recordings, see guide vision).
 3. Build in ONE \`apply_ops\` batch (atomic: any new validation error rejects the whole batch with hints).
 4. LOOK before rendering (previews are JPEG, ~0.1 s/frame):
    - \`contact_sheet\` (whole video) + \`preview_frame\` (\`guides=true\` for 9:16) at the hook, every text and every transition.
@@ -164,6 +168,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"set_keyframes","id":"vid3","prop":"speed","keyframes":[[0,1],[1,0.25,"ease_in_out"],[2,3]]}   speed ramp
+{"op":"zoom_to","id":"vid3","rect":[0.15,0.2,0.4,0.4],"at":2,"duration":0.4,"hold":1.5}   screen recording; see guide vision
 {"op":"add_effect","id":"vid1","type":"glitch","start":0,"duration":0.5}                 omit id = whole video
 {"op":"trim_clip","id":"vid1","trim_start":0.5}  {"op":"split_clip","id":"vid1","at":4.2}  {"op":"move_clip","id":"vid3","index":0}
 {"op":"add_transition","to":"vid2","type":"dip_black","duration":0.6}  {"op":"set_settings","preset":"reels"}

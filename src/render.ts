@@ -14,6 +14,7 @@ import {
   TEXTY, type Track, type VideoFacts, VISUAL_TYPES,
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, maxWidthPx, pageSpans, renderText, splitWords, textMargin, TextStyle, widestWord } from "./text.ts";
+import { blendCamera, CAMERA_PROPS, hasZoom, type Camera } from "./zoom-keys.ts";
 
 setCanvas(Skia);
 
@@ -54,6 +55,8 @@ export class Layer {
   words: CWord[] = []; pages: number[][] = []; spans: [number, number][] = [];
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
   private pan = false; private panBuf?: Buffer;
+  private photo?: Canvas; private viewCanvas?: Canvas;
+  camera?: { times: number[]; poses: Camera[] };
   private ramp?: any[]; private rampT = 0; private rampU = 0; private staticFr?: Frame; private child?: Renderer;
   constructor(public r: Renderer, public track: Track, public c: Clip) {
     this.type = c.type; this.start = parseTime(c.start ?? 0); this.dur = parseTime(c.duration ?? 0); this.end = this.start + this.dur;
@@ -67,6 +70,14 @@ export class Layer {
       if (c.motion) mx *= 1.15;
       this.q = Math.min(1.5, Math.max(1, mx > 1.06 ? mx : 1)); // oversample only for real zoom-ins
       const fit = c.fit ?? "cover";
+      if (fit === "cover" && this.type === "video" && hasZoom(sk) &&
+        c.keyframes.focus_x?.length && c.keyframes.focus_y?.length) {
+        const [scale, xs, ys] = CAMERA_PROPS.map((p) => A.parseKfs(c.keyframes[p]));
+        if (scale.length === xs.length && scale.length === ys.length &&
+          scale.every(([t, v], i) => v > 0 && t === xs[i][0] && t === ys[i][0])) {
+          this.camera = { times: scale.map(([t]) => t), poses: scale.map(([, v], i) => [v, xs[i][1], ys[i][1]]) };
+        }
+      }
       this.opaque = isOpaqueClip(r.tl, c);
       if (c.keyframes?.speed) this.ramp = c.keyframes.speed;
       this.pan = fit === "cover" && this.type !== "lottie" && !!(c.keyframes?.focus_x || c.keyframes?.focus_y);
@@ -171,7 +182,10 @@ export class Layer {
     switch (this.type) {
       case "video": case "image": {
         const s = this.media();
-        if (this.pan) return this.panFrame(await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl)), s, tl);
+        if (this.pan) {
+          const buf = await s.readAt(this.type === "image" || c.freeze ? 0 : this.srcOffset(tl));
+          return this.camera ? this.zoomFrame(buf, s, tl) : this.panFrame(buf, s, tl);
+        }
         if (this.type === "image" || c.freeze) { // still: decode + upload once, then reuse the canvas every frame
           if (!this.staticFr) {
             const buf = await s.readAt(0);
@@ -224,13 +238,40 @@ export class Layer {
 
   /** animated focus (keyframes.focus_x/focus_y): crop the visible window out of the cover-scaled source frame */
   private panFrame(buf: Buffer, s: FrameSource, tl: number): Frame {
-    const kf = this.c.keyframes, [vw, vh] = s.view, f0 = this.c.focus ?? [0.5, 0.5];
+    const kf = this.c.keyframes, f0 = this.c.focus ?? [0.5, 0.5];
     const fx = Math.min(1, Math.max(0, kf.focus_x ? A.kfValue(kf.focus_x, tl) : Number(f0[0])));
     const fy = Math.min(1, Math.max(0, kf.focus_y ? A.kfValue(kf.focus_y, tl) : Number(f0[1])));
+    return this.copyWindow(buf, s, fx, fy);
+  }
+
+  private copyWindow(buf: Buffer, s: FrameSource, fx: number, fy: number): Frame {
+    const [vw, vh] = s.view;
+    if (vw === s.w && vh === s.h) return { buf, w: vw, h: vh };
     const x0 = Math.round(coverOffset(fx, s.w, vw)), y0 = Math.round(coverOffset(fy, s.h, vh));
     const out = (this.panBuf ??= Buffer.alloc(vw * vh * 4)); // consumed before the next frame of this layer
     for (let y = 0; y < vh; y++) buf.copy(out, y * vw * 4, ((y0 + y) * s.w + x0) * 4, ((y0 + y) * s.w + x0 + vw) * 4);
     return { buf: out, w: vw, h: vh };
+  }
+
+  private zoomFrame(buf: Buffer, s: FrameSource, tl: number): Frame {
+    const { times, poses } = this.camera!;
+    let lo = 0, hi = times.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] <= tl) lo = mid; else hi = mid;
+    }
+    const a = poses[lo], b = poses[hi];
+    const [scale, x, y] = tl <= times[lo] || a === b ? a : tl >= times[hi] ? b :
+      a[0] === b[0] && a[1] === b[1] && a[2] === b[2] ? a : blendCamera(a, b, (tl - times[lo]) / (times[hi] - times[lo]));
+    if (scale === 1) return this.copyWindow(buf, s, x, y);
+    const [vw, vh] = s.view;
+    const sw = vw / scale, sh = vh / scale;
+    const photo = (this.photo ??= createCanvas(s.w, s.h));
+    photo.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf.buffer, buf.byteOffset, s.w * s.h * 4), s.w, s.h), 0, 0);
+    const canvas = (this.viewCanvas ??= createCanvas(vw, vh)), ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, vw, vh);
+    ctx.drawImage(photo, coverOffset(x, s.w, sw), coverOffset(y, s.h, sh), sw, sh, 0, 0, vw, vh);
+    return { canvas, w: vw, h: vh };
   }
 
   /** fit "blur": the contained frame + a tiny blurred cover copy that draw() stretches underneath (no full-res temp). */
@@ -462,7 +503,7 @@ export class Renderer {
       if (opacity <= 0.001) { if (overlay) this.overlay(overlay); continue; }
       const fr = await L.frame(tl, m);
       if (!fr) { if (overlay) this.overlay(overlay); continue; }
-      const base = P("scale", 1);
+      const base = L.camera ? 1 : P("scale", 1);
       const sx = base * P("scale_x", 1) * m.scale * m.sx / L.q, sy = base * P("scale_y", 1) * m.scale * m.sy / L.q;
       let [cx, cy] = this.place(L, tl, fr);
       cx += m.dx; cy += m.dy;
@@ -508,7 +549,7 @@ export class Renderer {
   private place(L: Layer, tl: number, fr: Frame): [number, number, number, number] {
     const c = L.c, kf = c.keyframes || {};
     const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
-    const base = P("scale", 1);
+    const base = L.camera ? 1 : P("scale", 1);
     const w = ((fr.under ? fr.under.w : fr.w) * base * P("scale_x", 1)) / L.q, h = ((fr.under ? fr.under.h : fr.h) * base * P("scale_y", 1)) / L.q;
     let [cx, cy] = this.center(c, w, h);
     if (kf.x) cx = A.kfValue(kf.x, tl) * this.k;

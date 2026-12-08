@@ -86,6 +86,17 @@ const raw = (path: string, o: { method?: string; host?: string; body?: unknown; 
 });
 const jget = async (path: string, o?: any) => { const r = await raw(path, o); return { status: r.status, j: JSON.parse(r.body.toString()) }; };
 
+{
+  const current = await api.info(dir, "json"), asset = current.timeline!.tracks[0].clips[0].asset;
+  const path = "/api/activity/" + encodeURIComponent(asset);
+  const request = (path: string, body: unknown = {}) => jget(path, { method: "POST", body });
+  const first = await request(path), second = await request(path), invalid = await request(path, { src: "/elsewhere" });
+  check("UI activity reads a registered asset, caches the result without editing and refuses arbitrary input paths",
+    first.status === 200 && first.j.fps === 2 && !first.j.cached && second.j.cached &&
+    JSON.stringify(first.j.regions) === JSON.stringify(second.j.regions) && invalid.j.error?.code === "bad_arg" &&
+    (await api.info(dir)).revision === current.revision, { first: first.j, invalid: invalid.j });
+}
+
 check("bound to 127.0.0.1", ui.url.startsWith("http://127.0.0.1:"));
 const page = await raw("/");
 const assetUrls = [...page.body.toString().matchAll(/\/assets\/app\.[0-9a-f]{12}\.(?:css|js)/g)].map((m) => m[0]);

@@ -26,7 +26,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 
 ## Workflow that works
 1. `create_project` (CLI: `agentcut init DIR --preset reels`) -> returns `revision: 0`. Pass your last-read revision on every write (`apply_ops`, `undo`, `redo`; CLI also requires `--author NAME` or `$AGENTCUT_AUTHOR`). Stale revision -> `conflict` naming who changed what; reload and resend.
-2. Inspect inputs first: `probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence` (`analyze_subject` when framing faces).
+2. Inspect inputs first: `probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence` (`analyze_subject` for faces; `analyze_activity` and `suggest_zooms` for screen recordings, see guide vision).
 3. Build in ONE `apply_ops` batch (atomic: any new validation error rejects the whole batch with hints).
 4. LOOK before rendering (previews are JPEG, ~0.1 s/frame):
    - `contact_sheet` (whole video) + `preview_frame` (`guides=true` for 9:16) at the hook, every text and every transition.
@@ -54,6 +54,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"set_keyframes","id":"vid3","prop":"speed","keyframes":[[0,1],[1,0.25,"ease_in_out"],[2,3]]}   speed ramp
+{"op":"zoom_to","id":"vid3","rect":[0.15,0.2,0.4,0.4],"at":2,"duration":0.4,"hold":1.5}   screen recording; see guide vision
 {"op":"add_effect","id":"vid1","type":"glitch","start":0,"duration":0.5}                 omit id = whole video
 {"op":"trim_clip","id":"vid1","trim_start":0.5}  {"op":"split_clip","id":"vid1","at":4.2}  {"op":"move_clip","id":"vid3","index":0}
 {"op":"add_transition","to":"vid2","type":"dip_black","duration":0.6}  {"op":"set_settings","preset":"reels"}

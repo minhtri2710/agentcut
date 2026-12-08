@@ -19,6 +19,8 @@ import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
+import { setZoom, zoomRect } from "./ops-zoom.ts";
+import { CAMERA_PROPS, hasZoom } from "./zoom-keys.ts";
 
 const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
@@ -666,9 +668,31 @@ op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative 
     const [, , c] = findClip(tl, a.id);
     const k = (c.keyframes ??= {});
     plainKey(a.prop);
-    if (a.keyframes == null) delete k[a.prop]; else k[a.prop] = a.keyframes;
+    if (hasZoom(k.scale) && CAMERA_PROPS.some((p) => p === a.prop)) {
+      if (a.keyframes != null) throw new EditError("camera scale and focus keys are edited together", "zoom_conflict", "edit the rectangle with zoom_to, or clear the camera by setting scale keyframes to null");
+      for (const p of CAMERA_PROPS) delete k[p];
+    } else if (a.keyframes == null) delete k[a.prop]; else k[a.prop] = a.keyframes;
     if (!Object.keys(k).length) delete c.keyframes;
     return { id: c.id, keyframes: c.keyframes ?? {} };
+  });
+
+op("zoom_to", "Zoom a cover-fitted video to a normalized source rectangle or an analyze_activity region. Times are clip-local. Ramp in, hold, then ramp out; nearby moves chain. Reuse at to edit a move.",
+  { id: "video clip id", "rect|region": "[x,y,w,h] or activity region with rect", at: "ramp start (s)", duration: "ramp length (s, 0.4)", hold: "hold length (s, 1.5)" }, (_p, tl, a) => {
+    if ((a.rect === undefined) === (a.region === undefined) || (a.region !== undefined && (!a.region || typeof a.region !== "object" || Array.isArray(a.region))))
+      throw new EditError("zoom_to needs one of rect or region", "bad_value", "pass rect: [x,y,w,h] or a region object from analyze_activity");
+    if (a.region) refuseUnknown(Object.keys(a.region), ["rect", "start", "end", "score"], "activity region");
+    const time = (v: unknown, label: string) => {
+      if (typeof v !== "number" && typeof v !== "string") throw new EditError(`zoom_to needs a time for '${label}'`, "bad_value", "use seconds, e.g. at: 2.5");
+      return round6(parseTime(v, label));
+    };
+    resolve(tl);
+    const [tr, , c] = findClip(tl, a.id);
+    if (tr.locked) throw new EditError(`track '${tr.id}' is locked`, "locked", "unlock it with update_track first");
+    return setZoom(tl, c, {
+      rect: zoomRect(a.rect ?? a.region?.rect), at: time(a.at, "at"),
+      duration: time(a.duration === undefined ? 0.4 : a.duration, "duration"),
+      hold: time(a.hold === undefined ? 1.5 : a.hold, "hold"),
+    });
   });
 
 op("add_transition", "Set the transition into a clip from the clip it follows: on a magnetic track the previous clip; on another track the clip that started before it " +

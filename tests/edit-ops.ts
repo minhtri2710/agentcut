@@ -1,7 +1,7 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
@@ -57,6 +57,51 @@ async function fails(o: any, code: string, name: string) {
 }
 const tl = async () => (await api.info(P, "json")).timeline;
 const clip = async (id: string) => (await tl()).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+
+console.log("screen activity and zoom_to");
+{
+  const src = join(m, "screen.mp4"), p = join(tmp, "screen-project");
+  ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=8", "-vf", "drawbox=x=16:y=24:w=48:h=36:c=white:t=fill:enable='lt(mod(t,1),0.5)'", "-pix_fmt", "yuv420p", src);
+  const first = await api.analyze.activity(src), again = await api.analyze.activity(src), other = await api.analyze.activity(src, 4);
+  const region = first.regions[0];
+  check("activity streams localized changes and caches per sample rate", !first.cached && again.cached && !other.cached &&
+    first.regions.length === 1 && JSON.stringify(first.regions) === JSON.stringify(again.regions) &&
+    !!region && region.start >= 0.5 && region.rect[0] < 0.1 && region.rect[2] < 0.2 && region.end - region.start >= 1.5, first);
+  utimesSync(src, 1, 1);
+  check("changing the source identity invalidates the activity cache", !(await api.analyze.activity(src)).cached);
+  const made = api.create(p, { preset: "720p" });
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", id: "screen", src }], { revision: made.revision });
+  const picks = await api.suggestZoomOps(p, "screen", { maxPerMinute: 1 });
+  const no = await api.suggestZoomOps(p, "screen", { cuts: [[2, 3]] });
+  check("suggestions are read-only, padded, paced and excluded by cuts", picks.revision === base.revision &&
+    picks.ops.length === 1 && picks.ops[0].rect[2] >= 0.3 && picks.ops[0].rect[3] >= 0.3 &&
+    picks.ops[0].hold + 2 * picks.ops[0].duration >= 1.5 && !no.ops.length, { picks, no });
+  const { suggestZooms } = await import("../src/ops-zoom.ts");
+  const recording = { id: "screen", type: "video", duration: 120 };
+  const bursts = [1, 7, 20, 62].map((start, i) => ({
+    start, end: start + 3, rect: [0.1, 0.1, 0.2, 0.2] as [number, number, number, number], score: 1 - i * 0.1,
+  }));
+  check("suggestions leave eight seconds between zooms and cap starts in a rolling minute",
+    suggestZooms(recording, bursts, 3, []).map((z) => z.at).join(",") === "0.6,19.6,61.6" &&
+    suggestZooms(recording, bursts, 1, []).map((z) => z.at).join(",") === "0.6,61.6");
+  const { blendCamera, zoomMoves } = await import("../src/zoom-keys.ts");
+  const mid = blendCamera([1, 0.5, 0.5], [4, 0.25, 0.25], 0.5);
+  check("smootherstep halfway interpolates scale geometrically and ties centre to lens width",
+    near(mid[0], 2) && near(mid[1], 1 / 3) && near(mid[2], 1 / 3), mid);
+  const a = { op: "zoom_to", id: "screen", region, at: 1, duration: 0.5, hold: 1.5 };
+  const b = { op: "zoom_to", id: "screen", rect: [0.55, 0.5, 0.3, 0.4], at: 3.2, duration: 0.5, hold: 1 };
+  const result = await api.apply(p, [a, b], { revision: base.revision });
+  const k = result.results[1].keyframes, poses = zoomMoves(k.scale);
+  check("back-to-back moves skip home, emit synchronized scale/focus keys, and retain their edit rectangles",
+    poses.length === 2 && near(poses[1].at, 3.2) && k.scale.find((q: any) => q.t === 3.2)?.v === k.scale.find((q: any) => q.t === 1.5)?.v &&
+    k.scale.every((q: any, i: number) => q.ease === "smootherstep" && q.t === k.focus_x[i].t && q.t === k.focus_y[i].t), k);
+  const changed = await api.apply(p, [{ ...b, rect: [0.3, 0.3, 0.4, 0.4] }], { revision: result.revision });
+  check("reusing the ramp start edits rather than adding another zoom", !!region && zoomMoves(changed.results[0].keyframes.scale).map((v) => v.rect[0]).join(",") === [region.rect[0], 0.3].join(","));
+  for (const [bad, code] of [[{ ...b, at: 2 }, "zoom_conflict"], [{ ...b, rect: [0.8, 0, 0.5, 1] }, "bad_value"], [{ ...b, typo: true }, "bad_arg"]] as const) {
+    try { await api.apply(p, [{ op: "add_marker", t: 1 }, bad], { revision: changed.revision }); check(`zoom_to rejects ${code}`, false); }
+    catch (e: any) { check(`zoom_to rejects ${code} atomically`, e.code === code && !!e.hint && (await api.info(p)).revision === changed.revision, e.message); }
+  }
+}
 
 await apply([
   { op: "add_clip", track: "main", src: join(m, "a.mp4"), in: 1, duration: 3 },   // vid1 0..3

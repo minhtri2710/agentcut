@@ -1,7 +1,7 @@
 // Which source frame a timeline slot shows: the same one wherever the clip's stream started, with or without an audio track, in any container.
 // Every source frame carries its own number in the picture (16 blocks of 10 px), so FrameSource is compared with the choice rule built from the file's own timestamps.
 // Run: bun tests/frames.ts [--keep]          (needs ffmpeg and ffprobe on PATH)
-import { type Canvas, createCanvas } from "@napi-rs/canvas";
+import { type Canvas, createCanvas, loadImage } from "@napi-rs/canvas";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +18,25 @@ const { FrameSource, TIE_BIAS } = await import("../src/media.ts");
 const t0 = performance.now();
 
 const W = 160, H = 120;
+{
+  const project = join(tmp, "camera"), src = join(tmp, "camera.mp4");
+  ff("-f", "lavfi", "-i", "color=blue:s=160x120:r=30:d=4", "-vf", "drawbox=x=0:y=0:w=64:h=120:c=red:t=fill", "-pix_fmt", "yuv420p", src);
+  const base = api.create(project, { width: W, height: H });
+  await api.apply(project, [
+    { op: "add_clip", track: "main", src, id: "screen" },
+    { op: "zoom_to", id: "screen", rect: [0, 0.35, 0.3, 0.3], at: 1, duration: 0.5, hold: 1 },
+  ], { revision: base.revision });
+  const color = async (t: number) => {
+    const shot = await api.frameImage(project, t, { scale: 1 });
+    const canvas = createCanvas(W, H), ctx = canvas.getContext("2d");
+    ctx.drawImage(await loadImage(shot.data), 0, 0);
+    return [...ctx.getImageData(80, 60, 1, 1).data];
+  };
+  const before = await color(0.5), zoomed = await color(2), after = await color(3.5);
+  check("video preview centres the off-axis zoom target even when source and canvas aspects match, then returns home",
+    before[2] > 180 && zoomed[0] > 180 && zoomed[2] < 50 && after[2] > 180, { before, zoomed, after });
+}
+
 function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canvas {
   const m = mask;
   const w = src.width, h = src.height;

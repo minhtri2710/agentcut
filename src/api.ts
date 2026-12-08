@@ -1,6 +1,7 @@
 // High-level API shared by the CLI and the MCP server. Every function returns JSON-able objects.
 import { basename, extname, isAbsolute, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
+import { analyzeActivity } from "./activity.ts";
 import * as AFX from "./audiofx.ts";
 import { loadCanvas } from "./canvas.ts";
 import * as FB from "./feedback.ts";
@@ -13,6 +14,7 @@ import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
 import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { suggestZooms, zoomCuts, zoomWindow } from "./ops-zoom.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
@@ -513,6 +515,7 @@ export function capabilities() {
     matte_models: M.MATTE_MODELS.map((name) => ({ name, approx_mb: M.MATTE_MB[name], cached: modelCached(name), ...(M.MATTE_PINS[name].licence && { licence: M.MATTE_PINS[name].licence }) })),
     engines: { transcribe: AN.transcribeEngine(), tts: AN.ttsProviders(), vision: visionEngine() },
     ops: Object.keys(OPS),
+    screen_recording: { analysis: "analyze_activity", suggestions: "suggest_zooms", op: "zoom_to" },
   };
 }
 export const schema = () => M.schemaDoc();
@@ -532,7 +535,23 @@ async function tts(text: string | undefined, out: string | undefined, voice?: st
   return AN.tts(text, path, voice, rate, p?.root, signal);
 }
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.beats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
+  activity: (src: string, fps?: number, signal?: AbortSignal) => analyzeActivity(presolve(src), fps, signal),
   subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
+
+export async function suggestZoomOps(project: string | undefined, id: string, o: { fps?: number; maxPerMinute?: number; cuts?: unknown; signal?: AbortSignal; checkSource?: (path: string) => unknown } = {}) {
+  if (o.maxPerMinute !== undefined && (!Number.isInteger(o.maxPerMinute) || o.maxPerMinute < 1))
+    throw new M.EditError("max_per_minute must be a positive integer", "bad_value", "omit it for the default pacing");
+  const cuts = zoomCuts(o.cuts === undefined ? [] : o.cuts), p = openProject(project), tl = M.resolve(p.load());
+  const [tr, , c] = M.findClip(tl, id);
+  zoomWindow(tl, c);
+  if (tr.locked) throw new M.EditError(`track '${tr.id}' is locked`, "locked", "unlock it with update_track first");
+  if (c.reverse || c.loop || c.freeze || c.keyframes?.speed)
+    throw new M.EditError(`clip '${c.id}' does not map linearly to its source`, "unsupported", "use a forward, constant-speed clip or place zoom_to manually");
+  const src = p.abs(tl.assets[c.asset].path);
+  o.checkSource?.(src);
+  const { regions, cached } = await analyzeActivity(src, o.fps, o.signal);
+  return { revision: tl.revision, id, cached, ops: suggestZooms(c, regions, o.maxPerMinute, cuts) };
+}
 
 export const feedback = {
   add: (a: M.Dict) => FB.addNote(a as any),

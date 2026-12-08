@@ -42,6 +42,14 @@ const ap = await call("apply_ops", { revision: created.json.revision, ops: [
   { op: "add_clip", track: "text", text: "Hello MCP", attach_to: "main#0", offset: 0.2, match_duration: true, preset: "neon" },
 ] });
 check("apply_ops", ap.json.ok && ap.json.results[0].added.length === 2, ap.json);
+const activity = await call("analyze_activity", { src: join(tmp, "a.mp4") });
+check("MCP exposes cached activity and rejects unknown analysis fields",
+  activity.json.ok && activity.json.fps === 2 && Array.isArray(activity.json.regions) &&
+  (await call("analyze_activity", { src: join(tmp, "a.mp4") })).json.cached &&
+  (await call("analyze_activity", { src: join(tmp, "a.mp4"), typo: true })).json.error?.code === "bad_arg", activity.json);
+const suggested = await call("suggest_zooms", { id: "vid1", cuts: [[0, 2]] });
+check("MCP suggests an edit batch at the read revision without writing",
+  suggested.json.ok && suggested.json.revision === ap.json.revision && suggested.json.ops.length === 0, suggested.json);
 const dry = await call("apply_ops", { ops: [{ op: "add_marker", t: 1 }], dry_run: true });
 check("apply_ops names the project root, dry run included", ap.json.project === created.json.project && dry.json.dry_run && dry.json.project === created.json.project, { ap: ap.json.project, dry: dry.json.project, created: created.json.project });
 const bad = await call("apply_ops", { revision: ap.json.revision, ops: [{ op: "add_clip", text: "x", enter: "fly_in" }] });

@@ -11,7 +11,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "gui
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "max-per-minute", "cuts"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -36,6 +36,7 @@ Export:      render [-o out.mp4|.mov|.webm|.gif|.mp3|.wav|.png|.webp] [--start S
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
+             analyze_activity FILE [--fps 2] · suggest_zooms ID [--fps 2] [--max-per-minute N] [--cuts '[[start,end],...]']
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema · ops · capabilities · mcp (start the MCP server on stdio)
@@ -208,6 +209,11 @@ export async function main(argv = process.argv.slice(2)) {
   const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
+  if (cmd === "analyze_activity" || cmd === "suggest_zooms") {
+    const allowed = cmd === "analyze_activity" ? ["fps", "pretty"] : ["project", "fps", "pretty", "max-per-minute", "cuts"];
+    const extra = Object.keys(f).find((key) => !allowed.includes(key));
+    if (extra || pos.length > 1) return emit({ ok: false, error: { code: "usage", message: extra ? `unknown flag for ${cmd}: --${extra}` : `extra argument for ${cmd}: ${pos[1]}`, hint: "run agentcut help for the arguments of each command" } }, 2);
+  }
   if (typeof f.json === "string" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `--json takes JSON only after op NAME (op NAME --json '{...}'); for ${cmd} it is a switch, so the JSON after it was not read`, hint: "pass apply its ops with --ops '[...]', as a JSON file, or on stdin with '-'" } }, 2);
   const api = await import("./api.ts");
   const { declaredAuthor, requireRevision: needRevision } = await import("./project.ts");
@@ -281,6 +287,10 @@ export async function main(argv = process.argv.slice(2)) {
         break;
       }
       case "scenes": res = await api.analyze.scenes(need(pos[0], "FILE", "scenes FILE", { file: true }), num(f.threshold, "--threshold"), signal); break;
+      case "analyze_activity": res = await api.analyze.activity(need(pos[0], "FILE", "analyze_activity FILE", { file: true }), num(f.fps, "--fps"), signal); break;
+      case "suggest_zooms": res = await api.suggestZoomOps(P, need(pos[0], "ID", "suggest_zooms ID"), {
+        fps: num(f.fps, "--fps"), maxPerMinute: num(f["max-per-minute"], "--max-per-minute"), cuts: f.cuts === undefined ? undefined : val(f.cuts), signal,
+      }); break;
       case "silence": res = await api.analyze.silence(need(pos[0], "FILE", "silence FILE", { file: true }), num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
       case "loudness": res = await api.analyze.loudness(need(pos[0], "FILE", "loudness FILE", { file: true }), signal); break;
       case "transcribe": res = await api.analyze.transcribe(need(pos[0], "FILE", "transcribe FILE", { file: true }), f.language, f.model, f.start, f.end, signal); break;

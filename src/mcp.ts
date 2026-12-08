@@ -10,7 +10,7 @@ import * as api from "./api.ts";
 import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
 import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
-import { EditError } from "./model.ts";
+import { EditError, refuseUnknown } from "./model.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
@@ -262,6 +262,17 @@ export function buildServer() {
   s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
     wrap(async (a, signal) => { const r: any = await api.analyze.beats(a.path, signal); if (r.beats.length > a.max_beats) { r.beats = r.beats.slice(0, a.max_beats); r.truncated = true; } return r; }));
   s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().default(0.3) } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
+  s.registerTool("analyze_activity", { description: "Find localized screen activity in a video. Returns cached regions with source times, normalized rect and score.",
+    inputSchema: z.looseObject({ src: z.string(), fps: z.number().default(2) }) }, wrap((a, signal) => {
+    refuseUnknown(Object.keys(a), ["src", "fps"], "analyze_activity");
+    return api.analyze.activity(confine(a.src, "analyze_activity src")!, a.fps, signal);
+  }));
+  s.registerTool("suggest_zooms", { description: "Return zoom_to ops for a screen recording clip; no edits are applied. cuts are excluded clip-local [start, end] ranges (seconds).",
+    inputSchema: z.looseObject({ id: z.string(), project: P, fps: z.number().default(2), max_per_minute: z.number().optional(), cuts: z.array(z.tuple([z.number(), z.number()])).optional() }) },
+  wrap((a, signal) => {
+    refuseUnknown(Object.keys(a), ["id", "project", "fps", "max_per_minute", "cuts"], "suggest_zooms");
+    return api.suggestZoomOps(proj(a.project), a.id, { fps: a.fps, maxPerMinute: a.max_per_minute, cuts: a.cuts, signal, checkSource: (path) => confine(path, "suggest_zooms source") });
+  }));
   s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().default(-35), min_silence: z.number().default(0.4) } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));
   s.registerTool("measure_loudness", { description: "EBU R128 integrated loudness (LUFS), range and true peak.", inputSchema: { path: z.string() } }, wrap((a, signal) => api.analyze.loudness(a.path, signal)));
   s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().default(6), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project)));

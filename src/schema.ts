@@ -69,7 +69,7 @@ export const TRANSITIONS = ["crossfade", "dip_black", "dip_white", "slide_left",
   "blur", "flash", "glitch", "spin", "zoom_blur"];
 export const MOTIONS = ["ken_burns", "ken_burns_out", "pan_left", "pan_right", "pan_up", "pan_down", "pulse", "float",
   "shake", "zoom_slow", "sway"];
-export const EASINGS = ["linear", "ease_in", "ease_out", "ease_in_out", "back_out", "bounce_out", "elastic_out", "hold"];
+export const EASINGS = ["linear", "ease_in", "ease_out", "ease_in_out", "back_out", "bounce_out", "elastic_out", "hold", "smootherstep"];
 export const FITS = ["cover", "contain", "fill", "none", "blur"];
 export const STEMS = ["voice", "music"];
 export const BLENDS = ["normal", "multiply", "screen", "add", "overlay", "darken", "lighten", "color_dodge", "soft_light", "difference"];
