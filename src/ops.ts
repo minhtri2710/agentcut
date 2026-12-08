@@ -61,11 +61,17 @@ async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asse
     let dst = join(p.root, "media", basename(src));
     const copied = (f: string) => lstatSync(f, { throwIfNoEntry: false })?.isFile() === true && sameFile(f, src); // a symlink at the destination is not a copy
     for (let i = 1; lexists(dst) && !copied(dst); i++) dst = join(p.root, "media", `${basename(src, extname(src))}-${i}${extname(src)}`);
-    if (!copied(dst)) { copyFile(src, dst, p.root); p.stage(dst); }
+    if (!copied(dst)) copyStaged(p, src, dst);
     src = dst;
   }
   info.path = p.rel(src);
   return info;
+}
+
+function copyStaged(p: Project, src: string, dst: string) {
+  const source = AN.transcriptIdentity(src);
+  copyFile(src, dst, p.root);
+  p.stage(dst, { path: src, source, copy: AN.transcriptIdentity(dst) });
 }
 
 /** The same file: one path, or one device and inode (a linked folder, a hard link, a case-insensitive volume). A file that cannot be read is compared by path alone. */
@@ -782,8 +788,7 @@ op("add_voiceover", "Text-to-speech into media/ (voice: OS voice e.g. 'Linh' via
     const res = AN.analysis(p, { kind: "tts", text: a.text, voice: a.voice, rate: a.rate });
     let stamp = p.stamp, out = join(p.root, "media", `vo-${stamp}.wav`);
     while (lexists(out)) out = join(p.root, "media", `vo-${++stamp}.wav`); // a voiceover of this batch may already hold the millisecond
-    p.stage(out);
-    copyFile(res.path, out, p.root);
+    copyStaged(p, res.path, out);
     const tid = a.track ?? "voice";
     const tr = ensureTrack(tl, tid, "audio");
     if (!tr.role) tr.role = "voice";
@@ -978,8 +983,7 @@ op("remove_words", "Cut the span of an inclusive, zero-based word range (transcr
     const from = a.from, to = a.to;
     if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from)
       throw new EditError("remove_words needs ordered integer indices", "out_of_range", "give 0 <= from <= to from transcript_cues");
-    const path = p.abs(asset.path), options = transcriptOpts(a);
-    const t = AN.analysis(p, { kind: "clip_transcript", path, options, source: AN.transcriptIdentity(path) });
+    const t = AN.clipTranscript(p, p.abs(asset.path), transcriptOpts(a));
     if (a.fingerprint !== undefined) checkFingerprint(a.fingerprint, t.fingerprint);
     if (to >= t.words.length) throw new EditError(`word ${to} is outside the transcript`, "out_of_range", t.words.length ? `use indices 0 to ${t.words.length - 1} from transcript_cues` : "this transcript has no words");
     resolve(tl);
@@ -994,8 +998,7 @@ op("shortlist_to_ops", "Append reviewed transcript cue ranges for one asset usin
   async (p, tl, a) => {
     const asset = speechAsset(tl, a.asset), track = a.track === undefined ? (asset.kind === "video" ? "main" : "voice") : requiredString(a.track, "track");
     requiredString(a.fingerprint, "fingerprint", 64);
-    const path = p.abs(asset.path), options = transcriptOpts(a);
-    const t = AN.analysis(p, { kind: "clip_transcript", path, options, source: AN.transcriptIdentity(path) });
+    const t = AN.clipTranscript(p, p.abs(asset.path), transcriptOpts(a));
     checkFingerprint(a.fingerprint, t.fingerprint);
     const plan = planShortlist(makeCues(t.words, t.duration), a.selections);
     const ops = plan.accepted.map((s) => ({ op: "add_clip", track, asset: a.asset, name: s.title, in: s.start, duration: round6(s.end - s.start) }));

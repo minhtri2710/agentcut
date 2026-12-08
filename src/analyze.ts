@@ -694,6 +694,15 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
   return hit.value as Answers[R["kind"]];
 }
 
+export function clipTranscript(p: Project, path: string, options: TranscriptOpts) {
+  const origin = p.staged.get(path);
+  if (origin) {
+    checkTranscriptSource(path, origin.copy);
+    checkTranscriptSource(origin.path, origin.source);
+  }
+  return analysis(p, { kind: "clip_transcript", path: origin?.path ?? path, source: origin?.source ?? transcriptIdentity(path), options });
+}
+
 /** Compute `r` into the memo. An abort rejects; a failure that is an EditError is kept for the op to throw. Speech goes to a temp folder
  *  (released by `release`), because the op copies it into media/ itself and every round discards what is staged there. */
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {

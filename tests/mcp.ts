@@ -329,6 +329,14 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   check("rough_cut adjusts earlier ops when a later cut shortens the incoming magnetic transition",
     transition.cuts.length === 2 && transition.ops[0].start === 1.7 && transition.ops[1].start === 1.5 && transitionDry.ok
     && transitionDry.results.every((x: any) => x.removed_seconds === 0.1), { transition, transitionDry });
+  writeFileSync(join(tmp, "a-staged.wav"), readFileSync(join(tmp, "talk.wav")));
+  const staged = await writeLatest(call6, "apply_ops", { ops: [
+    { op: "import_media", path: join(tmp, "a-staged.wav"), copy: true, id: "staged" },
+    { op: "add_clip", track: "voice", asset: "staged", id: "copied-clip" },
+    { ...edit, id: "copied-clip", fingerprint: undefined },
+  ] });
+  check("remove_words can analyze and cut media copied by the same batch",
+    staged.json.ok && staged.json.results[2].removed_seconds === 0.3 && existsSync(join(TP, "media", "a-staged.wav")), staged.json);
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));

@@ -268,16 +268,17 @@ export class Project {
   readonly stamp = Date.now();
 
   /** Files an op wrote into media/ while a batch was applied (imports, synthesized speech). A batch that is not saved discards them. */
-  private staged: string[] = [];
+  readonly staged = new Map<string, { path: string; source: string; copy: string }>();
   private readonly historyCache = new Map<string, { key: string; meta: HistoryEntry }>();
-  stage(file: string) { this.staged.push(file); return file; }
+  stage(file: string, origin: { path: string; source: string; copy: string }) { this.staged.set(file, origin); }
   /** Remove the staged files again; only a regular file directly in media/ is ever removed. keep: the batch was saved. */
   discardStaged(keep = false) {
     const media = join(this.root, "media");
-    for (const f of this.staged.splice(0)) {
+    for (const f of this.staged.keys()) {
       const st = lstatSync(f, { throwIfNoEntry: false });
       if (!keep && st?.isFile() && dirname(presolve(f)) === media) rmSync(f, { force: true });
     }
+    this.staged.clear();
   }
 
   /** project.json as a timeline; a file with no valid revision is bad_revision here, so every command names the damage (its hint points to undo). */
