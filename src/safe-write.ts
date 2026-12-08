@@ -146,7 +146,7 @@ export async function removeTemp(path: string) {
 const live = new Set<string>();
 /** List `path` (made by the caller) for removeLiveTemps; its removeTemp unlists it. */
 export function liveTemp(path: string): string { live.add(path); return path; }
-/** Remove every listed temp now, synchronously, for a process about to exit (its children killed first). On Windows a file a just-killed child
+/** Remove every listed temp now, synchronously, for a process about to exit. On Windows a file a just-killed child
  *  held can stay busy for a moment: that is retried while Date.now() is before `until` (whileHeld); one still held is named on stderr and left
  *  to the next render's sweep (sweepParts, cache.ts sweepStale), by the dead pid in its name. */
 export function removeLiveTemps(until: number) {

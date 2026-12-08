@@ -12,7 +12,7 @@ import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
 import { own } from "./own.ts";
-import { installComplete, killChildren } from "./proc.ts";
+import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
 import { removeLiveTemps } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
@@ -306,7 +306,8 @@ async function drain() {
 }
 /** The one stop path (stdin EOF, SIGTERM, SIGINT, SIGHUP): abort every running job, wait a bounded time for their cleanup
  *  (children stopped, part files and render temp removed) and for every accepted call to be answered, then exit. A job whose cleanup has not
- *  run by then (a child that outlasts its grace, an event loop held up) has its children killed and its render temps removed right before the exit.
+ *  run by then (a child that outlasts its grace, an event loop held up) has its render temps removed right before the exit; its children are
+ *  SIGKILLed by then (stopOnAbort's grace, 1.5 s, ends inside the budget) or at the exit (the reaper on POSIX, the job object on Windows).
  *  Idempotent: a second signal during shutdown does nothing. */
 export function shutdown(code: number) {
   stopping ??= (async () => {
@@ -315,7 +316,6 @@ export function shutdown(code: number) {
     stopCalls.abort(reason);
     const until = Date.now() + SHUTDOWN_MS;
     await Promise.race([drain(), new Promise((r) => setTimeout(r, SHUTDOWN_MS))]);
-    killChildren();
     removeLiveTemps(until);
     process.exit(code);
   })();
