@@ -4,9 +4,11 @@
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-export-"));
@@ -50,6 +52,24 @@ const [vid1, img1, vid2, vid3, txt1, ov1, ov2, shp1, mus1] = ids;
 
 const p = new Project(dir);
 const tl = p.absolutized(resolve(p.load()));
+
+{
+  const nativeFixture: typeof tl = {
+    version: 1, revision: 0, name: "Native handoff", settings: { width: 160, height: 90, fps: 30, duration: 1.7 }, markers: [{ t: 0.33, label: "beat" }],
+    assets: { picture: { kind: "video", path: join(tmp, "picture.mp4"), width: 160, height: 90, fps: 30, duration: 3 },
+      voice: { kind: "audio", path: join(tmp, "voice.wav"), duration: 2 } },
+    tracks: [
+      { id: "main", kind: "video", magnetic: true, clips: [{ id: "first", type: "video", asset: "picture", start: 0, duration: 2 },
+        { id: "second", type: "video", asset: "picture", start: 1.5, in: 0.5, duration: 1.5, transition: "crossfade" }] },
+      { id: "voice", kind: "audio", role: "voice", clips: [{ id: "cue", type: "audio", asset: "voice", start: 0.01, duration: 0.013 }] },
+    ],
+  };
+  const digest = (body: string) => createHash("sha256").update(Object.values(nativeFixture.assets)
+    .reduce((text, a) => text.replaceAll(pathToFileURL(a.path).href, "file:///fixture/" + a.path.split(/[\\/]/).at(-1)), body)).digest("hex");
+  check("no-bake FCPXML and OTIO match the origin/main bytes (only fixture URLs normalized)",
+    digest(exportFcpxml(nativeFixture).xml) === "924c510aaada0da82323e713795db183d83a2cfee38b2993e671c560a7896083"
+    && digest(exportOtio(nativeFixture).json) === "a28d32ee5028fe1499e3e287d38a2d3e8de2b28a103055b1152dc23952d1b650");
+}
 
 // ---------------------------------------------------------------- FCPXML
 console.log("fcpxml");
@@ -459,6 +479,30 @@ console.log("caption sources and subtitle export");
   ], { encoding: "utf8" }).stderr)?.[1]);
   const before = level(0.2), underVoice = level(1.2);
   check("a baked compound's music ducks under voice outside the compound", Number.isFinite(before) && before - underVoice > 18, { before, underVoice, result });
+}
+{
+  const project = join(tmp, "bake-cutoff-dissolve");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "set_settings", duration: 1.7 },
+    { op: "add_clip", id: "first", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "second", track: "main", src: G, in: 0.5, duration: 1.5, transition: "crossfade" },
+    { op: "add_clip", id: "graphic", track: "overlay", type: "color", color: "blue", at: 0.5, duration: 0.2 },
+    { op: "add_clip", id: "cue", track: "voice", src: MU, at: 0.01, duration: 0.013 },
+  ], { revision: c.revision });
+  const otio = join(tmp, "cutoff.otio"), xml = join(tmp, "cutoff.fcpxml");
+  const result = await api.exportTimeline(project, { out: otio, bake: true });
+  await api.exportTimeline(project, { out: xml, bake: true });
+  const exported = JSON.parse(readFileSync(otio, "utf8")).tracks.children;
+  const story = exported[0].children;
+  check("a dissolve cut short by project duration is baked at its original timing instead of accelerated",
+    story.length === 1 && story[0].source_range.duration.value === 51 &&
+    result.baked?.some((b) => b.id === "second" && b.end_frame === 51 && b.reasons.some((f) => f.reason.includes("project ends"))), { story, result });
+  const cue = exported.find((tr: any) => tr.name === "voice")?.children;
+  check("native audio retains a sample-accurate subframe offset and duration alongside baked picture in both formats",
+    cue?.length === 2 && cue[0].source_range.duration.value === 0.3 && cue[1].name === "cue" &&
+    Math.abs(cue[1].source_range.duration.value - 0.39) < 1e-9 &&
+    /<asset-clip[^>]* offset="1\/100s" name="cue" start="0s" duration="13\/1000s"/.test(readFileSync(xml, "utf8")), cue);
 }
 {
   const project = join(tmp, "bake-subframe-sound");
