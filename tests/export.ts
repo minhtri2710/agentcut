@@ -408,7 +408,7 @@ console.log("caption sources and subtitle export");
   await api.exportTimeline(project, { out: xml, bake: true });
   const lanes = JSON.parse(readFileSync(otio, "utf8")).tracks.children;
   const index = (name: string) => lanes.findIndex((l: any) => l.children.some((p: any) => p.name === name));
-  const fcpxml = readFileSync(xml, "utf8"), lane = (name: string) => Number(new RegExp('<asset-clip lane="(\\d+)"[^>]* name="' + name + '"').exec(fcpxml)?.[1]);
+  const fcpxml = readFileSync(xml, "utf8"), lane = (name: string) => Number(new RegExp('<asset-clip[^>]* lane="(\\d+)"[^>]* name="' + name + '"').exec(fcpxml)?.[1]);
   check("baked layers keep draw order even after a lower lane becomes free", index("first") > 0 && index("middle") > index("first")
     && index("last") > index("middle") && lane("first") > 0 && lane("middle") > lane("first") && lane("last") > lane("middle"),
     { otio: ["first", "middle", "last"].map(index), fcpxml: ["first", "middle", "last"].map(lane) });
