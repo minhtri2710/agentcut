@@ -110,13 +110,14 @@ async function image(root: string, file: string, cv: Canvas, written: string[]) 
 
 interface VisualMemo {
   findings: Finding[];
-  checked: string[];
+  checked: [string, [number, number][] | null][];
 }
 
 export async function reviewFrames(r: Renderer, findings: Finding[], enabled: boolean, black: Promise<Finding[]>, key?: string, signal?: AbortSignal) {
   const rtime = (t: number) => Math.max(0, Math.min(t, r.duration - 1 / r.fps));
   const requested = new Map<number, Set<string>>();
   const layers = r.layers.filter((L) => TEXTY.has(L.type));
+  const layerById = new Map(layers.map((L) => [L.c.id, L]));
   const samples = (L: Layer) => (L.type === "text" ? [0.2, 0.5, 0.8].map((p) => L.dur * p) :
     L.spans.map(([a, b]) => Math.max(0, a) + (Math.min(L.dur, b) - Math.max(0, a)) * 0.5).filter((t) => t >= 0 && t < L.dur));
   const candidates = enabled ? layers.flatMap((L) => samples(L).map((t) => [rtime(L.start + t), L.c.id] as const)).sort((a, b) => a[0] - b[0]) : [];
@@ -125,7 +126,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     if (!requested.has(q)) requested.set(q, new Set());
     requested.get(q)!.add(id);
   }
-  const memokey = key && requested.size ? reviewDigest([key, "contrast-v2"]) : undefined;
+  const memokey = key && requested.size ? reviewDigest([key, "contrast-v3"]) : undefined;
   const file = join(r.root, ".agentcut", "cache", "review-frames.json");
   const imageDir = join(r.root, "previews", "review"), written: string[] = [];
   const saved = memokey ? readReviewFile<{ key: string; memo: VisualMemo }>(r.root, file) : undefined;
@@ -147,7 +148,7 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
   });
   const evidenceTimes = new Set(missing(findings));
   const times = [...new Set([...(valid ? [] : requested.keys()), ...evidenceTimes])].sort((a, b) => a - b);
-  const best = new Map<string, { ratio: number; finding: Finding; image?: Canvas }>(), checked = new Set<string>();
+  const best = new Map<string, { ratio: number; finding: Finding; image?: Canvas }>(), checked = new Map<VisualMemo["checked"][number][0], VisualMemo["checked"][number][1]>();
   if (times.length <= 128) for (const L of r.layers) L.reviewSamples(times);
   for (const t of times) {
     signal?.throwIfAborted();
@@ -156,7 +157,16 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     for (const [id, { read, crop }] of selected) {
       const ratio = read();
       if (ratio === undefined) continue;
-      checked.add(id);
+      const L = layerById.get(id)!;
+      if (L.type !== "captions") checked.set(id, null);
+      else {
+        const span = L.spans.find(([a, b]) => a <= t - L.start && t - L.start < b);
+        if (span) {
+          const pages = checked.get(id) ?? [];
+          pages.push([rounded(L.start + span[0]), rounded(L.start + span[1])]);
+          checked.set(id, pages);
+        }
+      }
       if (ratio >= 4.5 || (best.get(id)?.ratio ?? Infinity) <= ratio) continue;
       const file = pathAt(t, id, crop);
       const saved = canWrite && isFile(file);
@@ -193,5 +203,6 @@ export async function reviewFrames(r: Renderer, findings: Finding[], enabled: bo
     f.evidence = { clip_id: id, t: rounded(at), path: frames.get(at) ?? null, kind: "preview" };
   }
   findings.push(...memo!.findings);
-  return { written, clips: memo!.checked, candidates: enabled ? layers.length : 0, samples: [...requested.values()].reduce((n, ids) => n + ids.size, 0) };
+  return { written, checked: new Map(memo!.checked), clips: memo!.checked.map(([id]) => id), candidates: enabled ? layers.length : 0,
+    samples: [...requested.values()].reduce((n, ids) => n + ids.size, 0) };
 }

@@ -537,6 +537,24 @@ console.log("review: history, rendered text contrast and speech pacing");
   check("different review coverage is not used as a comparison baseline", disabled.diff.previous_revision === null && !disabled.checked.contrast.enabled, disabled.diff);
 }
 {
+  const d = join(tmp, "review-caption-budget");
+  api.create(d, { width: 320, height: 240, fps: 30 });
+  const word = (i: number) => ({ text: "Word", start: i, end: i + 0.3 });
+  await applyLatest(d, [
+    { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 81 },
+    { op: "add_clip", track: "overlay", type: "color", color: "#ffffff", at: 80, duration: 1 },
+    { op: "add_captions", id: "pages", style: "line", color: "#ffffff", max_words: 1, words: [word(0), word(80)] },
+  ]);
+  const opts = { black: false };
+  const a = await api.review(d, opts);
+  await applyLatest(d, [{ op: "update_clip", id: "pages", set: { words: Array.from({ length: 81 }, (_, i) => word(i)) } }]);
+  const b = await api.review(d, opts);
+  const low = (f: { type: string; id?: string; t: number }) => f.type === "low_text_contrast" && f.id === "pages" && f.t >= 80;
+  check("an unsampled caption page is not resolved by checking other pages, including on a warm review",
+    a.findings.some(low) && b.checked.contrast.clips.includes("pages") && b.checked.contrast.samples === 80
+      && b.diff.not_compared.some(low) && !b.diff.resolved.some(low) && (await api.review(d, opts)).diff.not_compared.some(low), b.diff);
+}
+{
   const d = join(tmp, "review-transcript");
   api.create(d, { width: 320, height: 240, fps: 30 });
   await applyLatest(d, [{ op: "add_clip", track: "main", src: join(m, "av.mp4"), id: "speech", in: 0.5, speed: 0.5, duration: 6 }]);

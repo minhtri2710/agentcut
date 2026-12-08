@@ -168,12 +168,12 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
     const visual = reviewFrames(r, out, o.contrast !== false, black, key, o.signal);
     const [result] = await Promise.allSettled([visual, black]); // reap both compositors even if either fails
     if (result.status === "rejected") throw result.reason;
-    const { written, ...contrast } = result.value;
+    const { written, checked, ...contrast } = result.value;
     o.signal?.throwIfAborted();
     out.sort((a, b) => a.t - b.t);
     const counts: Record<string, number> = {};
     for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
-    const diff = rememberReview(tl, root, o, out, new Set(contrast.clips), new Set(pacing.map((p) => p.clip_id)), uncheckedPairs);
+    const diff = rememberReview(tl, root, o, out, checked, new Set(pacing.map((p) => p.clip_id)), uncheckedPairs);
     return { revision: tl.revision, clean: !out.length, findings: out, counts, diff, suggestions: reviewSuggestions(tl, root, T, diff), pacing, written,
       checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false,
         faces: faceChecks, contrast: { ...contrast, enabled: o.contrast !== false } } };
