@@ -107,6 +107,11 @@ console.log("screen activity and zoom_to");
     try { await api.apply(p, [{ op: "add_marker", t: 1 }, bad], { revision: changed.revision }); check(`zoom_to rejects ${code}`, false); }
     catch (e: any) { check(`zoom_to rejects ${code} atomically`, e.code === code && !!e.hint && (await api.info(p)).revision === changed.revision, e.message); }
   }
+  await api.apply(p, [{ op: "split_clip", id: "screen", at: 6 }], { revision: changed.revision });
+  const right = (await api.info(p, "json")).timeline!.tracks[0].clips[1];
+  const afterSplit = suggestZooms(right, [{ ...region!, start: 6.5, end: 8 }], 1, []);
+  check("zoom keys retained before a split fragment spend none of its suggestion budget",
+    zoomMoves(right.keyframes?.scale).length === 2 && afterSplit.length === 1 && near(afterSplit[0].at, 0.1), afterSplit);
 }
 
 await apply([

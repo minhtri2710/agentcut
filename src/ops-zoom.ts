@@ -83,7 +83,11 @@ export function suggestZooms(c: Clip, regions: Region[], limit: number | undefin
   const sourceIn = parseTime(c.in ?? 0), speed = Number(c.speed ?? 1), length = clipDur(c);
   const ramp = 0.4, maxPerMinute = limit ?? 2;
   const budget = Math.max(1, limit === undefined ? Math.round(length / 45) : Math.ceil(length * limit / 60));
-  const reserved: Cut[] = zoomMoves(c.keyframes?.scale).map(({ at, duration, hold }) => [at, at + 2 * duration + hold]);
+  const moves = zoomMoves(c.keyframes?.scale);
+  const reserved: Cut[] = moves.flatMap(({ at, duration, hold }, i) => {
+    const start = Math.max(0, at), end = Math.min(length, at + 2 * duration + hold, moves[i + 1]?.at ?? Infinity);
+    return end > start ? [[start, end]] : [];
+  });
   const ops: ({ op: "zoom_to"; id: string } & ZoomMove)[] = [];
   for (const r of regions.slice().sort((a, b) => b.score - a.score || a.start - b.start)) {
     if (reserved.length >= budget) break;
