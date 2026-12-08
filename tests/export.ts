@@ -7,8 +7,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { ARGS, fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-export-"));
@@ -574,7 +575,17 @@ console.log("caption sources and subtitle export");
     { op: "add_clip", id: "picture", track: "main", src: G, duration: 1.7 },
     { op: "add_clip", id: "boosted", track: "voice", src: tone, duration: 3, volume: 4, fade_out: 2 },
   ], { revision: c.revision });
-  const out = join(tmp, "boosted-cutoff-fade.fcpxml"), result = await api.exportTimeline(project, { out, bake: true });
+  const out = join(tmp, "boosted-cutoff-fade.fcpxml");
+  const bin = join(tmp, "rf64-bin"), trace = join(tmp, "rf64-args.jsonl"), realPath = process.env.PATH!;
+  fakeBin(bin, "ffmpeg", `${ARGS}
+if (after("-c:a") === "pcm_f32le" && args.at(-1)?.endsWith(".wav"))
+  fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args.slice(-3)) + "\\n");
+${passThrough(realBin("ffmpeg"))}`);
+  const result = await (async () => {
+    process.env.PATH = bin + delimiter + realPath;
+    try { return await api.exportTimeline(project, { out, bake: true }); }
+    finally { process.env.PATH = realPath; }
+  })();
   const wav = result.baked?.find((b) => b.id === "boosted");
   const pcm = wav && spawnSync("ffmpeg", ["-v", "error", "-i", wav.file, "-f", "f32le", "-acodec", "pcm_f32le", "-"]).stdout;
   const peak = (start: number, end: number) => {
@@ -586,9 +597,11 @@ console.log("caption sources and subtitle export");
   const before = peak(0, 4800), nearEnd = peak(76800, 79200);
   check("baking a boosted partial fade preserves peaks above full scale without clipping",
     !!wav && wav.end_frame === 51 && before > 1.1 && nearEnd > 0.7 && nearEnd < 0.9, { before, nearEnd, result });
-  const header = wav && readFileSync(wav.file).subarray(0, 16);
-  check("a small float WAV stays RIFF but reserves space for RF64 sizes",
-    header?.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8) === "WAVEJUNK", header);
+  const muxArgs: string[][] = readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  check("both float WAV writes enable automatic RF64 and a small float WAV stays RIFF",
+    !!wav && readFileSync(wav.file).toString("ascii", 0, 4) === "RIFF" && muxArgs.length === 2 &&
+    muxArgs.every(([flag, mode]) => flag === "-rf64" && mode === "auto") &&
+    muxArgs[0][2].endsWith(".raw.wav") && muxArgs[1][2].endsWith(".wav") && !muxArgs[1][2].endsWith(".raw.wav"), muxArgs);
 }
 {
   const project = join(tmp, "bake-ntsc-audio-split");
