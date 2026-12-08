@@ -119,6 +119,14 @@ const wavOf = (name: string, x: Float32Array) => {
     delta(hard) > 0.99 && delta(smooth) < 0.01 && delta(long) < delta(smooth) * 0.6);
   check("crossfade preserves exact sample length and does not move either side", smooth.length === 2 * rate &&
     smooth.length === hard.length && long.length === hard.length && smooth[rate - 10] === hard[rate - 10] && smooth[rate + 480] === hard[rate + 480]);
+  const reordered = structuredClone(timeline);
+  const voice = reordered.tracks.find((tr) => tr.id === "voice")!;
+  const [left, right] = voice.clips;
+  const interleaved = { ...left, id: "interleaved", start: 0.25, duration: 0.5, cut_ranges: undefined };
+  voice.clips = [right, left];
+  check("reversed source list order still smooths a touching removal seam", delta(await readMix("seam-reordered", undefined, reordered)) < 0.01);
+  voice.clips = [left, interleaved, right];
+  check("an unrelated overlapping clip listed between the cut pieces does not block smoothing", delta(await readMix("seam-interleaved", undefined, reordered)) < 0.01);
   for (const speed of [0.5, 2]) {
     const retimed = structuredClone(timeline);
     for (const c of retimed.tracks.find((tr) => tr.id === "voice")!.clips) {

@@ -3,7 +3,7 @@ import { statSync, unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
-import { cutEdge, nearCut, sameCut, sameRange } from "./cut-ranges.ts";
+import { cutEdge, nearCut, type RemovedRange } from "./cut-ranges.ts";
 import { inp } from "./ffinput.ts";
 import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
@@ -151,19 +151,37 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   const srcs = audioSources(tl);
   const maxFade = Math.round(Number(tl.settings.cut_crossfade_ms ?? CUT_CROSSFADE_MS) * sr / 1000);
   const heads: number[] = [], tails: [offset: number, length: number, sourceLimit: number][] = [];
-  if (maxFade > 1) for (let i = 1; i < srcs.length; i++) {
-    const a = srcs[i - 1], b = srcs[i], l = a.clip, r = b.clip;
-    if (!l.cut_ranges?.tail || !r.cut_ranges?.head || a.track !== b.track || a.path !== b.path ||
-      l.fade_out || r.fade_in || !sameCut(l, r)) continue;
-    const speed = Number(l.speed ?? 1), dur = parseTime(l.duration), inRight = parseTime(r.in ?? 0);
-    const leftStart = parseTime(l.start ?? 0), seam = parseTime(r.start ?? 0);
-    if (!nearCut(leftStart + dur, seam)) continue;
-    const from = cutEdge(l, "tail", parseTime(l.in ?? 0) + dur * speed), to = cutEdge(r, "head", inRight);
-    if (from?.[2] !== "seam" || !sameRange(from, to)) continue;
-    const n = Math.min(maxFade, Math.floor((from[1] - from[0]) / speed * sr), Math.floor(parseTime(r.duration) * sr / 2));
-    if (n > 1) {
-      heads[i] = n;
-      tails[i - 1] = [Math.round(seam * sr) - Math.round(leftStart * sr), n, from[1]];
+  if (maxFade > 1) {
+    const starts = new Map<Track, Map<string, number[]>>();
+    const key = (s: typeof srcs[number], r: RemovedRange) =>
+      JSON.stringify([s.path, s.clip.asset, s.clip.cut_ranges!.group, r[0], r[1]]);
+    for (const [i, s] of srcs.entries()) {
+      const c = s.clip;
+      if (c.fade_in || c.cut_ranges?.head?.[2] !== "seam") continue;
+      const r = cutEdge(c, "head", parseTime(c.in ?? 0));
+      if (!r) continue;
+      let track = starts.get(s.track);
+      if (!track) starts.set(s.track, track = new Map());
+      const k = key(s, r), peers = track.get(k);
+      if (peers) peers.push(i); else track.set(k, [i]);
+    }
+    if (starts.size) for (const [i, s] of srcs.entries()) {
+      const l = s.clip, track = starts.get(s.track);
+      if (!track || l.fade_out || l.cut_ranges?.tail?.[2] !== "seam") continue;
+      const speed = Number(l.speed ?? 1), dur = parseTime(l.duration);
+      const from = cutEdge(l, "tail", parseTime(l.in ?? 0) + dur * speed);
+      if (!from) continue;
+      const leftStart = parseTime(l.start ?? 0), end = leftStart + dur;
+      for (const j of track.get(key(s, from)) ?? []) {
+        if (i === j || heads[j]) continue;
+        const r = srcs[j].clip, seam = parseTime(r.start ?? 0);
+        if (!nearCut(end, seam)) continue;
+        const n = Math.min(maxFade, Math.floor((from[1] - from[0]) / speed * sr), Math.floor(parseTime(r.duration) * sr / 2));
+        if (n <= 1) continue;
+        heads[j] = n;
+        tails[i] = [Math.round(seam * sr) - Math.round(leftStart * sr), n, from[1]];
+        break;
+      }
     }
   }
   const voice = voiceSpans(tl).sort((a, b) => a[0] - b[0]);
