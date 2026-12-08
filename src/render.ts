@@ -6,8 +6,10 @@ import { setCanvas } from "./canvas.ts";
 import * as A from "./anim.ts";
 import { ease } from "./ease.ts";
 import { applyEffects, applyMask, shapePath } from "./effects.ts";
+import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, HW_DECODE_MIN, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { playsFrom } from "./pair.ts";
+import { run } from "./proc.ts";
 import { edgesOf, safeZones } from "./safe.ts";
 import {
   type Clip, css, type Dict, EditError, isOpaqueClip, normAnim, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
@@ -690,6 +692,13 @@ export async function stillFrame(tl: Timeline, root: string, t: number, scale: n
   try { return { data: encodeStill(await r.frame(t), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
 }
 
+function labelTile(ctx: SKRSContext2D, t: number) {
+  const label = `${t.toFixed(2)}s`;
+  ctx.font = "600 14px Menlo, Consolas, monospace";
+  ctx.fillStyle = "rgba(0,0,0,0.75)"; ctx.fillRect(0, 0, ctx.measureText(label).width + 12, 22);
+  ctx.fillStyle = "#fff"; ctx.fillText(label, 6, 16);
+}
+
 /** One time-labelled tile per time (same order as `times`). */
 export async function renderTiles(tl: Timeline, root: string, times: number[], tileW = 360, guides = false): Promise<Canvas[]> {
   // tiles are far apart (every one is a seek), so a few renderers work on interleaved tiles concurrently:
@@ -708,10 +717,7 @@ export async function renderTiles(tl: Timeline, root: string, times: number[], t
           const tile = createCanvas(rr.W, rr.H);
           const tc = tile.getContext("2d");
           tc.drawImage(cv, 0, 0);
-          const label = `${t.toFixed(2)}s`;
-          tc.font = "600 14px Menlo, Consolas, monospace";
-          tc.fillStyle = "rgba(0,0,0,0.75)"; tc.fillRect(0, 0, tc.measureText(label).width + 12, 22);
-          tc.fillStyle = "#fff"; tc.fillText(label, 6, 16);
+          labelTile(tc, t);
           tiles[order[i]] = tile;
         }
       } catch (e) { failed = true; throw e; }
@@ -729,6 +735,28 @@ export async function contactSheet(tl: Timeline, root: string, times: number[], 
   const rows = Math.ceil(n / cols);
   if (fmt === "jpeg") refuseJpegSize("the sheet", tileW, (w) => { const t = tileSize(tl, w); return [cols * t.W + (cols - 1) * gap, rows * t.H + (rows - 1) * gap]; }, { width: ["fewer cols", "fewer frames", "a .png output"], height: ["more cols", "fewer frames", "a .png output"] });
   const tiles = await renderTiles(tl, root, [...times].sort((a, b) => a - b), tileW, guides);
+  return assembleSheet(tiles, cols, fmt);
+}
+
+/** Sample the committed draft in one decode, not eight new timeline composites. */
+export async function draftSheet(tl: Timeline, out: string, times: number[], start: number, frames: number, fps: number, signal?: AbortSignal) {
+  const indices = times.map((t) => Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8))));
+  const unique = [...new Set(indices)], { W, H } = tileSize(tl, 300), bytes = W * H * 4;
+  const pick = unique.map((i) => `eq(n,${i})`).join("+");
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(out), ...VIDEO_MAP, "-an",
+    "-vf", `select='${pick}',scale=${W}:${H}`, "-frames:v", String(unique.length), "-fps_mode", "passthrough",
+    "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], { signal, binary: true, maxBuffer: bytes * unique.length + (1 << 20) });
+  if (r.status !== 0 || r.stdout.length !== bytes * unique.length) throw new EditError("could not read contact sheet frames from the draft", "decode_failed");
+  const tiles = indices.map((i, n) => {
+    const k = unique.indexOf(i), tile = toCanvas(r.stdout.subarray(k * bytes, (k + 1) * bytes), W, H);
+    labelTile(tile.getContext("2d"), times[n]);
+    return tile;
+  });
+  return assembleSheet(tiles, 4, "jpeg");
+}
+
+function assembleSheet(tiles: Canvas[], cols: number, fmt: string) {
+  const gap = 4, rows = Math.ceil(tiles.length / cols);
   const { width: tw, height: th } = tiles[0];
   const sheet = createCanvas(cols * tw + (cols - 1) * gap, rows * th + (rows - 1) * gap);
   const sc = sheet.getContext("2d");
