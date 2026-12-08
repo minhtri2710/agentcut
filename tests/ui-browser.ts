@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -941,6 +941,20 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   console.log("review and history panels");
   {
+    await viewport(1024, 768);
+    check("at 1024×768 the panels start collapsed and the tools remain accessible",
+      await js(`$("panel-toggle").getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0`));
+    await click("#panel-toggle");
+    await click("#tab-history");
+    check("at 1024×768 the collapsed rail opens History and Escape returns focus to its toggle",
+      await until("narrow history", `$("panel-toggle").getAttribute("aria-expanded") === "true" && $("history").getBoundingClientRect().width > 0`)
+      && (await press("Escape", "Escape", 27), await until("narrow panel closed", `document.activeElement === $("panel-toggle") && !$("lpanel").getBoundingClientRect().width`)));
+    check("Music is reachable in the timeline at 1024×768", await js(`(() => {
+      const lane = document.querySelector('.lane[data-track="music"]');
+      lane.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return lane.getBoundingClientRect().bottom <= $("scroll").getBoundingClientRect().bottom + 1;
+    })()`));
+    await viewport(1440);
     await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Blink", at: 0.3, duration: 0.2, id: "blink" }]);
     await until("blink seen", atRev(load().revision));
     await click("#tab-media");

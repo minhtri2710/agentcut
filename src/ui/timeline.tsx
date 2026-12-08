@@ -270,7 +270,7 @@ export function Timeline() {
           <IconButton id="zfit" size="sm" variant="ghost" label={t("zoomFit")} tooltip={t("zoomFit")} icon={ico(Maximize2)} onClick={fitZoom} />
         </span>
       </div>
-      <div id="scroll" ref={scroll}>
+      <div id="scroll" ref={scroll} role="region" aria-label={t("timeline")} tabIndex={0}>
         <div id="inner" style={{ width: st.S ? W + LABEL + "px" : "" }}>
           {st.S ? <Lanes W={W} /> : [<div key="ruler" id="ruler" style={{ marginLeft: LABEL + "px" }} />, <div key="lanes" id="lanes" />, <svg key="links" id="links" />, <div key="ph" id="ph" />]}
         </div>
