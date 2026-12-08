@@ -242,7 +242,7 @@ interface Group { key: string; owner: Plain; memo: Map<number, number>; want: Ma
 /** The raw-copy fast path of Renderer.frame, seen from outside: the clip is the whole picture wherever it is the top layer and no transition runs. Null: render it. */
 function plainOf(L: Layer, r: Renderer): Plain | null {
   const c = L.c, a = L.asset;
-  if (L.type !== "video" || a?.kind !== "video" || !L.opaque || (c.fit ?? "cover") !== "cover" && c.fit !== "fill") return null;
+  if (L.type !== "video" || a?.kind !== "video" || a.format === "concat" || !L.opaque || (c.fit ?? "cover") !== "cover" && c.fit !== "fill") return null;
   if (Object.keys(c).some((k) => !PLAIN_KEYS.has(k)) || Number(c.speed ?? 1) !== 1) return null;
   if (Object.keys(c.keyframes ?? {}).some((k) => k !== "volume") || (c.filters ?? []).some((f: any) => !PLAIN_FILTERS.has(typeof f === "string" ? f : f?.type))) return null;
   const path = r.path(a.path), st = statSync(path, { throwIfNoEntry: false });
@@ -288,7 +288,7 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
     if (c.type === "compound") return eligible(c.tracks ?? []);
     if (c.type !== "video" && c.type !== "image") return true;
     const a = r.tl.assets[c.asset], m = c._matte;
-    if (!a || (HWACCEL && c.type === "video" && (m?.w ?? a.width ?? 0) * (m?.h ?? a.height ?? 0) >= HW_DECODE_MIN)) return false;
+    if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && (m?.w ?? a.width ?? 0) * (m?.h ?? a.height ?? 0) >= HW_DECODE_MIN)) return false;
     assets.set(c.asset, a);
     return addFile(r.path(a.path)) && (!m || addFile(m.path)) &&
       (c.filters ?? []).every((f: any) => f?.type !== "lut" || addFile(f.path));

@@ -663,6 +663,16 @@ console.log("review: the black-frame scan remembers each source frame and reads 
     !cs1.black.length && cs2.stats.memo === 10 && cs3.stats.memo === 0 && cs3.stats.rendered === 10 &&
     same(cs3.black, [[0, 2]], await renderOnly(cs.d)), { cs1, cs2, cs3 });
 
+  const manifest = join(m, "source.ffconcat");
+  writeFileSync(manifest, "ffconcat version 1.0\nfile swap-composite.mp4\nduration 4\n");
+  const concat = await build("concat_composite", [vid({ duration: 2, speed: 2 }, manifest)]);
+  const concatDark = await scan(concat.d);
+  ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=4", "-pix_fmt", "yuv420p", compositeSrc);
+  const concatBright = await scan(concat.d);
+  check("concat brightness is rescanned when a segment changes but the manifest doesn't",
+    same(concatDark.black, [[0, 2]]) && concatBright.stats.memo === 0 && concatBright.stats.rendered === 10 && !concatBright.black.length,
+    { concatDark, concatBright });
+
   // the black check judges the picture under text and captions: their layers are left out of the scan
   const txt = (extra: object = {}) => ({ op: "add_clip", track: "text", text: "TITLE", font_size: 150, at: 0, duration: 3, ...extra });
   const under = (f: any) => /^the footage under the text is black from ~/.test(f.message) && /title card on black/.test(f.hint);
