@@ -12,7 +12,7 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, opsDoc as opsDocs, OPS, type PrepareOp } from "./ops.ts";
 import * as PR from "./proposals.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
@@ -163,7 +163,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
 export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
-async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts, beforeWrite?: () => () => void): Promise<M.Dict> {
+async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts, beforeWrite?: () => () => void, prepare?: PrepareOp): Promise<M.Dict> {
   for (;;) {
     o.signal?.throwIfAborted();
     const tl = p.load();
@@ -179,7 +179,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts, beforeWrite
     let saved = false; // files the ops wrote into media/ stay only when the batch is saved
     try {
       const impact = o.dryRun || o.confirm ? undefined : { seconds: 0, pieces: 0 };
-      const [next, results] = await applyOps(p, tl, list, impact);
+      const [next, results] = await applyOps(p, tl, list, impact, prepare);
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
@@ -252,7 +252,7 @@ export async function proposalAccept(project: string | undefined, revision: numb
   if (plan.ops.length) {
     if (TEXTY.test(JSON.stringify(plan.ops))) await loadCanvas();
     try {
-      result = await applyRounds(p, plan.ops, { revision, author: by, signal, confirm: true, label: `accept proposal ${id}` }, mark);
+      result = await applyRounds(p, plan.ops, { revision, author: by, signal, confirm: true, label: `accept proposal ${id}` }, mark, plan.prepare);
     } finally { await AN.release(p); }
   } else if (selected.length) p.locked(() => { p.checkRevision(revision, p.load().revision); mark(); });
   return { ...result, revision: Number(result.revision), proposal_id: id, accepted: plan.accepted, stale: plan.stale, ...(selected.length && p.locked(() => PR.learn(p, id))) };

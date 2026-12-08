@@ -1055,10 +1055,11 @@ function keepPlaced(prior: Timeline, work: Timeline) {
 }
 
 export type EditImpact = { seconds: number; pieces: number };
+export type PrepareOp = (op: Dict, timeline: Timeline, index: number) => Dict;
 const shrinks = new Set(["remove_clip", "remove_track", "remove_asset", "trim_clip", "update_clip", "replace_timeline", "j_cut", "l_cut", "snap_to_beats"]);
 const durations = (tl: Timeline) => new Map(tl.tracks.flatMap((tr) => tr.clips.map((c) => [c.id, clipDur(c)] as const)));
 
-function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
+function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, prepare?: PrepareOp): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
   const work = structuredClone(tl);
   const results: Dict[] = [];
   let splitPieces: WeakSet<Clip> | undefined;
@@ -1067,7 +1068,8 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): G
     splitPieces ??= new WeakSet();
     for (const piece of pieces) splitPieces.add(piece);
   });
-  for (const [i, o] of ops.entries()) {
+  for (const [i, raw] of ops.entries()) {
+    const o = prepare ? prepare(raw, work, i) : raw;
     if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
     const name: string = own(ALIASES, o.op) ?? o.op, def = own(OPS, name);
     if (!def) { const s = suggest(o.op, Object.keys(OPS)); throw new EditError(`ops[${i}]: unknown op '${o.op}'`, "unknown_op", `${s ? `did you mean '${s}'? ` : ""}ops: ${Object.keys(OPS).join(", ")}`, `ops[${i}]`); }
@@ -1099,8 +1101,8 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): G
   return [work, results];
 }
 
-export async function applyOps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact): Promise<[Timeline, Dict[]]> {
-  const steps = opSteps(p, tl, ops, impact);
+export async function applyOps(p: Project, tl: Timeline, ops: Dict[], impact?: EditImpact, prepare?: PrepareOp): Promise<[Timeline, Dict[]]> {
+  const steps = opSteps(p, tl, ops, impact, prepare);
   let step = steps.next();
   while (!step.done) {
     let result: Dict;

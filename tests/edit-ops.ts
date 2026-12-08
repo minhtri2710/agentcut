@@ -2423,6 +2423,20 @@ console.log("proposals");
     !applied.proposed && applied.revision === base.revision + 1 && applied.results?.length === 11 &&
     JSON.parse(readFileSync(join(p, "project.json"), "utf8")).tracks[0].clips.length === 12, applied);
 }
+{
+  const p = join(tmp, "mixed-proposal");
+  api.create(p);
+  const base = await api.apply(p, ["first", "later"].map((id) => ({ op: "add_clip", track: "main", src: join(m, "a.mp4"), id, duration: 5 })), { revision: 0 });
+  const item = (id: string, start: number, end: number) => ({ label: id, saved_s: end - start, ops: [{ op: "remove_range", id, start, end }] });
+  const q = await api.propose(p, base.revision, "Mixed cut and marker", [
+    item("first", 1, 2), { label: "Marker", saved_s: 0, ops: [{ op: "add_marker", t: 0 }] }, item("later", 6, 7),
+  ], "agent");
+  const applied = await api.proposalAccept(p, base.revision, q.proposal_id, undefined, "human");
+  const tl = JSON.parse(readFileSync(join(p, "project.json"), "utf8"));
+  check("a mixed proposal keeps reviewed source boundaries after an earlier magnetic cut",
+    applied.revision === base.revision + 1 && applied.accepted.join() === "1,2,3" && tl.markers.length === 1 &&
+    JSON.stringify(tl.tracks[0].clips.slice(2).map((c: any) => [c.in ?? 0, c.duration])) === "[[0,1],[2,3]]", tl.tracks[0].clips);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

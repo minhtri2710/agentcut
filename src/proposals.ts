@@ -130,6 +130,11 @@ function cutIndex(p: Project, tl: Timeline) {
   return { byClip, bySource, identity };
 }
 
+function sourceCut(c: Clip, a: Anchor, head: number, tail: number): Dict | undefined {
+  if (a.start < head - 1e-6 || a.end > tail + 1e-6 || (a.start <= head + 1e-3 && a.end >= tail - 1e-3)) return;
+  return { op: "remove_range", id: c.id, start: round6(clipStart(c) + (a.start - head) / a.speed), end: round6(clipStart(c) + (a.end - head) / a.speed) };
+}
+
 function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof cutIndex>) {
   const a = item.anchor;
   if (!a || index.identity(a.src) !== a.identity) return;
@@ -139,9 +144,8 @@ function range(tl: Timeline, row: Proposal, item: Item, index: ReturnType<typeof
     if (locked || speed !== a.speed || c.type !== a.type || (row.base_revision === tl.revision && c.id !== original)) return [];
     const head = parseTime(c.in ?? 0), tail = head + clipDur(c) * speed, eps = 1e-6;
     if (c.id !== original && (a.peers.includes(c.id) || track !== a.track || head < a.head - eps || tail > a.tail + eps || (head <= a.head + eps && tail >= a.tail - eps))) return [];
-    if (a.start < head - eps || a.end > tail + eps || (a.start <= head + 1e-3 && a.end >= tail - 1e-3)) return [];
     if (row.base_revision !== tl.revision && (c.attach_to || linkedAudio(tl, c).length)) return [];
-    return [{ op: "remove_range", id: c.id, start: round6(clipStart(c) + (a.start - head) / speed), end: round6(clipStart(c) + (a.end - head) / speed) }];
+    return sourceCut(c, a, head, tail) ?? [];
   });
   if (hits.length === 1) return hits[0];
 }
@@ -151,14 +155,29 @@ export function plan(p: Project, tl: Timeline, row: Proposal, selected: Item[]) 
   const index = cutIndex(p, tl);
   const accepted: string[] = [], stale: string[] = [];
   const ops: Dict[] = [];
+  const anchored = new Map<Dict, Anchor>();
   let cutsOnly = true;
   for (const i of selected) {
     const cut = i.anchor && range(tl, row, i, index);
-    if (cut) { ops.push(cut); accepted.push(i.id); }
+    if (cut) { ops.push(cut); anchored.set(cut, i.anchor!); accepted.push(i.id); }
     else if (!i.anchor && row.base_revision === tl.revision) { cutsOnly = false; ops.push(...i.ops); accepted.push(i.id); }
     else stale.push(i.id);
   }
-  return { accepted, stale, ops: cutsOnly ? ops.sort((a, b) => b.start - a.start) : ops };
+  const prepare = (op: Dict, work: Timeline) => {
+    const a = anchored.get(op);
+    if (!a) return op;
+    resolve(work);
+    for (const [tr, , , c] of iterClips(work)) {
+      if (c.id !== op.id) continue;
+      if (!tr.locked && c.type === a.type && plainMedia(c) && Number(c.speed ?? 1) === a.speed && sourcePath(p, work, c) === a.src) {
+        const head = parseTime(c.in ?? 0), cut = sourceCut(c, a, head, head + clipDur(c) * a.speed);
+        if (cut) return cut;
+      }
+      break;
+    }
+    throw new EditError(`another selected edit changed the cut target '${op.id}'`, "proposal_conflict", "accept fewer items, then review the remaining cuts again");
+  };
+  return { accepted, stale, ops: cutsOnly ? ops.sort((a, b) => b.start - a.start) : ops, prepare: anchored.size ? prepare : undefined };
 }
 
 function previews(clips: Map<string, Clip>, ops: Dict[]) {
