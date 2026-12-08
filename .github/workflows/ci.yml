@@ -78,14 +78,6 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # temporary: the export suite from Git Bash, where an administrator's backup privilege is enabled
-      - name: Export suite from Git Bash (Windows, temporary)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          MSYS_NO_PATHCONV=1 /c/Windows/System32/whoami.exe /priv | grep -iE 'SeBackup|SeRestore'
-          set +e; bun --no-install scripts/test.ts tests/export.ts; echo "export suite from git bash: exit $?"
-
       - name: Static, typecheck & invariant gate
         run: bun run check
 
