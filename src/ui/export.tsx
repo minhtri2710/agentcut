@@ -11,7 +11,7 @@ import { startRender } from "./jobs.ts";
 import { ico, Num, numOf } from "./kit.tsx";
 import { changed, st } from "./state.ts";
 import type { Dict } from "./types.ts";
-import { seek } from "./viewer.tsx";
+import { seek, stopPlay } from "./viewer.tsx";
 
 /** what the export dialog offers; the server checks the same list (ui.ts EXPORT_FORMATS) */
 const FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3", ".m4a", ".flac", ".png", ".webp"];
@@ -71,7 +71,7 @@ export function Out() {
           {mp4 ? <>
             <div>{t("output", name)}</div>
             <div className="row wrap">
-              <Button id="view-output" size="sm" label={t("viewInEditor")} onClick={() => setViewing(mp4)} />
+              <Button id="view-output" size="sm" label={t("viewInEditor")} isDisabled={!!st.play} onClick={() => { stopPlay(); setViewing(mp4); }} />
               <a href={mp4} download={name}>{ico(Download)} {t("downloadMP4")}</a>
             </div>
             <Dialog id="render-player" isOpen={viewing === mp4} width={640} onOpenChange={(open) => { if (!open) setViewing(null); }}>
