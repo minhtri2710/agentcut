@@ -582,6 +582,12 @@ try {
     await js(`[document.activeElement.id, __off("render"), $("play").textContent]`));
   check("  it sends the Draft checkbox (ticked by default) as draft", await js(`window.renderBodies.length === 1 && window.renderBodies[0].draft === true && $("draft").checked`), await js(`window.renderBodies`));
   check("  that render finishes", await until("render done", `!!document.querySelector("#out a") && !__off("render")`, 120_000), await js(`[$("msg").textContent, __off("render")]`));
+  await click("#view-output");
+  check("the draft loads as a playable MP4 inside the editor and has a download action",
+    await until("draft player", `$("render-player").open && $("render-video").readyState >= 2 && $("render-video").duration > 0`)
+    && await js(`document.querySelector("#out a[download]").href === $("render-video").src`));
+  await press("Escape", "Escape", 27);
+  await until("draft player closed", `!$("render-player").open && !$("render-video")`);
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await until("marker seen", `${atRev(load().revision)} && !__off("undo")`);
   const rev0 = load().revision;

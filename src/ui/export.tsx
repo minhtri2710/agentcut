@@ -59,13 +59,26 @@ export function ExportDialog() {
 /** a render's result: the file, its facts, the QA of the written file (issues with a time seek there) and the contact sheet */
 export function Out() {
   const o = st.out, r = o && o.result, qa = r && r.qa;
+  const [viewing, setViewing] = useState<string | null>(null);
   if (!o) return <div id="out" />;
+  const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
+  const mp4 = o.url && name.toLowerCase().endsWith(".mp4") ? o.url : null;
   return (
     <div id="out" className="isec">
       {o.progress !== undefined && <ProgressBar id="prog" label={t("render")} max={1} value={o.progress} hasValueLabel />}
       {r && (
         <div className="outfile">
-          <a href={o.url} target="_blank" rel="noreferrer">{ico(ExternalLink)} {t("output", String(r.output).split(/[\\/]/).pop()!)}</a>
+          {mp4 ? <>
+            <div>{t("output", name)}</div>
+            <div className="row wrap">
+              <Button id="view-output" size="sm" label={t("viewInEditor")} onClick={() => setViewing(mp4)} />
+              <a href={mp4} download={name}>{ico(Download)} {t("downloadMP4")}</a>
+            </div>
+            <Dialog id="render-player" isOpen={viewing === mp4} width={640} onOpenChange={(open) => { if (!open) setViewing(null); }}>
+              <DialogHeader title={name} onOpenChange={(open) => { if (!open) setViewing(null); }} />
+              {viewing === mp4 && <video id="render-video" src={mp4} controls playsInline preload="metadata" aria-label={name} />}
+            </Dialog>
+          </> : <a href={o.url} target="_blank" rel="noreferrer">{ico(ExternalLink)} {t("output", name)}</a>}
           <div className="mut">{[r.duration !== undefined && r.duration + " s", r.width && r.width + "x" + r.height, r.loudness && r.loudness.integrated_lufs + " LUFS"].filter(Boolean).join(", ")
             + (r.warnings && r.warnings.length ? " · " + r.warnings.join("; ") : "")}</div>
         </div>
