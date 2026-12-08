@@ -15,9 +15,11 @@ import { refineWords } from "./refine-words.ts";
 import type { TranscriptWord } from "./transcript.ts";
 import { has, httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
 
-async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {
+const clipAudioClock = "aresample=first_pts=0";
+
+async function decodeMono(path: string, sr: number, signal?: AbortSignal, clipAudio = false): Promise<Float32Array> {
   (await needFfmpeg());
-  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-ac", "1", "-ar", String(sr), "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", ...(clipAudio ? ["-af", clipAudioClock] : []), "-ac", "1", "-ar", String(sr), "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
   if (r.status !== 0) throw new EditError(`cannot decode audio from ${path}: ${r.stderr.slice(0, 300)}`, "decode_failed");
   const b = r.stdout;
   return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength - (b.byteLength % 4)));
@@ -185,11 +187,11 @@ export async function scenes(path: string, threshold = 0.3, signal?: AbortSignal
   return { source: path, threshold, cuts, shots, duration: dur };
 }
 
-export async function silence(path: string, noiseDb = -35, minSilence = 0.4, signal?: AbortSignal) {
+export async function silence(path: string, noiseDb = -35, minSilence = 0.4, signal?: AbortSignal, clipAudio = false) {
   (await needFfmpeg());
   const info = (await probe(path));
   if (!info.has_audio && info.kind !== "audio") throw new EditError("file has no audio", "no_audio");
-  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", `silencedetect=noise=${noiseDb}dB:d=${minSilence}`, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", `${clipAudio ? clipAudioClock + "," : ""}silencedetect=noise=${noiseDb}dB:d=${minSilence}`, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new EditError(`silence analysis failed: ${r.stderr.slice(-600)}`, "decode_failed", "check that the file contains decodable audio");
   const st = [...r.stderr.matchAll(/silence_start: (-?[\d.]+)/g)].map((m) => +m[1]);
   const en = [...r.stderr.matchAll(/silence_end: ([\d.]+)/g)].map((m) => +m[1]);
@@ -504,7 +506,7 @@ function spoken(words: { text: string; start: number; end: number }[]) {
  * Whisper may invent text over a long music-only stretch and times words early after a music lead-in; no engine option prevents it.
  * Its sound notes are not words (spoken()): a spoken aside it puts in brackets or parentheses goes with them.
  */
-export async function transcribe(path: string, language?: string, model?: string, range?: [number, number | undefined], signal?: AbortSignal) {
+export async function transcribe(path: string, language?: string, model?: string, range?: [number, number | undefined], signal?: AbortSignal, clipAudio = false) {
   const info = (await probe(path));
   if (!info.has_audio && info.kind !== "audio") throw new EditError(`${path} has no audio`, "no_audio");
   const length = Number(info.duration ?? 0);
@@ -520,7 +522,7 @@ export async function transcribe(path: string, language?: string, model?: string
   try {
     const raw = join(tmp, "raw.wav"), wav = join(tmp, "a.wav"); // python whisper names its output after the wav it is given
     const ss = seekArgs(from, info.kind === "video" ? info : undefined, info.fps);
-    const cut = await run("ffmpeg", ["-v", "error", "-y", ...ss.input, ...inp(path), ...ss.output, ...(to !== undefined ? ["-t", String(to - from)] : []), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", raw], { signal });
+    const cut = await run("ffmpeg", ["-v", "error", "-y", ...ss.input, ...inp(path), ...ss.output, ...(to !== undefined ? ["-t", String(to - from)] : []), ...(clipAudio ? ["-af", clipAudioClock] : []), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", raw], { signal });
     if (cut.status !== 0) throw new EditError(`cannot extract audio from ${path}: ${cut.stderr.trim().slice(0, 300)}`, "decode_failed");
     const { speech, duration: heard } = await silence(raw, speechGate(raw), undefined, signal);
     const pieces = speech.map(([a, b]) => [Math.max(0, +(a - LEAD_PAD).toFixed(3)), Math.min(heard, +(b + LEAD_PAD).toFixed(3))]);
@@ -622,11 +624,11 @@ async function speechMemo<T>(p: Project, folder: string, key: string, build: () 
 export async function cachedTranscript(p: Project, path: string, o: TranscriptOpts, signal?: AbortSignal, source = transcriptIdentity(path)) {
   signal?.throwIfAborted();
   const engine = asrState(o.model);
-  const key = digest(["transcript-1", source, o.language, o.model, engine, "model" in engine ? identity(engine.model) : null]);
+  const key = digest(["transcript-2", source, o.language, o.model, engine, "model" in engine ? identity(engine.model) : null]);
   const raw = await speechMemo<CachedTranscript>(p, "previews/ui/transcripts", key, async () => {
     const info = await probe(path);
     if (!info.has_audio && info.kind !== "audio") throw new EditError(`${path} has no audio`, "no_audio", "choose a media file with speech");
-    const r = await transcribe(path, o.language, o.model, undefined, signal);
+    const r = await transcribe(path, o.language, o.model, undefined, signal, true);
     checkTranscriptSource(path, source);
     const duration = info.kind === "video" ? Math.min(info.duration ?? 0, info.video_duration ?? Infinity) : info.duration ?? 0;
     return { words: r.words, language: r.language ?? null, duration, fingerprint: digest([key, r.words]) };
@@ -635,7 +637,7 @@ export async function cachedTranscript(p: Project, path: string, o: TranscriptOp
   if (!o.refine || !raw.value.words.length) return raw;
   const refined = o.refine, stamp = digest(["word-energy-1", raw.value.fingerprint, refined.search_ms, refined.noise_db]);
   const result = await speechMemo<CachedTranscript>(p, ".agentcut/cache", stamp, async () => {
-    const rate = 8000, pcm = await decodeMono(path, rate, signal);
+    const rate = 8000, pcm = await decodeMono(path, rate, signal, true);
     const words = refineWords(raw.value.words, pcm, rate, refined.search_ms, refined.noise_db);
     checkTranscriptSource(path, source);
     return { ...raw.value, words, fingerprint: digest([stamp, words]) };
@@ -645,9 +647,9 @@ export async function cachedTranscript(p: Project, path: string, o: TranscriptOp
 }
 
 export async function transcriptSilences(p: Project, path: string, noiseDb: number, minSilence: number, signal?: AbortSignal) {
-  const identity = transcriptIdentity(path), key = digest(["transcript-silence-1", identity, noiseDb, minSilence]);
+  const identity = transcriptIdentity(path), key = digest(["transcript-silence-2", identity, noiseDb, minSilence]);
   const { value } = await speechMemo(p, ".agentcut/cache", key, async () => {
-    const r = await silence(path, noiseDb, minSilence, signal);
+    const r = await silence(path, noiseDb, minSilence, signal, true);
     checkTranscriptSource(path, identity);
     return r.silences;
   });

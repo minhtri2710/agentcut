@@ -7,7 +7,7 @@ import { delimiter, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, removeTmp } from "./harness.ts";
+import { check, failures, ff, removeTmp } from "./harness.ts";
 
 const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, resolve(import.meta.dir, "../src/mcp.ts")];
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-mcp-"));
@@ -337,6 +337,12 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   ] });
   check("remove_words can analyze and cut media copied by the same batch",
     staged.json.ok && staged.json.results[2].removed_seconds === 0.3 && existsSync(join(TP, "media", "a-staged.wav")), staged.json);
+  const delayed = join(tmp, "delayed.mkv");
+  ff("-i", join(tmp, "a.mp4"), "-itsoffset", "1", "-i", join(tmp, "talk.wav"), "-map", "0:v", "-map", "1:a", "-c", "copy", delayed);
+  await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "main", src: delayed, id: "delayed" }] });
+  const delayedCues = (await call6("transcript_cues", { id: "delayed", model })).json;
+  check("clip transcripts preserve the audio stream's lead-in relative to the picture",
+    Math.abs(delayedCues.cues?.[0]?.words[0]?.start - 1.1) < 0.02, delayedCues);
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));
