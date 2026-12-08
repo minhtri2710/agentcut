@@ -132,7 +132,7 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number) => page("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -978,6 +978,20 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await click("#runreview");
     check("  the next review keeps the old thumbnail on the resolved finding", await until("resolved blink",
       `${short}?.dataset.status === "resolved" && ${short}.querySelector("img").naturalWidth > 0`, 60_000));
+    await click("#tab-media");
+    await viewport(1024, 768);
+    await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await until("compact review shown", `innerWidth === 1024 && innerHeight === 768 && $("compactreview").offsetWidth > 0 && $("left").offsetWidth === 0`);
+    await js(`$("compactreview").focus()`);
+    await ENTER();
+    check("  at 1024×768 the Review button opens the same findings and focuses Run review",
+      await until("compact review open", `$("compactreview").getAttribute("aria-expanded") === "true" && $("left").offsetWidth > 0 &&
+        document.activeElement === $("runreview") && ${short}.dataset.status === "resolved" && document.documentElement.scrollWidth <= innerWidth`));
+    await press("Escape", "Escape", 27);
+    check("  Escape closes compact Review and returns keyboard focus to its button",
+      await until("compact review closed", `$("compactreview").getAttribute("aria-expanded") === "false" && $("left").offsetWidth === 0 && document.activeElement === $("compactreview")`));
+    await page("Emulation.setEmulatedMedia", { features: [] });
+    await viewport(1440);
     await applyLatest(dir, [{ op: "add_marker", t: 0.41, label: "p1" }]);
     await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }]);
     await until("markers seen", atRev(load().revision));

@@ -39,7 +39,7 @@ function setState(s: State) {
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 
-function Header() {
+function Header({ toolsOpen, toggleReview }: { toolsOpen: boolean; toggleReview: () => void }) {
   const S = st.S, last = (l: { label?: string }[]) => l[l.length - 1]?.label || "";
   const errors = S ? S.errors || 0 : 0, warnings = S ? S.warnings || 0 : 0;
   return (
@@ -55,6 +55,8 @@ function Header() {
       </span>
       <span className="grow" />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
+      <span id="compacttools"><Button id="compactreview" size="sm" icon={ico(ListChecks)} label={t("review")} aria-expanded={toolsOpen}
+        aria-controls="left" isDisabled={!S} onClick={toggleReview} /></span>
       <LangSwitch onPick={switchLang} />
       <span className="sep" />
       <IconButton id="sheet" size="sm" variant="ghost" label={t("sheet")} tooltip={t("sheet")} icon={ico(LayoutGrid)} isDisabled={st.sheeting} onClick={startSheet} />
@@ -113,10 +115,10 @@ function railKeys(e: React.KeyboardEvent) {
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());
 }
 
-function Left() {
+function Left({ closeTools }: { closeTools: () => void }) {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
   return (
-    <aside id="left">
+    <aside id="left" onKeyDown={(e) => { if (e.key === "Escape" && !e.defaultPrevented) closeTools(); }}>
       <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
         {TABS.map((x) => (
           <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
@@ -134,11 +136,24 @@ function Left() {
 
 function App() {
   const [, redraw] = useState(0);
+  const [toolsOpen, setToolsOpen] = useState(false);
   useLayoutEffect(() => onChange(() => redraw((n) => n + 1)), []);
+  useLayoutEffect(() => {
+    if (toolsOpen) $("runreview")?.focus();
+  }, [toolsOpen]);
+  const closeTools = () => {
+    const button = $("compactreview");
+    if (!toolsOpen || !button?.getClientRects().length) return;
+    setToolsOpen(false); button.focus();
+  };
+  const toggleReview = () => {
+    if (toolsOpen) closeTools();
+    else { st.tab = "review"; setToolsOpen(true); }
+  };
   return (
     <Frame>
-      <Header />
-      <div id="main"><Left /><Viewer /><Side /></div>
+      <Header toolsOpen={toolsOpen} toggleReview={toggleReview} />
+      <div id="main" data-tools-open={toolsOpen || undefined}><Left closeTools={closeTools} /><Viewer /><Side /></div>
       <Timeline />
       <Consent />
       <ExportDialog />
