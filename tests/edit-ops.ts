@@ -2410,6 +2410,19 @@ console.log("proposals");
   check("invalid combined acceptance changes neither timeline nor verdicts", failed instanceof Error && after.revision === skip.revision &&
     after.proposals.find((r) => r.id === tx.proposal_id)?.items.every((i) => !i.verdict), failed);
 }
+{
+  const p = join(tmp, "split-guard");
+  api.create(p);
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", type: "color", color: "black", id: "longcut", duration: 50 }], { revision: 0 });
+  const splits = Array.from({ length: 20 }, (_, i) => ({ op: "split_clip", id: "longcut", at: 35 - i }));
+  const queued = await api.apply(p, splits, { revision: base.revision });
+  check("twenty splits of the same clip queue exactly 21 final pieces", !!queued.proposed && queued.revision === base.revision &&
+    queued.impact.pieces === 21 && queued.impact.seconds === 0, queued);
+  const applied = await api.apply(p, splits.slice(0, 11), { revision: base.revision });
+  check("eleven descending splits leave twelve clips and apply under the default limit",
+    !applied.proposed && applied.revision === base.revision + 1 && applied.results?.length === 11 &&
+    JSON.parse(readFileSync(join(p, "project.json"), "utf8")).tracks[0].clips.length === 12, applied);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
