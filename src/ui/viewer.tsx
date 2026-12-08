@@ -48,8 +48,9 @@ export function Viewer() {
         const x = LABEL + (playStart + video.currentTime) * st.pps;
         const width = sc.clientWidth, left = sc.scrollLeft, offset = x - left;
         const edge = width - (reduced.matches ? 8 : 72);
-        if (offset > edge && offset < width + 32) {
-          const fraction = reduced.matches ? 1 : 1 - Math.exp(-Math.min(32, now - last) / 110);
+        if (offset < 0) sc.scrollLeft = x - LABEL;
+        else if (offset > edge) {
+          const fraction = reduced.matches || offset > width + 32 ? 1 : 1 - Math.exp(-Math.min(32, now - last) / 110);
           sc.scrollLeft = left + Math.max(1, (offset - edge) * fraction);
         }
         head.style.transform = `translate3d(${x}px,0,0)`;

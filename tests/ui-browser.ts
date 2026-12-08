@@ -597,6 +597,13 @@ try {
   check("  that render finishes", await until("render done", `!!document.querySelector("#out a") && !__off("render")`, 120_000), await js(`[$("msg").textContent, __off("render")]`));
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await until("marker seen", `${atRev(load().revision)} && !__off("undo")`);
+  const beforeFollow = await nowT();
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(4);
+  await zoomTo(400);
+  const playheadOffset = `($("ph").getBoundingClientRect().left - $("scroll").getBoundingClientRect().left)`;
+  const offscreen = await js(`${playheadOffset} > $("scroll").clientWidth + 32`);
   const rev0 = load().revision;
   await click("#undo");
   check("a mouse click on Undo undoes", await untilFile((tl) => tl.revision > rev0 && !(tl.markers ?? []).some((m: any) => m.t === 0.5)), load().markers);
@@ -604,8 +611,13 @@ try {
   await SPACE();
   check("after that click, Space plays", await until("play started", `$("play").textContent !== "Play" || $("video").style.display !== "none"`), await js(`[document.activeElement.id, $("play").textContent]`));
   check("  the play draft starts the video", await until("playing", `$("play").textContent === "Stop"`, 120_000), await js(`[$("play").textContent, $("msg").textContent]`));
+  check("  Play brings a playhead zoomed beyond the right edge back into view",
+    offscreen && await until("off-screen playhead follows", `${playheadOffset} < $("scroll").clientWidth && $("scroll").scrollLeft > 0`));
   await SPACE();
   check("  and Space stops it", await until("stopped", `$("video").style.display === "none" && $("play").textContent === "Play"`), await js(`[$("video").style.display, $("play").textContent]`));
+  await zoomTo(80);
+  await js(`$("scroll").scrollLeft = 0`);
+  await seekTo(beforeFollow);
   // a stop right after the play started: play() is interrupted. The hook installed with the others pauses the video the moment play() is called (a real Play, a real draft).
   const errsPlay = consoleErrors.length;
   await js(`window.__pauseAfterPlay = true`);
