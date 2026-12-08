@@ -525,6 +525,24 @@ console.log("caption sources and subtitle export");
     /<asset-clip[^>]* name="bed" start="0s" duration="169\/100s"/.test(fcp) && !fcp.includes('name="outside"'), audio);
 }
 {
+  const project = join(tmp, "bake-ntsc-audio-split");
+  const c = api.create(project, { width: 160, height: 90, fps: 29.97 });
+  const split = await api.apply(project, [
+    { op: "add_clip", id: "graphic", track: "main", type: "color", color: "blue", duration: 2 },
+    { op: "add_clip", id: "cue", track: "voice", src: MU, at: 0.1, duration: 1 },
+    { op: "split_clip", id: "cue", at: 0.366979 },
+    { op: "add_clip", id: "overlap", track: "voice", src: MU, at: 0.366958, duration: 0.05 },
+  ], { revision: c.revision });
+  const out = join(tmp, "ntsc-audio-split.otio");
+  const result = await api.exportTimeline(project, { out, bake: true });
+  const audio = JSON.parse(readFileSync(out, "utf8")).tracks.children.filter((tr: any) => tr.kind === "Audio");
+  const clips = audio.map((tr: any) => tr.children.map((node: any) => node.name || node.OTIO_SCHEMA));
+  check("adjacent 29.97 fps audio halves stay on one lane without a gap; a one-sample overlap stays separate",
+    result.baked?.length === 1 && clips.length === 2 &&
+    clips.some((lane: string[]) => lane.join(",") === `Gap.1,cue,${split.results[2].right}`) &&
+    clips.some((lane: string[]) => lane.includes("overlap")), clips);
+}
+{
   const project = join(tmp, "bake-subframe-sound");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [

@@ -58,6 +58,7 @@ interface Placed {
   srcIn: number;                       // source in-point, frames at the timeline rate, after the head trim
   speed: number;
   sampleRate?: number;                // audio-only items in a baked handoff use the audio sample clock
+  sampleEndFrame?: number;            // quantized endpoint, converted directly without adding fractional frames
   video: boolean; audio: boolean;      // which components of the source are used
   volume: number; enabled: boolean;
 }
@@ -79,13 +80,15 @@ const DROPPED: Record<string, string> = {
   stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
 
+const endFrame = (p: Placed) => p.sampleEndFrame ?? (p.start + p.dur);
+
 function layerOrderedLanes(placed: Placed[]) {
   const lanes: Placed[][] = [];
   const after = (lane: Placed[], start: number) => {
     let lo = 0, hi = lane.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1, p = lane[mid];
-      if (p.start + p.dur <= start) lo = mid + 1;
+      if (endFrame(p) <= start) lo = mid + 1;
       else hi = mid;
     }
     return lo;
@@ -94,7 +97,7 @@ function layerOrderedLanes(placed: Placed[]) {
     let i = lanes.length - 1;
     for (; i >= 0; i--) {
       const hit = lanes[i][after(lanes[i], p.start)];
-      if (hit && hit.start < p.start + p.dur) break;
+      if (hit && hit.start < endFrame(p)) break;
     }
     const lane = (lanes[i + 1] ??= []);
     lane.splice(after(lane, p.start), 0, p);
@@ -170,7 +173,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "disco
       return {
         ...base, kind: "media", srcIn: inF + head * speed, speed, video: wantVideo, audio: wantAudio,
         volume: Number(c.volume ?? 1) * Number(tr.volume ?? 1),
-        ...(sampleAccurate && { sampleRate }),
+        ...(sampleAccurate && { sampleRate, sampleEndFrame: end }),
       };
     }
     const why: Record<string, string> = {
@@ -273,7 +276,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "disco
     placed.sort((a, b) => a.start - b.start);
     const lanes: Placed[][] = []; // greedy interval colouring: overlapping clips go to extra lanes
     for (const p of placed) {
-      let l = lanes.find((ln) => ln.at(-1)!.start + ln.at(-1)!.dur <= p.start);
+      let l = lanes.find((ln) => endFrame(ln.at(-1)!) <= p.start);
       if (!l) lanes.push((l = []));
       l.push(p);
     }
@@ -546,7 +549,7 @@ export function exportOtio(tl: Timeline, o: { name?: string; bakedHandoff?: bool
       if (tr && prev && prev.OTIO_SCHEMA === "Clip.2" && node.OTIO_SCHEMA === "Clip.2")
         children.push({ OTIO_SCHEMA: "Transition.1", metadata: { agentcut: { type: tr.name } }, name: tr.name, transition_type: "SMPTE_Dissolve", in_offset: RT(tr.left), out_offset: RT(tr.right) });
       children.push(node);
-      t = p.start + p.dur;
+      t = endFrame(p);
     });
     return { OTIO_SCHEMA: "Track.1", metadata: {}, name, source_range: null, effects: [], markers: [], enabled, color: null, children, kind };
   };
