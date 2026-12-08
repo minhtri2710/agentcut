@@ -449,7 +449,7 @@ export async function render(project: string | undefined, o: {
       cues = SUB.captionCues(p.absolutized(M.resolve(M.clone(tl))));
       if (!cues.length) throw new M.EditError("subtitles=true but the timeline has no captions clips", "empty", "add captions first, or drop subtitles");
     }
-    const { contactSheet } = await renderMod();
+    const { contactSheet, draftSheet } = await renderMod();
     const { renderVideo, AUDIO_FORMATS } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
     const res: M.Dict = await renderVideo(AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
@@ -466,32 +466,38 @@ export async function render(project: string | undefined, o: {
       catch (e) { throw e instanceof M.EditError && e.code === "aborted" ? new M.EditError(e.message, "aborted", `the output was written without its subtitle stream: ${out}`) : e; }
       res.subtitles = { cues: inRange.length, codec: SUB.embedCodec(out) };
     }
-    if (!out.endsWith(".gif")) { // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare
+    const qa = (async () => {
+      if (res.codec === "gif") return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare
       try {
         o.signal?.throwIfAborted();
         res.qa = await AN.outputQa(out, { duration: res.duration, width: res.width, height: res.height, fps: res.fps, has_audio: res.has_audio }, seenVideo(M.resolve(M.clone(tl))), start, o.signal);
       } catch (e: any) { res.qa_error = o.signal?.aborted ? "skipped: cancelled after the output was written" : `skipped: ${e?.message ?? e}`; } // the output is written: a QA failure never fails the render
-    }
+    })();
+    if (!o.draft) await qa;
     FB.recordEvent({ type: "render", speed_x: res.speed_x, frames: res.frames, width: res.width, height: res.height, workers: res.workers,
       encoder: res.encoder, seconds: res.render_seconds, layers: tl.tracks.reduce((n, t) => n + t.clips.length, 0),
       effects: tl.tracks.some((t) => t.clips.some((c) => c.effects?.length || c.mask || c.fit === "blur")) });
-    if (o.sheet !== false && !out.endsWith(".gif")) {
+    if (o.sheet !== false && res.codec !== "gif") {
       const skipped = "skipped: cancelled after the output was written";
       const loud = res.has_audio && !o.signal?.aborted ? AN.loudness(out, o.signal) : undefined;
       loud?.catch(() => {}); // an abort rejects it while the contact sheet is still being drawn; the await below reports it
       try {
         o.signal?.throwIfAborted();
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
-        const png = await contactSheet(drawable(p, tl), p.root, ts, 4, 300);
+        const png = o.draft && !res.alpha
+          ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
+          : await contactSheet(drawable(p, tl), p.root, ts, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
         res.contact_sheet = sp;
       } catch (e: any) { res.contact_sheet_error = o.signal?.aborted ? skipped : e.message; }
+      await qa;
       if (loud) {
         try { res.loudness = await loud; } catch (e) { if (!o.signal?.aborted) throw e; res.loudness_error = skipped; }
       } else if (res.has_audio) res.loudness_error = skipped;
     }
+    await qa;
     CACHE.capPreviews(p, out, ...(res.contact_sheet ? [res.contact_sheet as string] : [])); // UI play drafts are rendered into previews/
     return res;
   } finally { if (!o.out) p.releaseOutput(out); }
