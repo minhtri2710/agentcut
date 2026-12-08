@@ -350,6 +350,12 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const multiCues = (await call6("transcript_cues", { id: "multistream", model })).json;
   check("clip transcripts use the first audio stream even if a later stream is marked default",
     multiCues.cues?.[0]?.words[0]?.start === 0.2, multiCues);
+  const pause = join(tmp, "pause.wav");
+  ff("-f", "lavfi", "-i", "aevalsrc=if(between(t\\,1\\,4)\\,0\\,0.1*sin(2000*t)):d=5", pause);
+  await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "voice", src: pause, id: "trimmed-pause", in: 0.5, duration: 1.7 }] });
+  const trimmed = (await call6("rough_cut", { id: "trimmed-pause", model })).json;
+  check("rough_cut leaves a pause alone when the clip plays less than max_silence",
+    trimmed.ok && trimmed.cuts.length === 0 && trimmed.ops.length === 0, trimmed);
   const own = await call6("tts", { text: "hello", output: join(TP, "project.json") });
   check("tts refuses the project's own file", own.json.ok === false && own.json.error.code === "output_is_source", own.json);
   const rates = await Promise.all([0, -3].map((rate) => call6("tts", { text: "hello", output: join(tmp, "r.wav"), rate })));
