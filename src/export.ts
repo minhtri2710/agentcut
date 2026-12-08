@@ -188,6 +188,8 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "disco
   for (const tr of tracks) for (const c of tr.clips || []) if (c.enabled !== false || tr === main) total = Math.max(total, F(clipStart(c) + clipDur(c)));
   if (tl.settings?.duration) total = F(parseTime(tl.settings.duration));
   const limit = total;
+  const audioLimit = tl.settings?.duration
+    ? Math.floor(limit * sampleRate * rate.num / rate.den) * rate.fps / sampleRate : Infinity;
   if (main) {
     const cs = main.clips || [];
     const S = cs.map((c) => pictureFrame(clipStart(c))), E = cs.map((c) => pictureFrame(clipStart(c) + clipDur(c)));
@@ -256,7 +258,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "disco
       const audioOnly = sampled && (tr.kind === "audio" || c.type === "audio");
       const bound = audioOnly ? audioFrame : pictureFrame;
       const s = bound(clipStart(c)), end = bound(clipStart(c) + clipDur(c));
-      const e = sampled && !audioOnly ? Math.min(limit, end) : end;
+      const e = sampled ? Math.min(audioOnly ? audioLimit : limit, end) : end;
       if (e <= s) continue;
       const p = place(c, tr, s, e);
       if (!p) continue;

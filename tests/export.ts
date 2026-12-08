@@ -505,6 +505,26 @@ console.log("caption sources and subtitle export");
     /<asset-clip[^>]* offset="1\/100s" name="cue" start="0s" duration="13\/1000s"/.test(readFileSync(xml, "utf8")), cue);
 }
 {
+  const project = join(tmp, "bake-audio-cutoff");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "set_settings", duration: 1.7 },
+    { op: "add_clip", id: "graphic", track: "main", type: "color", color: "blue", duration: 2 },
+    { op: "add_clip", id: "bed", track: "music", src: MU, at: 0.01, duration: 3 },
+    { op: "add_clip", id: "outside", track: "music", src: MU, at: 5, duration: 1 },
+  ], { revision: c.revision });
+  const otio = join(tmp, "audio-cutoff.otio"), xml = join(tmp, "audio-cutoff.fcpxml");
+  const result = await api.exportTimeline(project, { out: otio, bake: true });
+  await api.exportTimeline(project, { out: xml, bake: true });
+  const audio = JSON.parse(readFileSync(otio, "utf8")).tracks.children.filter((tr: any) => tr.kind === "Audio");
+  const bed = audio[0]?.children;
+  const fcp = readFileSync(xml, "utf8");
+  check("native audio stops at the picture cutoff in baked FCPXML and OTIO",
+    result.baked?.[0]?.end_frame === 51 && audio.length === 1 && bed?.length === 2 && bed[1].name === "bed" &&
+    Math.abs(bed[0].source_range.duration.value + bed[1].source_range.duration.value - 51) < 1e-9 &&
+    /<asset-clip[^>]* name="bed" start="0s" duration="169\/100s"/.test(fcp) && !fcp.includes('name="outside"'), audio);
+}
+{
   const project = join(tmp, "bake-subframe-sound");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [
