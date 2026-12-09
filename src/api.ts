@@ -189,7 +189,6 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
           dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
         }
       }
-      if (results[0]?.op === "save_template") Reflect.deleteProperty(results[0], templateDraft);
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
       return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) };
     } catch (e) {

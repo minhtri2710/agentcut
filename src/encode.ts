@@ -235,7 +235,7 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   sweepParts(output);
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root)); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
   try {
-    const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal, o.audioSidechain);
+    const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), "-map", "0:a", ...fmt.args, "-t", (end - start).toFixed(6), part], { signal: o.signal });
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(part, output);

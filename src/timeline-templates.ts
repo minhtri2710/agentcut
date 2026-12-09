@@ -106,7 +106,7 @@ export function registerTemplateOps(h: OpHelpers) {
       }));
       const c = entry.clip, id = next("cmp");
       c.id = id;
-      const names = new Map<string, string>(), groups = new Map<string, string>();
+      const names = new Map<string, string>();
       const nested = [...allClips(c.tracks)];
       for (const x of nested) {
         const nid = next(own(h.PREFIX, x.type) ?? "clip");
@@ -116,11 +116,6 @@ export function registerTemplateOps(h: OpHelpers) {
       for (const x of nested) {
         for (const field of ["attach_to", "match_duration", "end_at"]) if (names.has(x[field])) x[field] = names.get(x[field]);
         if (assets.has(x.asset)) x.asset = assets.get(x.asset);
-        for (let g = x.group; g; g = g.parent) {
-          const old = g.id;
-          if (!groups.has(old)) groups.set(old, next("cmp"));
-          g.id = groups.get(old);
-        }
       }
       h.place(tl, tr, c, a);
       resolve(tl);

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { audioSources, buildAudio, voiceSpans } from "./audio.ts";
 import { loadCanvas } from "./canvas.ts";
 import { exportTimeline, firstSampleFrame, handoffFindings, rateOf, type InterchangeFormat, type Skipped } from "./export.ts";
-import { allClips, clipEnd, clipStart, type Asset, type Clip, EditError, normAnim, parseColor, parseTime, playsFrom, totalDuration, type Timeline, type Track, VISUAL_TYPES } from "./model.ts";
+import { allClips, clipEnd, clipStart, type Asset, type Clip, normAnim, parseColor, parseTime, playsFrom, totalDuration, type Timeline, type Track, VISUAL_TYPES } from "./model.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import { refuseSource } from "./project.ts";
 import { commit, liveTemp, removeTemp, tmpSibling } from "./safe-write.ts";
@@ -44,8 +44,7 @@ function piecesOf(tl: Timeline, findings: Skipped[]) {
 }
 
 function isolated(tl: Timeline, tr: Track, clips: Clip[], end: number, fps: number): Timeline {
-  const assets = Object.fromEntries(Array.from(allClips([{ ...tr, clips }])).flatMap((c) => c.asset && Object.hasOwn(tl.assets, c.asset) ? [[c.asset, tl.assets[c.asset]]] : []));
-  return { ...tl, assets, settings: { ...tl.settings, duration: end, fps, background: "#00000000", effects: [], loudness: null }, tracks: [{
+  return { ...tl, settings: { ...tl.settings, duration: end, fps, background: "#00000000", effects: [], loudness: null }, tracks: [{
     ...tr, magnetic: false, clips: clips.map((c) => {
       const clip = { ...c };
       for (const field of ["attach_to", "offset", "match_duration", "end_offset", "end_at", "until_end"]) delete clip[field];
@@ -55,11 +54,9 @@ function isolated(tl: Timeline, tr: Track, clips: Clip[], end: number, fps: numb
 }
 
 export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: string, root: string, signal?: AbortSignal) {
-  signal?.throwIfAborted();
   refuseSource(root, tl, out);
   const findings = handoffFindings(tl, format);
   const hasCutoff = Boolean(tl.settings.duration);
-  if (!findings.length) return { ...exportTimeline(tl, format, out, root, hasCutoff), baked: [] };
   const pieces = piecesOf(tl, findings);
   const rate = rateOf(tl.settings.fps);
   const frame = (sec: number) => Math.round(sec * rate.fps + 1e-9);
@@ -93,7 +90,6 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
       if (!reasons.length) continue;
       const slice = attachStems(isolated(tl, tr, tr.clips, limit / rate.fps, rate.fps), root);
       const src = audioSources(slice);
-      if (!src.length) continue;
       const a = audioStart(Math.min(...src.map(({ clip }) => clipStart(clip)))), b = Math.min(limit, boundary(Math.max(...src.map(({ clip }) => clipEnd(clip)))));
       if (a >= b) continue;
       const { file, asset } = await bakeAudio(slice, a, b);
@@ -108,7 +104,7 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
       const a = (visual ? boundary : audioStart)(from), b = Math.min(limit, boundary(to));
       if (a >= b) continue;
       const start = a / rate.fps, end = b / rate.fps;
-      const slice = isolated(tl, { ...tr, muted: tr.muted || buses.has(tr), duck: undefined }, clips, end, rate.fps);
+      const slice = isolated(tl, { ...tr, muted: tr.muted || buses.has(tr) }, clips, end, rate.fps);
       if (!visual && !audioSources(slice).length) continue;
       const input = visual ? attachPrepared(slice, root) : attachStems(slice, root);
       const first = clips[0], type = visual ? "video" : "audio";
@@ -127,7 +123,6 @@ export async function exportBaked(tl: Timeline, format: InterchangeFormat, out: 
         const result = await renderVideo(picture, root, m.temp, {
           start, end, signal, audioSidechain: voice, fontDirs: [join(root, "fonts")], codec: "prores_4444", alpha: true,
         });
-        if (result.frames !== b - a) throw new EditError("baked clip does not match its timeline frame range", "encode_failed", "try exporting without bake");
         assets[asset] = { path: file, kind: "video", duration: (b - a) / rate.fps,
           width: Number(result.width), height: Number(result.height), fps: rate.fps, alpha: true, has_audio: !!result.has_audio };
       } else ({ file, asset } = await bakeAudio(input, a, b));
