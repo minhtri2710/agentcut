@@ -29,7 +29,7 @@ import { Viewer } from "./viewer.tsx";
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 
-function Header({ toolsOpen, toggleTools }: { toolsOpen: boolean; toggleTools: () => void }) {
+function Header() {
   const S = st.S, last = (l: { label?: string }[]) => l[l.length - 1]?.label || "";
   const errors = S ? S.errors || 0 : 0, warnings = S ? S.warnings || 0 : 0;
   return (
@@ -43,8 +43,6 @@ function Header({ toolsOpen, toggleTools }: { toolsOpen: boolean; toggleTools: (
         <IconButton id="redo" size="sm" variant="ghost" label={t("redo")} tooltip={t("redoTitle", S ? last(S.history.redo) : "Shift+Cmd/Ctrl+Z")} icon={ico(Redo2)}
           isDisabled={!!S && !S.history.redo.length} onClick={() => hist("redo")} />
       </span>
-      <button id="narrow-templates" className="rbtn" type="button" aria-controls="left" aria-expanded={toolsOpen}
-        onClick={toggleTools}>{t("railTemplates")}</button>
       <span className="grow" />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
       <LangSwitch onPick={switchLang} />
@@ -105,22 +103,25 @@ function railKeys(e: React.KeyboardEvent) {
   requestAnimationFrame(() => document.getElementById("tab-" + TABS[j].id)?.focus());
 }
 
-function Left({ open, close }: { open: boolean; close: () => void }) {
+function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
+  const [open, setOpen] = useState(false);
+  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); };
   return (
     <aside id="left" data-open={open} onKeyDown={(e) => {
-      if (open && e.key === "Escape" && !e.defaultPrevented && !browserKey(e) && $("narrow-templates").getClientRects().length) {
-        e.preventDefault(); e.stopPropagation(); close();
+      if (e.key === "Escape" && !e.defaultPrevented && open && matchMedia("(max-width:1100px)").matches) {
+        setOpen(false); $("panel-toggle").focus();
       }
     }}>
-      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
+      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "closePanels" : "openPanels")}</button>
+      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) setOpen(true); }}>
         {TABS.map((x) => (
-          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
+          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
           </button>
         ))}
       </nav>
-      <div id="lpanel">
+      <div id="lpanel" role="tabpanel" aria-labelledby={"tab-" + tab.id}>
         <div className="phead">{tab.label()}</div>
         <tab.body />
       </div>
@@ -130,21 +131,11 @@ function Left({ open, close }: { open: boolean; close: () => void }) {
 
 function App() {
   const [, redraw] = useState(0);
-  const [toolsOpen, setToolsOpen] = useState(false);
   useLayoutEffect(() => onChange(() => redraw((n) => n + 1)), []);
-  const closeTools = () => {
-    setToolsOpen(false);
-    $("narrow-templates").focus();
-  };
   return (
     <Frame>
-      <Header toolsOpen={toolsOpen} toggleTools={() => {
-        if (toolsOpen) return closeTools();
-        st.tab = "templates";
-        setToolsOpen(true);
-        requestAnimationFrame(() => $("tab-templates").focus());
-      }} />
-      <div id="main"><Left open={toolsOpen} close={closeTools} /><Viewer /><Side /></div>
+      <Header />
+      <div id="main"><Left /><Viewer /><Side /></div>
       <Timeline />
       <Consent />
       <ExportDialog />
