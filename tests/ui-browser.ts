@@ -1469,7 +1469,10 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await until("undo seen", atRev(load().revision));
     await viewport(1024, 768);
     const compactShut = `$("panel-toggle").getAttribute("aria-expanded") === "false" && !$("lpanel").getBoundingClientRect().width`;
-    await until("compact editor", `innerWidth === 1024 && innerHeight === 768 && ${compactShut}`);
+    // Templates was picked in the wide window, and a panel picked there stays open when the window narrows: close it with its toggle first
+    await until("compact editor", `innerWidth === 1024 && innerHeight === 768 && $("panel-toggle").getAttribute("aria-expanded") === "true"`);
+    await click("#panel-toggle");
+    await until("compact editor closed", compactShut);
     await clickClip(mainOf(load())[0].id);
     await js(`$("panel-toggle").focus()`);
     await ENTER();
