@@ -17,7 +17,7 @@ export function useFieldDraft(value: string, build: (raw: string) => Op, label: 
   const current = saved && revision < saved.revision ? saved.text : value;
   const conflict = !!draft && draft.base !== current;
   const edit = (text: string) => {
-    if (!lock.current) setDraft((d) => text === current ? null : { text, base: d?.base ?? current, revision: d?.revision ?? revision });
+    setDraft((d) => text === current ? null : { text, base: d?.base ?? current, revision: d?.revision ?? revision });
   };
   const commit = async (keepMine = false, text = draft?.text) => {
     const d = draft ?? (text === undefined ? null : { text, base: current, revision });
