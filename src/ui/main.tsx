@@ -20,22 +20,12 @@ import { Media } from "./media.tsx";
 import { History, Review } from "./review.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
-import { clearStateless, fail } from "./messages.ts";
-import { $, changed, findClip, onChange, refreshView, select, st } from "./state.ts";
+import { fail } from "./messages.ts";
+import { $, changed, onChange, st } from "./state.ts";
+import { setState } from "./sync.ts";
 import { Timeline } from "./timeline.tsx";
-import type { State } from "./types.ts";
 import { requestFrame } from "./frame.ts";
 import { Viewer } from "./viewer.tsx";
-
-function setState(s: State) {
-  st.S = s; clearStateless();
-  refreshView();
-  st.picked = st.picked.filter((id) => findClip(id));
-  const c = st.sel && findClip(st.sel);
-  if (!c) select(null);
-  else if ($<HTMLTextAreaElement>("insp").value === st.inspBase) select(st.sel); // refresh unless the user is editing
-  changed(); requestFrame();
-}
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
 
@@ -115,16 +105,23 @@ function railKeys(e: React.KeyboardEvent) {
 
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
+  const [open, setOpen] = useState(false);
+  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); };
   return (
-    <aside id="left">
-      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={railKeys}>
+    <aside id="left" data-open={open} onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.defaultPrevented && open && matchMedia("(max-width:1100px)").matches) {
+        setOpen(false); $("panel-toggle").focus();
+      }
+    }}>
+      <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "closePanels" : "openPanels")}</button>
+      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) setOpen(true); }}>
         {TABS.map((x) => (
-          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => { st.tab = x.id; changed(); }}>
+          <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
           </button>
         ))}
       </nav>
-      <div id="lpanel">
+      <div id="lpanel" role="tabpanel" aria-labelledby={"tab-" + tab.id}>
         <div className="phead">{tab.label()}</div>
         <tab.body />
       </div>

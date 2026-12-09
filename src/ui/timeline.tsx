@@ -62,10 +62,11 @@ function Tools() {
 }
 
 function rulerDown(ev: MouseEvent) {
-  const at = (e: MouseEvent) => { const b = $("ruler").getBoundingClientRect(); seek((e.clientX - b.left) / st.pps); };
-  at(ev);
-  const up = () => { document.removeEventListener("mousemove", at); document.removeEventListener("mouseup", up); };
-  document.addEventListener("mousemove", at); document.addEventListener("mouseup", up);
+  const at = (e: MouseEvent, dragging: boolean) => { const b = $("ruler").getBoundingClientRect(); seek((e.clientX - b.left) / st.pps, dragging); };
+  const move = (e: MouseEvent) => at(e, true);
+  const up = (e: MouseEvent) => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); at(e, false); };
+  at(ev, true);
+  document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
 }
 
 /** the zone under a press: the trim zones are the painted handles (inside the border) plus the border itself */
@@ -270,7 +271,7 @@ export function Timeline() {
           <IconButton id="zfit" size="sm" variant="ghost" label={t("zoomFit")} tooltip={t("zoomFit")} icon={ico(Maximize2)} onClick={fitZoom} />
         </span>
       </div>
-      <div id="scroll" ref={scroll}>
+      <div id="scroll" ref={scroll} role="region" aria-label={t("timeline")} tabIndex={0}>
         <div id="inner" style={{ width: st.S ? W + LABEL + "px" : "" }}>
           {st.S ? <Lanes W={W} /> : [<div key="ruler" id="ruler" style={{ marginLeft: LABEL + "px" }} />, <div key="lanes" id="lanes" />, <svg key="links" id="links" />, <div key="ph" id="ph" />]}
         </div>

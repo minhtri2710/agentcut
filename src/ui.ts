@@ -110,7 +110,9 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (req.method === "GET" && path === "/api/frame") {
       const t = Number(url.searchParams.get("t") ?? 0), scale = Number(url.searchParams.get("scale") ?? 0.5);
       if (!Number.isFinite(t) || !Number.isFinite(scale)) throw new EditError("t and scale must be numbers", "bad_request");
-      const r = await api.frameImage(root, Math.max(0, t), { scale: Math.min(1, Math.max(0.1, scale)), reuse: true });
+      const gone = new AbortController();
+      res.once("close", () => gone.abort());
+      const r = await api.frameImage(root, Math.max(0, t), { scale: Math.min(1, Math.max(0.1, scale)), reuse: true, signal: gone.signal });
       res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", "x-revision": String(r.revision) });
       return res.end(r.data);
     }
@@ -190,7 +192,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const first = Math.round(start * fps), last = Math.round(Math.min(end ?? duration, duration) * fps);
       if (last <= first) throw new EditError("play range contains no frames", "empty", "choose a range of at least one frame inside the timeline");
       start = first / fps; end = last / fps;
-      out = join(cacheDir, `play-r${tl.revision}-f${first}-${last}.mp4`);
+      out = join(cacheDir, `play-r${tl.revision}-f${first}-${last}${body.quick === true ? "-quick" : ""}.mp4`);
     }
     if (!body.play && body.format !== undefined) { // the export dialog names a format; the file goes in renders/ under the project's name, never a path from the page
       if (!EXPORT_FORMATS.includes(body.format)) throw new EditError(`unknown export format ${JSON.stringify(body.format)}`, "bad_value", `one of ${EXPORT_FORMATS.join(" ")}`);
@@ -210,7 +212,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       kind,
       run: (progress, signal) => api.render(root, {
         out, start, end, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal,
-        ...(body.play ? {} : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
+        ...(body.play ? (body.quick === true ? { scale: 0.25 } : {}) : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
         progress,
       }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
