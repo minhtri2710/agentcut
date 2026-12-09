@@ -590,7 +590,7 @@ console.log("local publish kit and chapters");
     d += 46 + n;
   }
   const unzip = spawnSync("unzip", ["-t", join(z, "out.zip")], { encoding: "utf8" });
-  check("storeZip entries carry the CRC-32 of their bytes and the 1980-01-01 date, and unzip tests the archive clean", entries.length === 2 && entries.every((e) => e.ok && e.date === 33)
+  check("storeZip entries carry the CRC-32 of their bytes, the 1980-01-01 date and only the data-descriptor flag, and unzip tests the archive clean", entries.length === 2 && entries.every((e) => e.ok && e.date === 33 && e.flags === 8)
     && (unzip.error !== undefined || (unzip.status === 0 && /No errors/.test(unzip.stdout))), { entries, unzip: unzip.error ? "no unzip" : unzip.stdout.slice(-200) });
   check("the table CRC-32 (Node 22.0/22.1, no zlib.crc32) matches zlib's, also continued across chunks", tableCrc32(Buffer.alloc(0)) === 0
     && tableCrc32(body.subarray(70_000), tableCrc32(body.subarray(0, 70_000))) === (zlib.crc32 ? zlib.crc32(body) : tableCrc32(body)) && tableCrc32(Buffer.from("123456789")) === 0xcbf43926);
