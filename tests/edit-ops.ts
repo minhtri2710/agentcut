@@ -2586,6 +2586,11 @@ ${passThrough(real)}`);
     const whole = await core.roughCut(T, { id: "all", language: "de", options: { max_silence: 60 } });
     check("  cuts covering the whole clip but for 0.5 ms at each edge give no ops and a warning", whole.ops.length === 0 && /whole clip/.test(whole.warning ?? "") && whole.cuts[0].start === 65 && whole.cuts[0].end === 66, whole);
 
+    say([["so", 0, 400], ["we", 600, 800], ["go", 800, 1000], ["so", 1500, 1700], ["we", 1700, 1900], ["go", 1900, 2100], ["home.", 2100, 2500]]);
+    await tapply([{ op: "add_clip", track: "voice", id: "late-start", src: dialogue, at: 68, in: 0.5, duration: 2.5 }]);
+    const unheard = (await core.roughCut(T, { id: "late-start", language: "fi", options: { max_silence: 60 } })).cuts;
+    check("  a retake is looked for only in the words the clip plays: a first take whose start is cut off is no retake", unheard.length === 0, unheard);
+
     // remove_words
     say([["one", 0, 900], ["two", 1100, 1900], ["three", 2100, 2900]]);
     const fp = (await core.transcriptCues(T, { id: "talk" })).fingerprint;
