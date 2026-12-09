@@ -152,7 +152,6 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (path.startsWith("/api/activity/")) {
         if (Object.keys(body).length) throw new EditError("activity takes no body fields", "bad_arg", "post an empty JSON object for the asset id in the URL");
         const a = asset(path.slice("/api/activity/".length));
-        if (a.kind !== "video") throw new EditError("activity needs a video asset", "bad_type", "select a screen recording on the timeline");
         return json(res, 200, { ok: true, ...await api.analyze.activity(a.abs, undefined, gone.signal) });
       }
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says

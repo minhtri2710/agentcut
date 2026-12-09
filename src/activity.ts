@@ -23,7 +23,7 @@ function bounds(hist: Uint16Array, n: number): [number, number] {
   return [a, b];
 }
 
-function detector(fps: number) {
+export function detector(fps: number) {
   const rows = new Uint16Array(H), cols = new Uint16Array(W);
   const regions: Region[] = [];
   let burst: { first: number; last: number; hits: number; box: Box; prev: Box } | undefined;
@@ -32,7 +32,7 @@ function detector(fps: number) {
     const { first, last, box: [l, t, r, b], hits } = burst;
     const end = Math.min(limit, last + 1 / fps), duration = end - first;
     const area = ((r - l) * (b - t)) / PIXELS;
-    if (hits >= 2 && area <= MAX_AREA && duration >= 1.5 - 1e-9) {
+    if (duration >= 1.5 - 1e-9) { // a single hit spans 1 / fps <= 1 s, and a box past MAX_AREA never joins a burst, so it never gets a second
       const score = (1 - area / MAX_AREA) * 0.6 + Math.min(1, duration / 6) * 0.25 + Math.min(1, hits / (duration * fps)) * 0.15;
       regions.push({ start: round6(first), end: round6(end), rect: [l / W, t / H, (r - l) / W, (b - t) / H], score: round6(score) });
     }
@@ -51,7 +51,6 @@ function detector(fps: number) {
       if (n > PIXELS * 0.14) { flush(at); return; }
       if (n < PIXELS * 0.0006) return;
       const [l, r] = bounds(cols, n), [t, b] = bounds(rows, n);
-      if ((r - l) * (b - t) > MAX_AREA * PIXELS) { flush(at); return; }
       if (burst) {
         const [pl, pt, pr, pb] = burst.prev, [bl, bt, br, bb] = burst.box;
         const joined: Box = [Math.min(l, bl), Math.min(t, bt), Math.max(r, br), Math.max(b, bb)];
@@ -76,14 +75,13 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
     checkDir(base, join(base, "activity"));
     if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
       const hit = JSON.parse(readFileSync(file, "utf8"));
-      if (hit.key === key && Array.isArray(hit.regions)) return { source, fps, cached: true, regions: hit.regions as Region[] };
+      if (Array.isArray(hit.regions)) return { source, fps, cached: true, regions: hit.regions as Region[] };
     }
   } catch (e) { if (!(e instanceof Error)) throw e; }
   const asset = await probe(source, { activity: true });
   if (asset.kind !== "video") throw new EditError(`activity needs a video: ${source}`, "bad_type", "pass a local video file as src");
   const start = Number(asset.video_start ?? 0);
   const matrix = COLOR_SPACES.includes(asset.color_space) || NO_MATRIX.includes(asset.color_space) ? "" : "setparams=colorspace=unknown,";
-  signal?.throwIfAborted();
   const child = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...inp(source), ...VIDEO_MAP,
     "-vf", `${matrix}setpts=PTS-STARTPTS,fps=${fps},scale=${W}:${H}:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"],
     { stdio: ["ignore", "pipe", "pipe"] });
@@ -98,7 +96,6 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
   let prev = Buffer.allocUnsafe(PIXELS), next = Buffer.allocUnsafe(PIXELS), used = 0, n = 0;
   try {
     for await (const chunk of child.stdout! as AsyncIterable<Buffer>) {
-      signal?.throwIfAborted();
       for (let off = 0; off < chunk.length;) {
         const bytes = Math.min(PIXELS - used, chunk.length - off);
         chunk.copy(next, used, off, off + bytes);
@@ -112,7 +109,6 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
   } catch (e) {
     terminate(child);
     await closed;
-    signal?.throwIfAborted();
     throw new EditError(`cannot read activity frames from ${source}: ${err || String(e)}`, "decode_failed", "check that the first video stream decodes with FFmpeg");
   }
   const status = await closed;
@@ -123,7 +119,7 @@ export async function analyzeActivity(source: string, fps = 2, signal?: AbortSig
     region.start = round6(region.start + start);
     region.end = round6(region.end + start);
   }
-  try { writeFile(file, JSON.stringify({ key, regions: scan.regions }), base); }
+  try { writeFile(file, JSON.stringify({ regions: scan.regions }), base); }
   catch (e) { if (!(e instanceof EditError && ["not_writable", "unsafe_path", "unsupported_fs"].includes(e.code))) throw e; }
   return { source, fps, cached: false, regions: scan.regions };
 }

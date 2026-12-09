@@ -185,7 +185,7 @@ export class Layer {
       case "video": case "image": {
         const s = this.media();
         if (this.pan) {
-          const buf = await s.readAt(this.type === "image" || c.freeze ? 0 : this.srcOffset(tl));
+          const buf = await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl));
           return this.camera ? this.zoomFrame(buf, s, tl) : this.panFrame(buf, s, tl);
         }
         if (this.type === "image" || c.freeze) { // still: decode + upload once, then reuse the canvas every frame

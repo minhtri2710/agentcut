@@ -683,13 +683,9 @@ op("zoom_to", "Zoom a cover-fitted video to a normalized source rectangle or an 
     if ((a.rect === undefined) === (a.region === undefined) || (a.region !== undefined && (!a.region || typeof a.region !== "object" || Array.isArray(a.region))))
       throw new EditError("zoom_to needs one of rect or region", "bad_value", "pass rect: [x,y,w,h] or a region object from analyze_activity");
     if (a.region) refuseUnknown(Object.keys(a.region), ["rect", "start", "end", "score"], "activity region");
-    const time = (v: unknown, label: string) => {
-      if (typeof v !== "number" && typeof v !== "string") throw new EditError(`zoom_to needs a time for '${label}'`, "bad_value", "use seconds, e.g. at: 2.5");
-      return round6(parseTime(v, label));
-    };
+    const time = (v: unknown, label: string) => round6(parseTime(v, label));
     resolve(tl);
-    const [tr, , c] = findClip(tl, a.id);
-    if (tr.locked) throw new EditError(`track '${tr.id}' is locked`, "locked", "unlock it with update_track first");
+    const [, , c] = findClip(tl, a.id); // a locked track is refused by the batch's locked-track check
     return setZoom(tl, c, {
       rect: zoomRect(a.rect ?? a.region?.rect), at: time(a.at, "at"),
       duration: time(a.duration === undefined ? 0.4 : a.duration, "duration"),

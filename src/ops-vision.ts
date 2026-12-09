@@ -175,9 +175,10 @@ export function registerVisionOps(h: OpHelpers) {
     (p, tl, a) => {
       resolve(tl);
       const c = get(tl, a.id);
+      // before plainTarget, which would call the zoom's scale keys an animation to remove and re-add: a zoom is cleared, not re-added
+      if (hasZoom(c.keyframes?.scale)) throw new EditError(`'${c.id}' already has camera zooms`, "zoom_conflict", "clear its scale keyframes before auto_reframe");
       plainTarget(c);
       if ((c.fit ?? "cover") !== "cover") throw new EditError(`'${c.id}' has fit '${c.fit}'; reframing needs fit 'cover'`, "unsupported", `update_clip id=${c.id} set={fit:'cover'} first`);
-      if (hasZoom(c.keyframes?.scale)) throw new EditError(`'${c.id}' already has camera zooms`, "zoom_conflict", "clear its scale keyframes before auto_reframe");
       const L = layout(tl, c);
       const panX = L.w - L.ow > 1, panY = L.h - L.oh > 1;
       const axis = a.axis ?? "auto";
