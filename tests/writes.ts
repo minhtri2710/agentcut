@@ -903,7 +903,7 @@ process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: af
   check("a built kit is published whole at its name, with no staging left", readFileSync(join(done, "kit.txt"), "utf8") === "kit" && made(done).length === 0);
   if (process.platform !== "win32") check("  and the folder is private to its owner (0700)", (lstatSync(done).mode & 0o777) === 0o700, (lstatSync(done).mode & 0o777).toString(8));
   if (process.platform === "darwin" && process.getuid?.() !== 0) {
-    // an ACL that refuses new folders but not files: the access check passes, mkdir fails with EACCES
+    // an ACL that refuses new folders but not files: the folder check before the staging folder is made refuses it
     const acl = join(base, "acl"); mkdirSync(acl);
     const deny = spawnSync("chmod", ["+a", `${userInfo().username} deny add_subdirectory`, acl], { encoding: "utf8" });
     let refused: any;

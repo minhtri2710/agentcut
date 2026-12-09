@@ -235,7 +235,7 @@ export async function writeNewDir(dir: string, make: (temp: string) => Promise<v
   };
   absent();
   const temp = tmpSibling(dir, base);
-  try { mkdirSync(temp, { mode: 0o700 }); } catch (e: any) { throw notWritable(e) ?? e; }
+  mkdirSync(temp, { mode: 0o700 }); // tmpSibling has already refused a folder this process cannot write in (not_writable)
   liveTemp(temp);
   try {
     await make(temp);
