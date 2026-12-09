@@ -159,6 +159,7 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 #regroups{display:contents}
 #out img{width:100%;border-radius:6px;cursor:zoom-in}
 .outfile a{color:var(--color-text-info);display:inline-flex;gap:6px;align-items:center}
+#render-video{display:block;width:100%;max-height:70vh;object-fit:contain;background:#000}
 #qa{margin:0;padding-left:18px;color:var(--color-text-warning)}
 
 /* message toast */
