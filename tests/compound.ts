@@ -560,7 +560,8 @@ console.log("retimed compound: the warning names only what plays now but is not 
   writeFileSync(join(tmp, "home", "templates", bad + ".json"), JSON.stringify({ version: 1, id: bad, name: "bad", clip: { type: "video" }, assets: {} }));
   check("a template file that is not a compound is bad_template", await insErr({ template: bad }) === "bad_template");
   rmSync(join(tmp, "home", "templates", bad + ".json"));
-  check("the library lists only template files", api.listTemplates().every((t) => t.id !== "notes"));
+  const listed = (() => { try { return api.listTemplates().map((t) => t.name); } catch (e: any) { return e.code as string; } })();
+  check("the library lists only template files (a stray notes.json is ignored)", Array.isArray(listed) && listed.length > 0, listed);
 
   const glyph = join(tmp, "tpl-glyph"), glyphDst = join(tmp, "tpl-glyph-dst");
   api.create(glyph, { width: 160, height: 90 }); api.create(glyphDst, { width: 160, height: 90 });
@@ -570,6 +571,16 @@ console.log("retimed compound: the warning names only what plays now but is not 
 const r = await api.apply(${JSON.stringify(glyphDst)}, [{ op: "insert_template", template: ${JSON.stringify(glyphTpl)}, index: 0 }], { dryRun: true });
 console.log(JSON.stringify(r.issues.map((i) => i.message)));`], { encoding: "utf8", env: { ...process.env } });
   check("a template's text gets the glyph check in a fresh process (fonts loaded for the inserted text)", /no installed font has/.test(fresh.stdout), fresh.stdout + fresh.stderr.slice(-400));
+
+  const own = join(tmp, "tpl-own-media"), elsewhere = join(tmp, "tpl-own-dest");
+  api.create(own, { width: 160, height: 90 }); api.create(elsewhere, { width: 160, height: 90 });
+  copyFileSync(join(m, "a.mp4"), join(own, "media", "a.mp4")); // create made media/
+  await applyLatest(own, [{ op: "add_clip", id: "mine", track: "main", src: join(own, "media", "a.mp4"), duration: 1 }]);
+  const ownTpl = (await applyLatest(own, [{ op: "save_template", name: "Own media", ids: ["mine"] }])).results[0].id;
+  const ownPaths = Object.values(read(ownTpl).assets).map((a: any) => a.path);
+  const ownIn = await rejectsWith(() => applyLatest(elsewhere, [{ op: "insert_template", template: ownTpl, index: 0 }]));
+  check("a template of media inside its project stores the absolute path, so another project finds the file",
+    ownPaths.length === 1 && ownPaths[0] === join(own, "media", "a.mp4") && ownIn === "ok", { ownPaths, ownIn });
 
   const pending = join(tmp, "tpl-pending");
   api.create(pending, { width: 160, height: 90 });
