@@ -212,8 +212,15 @@ const th = await raw(`/api/thumb/${vid.asset}?t=0.5`);
 check("video thumbnail", th.status === 200 && th.body[0] === 0xff && th.body[1] === 0xd8);
 const stillAsset = Object.entries(st.j.timeline.assets).find(([, a]: [string, any]) => a.kind === "image")?.[0];
 const stillThumb = await raw(`/api/thumb/${stillAsset}?placeholder`);
-const stillSize = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", "-i", "pipe:0"], { input: stillThumb.body, encoding: "utf8" }).stdout.trim();
-check("still thumbnails are resized JPEGs, not original images", stillThumb.status === 200 && stillThumb.type === "image/jpeg" && stillSize === "160,120", stillSize);
+const stillSize = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height,pix_fmt", "-of", "csv=p=0", "-i", "pipe:0"], { input: stillThumb.body, encoding: "utf8" }).stdout.trim();
+// 4:2:0: a JPEG still decodes as 4:4:4, which the encoder would otherwise keep (about 1.75x the bytes)
+check("still thumbnails are resized 4:2:0 JPEGs, not original images", stillThumb.status === 200 && stillThumb.type === "image/jpeg" && stillSize === "160,120,yuvj420p", stillSize);
+const stillLate = await raw(`/api/thumb/${stillAsset}?t=2`); // a video clip of a still with in: 2 asks for its in-point; a still has one picture, at 0
+check("  a still's thumbnail at a later time is its picture, not a failed seek", stillLate.status === 200 && stillLate.type === "image/jpeg" && stillLate.body.equals(stillThumb.body), [stillLate.status, stillLate.type]);
+{ // the thumbnail is made at the exact time asked: two times in one hundredth are two frames at 30 fps, and the second is not the cached first
+  const [f10, f11] = [await raw(`/api/thumb/${vid.asset}?t=0.3301`), await raw(`/api/thumb/${vid.asset}?t=0.3349`)];
+  check("thumbnails at times less than a hundredth apart are cached apart", f10.status === 200 && f11.status === 200 && !f10.body.equals(f11.body), [f10.status, f11.status, f10.body.length, f11.body.length]);
+}
 await api.closeFrameCache(dir); // its cached decoders hold the media open, and Windows cannot rename an open file; the blocks below replace it
 {
   const srcAbs = resolve(dir, st.j.timeline.assets[vid.asset].path), keep = srcAbs + ".keep";
@@ -269,7 +276,7 @@ await api.closeFrameCache(dir); // its cached decoders hold the media open, and 
   for (const [f, t] of shots) {
     const [id, a] = assets.find(([, a]) => basename(a.path) === f)!, r = await raw(`/api/thumb/${id}?t=${t}`, { port: tu.port });
     // the picture at t on the container's clock, decoded from the file's start
-    const want = spawnSync("ffmpeg", ["-v", "error", "-copyts", "-i", join(media, f), "-map", "0:V:0", "-ss", String(t + a.container_start), "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=jpeg,format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "-"]).stdout;
+    const want = spawnSync("ffmpeg", ["-v", "error", "-copyts", "-i", join(media, f), "-map", "0:V:0", "-ss", String(t + a.container_start), "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease,format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "-"]).stdout;
     got.push([f, t, r.status, r.body.length, want.length, r.body.equals(want)]);
   }
   tu.server.close();
@@ -1413,6 +1420,24 @@ ctl.abort();
   const mask = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "-"], { input: thumb.body }).stdout;
   check("alpha thumbnails preserve transparent corners and the opaque logo", thumb.status === 200 && thumb.type === "image/png" &&
     mask.length === 160 * 120 && mask[0] === 0 && mask[60 * 160 + 80] === 255, [thumb.status, thumb.type, mask.length]);
+  // the same logo as a palette PNG (what a PNG optimiser writes: its transparency is a tRNS chunk) and as a VP9 webm with alpha
+  const logo8 = join(media, "logo8.png"), logoWebm = join(media, "logo.webm");
+  ff("-i", logo, "-vf", "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=alpha_threshold=128", "-pix_fmt", "pal8", logo8);
+  ff("-loop", "1", "-i", logo, "-t", "1", "-r", "10", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", logoWebm);
+  await applyLatest(dir, [{ op: "import_media", id: "logo8", path: logo8 }, { op: "import_media", id: "logowebm", path: logoWebm }]);
+  for (const [id, what] of [["logo8", "a palette PNG"], ["logowebm", "a VP9 webm with alpha"]]) {
+    const r = await raw(`/api/thumb/${id}?t=0.5`);
+    const m = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-vf", "format=rgba,alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "-"], { input: r.body }).stdout;
+    check(`  and so do those of ${what}`, r.status === 200 && r.type === "image/png" && m.length === 160 * 120 && m[0] < 16 && m[60 * 160 + 80] > 240, [r.status, r.type, m.length, m[0], m[60 * 160 + 80]]);
+  }
+}
+{ // a portrait (9:16) video: the thumbnail fits a 160 px box, it is not 160 px wide and 284 px tall
+  const tall = join(media, "tall.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=1", "-pix_fmt", "yuv420p", tall);
+  await applyLatest(dir, [{ op: "import_media", id: "tall", path: tall }]);
+  const r = await raw("/api/thumb/tall?t=0.5");
+  const size = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", "-i", "pipe:0"], { input: r.body, encoding: "utf8" }).stdout.trim();
+  check("a portrait video's thumbnail fits in 160x160", r.status === 200 && size === "90,160", [r.status, size]);
 }
 ui.server.closeAllConnections?.();
 await new Promise((ok) => ui.server.close(ok));

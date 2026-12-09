@@ -122,7 +122,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const image = a.kind === "image", requested = Math.max(0, Number(url.searchParams.get("t")) || 0);
       const t = image ? 0 : requested;
       const alpha = a.alpha === true, facts = a.kind === "video" ? (a as Dict as VideoFacts) : undefined;
-      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}|${alpha}`; // the file changing (relinked, or replaced in place) is a new picture
+      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}`; // the file changing (relinked, or replaced in place) is a new picture
       if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, alpha, facts, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
       try {
         const thumb = await thumbs.get(key);
@@ -130,7 +130,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         return res.end(thumb);
       } catch (e) {
         if (!url.searchParams.has("placeholder")) throw e;
-        res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store", "content-security-policy": "sandbox; frame-ancestors 'none'" });
+        res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store" });
         return res.end(THUMB_PLACEHOLDER);
       }
     }
@@ -536,8 +536,8 @@ function thumbnail(abs: string, t: number, alpha: boolean, facts?: VideoFacts & 
   return limitThumb(async () => {
     const ss = seekArgs(t, facts, fps);
     const decoder = alphaDecoder(facts?.codec, alpha, abs);
-    const scale = "scale=160:160:force_original_aspect_ratio=decrease:force_divisible_by=2";
-    const filter = alpha ? scale + ",format=rgba" : scale + ":out_range=jpeg,format=yuvj420p";
+    // rgba keeps a palette's transparency (a pal8 PNG keeps pal8 and drops its tRNS); yuvj420p keeps the JPEG of a 4:4:4 source (a PNG, a 4:4:4 video) small
+    const filter = "scale=160:160:force_original_aspect_ratio=decrease," + (alpha ? "format=rgba" : "format=yuvj420p");
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(new Error(`thumbnail timed out for ${abs}`)), THUMB_TIMEOUT_MS);
     timer.unref?.();
