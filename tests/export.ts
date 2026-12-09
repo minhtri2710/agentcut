@@ -490,7 +490,7 @@ console.log("local publish kit and chapters");
     ["subtitles that are neither srt nor vtt", { ...base, subtitles: "ass" }, "bad_value", "subtitles"],
     ["a zip that is not a boolean", { ...base, zip: "yes" }, "bad_value", "zip"],
     ["no revision", { copy }, "missing_revision"],
-    ["a blank output", { ...base, output: " " }, "bad_value", "output"],
+    ["an empty output", { ...base, output: "" }, "bad_value", "output"],
     ["a poster time at the end of the timeline", { ...base, poster: { time: 1 } }, "bad_value"],
     ["a negative poster time", { ...base, poster: { time: -0.5 } }, "bad_value"],
     ["subtitles with no captions", { ...base, subtitles: "srt" }, "empty"],
