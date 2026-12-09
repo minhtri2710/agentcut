@@ -115,7 +115,6 @@ export function cutWords(c: Clip, ws: TlWord[], i: number, j: number): Op {
 }
 
 export function removedWords(c: Clip, clips: Clip[], words: { start: number; end: number }[]): (Op | undefined)[] {
-  if (!c.cut_ranges) return [];
   const i = clips.indexOf(c), speed = (p: Clip) => Number(p.speed ?? 1);
   const source = (p: Clip, side: CutSide) => num(p.in ?? 0) + (side === "tail" ? dur(p) * speed(p) : 0);
   const cuts = (["head", "tail"] as const).flatMap((side) => {
