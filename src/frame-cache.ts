@@ -16,6 +16,7 @@ export interface FrameReuseOpts {
   t: number | string;
   guides: boolean;
   format: "png" | "jpeg";
+  signal?: AbortSignal;
   drawable: (p: Project, tl: M.Timeline) => M.Timeline;
   renderMod: () => Promise<typeof import("./render.ts")>;
 }
@@ -81,6 +82,7 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 }
 
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
+  o.signal?.throwIfAborted();
   const { p, tl, scale, guides, format, drawable, renderMod } = o;
   const rawAssetStats = frameAssetStats(p.absolutized(tl));
   const validFp = `${JSON.stringify(tl)}\n${rawAssetStats}`;
@@ -92,6 +94,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   }
   const tt = frameTime(tl, o.t, "t");
   const { Renderer, encodeStill } = await renderMod();
+  o.signal?.throwIfAborted();
   const dt = drawable(p, tl);
   const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
   let entry = frameCache.get(key);
@@ -115,6 +118,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   entry.timer = undefined;
   const cur = entry;
   const work: Promise<FrameResult> = cur.queue.then(async (): Promise<FrameResult> => {
+    o.signal?.throwIfAborted();
     if (cur.timer) clearTimeout(cur.timer);
     cur.timer = undefined;
     if (cur.failed) {
@@ -123,9 +127,9 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
       return renderCachedFrame({ ...o, tl: p.load() }, retries + 1);
     }
     try {
-      const data = encodeStill(await cur.r.frame(tt, guides), format);
+      const canvas = await cur.r.frame(tt, guides);
       for (const L of cur.r.layers) if (tt < L.start - 1 || tt > L.end + 1) L.close();
-      return { t: tt, revision: tl.revision, data };
+      return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format) };
     } catch (e) {
       if (!cur.failed) {
         cur.failed = true;
@@ -135,9 +139,13 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     }
   });
   cur.queue = work.then(() => undefined, () => undefined);
-  const res = await work;
-  if (frameCache.get(key) === cur) frameCacheIdleClose(key, cur);
-  return res;
+  try {
+    const res = await work;
+    o.signal?.throwIfAborted();
+    return res;
+  } finally {
+    if (frameCache.get(key) === cur) frameCacheIdleClose(key, cur);
+  }
 }
 
 export async function closeFrameCache(root?: string): Promise<void> {

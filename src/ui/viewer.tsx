@@ -15,7 +15,7 @@ import { useZoomEditor } from "./zoom.tsx";
 
 let playStart = 0;
 
-export function seek(x: number) { stopPlay(); st.t = Math.max(0, Math.min(total(), x)); changed(); requestFrame(); }
+export function seek(x: number, dragging = false) { stopPlay(); st.t = Math.max(0, Math.min(total(), x)); changed(); requestFrame(dragging); }
 
 export function stopPlay() {
   if (!st.playing) return;
@@ -25,9 +25,10 @@ export function stopPlay() {
 /** play = draft-render [playhead, end of the visible range] once per revision, then play it in <video> */
 function play() {
   if (st.playing) { stopPlay(); return; }
+  if (st.play) return;
   const sc = $("scroll"), end = Math.min(total(), Math.max(st.t + 1, (sc.scrollLeft + sc.clientWidth - LABEL) / st.pps));
   playStart = st.t; st.play = { pct: null }; changed();
-  api("/api/render", { play: true, start: st.t, end }).then((j) => { st.playJob = j.id; settle(j as Job); }, (e) => { st.play = null; changed(); fail(e); });
+  api("/api/render", { play: true, quick: true, start: st.t, end }).then((j) => { st.playJob = j.id; settle(j as Job); }, (e) => { st.play = null; changed(); fail(e); });
 }
 
 const playLabel = () => (st.playing ? t("stop") : !st.play ? t("play") : st.play.pct === null ? t("preparing") : t("preparingPct", st.play.pct));
