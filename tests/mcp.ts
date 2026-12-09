@@ -80,7 +80,7 @@ check("export_captions vtt", ec.json.ok && ec.json.cues === 1 && readFileSync(jo
   const missingOutline = await call("export_outline", { asset: "a1", chapters: [{ title: "One", start: 0, end: 1 }] });
   check("MCP export_outline without a revision is missing_revision", missingOutline.json.error?.code === "missing_revision", missingOutline.json);
   const stale = await call("publish_kit", { revision: revision - 1, copy, wait_seconds: 20 });
-  check("MCP publish requires the caller's revision and reports conflicts through jobs", missing.json.error?.code === "missing_revision"
+  check("MCP publish requires the caller's revision before starting any job, and reports conflicts through jobs", missing.json.error?.code === "missing_revision" && !missing.json.job_id
     && stale.json.status === "failed" && stale.json.error?.code === "conflict", [missing.json, stale.json]);
 }
 const mu = await writeLatest(call, "undo");
