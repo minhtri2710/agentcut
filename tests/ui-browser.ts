@@ -207,6 +207,9 @@ try {
     window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); return e; };
     var play = HTMLMediaElement.prototype.play; window.__cutPlays = 0;
     HTMLMediaElement.prototype.play = function () { var p = play.apply(this, arguments); if (window.__pauseAfterPlay) { window.__cutPlays++; this.pause(); } return p; };
+    // a browser with no HEVC decoder (Chrome on a host without one) until a row says otherwise; every question about hvc1 is counted
+    var canPlay = HTMLMediaElement.prototype.canPlayType; window.__hvcAsked = 0; window.__hvcOk = false;
+    HTMLMediaElement.prototype.canPlayType = function (type) { if (/hvc1/.test(type)) { window.__hvcAsked++; return window.__hvcOk ? "probably" : ""; } return canPlay.apply(this, arguments); };
   })()` });
   await page("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 
@@ -582,6 +585,44 @@ try {
     await js(`[document.activeElement.id, __off("render"), $("play").textContent]`));
   check("  it sends the Draft checkbox (ticked by default) as draft", await js(`window.renderBodies.length === 1 && window.renderBodies[0].draft === true && $("draft").checked`), await js(`window.renderBodies`));
   check("  that render finishes", await until("render done", `!!document.querySelector("#out a") && !__off("render")`, 120_000), await js(`[$("msg").textContent, __off("render")]`));
+  check("  an h264 MP4 offers View in editor without asking the browser about HEVC", await js(`!!$("view-output") && window.__hvcAsked === 0`), await js(`[!!$("view-output"), window.__hvcAsked]`));
+  await click("#view-output");
+  check("the draft loads as a playable MP4 inside the editor and has a download action",
+    await until("draft player", `$("render-player").open && $("render-video").readyState >= 2 && $("render-video").duration > 0`)
+    && await js(`document.querySelector("#out a[download]").href === $("render-video").src`));
+  await viewport(1440, 500);
+  check("  in a short window the whole player, controls included, stays on screen",
+    await until("player fits", `$("render-video").getBoundingClientRect().height > 100 && $("render-video").getBoundingClientRect().bottom <= innerHeight && $("render-player").scrollHeight <= $("render-player").clientHeight`),
+    await js(`[JSON.stringify($("render-video").getBoundingClientRect()), innerHeight, $("render-player").scrollHeight, $("render-player").clientHeight]`));
+  await viewport(1440);
+  await press("Escape", "Escape", 27);
+  check("  Escape closes the player and unloads the video", await until("draft player closed", `!$("render-player").open && !$("render-video")`), await js(`[$("render-player").open, !!$("render-video")]`));
+  await click("#view-output");
+  await until("draft player again", `$("render-player").open && !!$("render-video")`);
+  const closeBtn = `#render-player button[aria-label="Close"]`;
+  check("  its Close button closes it too", await until("Close button", `!!document.querySelector(${JSON.stringify(closeBtn)})`)
+    && (await click(closeBtn), await until("draft player closed by Close", `!$("render-player").open && !$("render-video")`)), await js(`[$("render-player").open, !!$("render-video")]`));
+  await click("#play");
+  await until("timeline playing", `$("play").textContent === "Stop"`, 120_000);
+  await click("#view-output");
+  await until("player over the timeline", `$("render-player").open`);
+  // read once, as soon as the player is open: the timeline's draft lasts seconds, and its own end would stop it too
+  check("viewing the render stops the timeline's playback first", await js(`$("play").textContent === "Play" && $("video").paused && $("video").style.display === "none"`),
+    await js(`[$("render-player").open, $("play").textContent, $("video").paused]`));
+  await press("Escape", "Escape", 27);
+  await until("draft player closed after the stop", `!$("render-player").open`);
+  // a Play still being prepared would start the timeline's video behind the player: the request is held here, so the button is seen while it waits
+  await js(`(function(){ var f = window.fetch; window.__heldPlays = 0; window.fetch = function (u, o) { var self = this, a = arguments;
+    if (String(u) === "/api/render" && JSON.parse(o.body).play && !window.__releasePlay) { window.__heldPlays++; return new Promise(function (ok) { window.__releasePlay = ok; }).then(function () { return f.apply(self, a); }); }
+    return f.apply(this, arguments); }; return true; })()`);
+  await click("#play");
+  check("  while a Play is being prepared, View in editor is disabled",
+    await until("play held", `window.__heldPlays === 1 && $("play").textContent !== "Play" && $("play").textContent !== "Stop"`) && await js(`__off("view-output")`),
+    await js(`[window.__heldPlays, $("play").textContent, __off("view-output")]`));
+  await js(`window.__releasePlay && window.__releasePlay()`);
+  await until("held play playing", `$("play").textContent === "Stop"`, 120_000);
+  await click("#play");
+  await until("held play stopped", `$("play").textContent === "Play" && !__off("view-output")`);
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await until("marker seen", `${atRev(load().revision)} && !__off("undo")`);
   const rev0 = load().revision;
@@ -938,6 +979,19 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       && await js(`$("qa").className === "qaok"`) && Math.abs(parseFloat(await js(`$("out").querySelector(".mut").textContent`)) - 0.5) < 0.05,
       await js(`[$("msg").textContent, $("out").textContent.slice(0, 300)]`));
     await lang("en");
+    await click("#exportb");
+    await until("export open for hevc", `$("export").open`);
+    await pick(`$("eformat")`, "mp4");
+    await pick(`$("ecodec")`, "hevc");
+    await click("#ego");
+    check("an HEVC MP4 export in a browser that cannot decode HEVC offers only the download, and says why",
+      await until("hevc exported", `!$("export").open && !!document.querySelector('#out a[download][href$=".mp4"]') && !__off("render")`, 120_000)
+      && await js(`!$("view-output") && window.__hvcAsked > 0 && $("out").textContent.indexOf("does not support HEVC playback") >= 0`),
+      await js(`[!!$("view-output"), window.__hvcAsked, $("msg").textContent, $("out").textContent.slice(0, 300)]`));
+    await js(`window.__hvcOk = true`);
+    await lang("vi"); await lang("en"); // a redraw: the page asks again
+    check("  and in a browser that can, it offers View in editor", await until("hevc playable", `!!$("view-output") && $("out").textContent.indexOf("does not support HEVC playback") < 0`),
+      await js(`[!!$("view-output"), window.__hvcAsked]`));
   }
   {
     await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
