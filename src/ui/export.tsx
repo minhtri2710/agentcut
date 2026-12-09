@@ -11,7 +11,7 @@ import { startRender } from "./jobs.ts";
 import { ico, Num, numOf } from "./kit.tsx";
 import { changed, st } from "./state.ts";
 import type { Dict } from "./types.ts";
-import { seek } from "./viewer.tsx";
+import { seek, stopPlay } from "./viewer.tsx";
 
 /** what the export dialog offers; the server checks the same list (ui.ts EXPORT_FORMATS) */
 const FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3", ".m4a", ".flac", ".png", ".webp"];
@@ -59,13 +59,28 @@ export function ExportDialog() {
 /** a render's result: the file, its facts, the QA of the written file (issues with a time seek there) and the contact sheet */
 export function Out() {
   const o = st.out, r = o && o.result, qa = r && r.qa;
+  const [viewing, setViewing] = useState(false);
   if (!o) return <div id="out" />;
+  const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
+  const mp4 = name.endsWith(".mp4") ? o.url : undefined; // the page names its renders (Project.defaultOutput): the extension is lower-case
+  const playable = mp4 && (r?.codec !== "hevc" || !!document.createElement("video").canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'));
   return (
     <div id="out" className="isec">
       {o.progress !== undefined && <ProgressBar id="prog" label={t("render")} max={1} value={o.progress} hasValueLabel />}
       {r && (
         <div className="outfile">
-          <a href={o.url} target="_blank" rel="noreferrer">{ico(ExternalLink)} {t("output", String(r.output).split(/[\\/]/).pop()!)}</a>
+          {mp4 ? <>
+            <div>{t("output", name)}</div>
+            <div className="row wrap">
+              {playable && <Button id="view-output" size="sm" label={t("viewInEditor")} isDisabled={!!st.play} onClick={() => { stopPlay(); setViewing(true); }} />}
+              <a href={mp4} download={name}>{ico(Download)} {t("downloadMP4")}</a>
+            </div>
+            {!playable && <div className="mut">{t("hevcPlaybackUnsupported")}</div>}
+            <Dialog id="render-player" isOpen={viewing} width={640} onOpenChange={(open) => { if (!open) setViewing(false); }}>
+              <DialogHeader title={name} onOpenChange={(open) => { if (!open) setViewing(false); }} />
+              {viewing && <video id="render-video" src={mp4} controls playsInline preload="metadata" aria-label={name} />}
+            </Dialog>
+          </> : <a href={o.url} target="_blank" rel="noreferrer">{ico(ExternalLink)} {t("output", name)}</a>}
           <div className="mut">{[r.duration !== undefined && r.duration + " s", r.width && r.width + "x" + r.height, r.loudness && r.loudness.integrated_lufs + " LUFS"].filter(Boolean).join(", ")
             + (r.warnings && r.warnings.length ? " · " + r.warnings.join("; ") : "")}</div>
         </div>
