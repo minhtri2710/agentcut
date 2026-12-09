@@ -269,7 +269,7 @@ console.log("screen activity and zoom_to");
     const bin = join(tmp, "activity-bin"), pidFile = join(tmp, "activity.pid"), probes = join(tmp, "activity-probes.log"), realPath = process.env.PATH!;
     fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("format=gray")) await hold(${JSON.stringify(pidFile)});\nelse ${passThrough(realBin("ffmpeg"))}`);
     fakeBin(bin, "ffprobe", `${ARGS}fs.appendFileSync(${JSON.stringify(probes)}, args.join(" ") + "\\n");\n${passThrough(realBin("ffprobe"))}`);
-    const held = join(m, "held-screen.mp4");
+    const held = join(m, "held-screen.ts"); // mpegts: a format whose render probe scans the packets for the keyframe gap
     ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=3", "-pix_fmt", "yuv420p", held);
     process.env.PATH = bin + delimiter + realPath;
     let pid = 0, took = -1, error: any;

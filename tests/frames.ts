@@ -62,6 +62,14 @@ const W = 160, H = 120;
     check("a zoom whose clip is no longer cover-fitted scales the picture as plain scale keys", c40[2] > 180 && c40[0] < 50, c40);
     check("zoom keys whose focus keys no longer line up still render", loose === true, loose);
     await api.undo(project, 2, unsynced.revision);
+    // zed: as many focus keys as scale keys but at other times: the clip draws as plain keyframes, not as a camera
+    const shifted = (keys: any[]) => keys.map((k: any) => (Array.isArray(k) ? [k[0] + 0.05, ...k.slice(1)] : { ...k, t: k.t + 0.05 }));
+    const offbeat = await api.apply(project, [{ op: "update_clip", id: "screen", set: { keyframes: { ...zoomedKeys, focus_x: shifted(zoomedKeys.focus_x), focus_y: shifted(zoomedKeys.focus_y) } } }], { revision: (await api.info(project)).revision });
+    const q = new Project(project), r2 = new Renderer(q.absolutized(q.load()), q.root);
+    let camera: unknown = "unset";
+    try { await r2.frame(2); camera = (r2.layers[0] as unknown as { camera?: unknown }).camera; } finally { await r2.close(); }
+    check("focus keys at other times than the scale keys draw no camera", camera === undefined, camera);
+    await api.undo(project, 1, offbeat.revision);
   }
   const mirrored = await api.apply(project, [
     { op: "update_clip", id: "screen", set: { filters: ["hflip"] } },
