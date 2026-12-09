@@ -786,12 +786,12 @@ catch (e) { process.stdout.write(JSON.stringify({ code: e.code, message: e.messa
 }
 
 if (process.platform !== "win32" && process.getuid?.() !== 0) { // removeTmp, every suite's last step: a tmp dir it cannot empty (a read-only folder, as a copy of a locked
-  // test env left one) fails naming the entry left and its folder's mode, not only the root's ENOTEMPTY
+  // test env left one) fails naming the entry left and its folder's mode, not only the root's bare error (ENOTEMPTY on macOS, EACCES on Linux)
   const d = join(tmp, "rm-blocked"), ro = join(d, "a", "ro");
   mkdirSync(ro, { recursive: true }); writeFileSync(join(ro, "f"), "x"); chmodSync(ro, 0o555);
   const msg = await removeTmp(d).then(() => "removed", (e) => String(e.message));
   chmodSync(ro, 0o755);
-  check("removeTmp: a tmp dir it cannot empty fails naming the file left and its folder's mode", msg.includes(`${join(ro, "f")} (folder mode 555)`) && msg.includes("ENOTEMPTY"), { msg });
+  check("removeTmp: a tmp dir it cannot empty fails naming the file left and its folder's mode", msg.startsWith(`could not remove the tmp dir ${d} (`) && msg.includes(`${join(ro, "f")} (folder mode 555)`), { msg });
 }
 
 { // another process reading the file a write replaces (the UI server, a second agent): Windows refuses a rename onto a file that is open (EPERM)
