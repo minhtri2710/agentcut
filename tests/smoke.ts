@@ -51,6 +51,10 @@ const b = cli(["beats", join(m, "beat.wav")]);
 check("beat tempo ≈ 120", Math.abs(b.tempo_bpm - 120) < 2, b.tempo_bpm);
 check("probe lottie", cli(["probe", join(m, "spin.json")]).kind === "lottie");
 check("scenes", Array.isArray(cli(["scenes", join(m, "a.mp4")]).shots));
+// zed: the screen-recording commands, and the flags they refuse
+check("analyze_activity", Array.isArray(cli(["analyze_activity", join(m, "a.mp4"), "--fps", "1"]).regions));
+check("analyze_activity refuses another command's flag and an extra argument", cli(["analyze_activity", join(m, "a.mp4"), "--threshold", "1"], { ok: false }).error.code === "usage" &&
+  cli(["analyze_activity", join(m, "a.mp4"), join(m, "a.mp4")], { ok: false }).error.code === "usage");
 
 console.log("edit ops");
 const ops = [
@@ -78,6 +82,8 @@ check("batch created clips", ["vid1", "img1", "col1", "vid2", "vid3", "img2", "s
 const bad = cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "text", text: "x", enter: "fade_inn" }])], { ok: false, cwd: P });
 check("invalid batch rejected with hint", bad.error.code === "validation_failed" && /fade/.test(bad.error.hint), bad.error);
 check("typo op suggests fix", /update_clip/.test(cliLatest(["op", "updat_clip", "id=vid1"], { ok: false, cwd: P }).error.hint));
+const sz = cli(["-p", P, "suggest_zooms", "vid1", "--fps", "1", "--cuts", "[[0,1]]"]);
+check("suggest_zooms reads the project and edits nothing", Array.isArray(sz.ops) && sz.revision === cli(["info"], { cwd: P }).revision, sz);
 const C = { cwd: P };
 cliLatest(["set", "img1", "motion=ken_burns", "fit=contain"], C);
 const sp = cliLatest(["op", "split_clip", "id=vid1", "at=1.2"], C).results[0];

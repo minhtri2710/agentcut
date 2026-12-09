@@ -48,6 +48,7 @@ check("MCP exposes cached activity and rejects unknown analysis fields",
   (await call("analyze_activity", { src: join(tmp, "a.mp4") })).json.cached &&
   (await call("analyze_activity", { src: join(tmp, "a.mp4"), typo: true })).json.error?.code === "bad_arg", activity.json);
 const suggested = await call("suggest_zooms", { id: "vid1", cuts: [[0, 2]] });
+check("MCP suggest_zooms refuses an argument it does not know", (await call("suggest_zooms", { id: "vid1", max_zooms: 2 })).json.error?.code === "bad_arg");
 check("MCP suggests an edit batch at the read revision without writing",
   suggested.json.ok && suggested.json.revision === ap.json.revision && suggested.json.ops.length === 0, suggested.json);
 const dry = await call("apply_ops", { ops: [{ op: "add_marker", t: 1 }], dry_run: true });
@@ -423,6 +424,11 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const lv = await callL("view_image", { path: join(tmp, "p.png") });
   const le = await callL("export_timeline", { output: join(tmp, "escape.fcpxml") });
   const li = await callL("project_info", {});
+  const la = await callL("analyze_activity", { src: join(tmp, "a.mp4") });
+  // zed: the locked project's own clip points at a file outside it, so suggest_zooms reaches the source check before any analysis
+  await callL("apply_ops", { revision: (await callL("project_info", {})).json.revision, ops: [{ op: "add_clip", track: "main", id: "out", src: join(tmp, "a.mp4") }] });
+  const ls = await callL("suggest_zooms", { id: "out" });
+  check("AGENTCUT_LOCK_PROJECT=1 refuses analyze_activity and suggest_zooms on media outside the project", la.json.error?.code === "forbidden" && ls.json.error?.code === "forbidden", { la: la.json, ls: ls.json });
   check("AGENTCUT_LOCK_PROJECT=1 disables create/open, refuses other projects and outside view_image/export, allows locked project",
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
