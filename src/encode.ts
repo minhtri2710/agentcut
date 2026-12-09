@@ -14,7 +14,7 @@ import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { hwDecodeWorks, Renderer } from "./render.ts";
 import { alive, refuseSource } from "./project.ts";
-import { commit, createFile, ensureDir, HOST_TAG, partSibling, removeTemp } from "./safe-write.ts";
+import { commit, createFile, ensureDir, HOST_TAG, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
 
 export type VideoCodec = "h264" | "hevc" | "prores" | "prores_4444" | "vp9";
 export type Codec = VideoCodec | "auto";
@@ -232,7 +232,7 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   if (!audioSources(tl).length) warnings.push("timeline has no audible clips: the export is silence");
   const began = performance.now();
   sweepParts(output);
-  const part = partSibling(output, root), tmp = renderTmp(root); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
+  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root)); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
   try {
     const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), "-map", "0:a", ...fmt.args, "-t", (end - start).toFixed(6), part], { signal: o.signal });
@@ -291,7 +291,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const audible = !gif && audioSources(tl).length > 0;
   if (!gif && !audible) plan.warnings.push("timeline has no audible clips: the video has no audio track");
   sweepParts(output);
-  const part = partSibling(output, root), tmp = renderTmp(root);
+  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root));
   try {
     const wav = join(tmp, "mix.wav");
     const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };

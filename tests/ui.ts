@@ -505,6 +505,14 @@ check("SSE reported the job", await waitJob(job.id));
   const play = async (start: number, end: number) => (await jget("/api/render", { method: "POST", body: { play: true, start, end } })).j;
   const normalized = await play(0.001, 1.001);
   check("play ranges in the same frame slots reuse the normalized cached range", normalized.status === "done" && normalized.url === done.url, normalized);
+  const quick = () => jget("/api/render", { method: "POST", body: { play: true, quick: true, start: 0, end: 1 } }).then((r) => r.j);
+  const initial = await quick();
+  let preview = initial;
+  for (let i = 0; i < 300 && preview.status === "running"; i++) { await Bun.sleep(50); preview = (await jget(`/api/jobs/${initial.id}`)).j; }
+  const cached = await quick();
+  check("quick Play uses a smaller video for the same range and caches it separately",
+    preview.status === "done" && preview.url !== done.url && preview.result.frames === done.result.frames
+      && preview.result.width < done.result.width && cached.status === "done" && cached.url === preview.url, { preview, cached });
   const next = await play(0, 1 + 1 / fps);
   let ended = next;
   for (let i = 0; i < 300 && ended.status === "running"; i++) { await Bun.sleep(50); ended = (await jget(`/api/jobs/${next.id}`)).j; }

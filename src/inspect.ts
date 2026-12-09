@@ -1,15 +1,17 @@
 // Visual self-checks: dense frame strips around transitions / a time window, and an editorial review (lint) with times.
 import { createCanvas } from "@napi-rs/canvas";
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import * as AN from "./analyze.ts";
 import { loadDarkMemo, saveDarkMemo } from "./cache.ts";
-import type { FrameSource } from "./media.ts";
+import { ffmpegVersion, HWACCEL, HW_DECODE_MIN, type FrameSource } from "./media.ts";
 import {
   type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, normAnim, PAIR, parseTime, playsFrom, resolve, TEXTY, type Timeline, totalDuration, type Track,
 } from "./model.ts";
 import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, reviewScale, tileSize } from "./render.ts";
 import { cachedFaces } from "./ops-vision.ts";
 import { safeZones } from "./safe.ts";
+import { VERSION } from "./version.ts";
 
 const r3 = (x: number) => +x.toFixed(3);
 const visual = (tl: Timeline) => tl.tracks.filter((t) => !t.hidden && (t.kind ?? "video") !== "audio");
@@ -240,7 +242,7 @@ interface Group { key: string; owner: Plain; memo: Map<number, number>; want: Ma
 /** The raw-copy fast path of Renderer.frame, seen from outside: the clip is the whole picture wherever it is the top layer and no transition runs. Null: render it. */
 function plainOf(L: Layer, r: Renderer): Plain | null {
   const c = L.c, a = L.asset;
-  if (L.type !== "video" || a?.kind !== "video" || !L.opaque || (c.fit ?? "cover") !== "cover" && c.fit !== "fill") return null;
+  if (L.type !== "video" || a?.kind !== "video" || a.format === "concat" || !L.opaque || (c.fit ?? "cover") !== "cover" && c.fit !== "fill") return null;
   if (Object.keys(c).some((k) => !PLAIN_KEYS.has(k)) || Number(c.speed ?? 1) !== 1) return null;
   if (Object.keys(c.keyframes ?? {}).some((k) => k !== "volume") || (c.filters ?? []).some((f: any) => !PLAIN_FILTERS.has(typeof f === "string" ? f : f?.type))) return null;
   const path = r.path(a.path), st = statSync(path, { throwIfNoEntry: false });
@@ -268,13 +270,42 @@ function textSpans(tracks: Track[], map: (u: number) => number, lo: number, hi: 
 /** Seconds from the layer's start during which its own transition runs. */
 const transitionLen = (L: Layer) => { const s = L.prev ? normAnim(L.c.transition, 0.5) : null; return s ? Math.min(s.duration, L.dur, L.prev!.dur) : 0; };
 
+function compositeKey(r: Renderer, times: number[], drawn: number[]): string | undefined {
+  const files = new Map<string, number[]>(), assets = new Map<string, Timeline["assets"][string]>();
+  const addFile = (path: string) => {
+    if (files.has(path)) return true;
+    try {
+      const st = statSync(path, { throwIfNoEntry: false });
+      if (!st?.isFile()) return false;
+      files.set(path, [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs]);
+      return true;
+    } catch { return false; }
+  };
+  const eligible = (tracks: Track[]): boolean => visual({ ...r.tl, tracks }).every((tr) => tr.clips.every((c) => {
+    if (c.enabled === false) return true;
+    // Lottie can read external images and fonts; hardware decoders can fall back mid-scan.
+    if (c.type === "lottie") return false;
+    if (c.type === "compound") return eligible(c.tracks ?? []);
+    if (c.type !== "video" && c.type !== "image") return true;
+    const a = r.tl.assets[c.asset], m = c._matte;
+    if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && (m?.w ?? a.width ?? 0) * (m?.h ?? a.height ?? 0) >= HW_DECODE_MIN)) return false;
+    assets.set(c.asset, a);
+    return addFile(r.path(a.path)) && (!m || addFile(m.path)) &&
+      (c.filters ?? []).every((f: any) => f?.type !== "lut" || addFile(f.path));
+  }));
+  if (!eligible(r.tl.tracks)) return;
+  const data = [VERSION, process.platform, process.arch, assets.size ? ffmpegVersion() : null,
+    r.W, r.H, r.tl.settings, r.tl.tracks, [...assets], [...files], times, drawn];
+  return `composite-dark-v1:${createHash("sha256").update(JSON.stringify(data)).digest("hex")}`;
+}
+
 /**
  * Black stretches: the composite is sampled every 0.2 s at 64 px; a sample is dark when under 3% of its pixels are bright.
  * Text and captions layers are left out of the composite (Renderer skipText), so a stretch is judged on the picture under them; a stretch a text
  * clip overlaps is reported as the footage under the text, with the clips' ids. A clip after a text clip on its track shows alone through its transition.
  * A sample whose top layer is a plain clip is that clip's source frame, so its brightness comes from the frame number under the key of
  * `plainOf`: it is remembered in the project cache (cache.ts, one file per key), and the frames a scan still needs are read once per
- * source in source order, whatever the clips that show them. Every other sample is drawn by the renderer as before.
+ * source in source order, whatever the clips that show them. Other samples use a separate memo for the resolved composite.
  */
 async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: ReviewOpts): Promise<Finding[]> {
   await hwDecodeWorks(tl); // before the keys are taken: a key names the decoder, and one that fell back at its first read would never be saved
@@ -320,11 +351,24 @@ async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: 
       const now = statSync(file, { throwIfNoEntry: false });
       if (now?.size === size && now.mtimeMs === mtime && src.pixelKey === pk) saveDarkMemo(root, g.key, g.memo); // a file that changed while it was read, or a decoder that fell back, is not that key's
     }
-    for (const n of drawn) {
-      o.signal?.throwIfAborted();
-      await r.frame(tts[n]);
-      stats.rendered++;
-      resolved(n, brightCount(r.pixels()));
+    if (drawn.length) {
+      const key = compositeKey(r, tts, drawn);
+      const memo = key ? loadDarkMemo(root, key) : new Map<number, number>();
+      // A partial memo must not change the sequence of reads through the compositor.
+      if (drawn.every((n) => (memo.get(n) ?? Infinity) <= dim)) {
+        for (const n of drawn) { o.signal?.throwIfAborted(); stats.memo++; resolved(n, memo.get(n)!); }
+      } else {
+        memo.clear();
+        for (const n of drawn) {
+          o.signal?.throwIfAborted();
+          await r.frame(tts[n]);
+          stats.rendered++;
+          const bright = brightCount(r.pixels());
+          memo.set(n, bright);
+          resolved(n, bright);
+        }
+        if (key && key === compositeKey(r, tts, drawn)) saveDarkMemo(root, key, memo);
+      }
     }
   } finally { await r.close(); }
   const black = tts.filter((tt, n) => dark[n] && !dips.some(([a, b]) => tt >= a - 1e-6 && tt <= b + 1e-6));
