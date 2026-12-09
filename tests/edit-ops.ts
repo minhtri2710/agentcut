@@ -2485,7 +2485,7 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", JSON.stringify({ resu
     check("transcript_cues: next_offset is the next page, null on the last; a clip id adds each word's timeline times and whether the clip plays it",
       page1.next_offset === 1 && all.next_offset === null && page1.count === 3 && timed.cues[1].words[0].timeline_start === 1.1 && timed.cues[1].words[0].on === true
       && !("timeline_start" in page1.cues[0].words[0]), { page1, all, timed });
-    const unrefined = await core.transcriptCues(T, { asset, refine: false });
+    const unrefined = await core.transcriptCues(T, { asset, refine: false }).catch((e) => e);
     check("  refine false is no refinement", unrefined.fingerprint === page1.fingerprint, unrefined);
 
     // the transcript cache: one engine run per media version, language, model file and engine
@@ -2507,7 +2507,7 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", JSON.stringify({ resu
     check("  a media file with a new mtime is transcribed again", runCount() === n0 + 5 && v1.fingerprint !== v2.fingerprint, { now: runCount() });
     const dir = join(T, "previews", "ui", "transcripts"), cached = readdirSync(dir).find((f) => readFileSync(join(dir, f), "utf8").includes(v2.fingerprint))!;
     writeFileSync(join(dir, cached), "{damaged");
-    const healed = await core.transcriptCues(T, { id: "ver" });
+    const healed = await core.transcriptCues(T, { id: "ver" }).catch((e) => e);
     check("a damaged cache file is computed again, not an error", healed.fingerprint === v2.fingerprint && runCount() === n0 + 6, { now: runCount() });
     rmSync(join(dir, cached)); mkdirSync(join(dir, cached));
     const folder = await code(() => core.transcriptCues(T, { id: "ver" }));

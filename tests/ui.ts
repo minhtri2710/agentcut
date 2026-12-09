@@ -485,6 +485,13 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     check("  transcript_cues shares the UI's existing ASR cache with the same stable word order",
       agent.cues.flatMap((cue) => cue.words).map((w) => `${w.index}:${w.text}`).join(",") === "0:Hi,1:there"
       && readFileSync(runs, "utf8").trim().split("\n").length === 1, agent);
+    const old = join(dir, "previews", "ui", "zed-old-sheet.jpg");
+    writeFileSync(old, Buffer.alloc(4096)); utimesSync(old, new Date(0), new Date(0));
+    process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.001";
+    let fresh: any;
+    try { fresh = await jget("/api/transcript", { method: "POST", body: { asset: toneId, language: "fr" } }); } finally { delete process.env.AGENTCUT_PREVIEWS_MAX_MB; }
+    check("  a new transcript counts toward the previews cap: an older preview over it goes, the transcript stays",
+      fresh.j.ok && !existsSync(old) && readdirSync(join(dir, "previews", "ui", "transcripts")).length === 2, { fresh: fresh.j, old: existsSync(old) });
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
 }
 

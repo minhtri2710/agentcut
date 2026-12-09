@@ -634,13 +634,14 @@ console.log("cli surface: --start/--end, transcribe, tts");
     const X = join(tmp, "transcript-cli"), XC = { cwd: X, env: { PATH: `${bin}${delimiter}${PATH}`, AGENTCUT_WHISPER_MODEL: model } };
     cli(["init", X, "--preset", "reels"]);
     cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "voice", id: "talk", src: talk }])], { cwd: X });
-    const cues = cli(["transcript_cues", JSON.stringify({ id: "talk", language: "vi" })], XC), rough = cli(["rough_cut", JSON.stringify({ id: "talk", language: "vi" })], XC);
+    const XR = { ...XC, ok: false }; // the row reports a refusal; it does not stop the suite
+    const cues = cli(["transcript_cues", JSON.stringify({ id: "talk", language: "vi" })], XR), rough = cli(["rough_cut", JSON.stringify({ id: "talk", language: "vi" })], XR);
     const plan = { asset: cues.asset, fingerprint: cues.fingerprint, language: "vi", selections: [{ start_cue: "c1", end_cue: "c1", title: "Hook", reason: "stands alone" }] };
-    const draft = cli(["shortlist_to_ops", JSON.stringify(plan)], XC);
-    const saved = cli(["shortlist_to_ops", JSON.stringify({ ...plan, dry_run: false, revision: draft.revision }), "--author", "zed"], XC);
+    const draft = cli(["shortlist_to_ops", JSON.stringify(plan)], XR);
+    const saved = cli(["shortlist_to_ops", JSON.stringify({ ...plan, dry_run: false, revision: draft.revision }), "--author", "zed"], XR);
     const by = cli(["history"], { cwd: X }).undo.at(-1);
     check("transcript_cues, rough_cut and shortlist_to_ops run from the CLI; a saved shortlist is recorded under --author",
-      cues.cues[0].words[0].text === "Hi" && rough.ok && draft.dry_run === true && saved.ok && saved.dry_run === false && by?.author === "zed", { cues, rough, draft, saved, by });
+      cues.cues?.[0].words[0].text === "Hi" && rough.ok && draft.ok && draft.dry_run === true && saved.ok && saved.dry_run === false && by?.author === "zed", { cues, rough, draft, saved, by });
     const usage = [cli(["rough_cut", JSON.stringify({ id: "talk" }), "--author", "zed"], { ...XC, ok: false }), cli(["transcript_cues"], { ...XC, ok: false }),
       cli(["transcript_cues", "{}", "{}"], { ...XC, ok: false })];
     check("  an unknown flag, or no or two JSON arguments, is a usage error", usage.every((u) => u.error?.code === "usage"), usage);
