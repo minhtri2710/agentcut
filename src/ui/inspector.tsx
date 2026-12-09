@@ -118,7 +118,7 @@ export function Side() {
       <div id="sidebody">
       {!c && <EmptyState isCompact icon={ico(MousePointerClick)} title={t("inspector")} description={t("inspectorHint")} />}
       {c && tab !== "more" && <PropTab key={c.id + ":" + tab} c={c} tab={tab} ro={nested} />}
-      {c && tab === "more" && c.type !== "gap" && <ClipForm key={c.id} c={c} ro={nested} />}
+      {c && tab === "more" && c.type !== "gap" && <ClipForm c={c} ro={nested} />}
       <div className="isec" style={{ display: c && tab === "more" ? "" : "none" }}>
         <div className="ihead">{ico(Braces)} {t("jsonTab")}</div>
         <textarea id="insp" className="code" spellCheck={false} placeholder={t("clipJson")} readOnly={nested} />

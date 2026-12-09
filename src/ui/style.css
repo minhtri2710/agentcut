@@ -160,6 +160,7 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 #regroups{display:contents}
 #out img{width:100%;border-radius:6px;cursor:zoom-in}
 .outfile a{color:var(--color-text-info);display:inline-flex;gap:6px;align-items:center}
+#render-video{display:block;width:100%;max-height:70vh;object-fit:contain;background:#000}
 #qa{margin:0;padding-left:18px;color:var(--color-text-warning)}
 
 /* message toast */
@@ -173,7 +174,7 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 #tbar>*{flex:none}#tbar>.grow{flex:1}
 .zoom{display:flex;gap:4px;align-items:center;color:var(--mut)}
 #crumbs{white-space:nowrap;font-size:11px;margin-left:6px}#crumbs a{color:var(--color-text-info);cursor:pointer;text-decoration:none}#crumbs .cur{color:#ffd166;font-weight:600}
-#scroll{flex:1;min-height:0;overflow:auto;position:relative;scroll-padding:24px 0 0 var(--label);background:var(--panel)}
+#scroll{flex:1;overflow:auto;position:relative;scroll-padding:24px 0 0 var(--label);background:var(--panel)}
 #scroll:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 #inner{position:relative;min-height:100%}
 #ruler{height:24px;position:sticky;top:0;background:var(--panel);z-index:3;border-bottom:1px solid var(--line);cursor:pointer}

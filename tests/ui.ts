@@ -150,6 +150,96 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   await new Promise((ok) => scrubUi.server.close(ok));
   await api.closeFrameCache(layersDir);
 }
+{ // an aborted frame request stops where it is: each check of renderCachedFrame's signal, seen through a stand-in renderer that counts what it is asked to do
+  const { renderCachedFrame, closeFrameCache } = await import("../src/frame-cache.ts");
+  const tl: any = { revision: 1, settings: { fps: 30, duration: 4 }, tracks: [], assets: {} };
+  // a gate: pass() marks it reached and waits until open()
+  const gate = () => { let open = () => {}, reached = () => {}; const opened = new Promise<void>((ok) => (open = ok)), at = new Promise<void>((ok) => (reached = ok)); return { open, at, pass: () => { reached(); return opened; } }; };
+  const fake = (name: string, o: { mod?: ReturnType<typeof gate>; frame?: ReturnType<typeof gate>; drawn?: (n: number) => void } = {}) => {
+    const n = { mods: 0, made: 0, frames: 0, encodes: 0, drawables: 0 };
+    const p: any = { root: join(tmp, "abort-" + name), load: () => tl, requireValid: () => {}, absolutized: (x: any) => x };
+    const renderMod: any = async () => {
+      n.mods++;
+      if (o.mod) await o.mod.pass();
+      return { encodeStill: (b: Buffer) => { n.encodes++; return b; },
+        Renderer: class { layers = []; constructor() { n.made++; } close() {} async frame() { n.frames++; if (o.frame && n.frames === 1) await o.frame.pass(); return Buffer.from("frame"); } } };
+    };
+    const drawable = (_: any, x: any) => { n.drawables++; o.drawn?.(n.drawables); return x; };
+    const ask = (signal?: AbortSignal) => renderCachedFrame({ p, tl, scale: 0.25, t: 0.5, guides: false, format: "jpeg", signal, drawable, renderMod }).then((r) => r, (e) => e);
+    return { n, ask, root: p.root };
+  };
+  const isAbort = (x: unknown) => (x as any)?.name === "AbortError";
+  {
+    const f = fake("entry"), r = await f.ask(AbortSignal.abort());
+    check("an already aborted frame request loads no renderer module", isAbort(r) && f.n.mods === 0, { r: String(r), n: f.n });
+  }
+  {
+    const mod = gate(), f = fake("mod", { mod }), ctl = new AbortController(), pending = f.ask(ctl.signal);
+    await mod.at; ctl.abort(); mod.open();
+    const r = await pending;
+    check("a frame request aborted while the renderer module loads makes no Renderer", isAbort(r) && f.n.mods === 1 && f.n.made === 0, { r: String(r), n: f.n });
+    await closeFrameCache(f.root);
+  }
+  {
+    const frame = gate();
+    let queued = () => {};
+    const second = new Promise<void>((ok) => (queued = ok));
+    const f = fake("queue", { frame, drawn: (n) => { if (n === 2) queued(); } }), ctl = new AbortController();
+    const first = f.ask(), later = f.ask(ctl.signal);
+    await frame.at; await second; // the second request is queued behind the first: drawable runs right before it joins the queue, with no await between
+    ctl.abort(); frame.open();
+    const [a, b] = await Promise.all([first, later]);
+    check("a frame request aborted while queued behind another is not drawn", !isAbort(a) && isAbort(b) && f.n.frames === 1, { a: String(a), b: String(b), n: f.n });
+    await closeFrameCache(f.root);
+  }
+  {
+    const frame = gate(), f = fake("draw", { frame }), ctl = new AbortController();
+    const setT = globalThis.setTimeout;
+    let idle = 0;
+    const pending = f.ask(ctl.signal);
+    await frame.at;
+    (globalThis as any).setTimeout = (fn: any, ms?: number, ...a: any[]) => { if (ms === 30_000) idle++; return setT(fn, ms, ...a); };
+    ctl.abort(); frame.open();
+    const r = await pending;
+    globalThis.setTimeout = setT;
+    check("a frame request aborted while it is drawn encodes nothing", f.n.frames === 1 && f.n.encodes === 0, f.n);
+    check("  and is answered as aborted, not with an empty frame", isAbort(r), String(r));
+    check("  and its Renderer still gets the idle close", idle === 1, { idle });
+    await closeFrameCache(f.root);
+  }
+}
+{ // a /api/frame request whose client went away is aborted on the server: the requests a scrub cancelled are not drawn after the one being drawn
+  const { Renderer } = await import("../src/render.ts");
+  const abortDir = join(tmp, "abort-ui"), made0 = api.create(abortDir, { preset: "square" });
+  await api.apply(abortDir, [{ op: "add_clip" as const, track: "main", src: join(media, "a.mp4"), duration: 2 }], { revision: made0.revision });
+  const uncached = await api.frameImage(abortDir, 0.5, { scale: 0.25, signal: AbortSignal.abort() }).then((r) => r, (e) => e);
+  check("an already aborted frame request without the Renderer cache renders nothing", (uncached as any)?.name === "AbortError", String(uncached));
+  const abortUi = await startUi(abortDir, { port: 0 });
+  const draw = Renderer.prototype.frame, AC = globalThis.AbortController;
+  let drawn = 0, made = 0, aborts = 0, open = () => {}, reached = () => {};
+  const held = new Promise<void>((ok) => (open = ok)), at = new Promise<void>((ok) => (reached = ok));
+  Renderer.prototype.frame = async function (this: any, ...a: any[]) { if (++drawn === 1) { reached(); await held; } return (draw as any).apply(this, a); } as any;
+  (globalThis as any).AbortController = class extends AC { constructor() { super(); made++; } abort(reason?: unknown) { aborts++; super.abort(reason); } };
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 200 && !ok(); i++) await Bun.sleep(25); return ok(); };
+  try {
+    const first = raw("/api/frame?t=0.5&scale=0.25", { port: abortUi.port });
+    await at;
+    const gone = [0.6, 0.7, 0.8].map((t) => { const rq = request({ agent: false, host: "127.0.0.1", port: abortUi.port, path: "/api/frame?t=" + t + "&scale=0.25" }); rq.on("error", () => {}); rq.end(); return rq; });
+    const arrived = await until(() => made === 4); // each request makes its AbortController as the handler starts
+    gone.forEach((rq) => rq.destroy());
+    const closed = await until(() => aborts === 3);
+    open();
+    const a = await first, last = await raw("/api/frame?t=0.9&scale=0.25", { port: abortUi.port }); // queued after the cancelled ones: they are settled when it answers
+    check("requests a client cancelled during a frame are aborted on the server and not drawn after it",
+      arrived && closed && a.status === 200 && last.status === 200 && drawn === 2, { arrived, closed, made, aborts, drawn, first: a.status, last: last.status });
+  } finally {
+    Renderer.prototype.frame = draw;
+    globalThis.AbortController = AC;
+    abortUi.server.closeAllConnections?.();
+    await new Promise((ok) => abortUi.server.close(ok));
+    await api.closeFrameCache(abortDir);
+  }
+}
 {
   const captionsDir = join(tmp, "captions"), srtPath = join(tmp, "preview.srt");
   const madeCaptions = api.create(captionsDir, { preset: "square" });
