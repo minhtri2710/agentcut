@@ -2,7 +2,7 @@
 // missing from <root>/models or differing from its pin (as <name>/<name>.onnx, size and sha256 checked by downloadModel);
 // AGENTCUT_TEST_VISION_MODELS=<root>/models then gives the suite those models without a download.
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { MATTE_PINS, type ModelPin } from "../src/model.ts";
 import { downloadModel, FACE_MODEL, STEM_MODELS } from "../src/vision.ts";
@@ -20,6 +20,15 @@ export const modelProblems = (dir: string, models: ModelPin[]) => models.flatMap
     return createHash("sha256").update(readFileSync(f)).digest("hex") === m.sha256 ? [] : [`${m.name}: sha256 differs`];
   } catch (e: any) { return [`${m.name}: unreadable (${e?.code ?? e})`]; }
 });
+
+/** copies each of `models` from `dir` (laid out <name>/<name>.onnx) to <root>/models: the model file only, into folders made here, so the copies
+ *  never take the source's modes (a copy of a read-only test env stays read-only, and the suite's tmp dir holding it cannot be removed) */
+export function copyModels(dir: string, models: ModelPin[], root: string) {
+  for (const m of models) {
+    mkdirSync(join(root, "models", m.name), { recursive: true });
+    copyFileSync(join(dir, m.name, `${m.name}.onnx`), join(root, "models", m.name, `${m.name}.onnx`));
+  }
+}
 
 /** fetch each of `models` that <root>/models does not hold as pinned; AGENTCUT_CACHE must be `root` (downloadModel writes to
  *  <AGENTCUT_CACHE>/models/<name>/<name>.onnx). A model is replaced only by a verified download (renamed over it), so a failed one keeps the old file;
