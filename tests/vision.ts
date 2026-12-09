@@ -1440,6 +1440,20 @@ console.log("the face model: descriptor, job, gate, download");
         check("fillModels: a pinned model is kept, one with other bytes is replaced, a missing one is fetched, and each is reported",
           filled === null && ["t_bad", "t_new"].every((n) => readFileSync(join(mdir, n, `${n}.onnx`)).equals(good)) && JSON.stringify(lines) === JSON.stringify(["t_ok: ok", "t_bad: fetched (was sha256 differs)", "t_new: fetched (was missing)"]), { filled: filled?.message, lines });
       }
+      if (process.getuid?.() !== 0) { // copyModels from a read-only models dir (a locked test env): the copies can be removed, so the suite's tmp dir can
+        const { copyModels } = await import("../scripts/test-models.ts");
+        const ro = fresh("models-ro"), C = fresh("models-copy"), names = ["t_one", "t_two"], files = names.map((n) => join(C, "models", n, `${n}.onnx`));
+        for (const n of names) { mkdirSync(join(ro, n)); writeFileSync(join(ro, n, `${n}.onnx`), good); chmodSync(join(ro, n, `${n}.onnx`), 0o444); chmodSync(join(ro, n), 0o555); }
+        chmodSync(ro, 0o555);
+        const writable = (d: string): void => { chmodSync(d, 0o755); for (const e of readdirSync(d, { withFileTypes: true })) if (e.isDirectory()) writable(join(d, e.name)); };
+        let removed = "";
+        try {
+          copyModels(ro, names.map((n) => desc(n, "/ok")), C);
+          const same = files.every((f) => readFileSync(f).equals(good));
+          try { rmSync(C, { recursive: true, force: true }); removed = existsSync(C) ? "left" : "ok"; } catch (e: any) { removed = e.code; }
+          check("copyModels: the copies of a read-only models dir hold its bytes and can be removed with their folder", same && removed === "ok", { same, removed });
+        } finally { writable(ro); if (existsSync(C)) writable(C); }
+      }
     } finally { server.closeAllConnections(); await new Promise((r) => server.close(r)); }
     const refused = await inCache(fresh("download-closed"), () => caught(() => V.downloadModel(desc("test_model_closed", "/ok"))));
     check("downloadModel: a server that is gone -> model_download_failed", refused?.code === "model_download_failed", { code: refused?.code, message: refused?.message });
@@ -1683,13 +1697,13 @@ if (process.env.AGENTCUT_TEST_VISION === "1") {
   let modelsBad: string[] = [];
   if (modelsDir) {
     realDownload = false;
-    const { TEST_MODELS, modelProblems } = await import("../scripts/test-models.ts");
+    const { TEST_MODELS, modelProblems, copyModels } = await import("../scripts/test-models.ts");
     const need = TEST_MODELS.filter((x) => x.name !== "u2net_human_seg" || person);
     modelsBad = modelProblems(modelsDir, need);
     check(`AGENTCUT_TEST_VISION_MODELS holds every model the real rows load, as pinned (${need.map((x) => x.name).join(", ")})`, !modelsBad.length,
       { dir: modelsDir, problems: modelsBad, fix: "bun scripts/test-models.ts <root>, with the dir <root>/models" });
     // only the listed models: one the rows load but TEST_MODELS lacks then fails as model_not_cached, whatever else the dir holds
-    if (!modelsBad.length) for (const x of need) cpSync(join(modelsDir, x.name), join(realCache, "models", x.name), { recursive: true });
+    if (!modelsBad.length) copyModels(modelsDir, need, realCache);
   }
   if (modelsBad.length) for (const [name] of realRows) check(name, false, "not run: AGENTCUT_TEST_VISION_MODELS lacks a model they load (above), which they would download");
   else try {
