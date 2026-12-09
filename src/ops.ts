@@ -631,7 +631,7 @@ op("freeze_frame", "Freeze the frame at a timeline time for `duration` seconds (
     if (!atStart && t < e - 1e-3) insertAfter = splitAt(tl, a.id, t)[0];
     const [tr] = findClip(tl, insertAfter.id);
     const fz: Clip = { ...structuredClone(c0), id: newId(tl, "frz"), in: round6(srcT), duration: round6(parseTime(a.duration ?? 2)), freeze: true };
-  for (const k of ["transition", "enter", "exit", "keyframes", "fade_in", "fade_out", "reverse", "cut_ranges"]) delete fz[k];
+    for (const k of ["transition", "enter", "exit", "keyframes", "fade_in", "fade_out", "reverse", "cut_ranges"]) delete fz[k];
     dropFollow(fz);
     if (atStart && tr.magnetic && c0.transition) { fz.transition = c0.transition; delete c0.transition; } // the cut from the previous clip now leads into the freeze
     if (!tr.magnetic) shiftClips(tl, tr, tr.clips.filter((x) => clipStart(x) >= t - 1e-6), clipDur(fz)); // leaves the target's shifted start resolved for placeAt
@@ -1020,7 +1020,7 @@ op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapC
     return { segments: ids, kept_seconds: +(kept / speed).toFixed(3), removed_seconds: +((cout - cin - kept) / speed).toFixed(3) };
   });
 
-op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing: the time span of words): the clip becomes what is before and after it, back to back from its start; a video's detached audio is cut the same way.",
+op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing: the time span of words): the clip becomes what is before and after it, back to back from its start; a video's detached audio is cut the same way. On a free track, the later pieces of an earlier cut of the same clip that touch it move left to close the gap (cut 3-4, then 2.5-3: the right piece starts at 2.5); the cut is refused (out_of_range) when that move would start a J-cut's detached audio before 0.",
   { id: "clip id", start: "timeline seconds", end: "timeline seconds" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_range needs a video or audio clip", "bad_type");

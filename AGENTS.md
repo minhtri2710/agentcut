@@ -52,6 +52,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"add_voiceover","text":"Xin chào","voice":"Linh","captions":"tiktok"}             OS / piper / openai:nova (see guide audio)
 {"op":"snap_to_beats","track":"main","beats":"/abs/song.mp3","every":2}                 retime magnetic cuts to beats
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
+{"op":"remove_range","id":"vid1","start":2.5,"end":3}      free track: later pieces of an earlier cut of vid1 that touch it move left to close the gap; out_of_range if a J-cut's detached audio would then start before 0
 {"op":"restore_range","id":"vid1","start":2.1,"end":3.4}   restore one cut using the exact SOURCE seconds in an adjoining clip's cut_ranges (unlike remove_range, which takes timeline seconds). In the transcript, activate a struck-through word to restore its cut. If the pieces were moved apart, trimmed at the cut, or have non-aligned detached audio, use undo instead.
 {"op":"set_settings","cut_crossfade_ms":5}          same-source removal seam smoothing, 0 = off
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
