@@ -29,6 +29,6 @@ export function refineWords(words: TranscriptWord[], pcm: Float32Array, rate: nu
     const lo = !prev ? 0 : prev.end <= w.start ? (prev.end + w.start) / 2 : w.start;
     const hi = !next ? pcm.length / rate : w.end <= next.start ? (w.end + next.start) / 2 : w.end;
     const start = snap(w.start, lo, mid, 1), end = snap(w.end, mid, hi, 0);
-    return end > start && (start !== w.start || end !== w.end) ? { ...w, start, end } : w;
+    return start !== w.start || end !== w.end ? { ...w, start, end } : w;
   });
 }

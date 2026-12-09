@@ -71,7 +71,7 @@ async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asse
 function copyStaged(p: Project, src: string, dst: string) {
   const source = AN.transcriptIdentity(src);
   copyFile(src, dst, p.root);
-  p.stage(dst, { path: src, source, copy: AN.transcriptIdentity(dst) });
+  p.stage(dst, { path: src, source });
 }
 
 /** The same file: one path, or one device and inode (a linked folder, a hard link, a case-insensitive volume). A file that cannot be read is compared by path alone. */

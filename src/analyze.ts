@@ -630,31 +630,26 @@ export async function cachedTranscript(p: Project, path: string, o: TranscriptOp
     const info = await probe(path);
     if (!info.has_audio && info.kind !== "audio") throw new EditError(`${path} has no audio`, "no_audio", "choose a media file with speech");
     const r = await transcribe(path, o.language, o.model, undefined, signal, true);
-    checkTranscriptSource(path, source);
     const duration = info.kind === "video" ? Math.min(info.duration ?? 0, info.video_duration ?? Infinity) : info.duration ?? 0;
     return { words: r.words, language: r.language ?? null, duration, fingerprint: digest([key, r.words]) };
   });
   checkTranscriptSource(path, source);
-  if (!o.refine || !raw.value.words.length) return raw;
+  if (!o.refine) return raw;
   const refined = o.refine, stamp = digest(["word-energy-1", raw.value.fingerprint, refined.search_ms, refined.noise_db]);
   const result = await speechMemo<CachedTranscript>(p, ".agentcut/cache", stamp, async () => {
     const rate = 8000, pcm = await decodeMono(path, rate, signal, true);
     const words = refineWords(raw.value.words, pcm, rate, refined.search_ms, refined.noise_db);
-    checkTranscriptSource(path, source);
     return { ...raw.value, words, fingerprint: digest([stamp, words]) };
   });
   checkTranscriptSource(path, source);
   return result;
 }
 
-export async function transcriptSilences(p: Project, path: string, noiseDb: number, minSilence: number, signal?: AbortSignal) {
-  const identity = transcriptIdentity(path), key = digest(["transcript-silence-3", identity, noiseDb, minSilence]);
-  const { value } = await speechMemo(p, ".agentcut/cache", key, async () => {
-    const r = await silence(path, noiseDb, minSilence, signal, true);
-    checkTranscriptSource(path, identity);
-    return r.silences;
-  });
-  checkTranscriptSource(path, identity);
+/** The silences of `path` as it was when `source` (its transcriptIdentity) was read: a file that has changed since is stale_source. */
+export async function transcriptSilences(p: Project, path: string, source: string, noiseDb: number, minSilence: number, signal?: AbortSignal) {
+  const key = digest(["transcript-silence-3", source, noiseDb, minSilence]);
+  const { value } = await speechMemo(p, ".agentcut/cache", key, async () => (await silence(path, noiseDb, minSilence, signal, true)).silences);
+  checkTranscriptSource(path, source);
   return value;
 }
 
@@ -699,10 +694,6 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
 
 export function clipTranscript(p: Project, path: string, options: TranscriptOpts) {
   const origin = p.staged.get(path);
-  if (origin) {
-    checkTranscriptSource(path, origin.copy);
-    checkTranscriptSource(origin.path, origin.source);
-  }
   return analysis(p, { kind: "clip_transcript", path: origin?.path ?? path, source: origin?.source ?? transcriptIdentity(path), options });
 }
 

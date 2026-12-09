@@ -630,6 +630,21 @@ console.log("cli surface: --start/--end, transcribe, tts");
   let got: any;
   try { got = cli(["transcribe", talk, "--language", "vi", "--model", model, "--start", "1", "--end", "2"]); } finally { process.env.PATH = PATH; }
   check("transcribe: the model reaches the engine and the range shifts the word times (media seconds)", readFileSync(join(tmp, "asr.model"), "utf8").trim() === model && got.words[0].start === 1.2 && got.words[0].end === 1.5, got);
+  { // the transcript commands take one JSON argument; a saved shortlist is by --author (or $AGENTCUT_AUTHOR)
+    const X = join(tmp, "transcript-cli"), XC = { cwd: X, env: { PATH: `${bin}${delimiter}${PATH}`, AGENTCUT_WHISPER_MODEL: model } };
+    cli(["init", X, "--preset", "reels"]);
+    cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "voice", id: "talk", src: talk }])], { cwd: X });
+    const cues = cli(["transcript_cues", JSON.stringify({ id: "talk", language: "vi" })], XC), rough = cli(["rough_cut", JSON.stringify({ id: "talk", language: "vi" })], XC);
+    const plan = { asset: cues.asset, fingerprint: cues.fingerprint, language: "vi", selections: [{ start_cue: "c1", end_cue: "c1", title: "Hook", reason: "stands alone" }] };
+    const draft = cli(["shortlist_to_ops", JSON.stringify(plan)], XC);
+    const saved = cli(["shortlist_to_ops", JSON.stringify({ ...plan, dry_run: false, revision: draft.revision }), "--author", "zed"], XC);
+    const by = cli(["history"], { cwd: X }).undo.at(-1);
+    check("transcript_cues, rough_cut and shortlist_to_ops run from the CLI; a saved shortlist is recorded under --author",
+      cues.cues[0].words[0].text === "Hi" && rough.ok && draft.dry_run === true && saved.ok && saved.dry_run === false && by?.author === "zed", { cues, rough, draft, saved, by });
+    const usage = [cli(["rough_cut", JSON.stringify({ id: "talk" }), "--author", "zed"], { ...XC, ok: false }), cli(["transcript_cues"], { ...XC, ok: false }),
+      cli(["transcript_cues", "{}", "{}"], { ...XC, ok: false })];
+    check("  an unknown flag, or no or two JSON arguments, is a usage error", usage.every((u) => u.error?.code === "usage"), usage);
+  }
   // each error names its cause and is raised before an engine starts; a failed engine is reported by its own error line, not its usage text
   const asr = (body: string) => fakeBin(bin, "whisper-cli", ARGS + body);
   const err = (...lines: string[]) => `process.stderr.write(${JSON.stringify(lines.map((l) => l + "\n").join(""))});\n`;

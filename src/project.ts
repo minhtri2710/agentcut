@@ -268,9 +268,9 @@ export class Project {
   readonly stamp = Date.now();
 
   /** Files an op wrote into media/ while a batch was applied (imports, synthesized speech). A batch that is not saved discards them. */
-  readonly staged = new Map<string, { path: string; source: string; copy: string }>();
+  readonly staged = new Map<string, { path: string; source: string }>();
   private readonly historyCache = new Map<string, { key: string; meta: HistoryEntry }>();
-  stage(file: string, origin: { path: string; source: string; copy: string }) { this.staged.set(file, origin); }
+  stage(file: string, origin: { path: string; source: string }) { this.staged.set(file, origin); }
   /** Remove the staged files again; only a regular file directly in media/ is ever removed. keep: the batch was saved. */
   discardStaged(keep = false) {
     const media = join(this.root, "media");

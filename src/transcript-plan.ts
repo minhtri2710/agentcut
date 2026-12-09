@@ -43,7 +43,7 @@ export function roughOpts(value: unknown): RoughOptions & { noise_db: number } {
 
 export function speechAsset(tl: Timeline, id: unknown): Asset {
   const a = own(tl.assets, requiredString(id, "asset"));
-  if (!a?.path) throw new EditError(`no asset '${id}' in this project`, "not_found", "pass a project asset id, or use import_media first");
+  if (!a) throw new EditError(`no asset '${id}' in this project`, "not_found", "pass a project asset id, or use import_media first");
   if (a.kind !== "video" && a.kind !== "audio") throw new EditError(`asset '${id}' does not contain speech media`, "bad_type", "choose a local video or audio asset");
   return a;
 }
@@ -59,7 +59,7 @@ export function speechClip(tl: Timeline, id: unknown) {
 export type Cue = { id: string; start: number; end: number; text: string; from: number; to: number };
 export function makeCues(words: TranscriptWord[], duration: number): Cue[] {
   const out: Cue[] = [];
-  for (let i = 0; i < words.length && words[i].start < duration; ) {
+  for (let i = 0; i < words.length; ) {
     const from = i, start = words[i].start;
     let end = words[i].end;
     while (i + 1 < words.length && i - from < 15 && words[i + 1].start < duration && words[i + 1].end - start <= 6

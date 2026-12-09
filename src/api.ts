@@ -538,8 +538,7 @@ export async function roughCut(project: string | undefined, input: unknown, sign
   const sourceStyle = { ...style, max_silence: style.max_silence * speed, keep_silence: style.keep_silence * speed, breath: style.breath * speed };
   const path = p.abs(a.path), source = AN.transcriptIdentity(path), options = transcriptOpts(o);
   const { value: t } = await AN.cachedTranscript(p, path, options, signal, source);
-  const silences = await AN.transcriptSilences(p, path, sourceStyle.noise_db, sourceStyle.max_silence, signal);
-  if (AN.transcriptIdentity(path) !== source) throw new M.EditError("the transcript source changed during analysis", "stale_source", "rerun rough_cut for the current media");
+  const silences = await AN.transcriptSilences(p, path, source, sourceStyle.noise_db, sourceStyle.max_silence, signal);
   const mapped = clipWords(c, t.words), first = mapped.findIndex((w) => w.on), last = mapped.findLastIndex((w) => w.on);
   const sourceIn = M.parseTime(c.in ?? 0), sourceOut = sourceIn + M.clipDur(c) * speed;
   const candidates = detectCuts(t.words, Math.max(0, first), last,
@@ -577,7 +576,6 @@ export async function shortlistToOps(project: string | undefined, input: unknown
   const o = speechArgs(input, ["asset", "fingerprint", "selections", "track", "revision", "dry_run", ...speechFields], "shortlist_to_ops");
   const { revision, dry_run: dry = true, ...fields } = o;
   if (typeof dry !== "boolean") throw new M.EditError("dry_run must be true or false", "bad_arg", "omit dry_run to preview; set false to save with revision and author");
-  if (revision !== undefined) requireRevision(revision);
   const { results: [plan], ...result } = await apply(project, { op: "shortlist_to_ops", ...fields }, dry ? { dryRun: true, revision, signal } : { dryRun: false, revision, author, signal });
   return { ...result, ...plan };
 }
