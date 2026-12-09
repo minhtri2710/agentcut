@@ -208,6 +208,10 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 
 /* dialogs */
 .eform{display:flex;flex-direction:column;gap:12px;padding-top:12px}
+.publish-form{padding-right:4px;max-height:calc(100dvh - 170px);overflow:auto}
+.publish-form label{display:grid;gap:4px}
+.publish-form input,.publish-form textarea{box-sizing:border-box;width:100%;min-width:0;padding:6px}
+.publish-form .row2{align-items:end}
 .dactions{display:flex;gap:8px;justify-content:flex-end;padding-top:8px}
 #clist{margin:12px 0;padding-left:20px;font-family:var(--font-family-code)}
 .targ{display:flex;flex-direction:column;gap:6px}.tlabel{font-size:12px}

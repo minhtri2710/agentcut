@@ -32,6 +32,7 @@ Export:      render [-o out.mp4|.mov|.webm|.gif|.mp3|.wav|.png|.webp] [--start S
                     [--codec auto|h264|hevc|prores|prores_4444|vp9] [--alpha] [--subtitles] [--workers N] [--no-sheet]
              (the result has has_audio, contact_sheet in previews/ and loudness; a timeline with no audible clip gets no audio track)
              captions -o subs.srt|subs.vtt [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
+             publish-kit FILE|- [--quiet]  ·  export-outline FILE|-  (request JSON, see guide publish)
              export -o edit.fcpxml|edit.otio  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
@@ -155,6 +156,18 @@ async function readOps(file: string | undefined, inline: string | undefined) {
   return Array.isArray(data) ? data : data.ops ?? [data];
 }
 
+async function readExportRequest(cmd: string, pos: string[], flags: Record<string, any>) {
+  if (pos.length !== 1 || Object.keys(flags).some((k) => !["pretty", "project", ...(cmd === "publish-kit" ? ["quiet"] : [])].includes(k)))
+    throw new EditError(`expected ${cmd} FILE|-`, "usage", "put the request fields in a JSON file or on stdin, see agentcut guide publish");
+  const file = pos[0];
+  if (file !== "-" && !existsSync(file)) throw new EditError(`request file not found: ${file}`, "not_found", "pass a JSON file or '-' for stdin");
+  const chunks: Buffer[] = [];
+  if (file === "-") for await (const chunk of process.stdin) chunks.push(chunk);
+  const json = file === "-" ? Buffer.concat(chunks).toString("utf8") : readFileSync(file, "utf8");
+  try { return JSON.parse(json); }
+  catch (e: any) { throw new EditError(e.message, "bad_json", "pass valid request JSON; see agentcut guide publish"); }
+}
+
 /** The report of a stop that did not wait for the command to clean up (a second signal, or the grace time): its temporary files may remain. */
 const leftovers = (reason: EditError) => new EditError(reason.message, "aborted", "the command was stopped before it finished, so what it had made may remain: a render's scratch in .agentcut/tmp is removed by the next render, prepare or `agentcut cache prune`; a reserved or partly written output file stays beside the output path until you delete it");
 const SIGNAL_WRITE_MS = 500; // how long a second signal lets a result in flight finish
@@ -241,6 +254,8 @@ export async function main(argv = process.argv.slice(2)) {
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
       case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides }); break;
       case "captions": case "export-captions": res = api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined }); break;
+      case "publish-kit": res = await api.publishKit(P, await readExportRequest(cmd, pos, f), signal, progress); break;
+      case "export-outline": res = await api.exportOutline(P, await readExportRequest(cmd, pos, f)); break;
       case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
         progress }); break;
       case "audio": res = await api.audioCheck(P, { source: f.source ?? pos[0], spectrogram: f.spectrogram, start: f.start, end: f.end, width: num(f.width, "--width"), minSilence: num(f["min-silence"], "--min-silence"), out: f.output, signal }); break;

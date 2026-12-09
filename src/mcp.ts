@@ -13,7 +13,7 @@ import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
-import { declaredAuthor } from "./project.ts";
+import { declaredAuthor, requireRevision } from "./project.ts";
 import { removeLiveTemps } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
@@ -245,6 +245,28 @@ export function buildServer() {
     description: "Write the captions clips as a subtitle file (.srt or .vtt) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.",
     inputSchema: { project: P, output: z.string().optional().describe(".srt or .vtt path"), format: z.enum(["srt", "vtt"]).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
   }, wrap((a) => api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids })));
+  s.registerTool("publish_kit", {
+    description: "Build a local publish kit from one revision: MP4, PNG poster, user-reviewed post copy, manifest, optional sidecar subtitles and store-only ZIP. Never uploads. Output must be a new folder. Use render_status if the result is a job_id.",
+    inputSchema: z.looseObject({ project: P, revision: REV, output: z.string().optional(), wait_seconds: z.number().default(55),
+      copy: z.looseObject({ title: z.string(), description: z.string(), tags: z.array(z.string()) }),
+      poster: z.looseObject({ time: z.union([z.number(), z.string()]).optional(), text: z.string().optional(), preset: z.string().optional() }).optional(),
+      subtitles: z.enum(["srt", "vtt"]).optional(), zip: z.boolean().optional() }),
+  }, async ({ project: requested, wait_seconds, revision, ...o }, { signal }) => {
+    try {
+      const project = proj(requested);
+      requireRevision(revision);
+      const output = confine(o.output, "publish output");
+      return await waitJob(startJob("publish_kit", project, (progress, signal) => api.publishKit(project, { ...o, revision, output }, signal, progress)), wait_seconds, signal);
+    } catch (e) { return fail(e); }
+  });
+  s.registerTool("export_outline", {
+    description: "Map source transcript word anchors to edited timeline time and format YouTube chapters. Also reports removed anchors, unsupported clips, and whether YouTube chapter length rules are met.",
+    inputSchema: z.looseObject({ project: P, revision: REV, output: z.string().optional(), asset: z.string(),
+      chapters: z.array(z.looseObject({ title: z.string(), start: z.number(), end: z.number() })) }),
+  }, wrap(({ project, revision, ...o }) => {
+    requireRevision(revision);
+    return api.exportOutline(proj(project), { ...o, revision, output: confine(o.output, "outline output") });
+  }));
   s.registerTool("render_status", { description: "Status/result of a background job: render or prepare (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
     description: `Stop a running render or prepare job and wait until it has stopped: its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,

@@ -627,6 +627,30 @@ check("SSE reported the job", await waitJob(job.id));
     && (await raw(ex.url)).type === "video/webm", { status: ex.status, url: ex.url, qa: ex.result?.qa, error: ex.error });
 }
 
+{
+  const rev = (await api.info(dir)).revision;
+  const copy = { title: "Reviewed copy", description: "Local only", tags: ["publish"] };
+  const publish = async (body: Record<string, unknown>) => {
+    let job = (await jget("/api/publish-kit", { method: "POST", body })).j;
+    for (let i = 0; i < 600 && job.status === "running"; i++) { await Bun.sleep(100); job = (await jget(`/api/jobs/${job.id}`)).j; }
+    return job;
+  };
+  const stale = await publish({ revision: rev - 1, copy });
+  const unknown = await publish({ revision: rev, copy: { ...copy, views: 100 } });
+  const path = await publish({ revision: rev, copy, output: "../other" });
+  const zipField = await publish({ revision: rev, copy, zip: false });
+  check("publish panel API rejects stale revisions, unknown copy fields, caller paths and a zip choice", stale.error?.code === "conflict" && unknown.error?.code === "unknown_field"
+    && path.error?.code === "unknown_field" && zipField.error?.code === "unknown_field", [stale, unknown, path, zipField]);
+  check("  a publish job that fails is pushed over SSE as failed, with its error", await waitEvent((e) => e.event === "job" && e.data.id === stale.id && e.data.status === "failed" && e.data.error?.code === "conflict"), stale);
+  const kit = await publish({ revision: rev, copy, poster: { time: "0.25s" } });
+  check("  a running publish job pushes its progress over SSE", events.some((e) => e.event === "job" && e.data.id === kit.id && e.data.status === "running" && e.data.progress > 0),
+    events.filter((e) => e.event === "job" && e.data.id === kit.id).map((e) => [e.data.status, e.data.progress]));
+  const zip = kit.url && await raw(kit.url);
+  check("publish job yields a local ZIP download without changing the project", kit.status === "done" && kit.result.revision === rev
+    && kit.result.poster.time === 0.25 && /^\/files\/renders\/[^/]+\/publish-kit\.zip$/.test(kit.url)
+    && zip.type === "application/zip" && zip.body.readUInt32LE(0) === 0x04034b50 && (await api.info(dir)).revision === rev, kit);
+}
+
 // ---------------------------------------------------------------- not_prepared: hint + prepare job
 console.log("prepare");
 const fake = fakePath(join(tmp, "fake-uv"));

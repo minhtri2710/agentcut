@@ -3,8 +3,9 @@
 // Optional real roundtrip: AGENTCUT_OTIO_PY=/path/to/python (with `pip install opentimelineio otio-fcpx-xml-adapter`)
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, failures, ff, removeTmp } from "./harness.ts";
@@ -13,7 +14,7 @@ const tmp = mkdtempSync(join(tmpdir(), "agentcut-export-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
-const { resolve } = await import("../src/model.ts");
+const { EditError, resolve } = await import("../src/model.ts");
 const { Project } = await import("../src/project.ts");
 const { exportFcpxml, exportOtio, exportTimeline } = await import("../src/export.ts");
 const { loadCanvas } = await import("../src/canvas.ts");
@@ -343,6 +344,301 @@ console.log("caption sources and subtitle export");
     check("an unreadable srt is a named error with the path in the hint", (!holder || held === "ready") && lockErr?.code === "bad_media" && lockErr.hint?.includes(locked),
       { code: lockErr?.code, message: lockErr?.message, hint: lockErr?.hint, ...(holder && { held }) });
   }
+}
+
+console.log("local publish kit and chapters");
+{
+  const pub = join(tmp, "short-publish");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 1.03 },
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
+    { op: "add_captions", max_words: 1, words: [{ text: "Crossing", start: 0.5, end: 1.2 }, { text: "Beyond", start: 1.4, end: 1.8 }] },
+  ], { revision: c.revision });
+  for (const subtitles of ["srt", "vtt"] as const) {
+    const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, subtitles });
+    const sidecar = readFileSync(join(kit.output, `subtitles.${subtitles}`), "utf8"), sep = subtitles === "srt" ? "," : ".";
+    const video = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", join(kit.output, "video.mp4")], { encoding: "utf8" });
+    check(`publish ${subtitles} truncates a crossing cue at the encoded frame boundary and drops a later cue`, video.status === 0 && Number(video.stdout) === 1
+      && sidecar.includes(`00:00:00${sep}500 --> 00:00:01${sep}000\nCrossing`) && !sidecar.includes("Beyond"), sidecar);
+  }
+}
+{
+  const pub = join(tmp, "publish");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "add_clip", track: "main", src: A, in: 2, duration: 1, speed: 2 },
+    { op: "add_clip", track: "main", src: A, in: 0.5, duration: 1 },
+    { op: "add_captions", words: [{ text: "Caption", start: 0.15, end: 0.65 }] },
+  ], { revision: c.revision });
+  const p = new Project(pub);
+  const asset = p.load().tracks[0].clips[0].asset!;
+  const outline = { revision: edit.revision, asset, chapters: [
+    { title: "Moved later", start: 0.8, end: 1 }, { title: "Cut", start: 1.6, end: 1.8 }, { title: "Now first", start: 2.8, end: 3 },
+  ] };
+  const out = await api.exportOutline(pub, outline);
+  check("outline drops cut words, reorders surviving chapters and maps speed and trim", out.text === "0:00 Now first\n0:01 Moved later\n"
+    && out.chapters[0].word_time === 0.4 && out.chapters[1].word_time === 1.3 && out.removed.join() === "1" && !out.youtube_ready, out);
+  const req = { revision: edit.revision, output: join(tmp, "deliverable"), copy: { title: "Reviewed title", description: "", tags: ["one"] },
+    poster: { time: "250ms", text: "Poster", preset: "subtitle_box" }, subtitles: "vtt" as const, zip: true };
+  const stale = await api.publishKit(pub, { ...req, revision: c.revision }).catch((e) => e);
+  check("stale kit fails before writing any destination", stale.code === "conflict" && !existsSync(req.output), stale);
+  let concurrent: Promise<unknown> | undefined;
+  const kit = await api.publishKit(pub, req, undefined, () => {
+    concurrent ??= api.apply(pub, [{ op: "add_clip", track: "main", type: "color", color: "black", duration: 2 }], { revision: edit.revision });
+  });
+  await concurrent;
+  const manifest = JSON.parse(readFileSync(join(kit.output, "manifest.json"), "utf8"));
+  const video = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", join(kit.output, "video.mp4")], { encoding: "utf8" });
+  check("all kit artifacts use the accepted revision, even as a later edit lands", p.load().revision === edit.revision + 1 && manifest.revision === edit.revision
+    && manifest.poster.time === 0.25 && video.status === 0 && Number(video.stdout) === 2 && readFileSync(join(kit.output, "subtitles.vtt"), "utf8").includes("Caption"), manifest);
+  check("post copy is verbatim and poster is a PNG", JSON.stringify(JSON.parse(readFileSync(join(kit.output, "post-copy.json"), "utf8"))) === JSON.stringify(req.copy)
+    && readFileSync(join(kit.output, "poster.png")).subarray(1, 4).toString() === "PNG");
+  const zip = readFileSync(kit.zip!);
+  const names: string[] = [];
+  for (let d = zip.readUInt32LE(zip.length - 6); zip.readUInt32LE(d) === 0x02014b50;) {
+    const n = zip.readUInt16LE(d + 28), name = zip.toString("utf8", d + 46, d + 46 + n), l = zip.readUInt32LE(d + 42);
+    const b = l + 30 + zip.readUInt16LE(l + 26), size = zip.readUInt32LE(d + 24);
+    check(`ZIP stores ${name} byte-for-byte`, zip.readUInt16LE(d + 10) === 0 && zip.subarray(b, b + size).equals(readFileSync(join(kit.output, name))));
+    names.push(name); d += 46 + n;
+  }
+  check("ZIP contains exactly the manifest files in sorted order", names.join() === Object.values(manifest.files).sort().join(), names);
+  const exists = await api.publishKit(pub, { ...req, revision: p.load().revision }).catch((e) => e);
+  check("existing kit cannot be replaced or leave a staging directory", exists.code === "output_exists" && !readdirSync(tmp).some((n) => n.startsWith("deliverable.part-")), exists);
+}
+
+{
+  const pub = join(tmp, "muted-outline");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 36 },
+    { op: "add_clip", track: "voice", src: MU, in: 0, duration: 1, at: 0 },
+    { op: "add_clip", track: "voice", src: MU, in: 1, duration: 1, at: 12, muted: true },
+    { op: "add_clip", track: "music", src: MU, in: 2, duration: 1, at: 24 },
+    { op: "update_track", id: "music", muted: true },
+  ], { revision: c.revision });
+  const asset = new Project(pub).load().tracks.find((t) => t.id === "voice")!.clips[0].asset!;
+  const out = await api.exportOutline(pub, { revision: edit.revision, asset, chapters: [
+    { title: "Played", start: 0.1, end: 0.2 }, { title: "Muted clip", start: 1.1, end: 1.2 }, { title: "Muted track", start: 2.1, end: 2.2 },
+  ] });
+  check("muted audio-only clips and tracks cannot contribute outline chapters", out.text === "0:00 Played\n" && out.removed.join() === "1,2" && !out.youtube_ready, out);
+}
+
+{
+  const pub = join(tmp, "detached-outline");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const detached = await api.apply(pub, [
+    { op: "add_clip", track: "main", src: A, id: "speaker", duration: 2 },
+    { op: "detach_audio", id: "speaker", track: "voice" },
+  ], { revision: c.revision });
+  const tracks = new Project(pub).load().tracks;
+  const asset = tracks[0].clips[0].asset!, audio = tracks.find((t) => t.id === "voice")!.clips[0].id;
+  const shifted = await api.apply(pub, [{ op: "update_clip", id: audio, offset: 1 }], { revision: detached.revision });
+  const chapters = [{ title: "Speech", start: 0.8, end: 0.9 }];
+  const voice = await api.exportOutline(pub, { revision: shifted.revision, asset, chapters });
+  check("outline uses the shifted detached take when only the detached audio plays", voice.chapters.length === 1 && voice.chapters[0].word_time === 1.8, voice);
+  const switched = await api.apply(pub, [
+    { op: "update_track", id: "voice", muted: true },
+    { op: "update_clip", id: "speaker", muted: false },
+  ], { revision: shifted.revision });
+  const embedded = await api.exportOutline(pub, { revision: switched.revision, asset, chapters });
+  check("outline falls back to audible embedded audio even while the muted take remains linked", embedded.chapters.length === 1
+    && embedded.chapters[0].word_time === 0.8 && embedded.removed.length === 0, embedded);
+}
+
+{
+  const pub = join(tmp, "padded-poster");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 3 },
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
+    { op: "add_clip", track: "overlay", type: "shape", shape: "rect", fill: "red", size: [32, 32], x: 24, y: 24, until_end: true },
+  ], { revision: c.revision });
+  const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] },
+    poster: { time: 2, text: "Title", preset: "subtitle_box" } });
+  const frame = spawnSync("ffmpeg", ["-v", "error", "-ss", "2", "-i", join(kit.output, "video.mp4"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+  const img = await loadImage(readFileSync(join(kit.output, "poster.png")));
+  const ctx = createCanvas(img.width, img.height).getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const posterCorner = [...ctx.getImageData(24, 24, 1, 1).data].slice(0, 3);
+  const offset = 3 * (24 * img.width + 24), videoCorner = [...frame.stdout.subarray(offset, offset + 3)];
+  const rgba = ctx.getImageData(0, 0, img.width, img.height).data;
+  const hasTitleBox = rgba.some((v, i) => i % 4 === 0 && v === 255 && rgba[i + 1] === 214 && rgba[i + 2] === 10);
+  check("poster title does not extend an until_end layer into padded video", frame.status === 0 && videoCorner.join() === "0,0,0"
+    && posterCorner.join() === "0,0,0" && hasTitleBox, { posterCorner, videoCorner, hasTitleBox, ffmpegStatus: frame.status, ffmpegError: frame.stderr.toString() });
+}
+
+{ // zed: every field of a publish or outline request is checked before any work, with the field in error.path
+  const pub = join(tmp, "publish-requests"), built = (p: string) => readdirSync(join(p, "renders")).length > 0;
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [{ op: "add_clip", track: "music", src: MU, duration: 1 }, { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 }], { revision: c.revision });
+  const asset = new Project(pub).load().tracks.find((t) => t.clips.some((x) => x.asset))!.clips[0].asset!;
+  const copy = { title: "Reviewed", description: "", tags: [] as string[] }, base = { revision: edit.revision, copy };
+  const refused = async (f: () => Promise<unknown>) => { try { await f(); return { code: "ok" }; } catch (e: any) { return { code: e.code, path: e.path }; } };
+  const kits: [string, Record<string, unknown>, string, string?][] = [
+    ["an unknown request field", { ...base, views: 1 }, "unknown_field", "publish_kit.views"],
+    ["an unknown copy field", { ...base, copy: { ...copy, views: 1 } }, "unknown_field", "copy.views"],
+    ["copy that is not an object", { ...base, copy: "Reviewed" }, "bad_value", "copy"],
+    ["a blank title", { ...base, copy: { ...copy, title: "  " } }, "bad_value", "copy.title"],
+    ["a missing description", { ...base, copy: { title: "Reviewed", tags: [] } }, "bad_value", "copy.description"],
+    ["a blank tag", { ...base, copy: { ...copy, tags: ["ok", " "] } }, "bad_value", "copy.tags"],
+    ["an unknown poster field", { ...base, poster: { frame: 1 } }, "unknown_field", "poster.frame"],
+    ["a poster time that is neither seconds nor a timecode", { ...base, poster: { time: true } }, "bad_value", "poster.time"],
+    ["blank poster text", { ...base, poster: { text: " " } }, "bad_value", "poster.text"],
+    ["a poster preset with no poster text", { ...base, poster: { preset: "subtitle_box" } }, "bad_value", "poster.preset"],
+    ["an unknown poster preset", { ...base, poster: { text: "Title", preset: "no_such_preset" } }, "bad_value", "poster.preset"],
+    ["subtitles that are neither srt nor vtt", { ...base, subtitles: "ass" }, "bad_value", "subtitles"],
+    ["a zip that is not a boolean", { ...base, zip: "yes" }, "bad_value", "zip"],
+    ["no revision", { copy }, "missing_revision"],
+    ["an empty output", { ...base, output: "" }, "bad_value", "output"],
+    ["a poster time at the end of the timeline", { ...base, poster: { time: 1 } }, "bad_value"],
+    ["a negative poster time", { ...base, poster: { time: -0.5 } }, "bad_value"],
+    ["subtitles with no captions", { ...base, subtitles: "srt" }, "empty"],
+  ];
+  for (const [what, req, code, path] of kits) {
+    const r = await refused(() => api.publishKit(pub, req as any));
+    check(`publish_kit refuses ${what}: ${code}${path ? ` at ${path}` : ""}`, r.code === code && (!path || r.path === path), r);
+  }
+  const chapter = { title: "One", start: 0.1, end: 0.2 }, ol = { revision: edit.revision, asset, chapters: [chapter] };
+  const outlines: [string, Record<string, unknown>, string, string?][] = [
+    ["an unknown request field", { ...ol, format: "youtube" }, "unknown_field", "export_outline.format"],
+    ["no asset", { ...ol, asset: "" }, "bad_value", "asset"],
+    ["no chapters", { ...ol, chapters: [] }, "bad_value", "chapters"],
+    ["an unknown chapter field", { ...ol, chapters: [{ ...chapter, time: 0 }] }, "unknown_field", "chapters[0].time"],
+    ["a blank chapter title", { ...ol, chapters: [{ ...chapter, title: " " }] }, "bad_value", "chapters[0].title"],
+    ["a chapter that ends at its start", { ...ol, chapters: [{ ...chapter, end: 0.1 }] }, "bad_value", "chapters[0]"],
+    ["an asset the project does not have", { ...ol, asset: "a99" }, "not_found"],
+    ["no revision", { asset, chapters: [chapter] }, "missing_revision"],
+  ];
+  for (const [what, req, code, path] of outlines) {
+    const r = await refused(() => api.exportOutline(pub, req as any));
+    check(`export_outline refuses ${what}: ${code}${path ? ` at ${path}` : ""}`, r.code === code && (!path || r.path === path), r);
+  }
+  const blank = join(tmp, "publish-blank"), bc = api.create(blank, { width: 320, height: 180, fps: 12 });
+  const empty = await refused(() => api.publishKit(blank, { revision: bc.revision, copy }));
+  check("publish_kit of an empty timeline is code empty and writes nothing", empty.code === "empty" && !built(blank), empty);
+  const pj = join(pub, "project.json"), saved = readFileSync(pj, "utf8"), broken = JSON.parse(saved);
+  broken.tracks[0].clips[0].volume = 9;
+  writeFileSync(pj, JSON.stringify(broken));
+  const invalid = [await refused(() => api.publishKit(pub, base)), await refused(() => api.exportOutline(pub, ol))];
+  writeFileSync(pj, saved);
+  check("publish_kit and export_outline of an invalid project.json are invalid_timeline", invalid.every((r) => r.code === "invalid_timeline"), invalid);
+  const own = join(pub, "project.json");
+  const onSource = [await refused(() => api.publishKit(pub, { ...base, output: own })), await refused(() => api.exportOutline(pub, { ...ol, output: own }))];
+  check("publish_kit and export_outline over project.json are output_is_source, the file unchanged", onSource.every((r) => r.code === "output_is_source") && readFileSync(pj, "utf8") === saved, onSource);
+  const pending = await api.apply(pub, [{ op: "add_clip", track: "overlay", src: A, id: "framed", duration: 1, size: [90, 160] }, { op: "auto_reframe", id: "framed" }], { revision: edit.revision });
+  const unprepared = await refused(() => api.publishKit(pub, { revision: pending.revision, copy }));
+  check("publish_kit of a timeline with a pending vision request is not_prepared and writes nothing", unprepared.code === "not_prepared" && !built(pub), unprepared);
+  const stopped = new AbortController(), aside = join(tmp, "publish-stopped", "kit");
+  stopped.abort(new EditError("stopped by zed", "aborted"));
+  const early = await refused(() => api.publishKit(pub, { ...base, revision: pending.revision, output: aside }, stopped.signal));
+  check("publish_kit stopped before it starts is aborted and makes no folder", early.code === "aborted" && !existsSync(join(tmp, "publish-stopped")), early);
+}
+{ // zed: the default poster is the middle frame, and the poster title has no enter or exit animation
+  const pub = join(tmp, "publish-middle");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 1 },
+    { op: "add_clip", track: "main", type: "color", color: "white", duration: 1 },
+  ], { revision: c.revision });
+  let most = 0;
+  const kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, poster: { text: "Middle", preset: "subtitle_box" }, zip: true },
+    undefined, (d, n) => { most = Math.max(most, d / n); });
+  check("a kit's progress stops short of done while the files after the video (copy, manifest, ZIP) remain", most > 0.9 && most <= 0.95, most);
+  const img = await loadImage(readFileSync(join(kit.output, "poster.png")));
+  const ctx = createCanvas(img.width, img.height).getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const corner = [...ctx.getImageData(2, 2, 1, 1).data].slice(0, 3), rgba = ctx.getImageData(0, 0, img.width, img.height).data;
+  const box = rgba.some((v, i) => i % 4 === 0 && v === 255 && rgba[i + 1] === 214 && rgba[i + 2] === 10);
+  const manifest = JSON.parse(readFileSync(join(kit.output, "manifest.json"), "utf8"));
+  check("a poster with no time is the middle frame, its title fully shown, and the manifest names time, text and preset", kit.poster.time === 1 && corner.join() === "255,255,255" && box
+    && JSON.stringify(manifest.poster) === JSON.stringify({ time: 1, text: "Middle", preset: "subtitle_box" }), { poster: kit.poster, corner, box, manifest: manifest.poster });
+  check("  and the kit passes on the render's warnings (a timeline with no sound)", Array.isArray(kit.warnings) && (kit.warnings as string[]).some((w) => /no audible clips/.test(w)), kit.warnings);
+  const first = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, poster: { time: 0, text: "First", preset: "subtitle_box" } });
+  const img0 = await loadImage(readFileSync(join(first.output, "poster.png"))), ctx0 = createCanvas(img0.width, img0.height).getContext("2d");
+  ctx0.drawImage(img0, 0, 0);
+  const rgba0 = ctx0.getImageData(0, 0, img0.width, img0.height).data;
+  check("a poster at 0 s shows its title whole: the preset's enter animation is not drawn", rgba0.some((v, i) => i % 4 === 0 && v === 255 && rgba0[i + 1] === 214 && rgba0[i + 2] === 10));
+}
+{ // zed: a kit draws text in a font from the project's fonts/ folder, as a render does
+  const pub = join(tmp, "publish-font");
+  mkdirSync(join(pub, "fonts"), { recursive: true });
+  copyFileSync(join(import.meta.dir, "../node_modules/@astryxdesign/theme-neutral/fonts/figtree-latin-700-normal.woff2"), join(pub, "fonts", "Brand.woff2"));
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [ // long enough for more than one render worker: each worker process must find the project's fonts too
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 7 },
+    { op: "add_clip", track: "text", text: "Brand", font: "Figtree Light", at: 0, duration: 7 },
+  ], { revision: c.revision });
+  let kit: any;
+  try { kit = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] } }); } catch (e: any) { kit = { code: e.code, message: e.message }; }
+  check("publish_kit renders a font the project's fonts/ folder holds, in every render worker", !!kit.output && existsSync(join(kit.output, "video.mp4")), kit);
+}
+{ // zed: a kit's ZIP is a plain store-only ZIP32: CRC-32 per entry, a fixed date, the four-GiB limit, and a stop that reads as aborted
+  const { storeZip, tableCrc32 } = await import("../src/publish-zip.ts");
+  const zlib = await import("node:zlib");
+  const z = join(tmp, "zip-parts");
+  mkdirSync(z);
+  const body = Buffer.from(Array.from({ length: 300_000 }, (_, i) => (i * 31 + (i >> 9)) & 255));
+  writeFileSync(join(z, "b.bin"), body); writeFileSync(join(z, "a.txt"), "first\n");
+  await storeZip(z, ["b.bin", "a.txt"], join(z, "out.zip"));
+  const zip = readFileSync(join(z, "out.zip")), entries: { name: string; crc: number; date: number; flags: number; ok: boolean }[] = [];
+  for (let d = zip.readUInt32LE(zip.length - 6); zip.readUInt32LE(d) === 0x02014b50;) {
+    const n = zip.readUInt16LE(d + 28), name = zip.toString("utf8", d + 46, d + 46 + n), l = zip.readUInt32LE(d + 42), b = l + 30 + zip.readUInt16LE(l + 26);
+    const data = zip.subarray(b, b + zip.readUInt32LE(d + 24));
+    entries.push({ name, crc: zip.readUInt32LE(d + 16), date: zip.readUInt16LE(d + 14), flags: zip.readUInt16LE(d + 8),
+      ok: data.equals(readFileSync(join(z, name))) && zip.readUInt32LE(d + 16) === (zlib.crc32 ?? tableCrc32)(data) && zip.readUInt16LE(l + 12) === 33 });
+    d += 46 + n;
+  }
+  const unzip = spawnSync("unzip", ["-t", join(z, "out.zip")], { encoding: "utf8" });
+  check("storeZip entries carry the CRC-32 of their bytes, the 1980-01-01 date and only the data-descriptor flag, and unzip tests the archive clean", entries.length === 2 && entries.every((e) => e.ok && e.date === 33 && e.flags === 8)
+    && (unzip.error !== undefined || (unzip.status === 0 && /No errors/.test(unzip.stdout))), { entries, unzip: unzip.error ? "no unzip" : unzip.stdout.slice(-200) });
+  check("the table CRC-32 (Node 22.0/22.1, no zlib.crc32) matches zlib's, also continued across chunks", tableCrc32(Buffer.alloc(0)) === 0
+    && tableCrc32(body.subarray(70_000), tableCrc32(body.subarray(0, 70_000))) === (zlib.crc32 ? zlib.crc32(body) : tableCrc32(body)) && tableCrc32(Buffer.from("123456789")) === 0xcbf43926);
+  const big = join(z, "huge.bin"), fd = openSync(big, "w");
+  try { ftruncateSync(fd, 2 ** 32); } finally { closeSync(fd); }
+  let large: any;
+  try { await storeZip(z, ["huge.bin"], join(z, "huge.zip")); } catch (e) { large = e; }
+  rmSync(big);
+  check("a kit past the ZIP32 limit is too_large before any byte is written", large?.code === "too_large" && !existsSync(join(z, "huge.zip")), large);
+  writeFileSync(join(z, "c.bin"), Buffer.alloc(64 << 20, 1));
+  const stop = new AbortController();
+  const zipping = storeZip(z, ["c.bin", "a.txt"], join(z, "stopped.zip"), stop.signal);
+  setImmediate(() => stop.abort(new EditError("stopped by zed", "aborted")));
+  let stopped: any;
+  try { await zipping; } catch (e) { stopped = e; }
+  check("a ZIP stopped mid-file rejects with the stop's own reason (code aborted), so a cancelled job reads as cancelled", stopped?.code === "aborted" && stopped.message === "stopped by zed", { code: stopped?.code, name: stopped?.name, message: stopped?.message });
+  let exists: any;
+  try { await storeZip(z, ["a.txt"], join(z, "out.zip")); } catch (e) { exists = e; }
+  check("storeZip never writes over a file at its output name", exists?.code === "EEXIST" && readFileSync(join(z, "out.zip")).equals(zip), exists?.code);
+}
+{ // zed: chapter titles, the hour clock, the 10-second rule, chapters past the end, same-second words and an outline file
+  const pub = join(tmp, "outline-rules");
+  const c = api.create(pub, { width: 320, height: 180, fps: 12 });
+  const edit = await api.apply(pub, [
+    { op: "set_settings", duration: 36 },
+    { op: "add_clip", track: "voice", src: MU, in: 0, duration: 1, at: 2 },
+    { op: "add_clip", track: "voice", src: MU, in: 1, duration: 1, at: 12 },
+    { op: "add_clip", track: "voice", src: MU, in: 2, duration: 1, at: 24 },
+    { op: "add_clip", track: "music", src: MU, id: "back", in: 3, duration: 1, at: 30, reverse: true },
+  ], { revision: c.revision });
+  const asset = new Project(pub).load().tracks.find((t) => t.id === "voice")!.clips[0].asset!;
+  const chapters = [{ title: "  Opening   words ", start: 0.2, end: 0.3 }, { title: "Twelve", start: 1.2, end: 1.3 }, { title: "Same second", start: 1.5, end: 1.6 }, { title: "Twenty four", start: 2.2, end: 2.3 }];
+  const file = join(tmp, "chapters.txt");
+  const ready = await api.exportOutline(pub, { revision: edit.revision, asset, chapters, output: file });
+  check("three chapters ten seconds apart are YouTube-ready: the first at 0:00, titles single-spaced, a same-second word dropped with a warning, a reversed clip unmapped, the text written to the file",
+    ready.youtube_ready && ready.text === "0:00 Opening words\n0:12 Twelve\n0:24 Twenty four\n" && readFileSync(file, "utf8") === ready.text && ready.output === file
+    && ready.removed.length === 0 && ready.unmapped.join() === "back" && ready.warnings.length === 1 && /1 additional chapter occurrence/.test(ready.warnings[0]), ready);
+  const short = await api.apply(pub, [{ op: "set_settings", duration: 30 }], { revision: edit.revision });
+  const tight = await api.exportOutline(pub, { revision: short.revision, asset, chapters: [chapters[0], chapters[1], chapters[3]] });
+  check("a last chapter shorter than ten seconds is not YouTube-ready", !tight.youtube_ready && tight.chapters.length === 3 && /YouTube requires/.test(tight.warnings[0]), tight);
+  const cutShort = await api.apply(pub, [{ op: "set_settings", duration: 13 }], { revision: short.revision });
+  const past = await api.exportOutline(pub, { revision: cutShort.revision, asset, chapters: [chapters[0], chapters[1], chapters[3]] });
+  check("a chapter word after the end of the timeline is removed", past.text === "0:00 Opening words\n0:12 Twelve\n" && past.removed.join() === "2", past);
+  const hour = await api.apply(pub, [{ op: "set_settings", duration: 3700 }, { op: "add_clip", track: "voice", src: MU, in: 5, duration: 1, at: 3600 }], { revision: cutShort.revision });
+  const late = await api.exportOutline(pub, { revision: hour.revision, asset, chapters: [chapters[0], { title: "Hour mark", start: 5.2, end: 5.3 }] });
+  check("a chapter past an hour is stamped h:mm:ss", late.text === "0:00 Opening words\n1:00:00 Hour mark\n", late.text);
+  const gone = await api.exportOutline(pub, { revision: hour.revision, asset, chapters: [{ title: "Never played", start: 9.2, end: 9.3 }] }).catch((e) => e);
+  check("an outline whose words all fell out of the edit is code empty", gone.code === "empty", gone);
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);

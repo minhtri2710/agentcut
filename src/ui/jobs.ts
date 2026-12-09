@@ -1,4 +1,4 @@
-import { api } from "./api.ts";
+import { api, stamped } from "./api.ts";
 import { t } from "./i18n.ts";
 import { droppedNote, fail, show } from "./messages.ts";
 import { $, changed, st } from "./state.ts";
@@ -35,8 +35,15 @@ export function startSheet() {
   api("/api/sheet", { count: 12 }).then((r) => { st.out = { sheet: r.url }; }, fail).then(() => { st.sheeting = false; changed(); });
 }
 
+export function startPublish(opts: Dict) {
+  st.publish = "starting"; changed();
+  stamped("/api/publish-kit", opts).then((j) => { st.publish = j as Job; settle(j as Job); }, (e) => { st.publish = null; changed(); fail(e); });
+}
+
 function onJob(j: Job) {
-  if (j.id === st.prepJob) {
+  if (st.publish && st.publish !== "starting" && j.id === st.publish.id) {
+    st.publish = j; changed();
+  } else if (j.id === st.prepJob) {
     if (j.status === "running") { st.prep = j; changed(); return; }
     st.prepJob = null; st.prep = null;
     // a missing model is downloaded only after a click in the dialog (st.consent): Cancel and Escape show the failure instead, and nothing retries by itself

@@ -2,6 +2,15 @@
 // Zero external imports: tests/launchers.ts runs `bun run docs` in a tree without node_modules.
 
 export const GUIDE_TOPICS: Record<string, string> = {
+  publish: `
+## Local publish kit and YouTube chapters
+Tools take the current project revision; if stale, reload and review before retrying. Neither tool edits the timeline, creates a history entry, or uploads anything.
+- publish_kit: {"revision":4,"copy":{"title":"Workshop tour","description":"A walk through the workshop","tags":["woodworking"]},"poster":{"time":"00:03.1","text":"Workshop tour","preset":"title_bold"},"subtitles":"vtt","zip":true}
+  Use explicit or user-reviewed copy; do not invent metrics. Omit poster.time for the middle frame, poster.text for no overlay, and subtitles to leave out the sidecar. Subtitles are srt or vtt and need timeline captions. Output defaults to a new folder in renders/; an explicit output must be a new folder. ZIP is store-only (under 4 GiB), named publish-kit.zip inside the folder. Use render_status if MCP returns a job_id.
+- export_outline: {"revision":4,"asset":"a1","chapters":[{"title":"Tools","start":13.2,"end":13.5}]}
+  Use the start/end of each title's first transcript word in source seconds (from transcribe), not timeline seconds. Uses the existing played cut mapping: forward constant-speed clips; unsupported clips are reported in unmapped, cut words in removed. A reused word can produce more than one chapter. The first title starts at 0:00; subsequent times are floored to whole seconds, and duplicates in a second are omitted. Check youtube_ready (at least three chapters, each at least ten seconds). Copy text into the post description or supply output for a text file.
+- CLI equivalents: agentcut publish-kit FILE|- and agentcut export-outline FILE|- take the same request as JSON (use -p to select the project; MCP's project and wait_seconds are not request-file fields). The web editor's Export → Publish kit uses the revision on screen; only click Build when the copy is ready.
+`.trim(),
   "pro-edit": `
 ## Pro editing (Final Cut style)
 {"op":"detach_audio","id":"vid2"}                  video audio -> its own clip on the 'dialogue' track, connected (stays in sync)
@@ -114,7 +123,7 @@ AgentCut is a video editor you drive with JSON (CapCut/Final Cut feature set, no
 project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **preview frames / contact sheets**, export with
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
-For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topic>\` (CLI):
+For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topic>\` (CLI), including \`publish\` (local kits and YouTube chapters):
 \`pro-edit\` (J/L-cuts, slip/roll/slide, compounds) · \`audio\` (EQ/compressor/denoise/stems/TTS/beats) · \`captions\` (transcribe/SRT/VTT) · \`color\` (looks/HDR/BT.709/scopes) · \`vision\` (auto_reframe/remove_background/track_to/prepare/cache) · \`ui\` (human co-editing/revision/author/handoff) · \`vocabulary\` (all preset/effect/mask names) · \`all\`.
 
 ## Mental model
@@ -146,6 +155,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
    - Formats by extension: \`.mp4\` (h264|hevc), \`.mov\` (ProRes; transparent bg \`"#00000000"\` -> ProRes 4444 alpha), \`.webm\` (VP9, alpha ok), \`.mkv\`, \`.gif\`, audio-only \`.wav/.mp3/.m4a/.flac\`, or still frame \`.png/.webp\` at \`start\`.
    - Human hand-off: \`export_timeline\` (\`.fcpxml\` or \`.otio\`); pass \`skipped\` and \`approximated\` to the editor.
 6. Fix with \`update_clip\` / \`trim_clip\` / \`undo\`. Moved/replaced media: \`relink_asset\` (same kind only; returns \`changed\` + \`recheck\`). Looping is refused on non-seek-before formats (remux \`.ts/.m2ts/.mpg\` to mp4/mkv) and cannot be combined with \`reverse\`.
+7. Local publishing: \`publish_kit\` packages one revision with video, poster, reviewed copy, and optional subtitles/ZIP. \`export_outline\` maps source words to edited YouTube chapter times. See \`guide publish\`; nothing uploads.
 
 ## Ops cheat-sheet
 {"op":"add_clip","track":"main","src":"/abs/clip.mp4","in":2,"duration":4,"transition":"crossfade"}

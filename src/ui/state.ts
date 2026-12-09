@@ -28,6 +28,7 @@ export const st = {
   playing: false, // the play draft is shown in <video>
   rendering: false,
   exporting: false, // the export dialog is open
+  publish: null as Job | "starting" | null,
   template: null as string | null, // the template whose dialog is open
   sheeting: false,
   out: null as Out | null,

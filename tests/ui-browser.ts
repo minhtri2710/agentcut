@@ -993,6 +993,58 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("  and in a browser that can, it offers View in editor", await until("hevc playable", `!!$("view-output") && $("out").textContent.indexOf("does not support HEVC playback") < 0`),
       await js(`[!!$("view-output"), window.__hvcAsked]`));
   }
+  {
+    await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    // the playhead at the end (a poster there would be past the last frame): the timeline is long here, so it is zoomed all the way out (Home on
+    // the zoom slider) to bring its end into view, clicked past the end, and zoomed back
+    const zoomWas = Number(await js(zoomPps));
+    await js(`$("zoom").focus()`);
+    await press("Home", "Home", 36);
+    await js(`$("scroll").scrollLeft = 0`);
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 2);
+    await zoomTo(zoomWas);
+    await click("#exportb");
+    await pick(`$("export-mode")`, "Publish kit");
+    check("publish panel offers no Build until a title is entered", await until("build off", `__off("publish-build")`));
+    await typeIn(`$("publish-title")`, "Reviewed in browser");
+    await typeIn(`$("publish-tags")`, "local, video");
+    await click("#poster-playhead");
+    check("publish panel picks the current playhead and fits inside the viewport", await js(`$("poster-time").value !== "" && $("export").getBoundingClientRect().bottom <= innerHeight`));
+    check("  a playhead at the end gives the last frame's time, inside the timeline", await js(`(function(){var v = parseFloat($("poster-time").value), d = parseFloat($("dur").textContent); return v < d && v > d - 0.05;})()`),
+      await js(`[$("poster-time").value, $("dur").textContent]`));
+    await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await until("publish closed", `!$("export").open`);
+    await click("#exportb");
+    check("publish draft survives Escape and reopening the dialog", await until("publish draft", `$("publish-title")?.value === "Reviewed in browser" && $("publish-tags").value === "local, video"`));
+    await typeIn(`$("poster-time")`, "0.25s");
+    const said = `[].map.call($("export").querySelectorAll('[role="status"]'), function (s) { return s.textContent; }).join(" ")`; // the design system's buttons have a status node too
+    await js(`window.__fetch = window.fetch; window.fetch = function (u, o) { return u === "/api/publish-kit" ? Promise.resolve(new Response(JSON.stringify({ ok: false, error: { code: "busy", message: "refused for zed" } }))) : window.__fetch(u, o); }`);
+    await click("#publish-build");
+    check("a publish the server refuses at once shows why, and Build is offered again", await until("start refused", `$("msg").textContent.indexOf("refused for zed") >= 0 && !__off("publish-build") && !$("publish-progress")`),
+      await js(`[$("msg").textContent, __off("publish-build")]`));
+    await js(`window.fetch = window.__fetch`);
+    await pick(`$("publish-subtitles")`, "VTT");
+    await click("#publish-build");
+    check("a VTT sidecar is asked for, and with no captions the job's error shows in the panel", await until("sidecar error", `${said}.indexOf("no caption cues") >= 0`, 60_000), await js(said));
+    await pick(`$("publish-subtitles")`, "None");
+    await click("#publish-build");
+    check("while a kit builds, its progress shows and Build is off", await until("building", `!!$("publish-progress") && __off("publish-build")`, 30_000));
+    // Cancel is offered once the server has answered with the running job (the progress shows from the click on)
+    const cancelButton = `[].filter.call($("export").querySelectorAll("button"), function (b) { return b.textContent.trim() === "Cancel"; })[0]`;
+    check("  and once the job runs, the panel offers Cancel", await until("cancel offered", `!!${cancelButton}`, 30_000));
+    await js(`${cancelButton}.click()`);
+    check("  and Cancel stops the job: the panel says it was cancelled and Build is offered again", await until("publish cancelled", `${said}.indexOf("cancelled") >= 0 && !$("publish-progress") && !__off("publish-build")`, 30_000), await js(said));
+    await click("#publish-build");
+    check("publish panel links the completed local ZIP for download", await until("publish download", `$("publish-download")?.hasAttribute("download") && $("publish-download").href.endsWith("/publish-kit.zip")`, 120_000));
+    const kitDir = join(dir, decodeURIComponent(String(await js(`$("publish-download").getAttribute("href")`))).replace(/^\/files\//, "").replace(/\/publish-kit\.zip$/, ""));
+    const sent = existsSync(kitDir) ? { copy: JSON.parse(readFileSync(join(kitDir, "post-copy.json"), "utf8")), manifest: JSON.parse(readFileSync(join(kitDir, "manifest.json"), "utf8")) } : { kitDir };
+    check("  the kit carries the panel's title, its tags split at commas, the poster time typed, and no sidecar", (sent as any).copy?.title === "Reviewed in browser" && JSON.stringify((sent as any).copy?.tags) === '["local","video"]'
+      && (sent as any).manifest?.poster.time === 0.25 && !(sent as any).manifest?.files.subtitles, sent);
+    await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await viewport(1440);
+  }
   console.log("review and history panels");
   {
     await viewport(1024, 768);

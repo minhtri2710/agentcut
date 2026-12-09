@@ -5,7 +5,7 @@
 // Run: bun tests/writes.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fakeBin } from "./fake-bin.ts";
 import { EditError } from "../src/model.ts";
@@ -879,6 +879,37 @@ process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: af
   const j = (() => { try { return JSON.parse(r.stdout); } catch { return null; } })();
   check("history() during a blocked save does not recreate redo/, so rollback keeps redo entries intact",
     j?.errCode === "not_writable" && j.redoDirDuringWrite === false && j.redoAfter === 1, { j, status: r.status, err: r.stderr.slice(-300) });
+}
+
+{ // zed: writeNewDir (publish kits) builds a private folder out of sight and publishes it by one rename, never over anything at the name
+  const base = join(tmp, "new-dirs"); mkdirSync(base);
+  const made = (dir: string) => readdirSync(dirname(dir)).filter((n) => n.startsWith(basename(dir) + ".part-"));
+  const taken = join(base, "taken"); mkdirSync(taken);
+  let calls = 0;
+  const before = await code(() => S.writeNewDir(taken, async () => { calls++; }, base));
+  check("writeNewDir onto an existing name is output_exists before any work, and stages nothing", before === "output_exists" && calls === 0 && made(taken).length === 0, { before, calls, left: made(taken) });
+  const raced = join(base, "raced");
+  const after = await code(() => S.writeNewDir(raced, async (temp) => { writeFileSync(join(temp, "kit.txt"), "kit"); mkdirSync(raced); writeFileSync(join(raced, "theirs.txt"), "theirs"); }, base));
+  check("a folder made at the name while the kit builds is output_exists, theirs is unchanged, and the staging is removed", after === "output_exists" && readdirSync(raced).join() === "theirs.txt" && made(raced).length === 0, { after, left: made(raced) });
+  const failed = join(base, "failed");
+  const fail = await code(() => S.writeNewDir(failed, async (temp) => { writeFileSync(join(temp, "half.txt"), "half"); throw new EditError("zed's build failed", "encode_failed"); }, base));
+  check("a build that fails leaves neither the folder nor its staging", fail === "encode_failed" && !existsSync(failed) && made(failed).length === 0, { fail, left: made(failed) });
+  const stopped = join(base, "stopped");
+  let staged = "", gone = false;
+  await code(() => S.writeNewDir(stopped, async (temp) => { staged = temp; S.removeLiveTemps(Date.now()); gone = !existsSync(temp); throw new EditError("stopped", "aborted"); }, base));
+  check("a stopping server removes a kit's staging folder while it builds (removeLiveTemps)", staged !== "" && gone, { staged, gone });
+  const done = join(base, "done");
+  await S.writeNewDir(done, async (temp) => { writeFileSync(join(temp, "kit.txt"), "kit"); }, base);
+  check("a built kit is published whole at its name, with no staging left", readFileSync(join(done, "kit.txt"), "utf8") === "kit" && made(done).length === 0);
+  if (process.platform !== "win32") check("  and the folder is private to its owner (0700)", (lstatSync(done).mode & 0o777) === 0o700, (lstatSync(done).mode & 0o777).toString(8));
+  if (process.platform === "darwin" && process.getuid?.() !== 0) {
+    // an ACL that refuses new folders but not files: the folder check before the staging folder is made refuses it
+    const acl = join(base, "acl"); mkdirSync(acl);
+    const deny = spawnSync("chmod", ["+a", `${userInfo().username} deny add_subdirectory`, acl], { encoding: "utf8" });
+    let refused: any;
+    try { await S.writeNewDir(join(acl, "kit"), async () => {}, base); } catch (e) { refused = e; } finally { spawnSync("chmod", ["-N", acl]); }
+    check("a folder whose ACL refuses new folders is not_writable naming it", deny.status === 0 && refused?.code === "not_writable" && refused.message.includes(acl), { deny: deny.stderr, code: refused?.code, message: refused?.message });
+  }
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);

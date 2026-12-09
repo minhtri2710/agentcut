@@ -4,7 +4,7 @@ AgentCut is a video editor you drive with JSON (CapCut/Final Cut feature set, no
 project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **preview frames / contact sheets**, export with
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
-For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI):
+For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI), including `publish` (local kits and YouTube chapters):
 `pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/prepare/cache) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 ## Mental model
@@ -36,6 +36,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
    - Formats by extension: `.mp4` (h264|hevc), `.mov` (ProRes; transparent bg `"#00000000"` -> ProRes 4444 alpha), `.webm` (VP9, alpha ok), `.mkv`, `.gif`, audio-only `.wav/.mp3/.m4a/.flac`, or still frame `.png/.webp` at `start`.
    - Human hand-off: `export_timeline` (`.fcpxml` or `.otio`); pass `skipped` and `approximated` to the editor.
 6. Fix with `update_clip` / `trim_clip` / `undo`. Moved/replaced media: `relink_asset` (same kind only; returns `changed` + `recheck`). Looping is refused on non-seek-before formats (remux `.ts/.m2ts/.mpg` to mp4/mkv) and cannot be combined with `reverse`.
+7. Local publishing: `publish_kit` packages one revision with video, poster, reviewed copy, and optional subtitles/ZIP. `export_outline` maps source words to edited YouTube chapter times. See `guide publish`; nothing uploads.
 
 ## Ops cheat-sheet
 {"op":"add_clip","track":"main","src":"/abs/clip.mp4","in":2,"duration":4,"transition":"crossfade"}
