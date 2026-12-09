@@ -9,7 +9,15 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
   return n;
 });
 const MAX = 0xffffffff;
-const FLAGS = 0x808; // UTF-8 and a data descriptor following the streamed content
+const FLAGS = 0x008; // a data descriptor follows the streamed content (the entry names are the kit's fixed ASCII names: no UTF-8 flag)
+
+/** CRC-32 of `b` continuing from `crc`, by table: what zlib.crc32 computes, for Node 22.0 and 22.1 (engines >= 22), which lack it. */
+export function tableCrc32(b: Uint8Array, crc = 0) {
+  crc ^= MAX;
+  for (let i = 0; i < b.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ b[i]) & 255];
+  return (crc ^ MAX) >>> 0;
+}
+const crc32 = zlib.crc32 ?? tableCrc32;
 
 /** Write a ZIP32 archive into a private staging folder. The only buffered metadata is the central directory. */
 export async function storeZip(dir: string, names: string[], out: string, signal?: AbortSignal) {
@@ -24,7 +32,6 @@ export async function storeZip(dir: string, names: string[], out: string, signal
     const directory: Buffer[] = [];
     let offset = 0, centralSize = 0;
     for (const { path, name, size } of files) {
-      signal?.throwIfAborted();
       const local = Buffer.alloc(30);
       local.writeUInt32LE(0x04034b50);
       local.writeUInt16LE(20, 4);
@@ -37,12 +44,7 @@ export async function storeZip(dir: string, names: string[], out: string, signal
       yield name;
       let crc = 0;
       for await (const b of createReadStream(path, { highWaterMark: 256 * 1024, signal })) {
-        if (zlib.crc32) crc = zlib.crc32(b, crc);
-        else {
-          crc ^= MAX;
-          for (let i = 0; i < b.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ b[i]) & 255];
-          crc = (crc ^ MAX) >>> 0;
-        }
+        crc = crc32(b, crc);
         yield b;
       }
       const descriptor = Buffer.alloc(16);
@@ -75,5 +77,7 @@ export async function storeZip(dir: string, names: string[], out: string, signal
     end.writeUInt32LE(offset, 16);
     yield end;
   }
-  await pipeline(archive(), createWriteStream(out, { flags: "wx" }), { signal });
+  // a stop rejects the pipeline with a generic AbortError: report the stop's own reason (code aborted), so a cancelled job reads as cancelled
+  try { await pipeline(archive(), createWriteStream(out, { flags: "wx" }), { signal }); }
+  catch (e) { signal?.throwIfAborted(); throw e; }
 }

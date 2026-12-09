@@ -82,14 +82,12 @@ export async function publishKit(p: Project, o: PublishRequest, signal?: AbortSi
     await loadCanvas();
     const { renderVideo } = await import("./encode.ts");
     writeFile(join(temp, files.poster), await renderPoster(draw, p.root, time, duration, poster), p.root);
-    signal?.throwIfAborted();
     const video = await renderVideo(draw, p.root, join(temp, files.video), { signal, progress: progress && ((d, n) => progress(d * 0.95, n)), fontDirs: [join(p.root, "fonts")] });
     warnings = video.warnings;
     writeFile(join(temp, files.copy), JSON.stringify({ title, description, tags }, null, 2) + "\n", p.root);
     if (subtitle) writeFile(join(temp, `subtitles.${subtitle}`), formatCues(cues, subtitle), p.root);
     writeFile(join(temp, files.manifest), JSON.stringify(manifest, null, 2) + "\n", p.root);
     if (o.zip) await storeZip(temp, Object.values(files), join(temp, "publish-kit.zip"), signal);
-    signal?.throwIfAborted();
   }, p.root);
   return { output, ...manifest, ...(o.zip ? { zip: join(output, "publish-kit.zip") } : {}), ...(warnings ? { warnings } : {}) };
 }
