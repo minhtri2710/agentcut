@@ -1,9 +1,9 @@
 // Compound clips: make_compound / expand_compound must not change what renders (frames + audio mix).
 // Run: bun tests/compound.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import type { Timeline } from "../src/model.ts";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
@@ -19,6 +19,7 @@ const { speedIntegral } = await import("../src/anim.ts");
 const raw = (file: string, fmt: string[]) => spawnSync("ffmpeg", ["-v", "error", "-i", file, ...fmt, "-"], { maxBuffer: 1 << 28 }).stdout as Buffer;
 const meanDiff = (a: Buffer, b: Buffer) => { if (a.length !== b.length || !a.length) return Infinity; let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
 async function rejects(f: () => Promise<unknown>, code: string) { try { await f(); return false; } catch (e: any) { return e.code === code; } }
+async function rejectsWith(f: () => Promise<unknown>) { try { await f(); return "ok"; } catch (e: any) { return String(e.code); } }
 
 const M = await import("../src/model.ts");
 const m = join(tmp, "media");
@@ -496,6 +497,101 @@ console.log("retimed compound: the warning names only what plays now but is not 
   if (expandedPicture) await applyLatest(dest, [{ op: "update_clip", id: expandedPicture.id, set: { opacity: 0.8 } }]);
   check("regrouping an expanded template with no home-track member gets the same error as a moved compound",
     await rejects(() => applyLatest(dest, [{ op: "make_compound", from: compound }]), "home_track_empty"));
+}
+
+{ // save_template / insert_template guards, what a snapshot keeps and drops, and where its media paths point
+  const src = join(tmp, "tpl-guards-src"), dst = join(tmp, "tpl-guards-dst");
+  api.create(src, { width: 160, height: 90 }); api.create(dst, { width: 160, height: 90 });
+  const inDst = join(dst, "media"); // media inside the destination project: an insert stores it relative, as an import does (a path outside stays absolute)
+  mkdirSync(inDst, { recursive: true });
+  copyFileSync(join(m, "a.mp4"), join(inDst, "a.mp4")); copyFileSync(join(m, "bed.wav"), join(inDst, "bed.wav"));
+  const clipSrc = join(inDst, "a.mp4"), bed = join(inDst, "bed.wav");
+  await applyLatest(src, [
+    { op: "add_clip", id: "v1", track: "main", src: clipSrc, duration: 1 },
+    { op: "add_clip", id: "v2", track: "main", src: clipSrc, in: 1, duration: 1, transition: "crossfade" },
+    { op: "detach_audio", id: "v1" },
+    { op: "add_clip", id: "lbl", track: "text", type: "color", color: "red", attach_to: "v2", offset: 0.1, duration: 0.3 },
+    { op: "add_clip", id: "fol", track: "overlay", type: "color", color: "blue", at: 0.2, match_duration: "v1" },
+    { op: "add_clip", id: "wm", track: "overlay", type: "color", color: "white", size: [10, 10], at: 0, until_end: true },
+    { op: "add_clip", id: "vo", track: "voice", src: bed, attach_to: "v1", duration: 0.5 },
+    { op: "add_clip", id: "late", track: "overlay", type: "color", color: "green", at: 5, duration: 1 },
+    { op: "update_track", id: "music", set: { volume: 0.5 } },
+    { op: "add_clip", id: "bed", track: "music", src: bed, at: 0, duration: 2 },
+  ]);
+  const saveErr = (a: object) => rejectsWith(() => applyLatest(src, [{ op: "save_template", ...a }]));
+  const insErr = (a: object) => rejectsWith(() => applyLatest(dst, [{ op: "insert_template", ...a }], { dryRun: true }));
+  const saveCodes = [await saveErr({ name: " ", ids: ["v1"] }), await saveErr({ name: "x".repeat(121), ids: ["v1"] }), await saveErr({ name: "x", ids: ["v1"], start: 0, end: 1 }),
+    await saveErr({ name: "x", start: 0 }), await saveErr({ name: "x", ids: [] }), await saveErr({ name: "x", ids: [" "] }), await saveErr({ name: "x", start: 0, end: 99 }),
+    await saveErr({ name: "x", start: 1, end: 1 })];
+  check("save_template refuses a blank or long name, ids with a range or a half range, an empty or blank id list, and a range outside the timeline",
+    JSON.stringify(saveCodes) === JSON.stringify(["bad_value", "bad_value", "bad_arg", "bad_arg", "bad_value", "bad_value", "bad_range", "bad_range"]), saveCodes);
+  const gap = join(tmp, "tpl-gap");
+  api.create(gap, { width: 160, height: 90 });
+  await applyLatest(gap, [col("overlay", "g1", "red", { at: 0, duration: 1 }), col("overlay", "g2", "red", { at: 3, duration: 1 })]);
+  check("a range that overlaps no clip saves nothing (empty)", await rejectsWith(() => applyLatest(gap, [{ op: "save_template", name: "Gap", start: 1.5, end: 2.5 }])) === "empty");
+
+  const read = (id: string) => JSON.parse(readFileSync(join(tmp, "home", "templates", id + ".json"), "utf8"));
+  const shape = (id: string) => read(id).clip.tracks.map((t: any) => [t.id, t.clips.map((c: any) => [c.id, !!c.transition, c.attach_to ?? null, c.match_duration ?? null, !!c.until_end])]);
+  const pick = (await applyLatest(src, [{ op: "save_template", name: "Pick", ids: ["v2", "lbl", "fol"] }])).results[0].id;
+  check("a picked template keeps a link inside the selection and drops a transition, a follow and an attachment to clips left out",
+    JSON.stringify(shape(pick)) === JSON.stringify([["main", [["v2", false, null, null, false]]], ["overlay", [["fol", false, null, null, false]]], ["text", [["lbl", false, "v2", null, false]]]]), shape(pick));
+  const lone = (await applyLatest(src, [{ op: "save_template", name: "Label", ids: ["lbl"] }])).results[0].id;
+  check("a picked clip attached to a clip left out is saved free and inserts", JSON.stringify(shape(lone)) === JSON.stringify([["text", [["lbl", false, null, null, false]]]])
+    && (await applyLatest(dst, [{ op: "insert_template", template: lone, index: 0 }], { dryRun: true })).errors === 0, shape(lone));
+  const tail = (await applyLatest(src, [{ op: "save_template", name: "Tail", ids: ["wm", "v1"] }])).results[0].id;
+  const tailEntry = read(tail), wm = tailEntry.clip.tracks.find((t: any) => t.id === "overlay")?.clips[0];
+  check("until_end is frozen to its length, and only the selected video's own sound comes along (not other audio attached to it)",
+    wm?.duration === 6 && wm.until_end === undefined && JSON.stringify(tailEntry.clip.tracks.map((t: any) => t.id)) === JSON.stringify(["main", "overlay", "dialogue"]), tailEntry.clip.tracks);
+  const span = (await applyLatest(src, [{ op: "save_template", name: "Span", start: 0.5, end: 1.5 }])).results[0].id, spanEntry = read(span);
+  const spanIds = [...M.allClips(spanEntry.clip.tracks)].map((c) => c.id).sort();
+  check("a range template keeps only the clips it overlaps, with their track's mix settings and absolute media paths",
+    JSON.stringify(spanIds) === JSON.stringify(["aud1", "bed", "fol", "lbl", "v1", "v2", "wm"]) && spanEntry.clip.tracks.find((t: any) => t.id === "music")?.volume === 0.5
+    && Object.values(spanEntry.assets).every((a: any) => isAbsolute(a.path)), { spanIds, assets: spanEntry.assets });
+
+  const placed = await applyLatest(dst, [{ op: "insert_template", template: span, index: 0 }]);
+  const dstAssets = Object.values(api.openProject(dst).load().assets).map((a) => a.path);
+  check("an inserted template stores its media paths relative to the project like an import", placed.errors === 0 && JSON.stringify(dstAssets.sort()) === JSON.stringify(["media/a.mp4", "media/bed.wav"]), dstAssets);
+  const insCodes = [await insErr({ template: "../../etc/passwd" }), await insErr({ template: "00000000-0000-0000-0000-000000000000" }), await insErr({ template: span, track: "music", at: 0 }),
+    await insErr({ template: span, track: "overlay", index: 0 }), await insErr({ template: span, at: 0 }), await insErr({ template: span, index: 5 }), await insErr({ template: span, index: 0.5 })];
+  check("insert_template refuses a malformed or unknown id, an audio track, an index on a free track, at on a magnetic one, and an index outside the track",
+    JSON.stringify(insCodes) === JSON.stringify(["bad_value", "not_found", "bad_track", "bad_arg", "bad_arg", "bad_value", "bad_value"]), insCodes);
+  writeFileSync(join(tmp, "home", "templates", "notes.json"), "{}");
+  const bad = "11111111-1111-1111-1111-111111111111";
+  writeFileSync(join(tmp, "home", "templates", bad + ".json"), JSON.stringify({ version: 1, id: bad, name: "bad", clip: { type: "video" }, assets: {} }));
+  check("a template file that is not a compound is bad_template", await insErr({ template: bad }) === "bad_template");
+  rmSync(join(tmp, "home", "templates", bad + ".json"));
+  check("the library lists only template files", api.listTemplates().every((t) => t.id !== "notes"));
+
+  const glyph = join(tmp, "tpl-glyph"), glyphDst = join(tmp, "tpl-glyph-dst");
+  api.create(glyph, { width: 160, height: 90 }); api.create(glyphDst, { width: 160, height: 90 });
+  await applyLatest(glyph, [{ op: "add_clip", track: "text", text: "Hi \u0378", duration: 1 }]); // U+0378 is unassigned: no font draws it
+  const glyphTpl = (await applyLatest(glyph, [{ op: "save_template", name: "Glyph", ids: ["txt1"] }])).results[0].id;
+  const fresh = spawnSync(process.execPath, ["-e", `const api = await import(${JSON.stringify(join(import.meta.dir, "author-api.ts"))});
+const r = await api.apply(${JSON.stringify(glyphDst)}, [{ op: "insert_template", template: ${JSON.stringify(glyphTpl)}, index: 0 }], { dryRun: true });
+console.log(JSON.stringify(r.issues.map((i) => i.message)));`], { encoding: "utf8", env: { ...process.env } });
+  check("a template's text gets the glyph check in a fresh process (fonts loaded for the inserted text)", /no installed font has/.test(fresh.stdout), fresh.stdout + fresh.stderr.slice(-400));
+
+  const pending = join(tmp, "tpl-pending");
+  api.create(pending, { width: 160, height: 90 });
+  await applyLatest(pending, [{ op: "add_clip", id: "ov", track: "overlay", src: join(m, "a.mp4"), at: 0, duration: 1, size: [40, 80], fit: "cover" }, { op: "auto_reframe", id: "ov" }]);
+  check("a clip with a vision request still pending is not saved as a template (not_prepared)",
+    await rejectsWith(() => applyLatest(pending, [{ op: "save_template", name: "Pending", ids: ["ov"] }])) === "not_prepared");
+
+  const stamped = join(tmp, "tpl-stamped");
+  api.create(stamped, { width: 160, height: 90 });
+  await applyLatest(stamped, [col("main", "s1", "red"), col("main", "s2", "blue"), { op: "make_compound", ids: ["s1", "s2"], id: "pair" }, { op: "expand_compound", id: "pair" }]);
+  const stampedTpl = (await applyLatest(stamped, [{ op: "save_template", name: "Stamped", ids: ["s1"] }])).results[0].id;
+  check("a template does not carry the expand stamp of its source project (a group id that means nothing where it is inserted)",
+    [...M.allClips(read(stampedTpl).clip.tracks)].every((c) => c.group === undefined), read(stampedTpl).clip.tracks);
+
+  const race = join(tmp, "tpl-race");
+  const made = api.create(race, { width: 160, height: 90 });
+  const raced = await api.apply(race, [col("main", "r1", "red")], { revision: made.revision });
+  const before = api.listTemplates().length;
+  const [edit, saving] = await Promise.allSettled([api.apply(race, [{ op: "add_marker", t: 0.2 }], { revision: raced.revision }),
+    api.apply(race, [{ op: "save_template", name: "Raced", ids: ["r1"] }], { revision: raced.revision })]);
+  check("a template save that loses a race with an edit at the same revision is a conflict and saves nothing",
+    edit.status === "fulfilled" && saving.status === "rejected" && saving.reason.code === "conflict" && api.listTemplates().length === before, { edit, saving });
 }
 
 console.log(failures() ? `\n${failures()} FAILED` : "\nall compound checks passed");

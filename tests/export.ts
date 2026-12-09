@@ -658,6 +658,205 @@ ${passThrough(realBin("ffmpeg"))}`);
     bus.end_frame === 30 && !result.approximated.length && otio.includes("bake-1.wav") && otio.includes("green.mp4"), result);
 }
 
+{ // bake grouping, isolation and what a handoff keeps native: one project per scenario, each pinned to the guard it needs
+  let n = 0;
+  const bakeOf = async (ops: object[], o: { format?: "otio" | "fcpxml"; duration?: number } = {}) => {
+    const project = join(tmp, "bake-case-" + ++n), c = api.create(project, { width: 160, height: 90, fps: 30 });
+    await api.apply(project, ops, { revision: c.revision });
+    const out = join(tmp, `case-${n}.${o.format ?? "otio"}`), result = await api.exportTimeline(project, { out, bake: true });
+    return { result, text: readFileSync(out, "utf8"), out };
+  };
+  const lanes = (text: string) => JSON.parse(text).tracks.children.map((l: any) => [l.name, l.children.map((c: any) => c.name || c.OTIO_SCHEMA)]);
+  const pixel = (file: string | undefined, frame: number) => file ? [...spawnSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${frame})`, "-frames:v", "1",
+    "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).stdout.subarray(4 * (45 * 160 + 80), 4 * (45 * 160 + 80) + 4)] : [];
+  const near = (px: number[], want: number[]) => px.length === 4 && want.every((v, k) => Math.abs(px[k] - v) <= 6);
+
+  const chain = await bakeOf([
+    { op: "add_clip", id: "x", track: "main", type: "color", color: "red", duration: 1 },
+    { op: "add_clip", id: "y", track: "main", src: G, duration: 1, transition: "crossfade" },
+    { op: "add_clip", id: "z", track: "main", src: A, duration: 1, transition: "crossfade" },
+    { op: "add_clip", id: "after", track: "main", src: G, duration: 1 },
+  ]);
+  check("a chain of dissolves out of a baked clip bakes as one layer, each clip with its own reason",
+    JSON.stringify(chain.result.baked?.map((b) => [b.id, b.file.split("/").pop(), b.reasons.map((r) => r.id + ":" + r.type)])) ===
+    JSON.stringify([["x", "bake-1.mov", ["x:color"]], ["y", "bake-1.mov", ["y:transition"]], ["z", "bake-1.mov", ["z:transition"]]]), chain.result.baked);
+  const off = await bakeOf([
+    { op: "add_clip", id: "a", track: "main", type: "color", color: "red", duration: 1 },
+    { op: "add_clip", id: "b", track: "main", src: G, duration: 1, transition: "crossfade" },
+    { op: "update_clip", id: "b", set: { enabled: false } },
+  ]);
+  check("a disabled storyline clip that a baked clip dissolves into is baked with it", JSON.stringify(off.result.baked?.map((b) => b.id)) === JSON.stringify(["a", "b"]), off.result.baked);
+  const free = await bakeOf([
+    { op: "add_clip", track: "main", src: G, duration: 3 },
+    { op: "add_clip", id: "under", track: "overlay", type: "color", color: "red", at: 0, duration: 2 },
+    { op: "add_clip", id: "over", track: "overlay", src: A, at: 1.5, duration: 1 },
+    { op: "add_transition", to: "over", type: "crossfade", duration: 0.5 },
+  ]);
+  check("a dissolve between two clips of a free track bakes them as one layer on one lane",
+    new Set(free.result.baked?.map((b) => b.file)).size === 1 && JSON.stringify(free.result.baked?.map((b) => b.id)) === JSON.stringify(["under", "over"])
+    && lanes(free.text).filter(([name]: string[]) => name.startsWith("overlay") && !name.includes("audio")).length === 1, { baked: free.result.baked, lanes: lanes(free.text) });
+
+  const mid = await bakeOf([{ op: "add_clip", track: "main", src: G, duration: 1 }, { op: "add_clip", id: "blue", track: "main", type: "color", color: "blue", duration: 1 }]);
+  const midPx = pixel(mid.result.baked?.find((b) => b.id === "blue")?.file, 15);
+  check("a storyline clip after native footage is baked at its own place in the slice (not pulled to the slice start)", near(midPx, [0, 0, 255, 255]), midPx);
+  const fx = await bakeOf([
+    { op: "add_clip", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "red", track: "overlay", type: "color", color: "red", size: [40, 40], at: 0, duration: 1 },
+    { op: "add_effect", type: "invert" },
+  ]);
+  const fxPx = pixel(fx.result.baked?.find((b) => b.id === "red")?.file, 15);
+  check("a clip layer is baked without the whole-video effects (those bake once, as their own layer)", near(fxPx, [255, 0, 0, 255]) && fx.result.baked?.some((b) => b.id === "settings"), { fxPx, baked: fx.result.baked });
+  const tail = await bakeOf([{ op: "add_clip", track: "main", src: G, duration: 2 }, { op: "add_clip", id: "wm", track: "overlay", type: "color", color: "red", at: 0.5, until_end: true }]);
+  const wm = tail.result.baked?.find((b) => b.id === "wm"), tailPx = pixel(wm?.file, wm ? wm.end_frame - wm.start_frame - 1 : 0);
+  check("an until_end clip is baked to its full length (its links are cut, not re-resolved inside the slice)", wm?.start_frame === 15 && wm.end_frame === 60 && near(tailPx, [255, 0, 0, 255]), { wm, tailPx });
+
+  const bus = await bakeOf([
+    { op: "add_clip", id: "masked", track: "main", src: A, duration: 1, mask: { shape: "circle" } },
+    { op: "add_clip", id: "plain", track: "main", src: A, duration: 1 },
+    { op: "update_track", id: "main", set: { eq: "voice_clarity" } },
+  ]);
+  const mov = bus.result.baked?.find((b) => b.file.endsWith(".mov"))?.file;
+  const movAudio = mov && spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", mov], { encoding: "utf8" }).stdout;
+  check("a track whose sound is baked to a bus leaves no sound in its baked picture, and its native clips are not reported skipped",
+    bus.result.baked?.some((b) => b.id === "main" && b.file.endsWith(".wav")) && movAudio === "" && bus.result.skipped.length === 0, { movAudio, result: bus.result });
+  const duck = await bakeOf([
+    { op: "add_clip", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "vo", track: "voice", src: MU, at: 0.5, duration: 0.5 },
+    { op: "add_clip", id: "score", track: "music", src: MU, at: 0, duration: 2 },
+  ]);
+  check("a ducked music track is replaced by its baked bus, not kept beside it", JSON.stringify(lanes(duck.text)) === JSON.stringify([["main", ["vid1"]], ["voice", ["Gap.1", "vo"]], ["_handoff_bus", ["music"]]]), lanes(duck.text));
+  const vol = await bakeOf([
+    { op: "add_clip", id: "masked", track: "main", src: A, duration: 1, mask: { shape: "circle" } },
+    { op: "add_clip", id: "plain", track: "main", src: A, duration: 1 },
+    { op: "update_track", id: "main", set: { volume: 0.5 } },
+  ], { format: "fcpxml" });
+  const maskedXml = vol.text.match(/<asset-clip[^>]*name="masked"[\s\S]*?<\/asset-clip>/)?.[0] ?? "";
+  const plainXml = vol.text.match(/<asset-clip[^>]*name="plain"[\s\S]*?<\/asset-clip>/)?.[0] ?? "";
+  check("a baked layer carries its track volume once (rendered in), so the handoff does not turn it down again", vol.result.baked?.[0]?.id === "masked" && maskedXml !== "" && !maskedXml.includes("adjust-volume"), maskedXml);
+  check("a native clip beside it takes the track volume onto the clip, since the track's own volume is reset for the baked layer", plainXml.includes('adjust-volume amount="-6.02dB"'), plainXml);
+
+  const hidden = await bakeOf([
+    { op: "add_clip", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "pic", track: "overlay", src: G, at: 0, duration: 1 },
+    { op: "add_clip", id: "snd", track: "music", src: MU, at: 0, duration: 1 },
+    { op: "make_compound", id: "cmp", ids: ["pic", "snd"] },
+    { op: "update_track", id: "overlay", set: { hidden: true } },
+  ]);
+  check("a compound on a hidden track is skipped like the track, not baked", hidden.result.baked?.length === 0 && hidden.result.skipped.some((s) => s.id === "cmp"), hidden.result);
+  for (const fxOn of [false, true]) {
+    const pend = await bakeOf([
+      { op: "add_clip", track: "main", src: A, duration: 2 },
+      { op: "add_clip", id: "ov", track: "overlay", src: A, at: 0, duration: 1, size: [40, 80], fit: "cover" },
+      { op: "auto_reframe", id: "ov" },
+      ...(fxOn ? [{ op: "add_effect", type: "vignette", start: 0.5, duration: 0.5 }] : []),
+    ]).catch((e) => ({ error: e.code as string }));
+    check(`a clip waiting for prepare is skipped, not baked${fxOn ? ", and so is a whole-video effect over it" : ""} (the export still succeeds)`, "result" in pend && pend.result.baked?.length === 0
+      && pend.result.skipped.some((s) => s.id === "ov" && s.type === "pending") && (!fxOn || pend.result.skipped.some((s) => s.id === "settings")), "result" in pend ? pend.result : pend);
+  }
+  const past = await bakeOf([
+    { op: "set_settings", duration: 1 },
+    { op: "add_clip", id: "a", track: "main", src: G, duration: 2 },
+    { op: "add_clip", id: "b", track: "main", src: G, duration: 1, transition: "crossfade" },
+  ]);
+  check("a storyline clip that starts after the project ends is not baked", past.result.baked?.length === 0 && past.result.skipped.length === 0, past.result);
+  const sub = await bakeOf([
+    { op: "add_clip", track: "main", type: "color", color: "red", duration: 1 },
+    { op: "add_clip", id: "c1", track: "voice", src: MU, at: 0.003, duration: 0.011 },
+    { op: "add_clip", id: "c2", track: "voice", src: MU, at: 0.014, duration: 0.5 },
+  ]);
+  check("abutting sample-accurate OTIO clips stay abutting (no rounding gap between them)",
+    JSON.stringify(lanes(sub.text).find(([name]: string[]) => name === "voice")?.[1]) === JSON.stringify(["Gap.1", "c1", "c2"]), lanes(sub.text));
+  const blend = await bakeOf([{ op: "add_clip", track: "main", src: A, duration: 2 }, { op: "add_clip", id: "mul", track: "overlay", src: G, at: 0.5, duration: 0.5, blend: "multiply" }]);
+  check("a blend mode bakes once as a composite of everything under it, and the blend is not also reported skipped",
+    JSON.stringify(blend.result.baked?.map((b) => [b.id, b.start_frame, b.end_frame, b.reasons.map((r) => r.type).join()])) === JSON.stringify([["mul", 15, 30, "blend"]])
+    && blend.result.skipped.length === 0 && lanes(blend.text).some(([name]: string[]) => name === "_handoff_composite"), { result: blend.result, lanes: lanes(blend.text) });
+  const flash = await bakeOf([{ op: "add_clip", track: "main", src: A, duration: 2 }, { op: "add_effect", type: "flash", at: 0.5 }]);
+  check("a whole-video flash bakes only its own window", JSON.stringify(flash.result.baked?.map((b) => [b.id, b.start_frame, b.end_frame])) === JSON.stringify([["settings", 15, 23]]), flash.result.baked);
+  const merged = await bakeOf([
+    { op: "add_clip", track: "main", src: A, duration: 2 },
+    { op: "add_effect", type: "vignette", start: 0.2, duration: 0.5 },
+    { op: "add_clip", id: "mul", track: "overlay", src: G, at: 0.5, duration: 0.5, blend: "multiply" },
+  ]);
+  const composite = merged.result.baked?.[0]?.file, compositeAudio = composite && spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", composite], { encoding: "utf8" }).stdout;
+  check("overlapping composites merge into one silent file covering both windows",
+    JSON.stringify(merged.result.baked?.map((b) => [b.id, b.start_frame, b.end_frame])) === JSON.stringify([["settings", 6, 30], ["mul", 6, 30]])
+    && new Set(merged.result.baked?.map((b) => b.file)).size === 1 && compositeAudio === "", { baked: merged.result.baked, compositeAudio });
+  const clear = await bakeOf([{ op: "set_settings", background: "#00000000" }, { op: "add_clip", track: "main", src: G, duration: 2 }, { op: "add_effect", type: "vignette", start: 0.5, duration: 0.5 }]);
+  check("a whole-video effect over a transparent background is skipped, not baked into an opaque composite",
+    clear.result.baked?.length === 0 && clear.result.skipped.some((s) => s.id === "settings" && s.type === "effects"), clear.result);
+  const late = await bakeOf([
+    { op: "set_settings", duration: 1 },
+    { op: "add_clip", track: "main", src: G, duration: 1 },
+    { op: "add_clip", track: "voice", src: MU, at: 0, duration: 1 },
+    { op: "add_clip", track: "music", src: MU, at: 2, duration: 1 },
+  ]);
+  check("a ducked bus that starts after the project ends bakes nothing (skipped, no empty file)", late.result.baked?.length === 0 && late.result.skipped.some((s) => s.id === "music"), late.result);
+  const tiny = await bakeOf([
+    { op: "add_clip", id: "one", track: "main", src: G, duration: 0.005 },
+    { op: "add_clip", id: "two", track: "main", type: "color", color: "red", duration: 0.015 },
+    { op: "add_clip", id: "three", track: "main", src: G, duration: 1 },
+  ]).catch((e) => ({ error: e.code as string }));
+  check("clips shorter than one frame are skipped, not baked into an empty range", "result" in tiny && tiny.result.baked?.length === 0 && tiny.result.skipped.map((s) => s.id).join() === "one,two",
+    "result" in tiny ? tiny.result : tiny);
+  const silentHidden = await bakeOf([
+    { op: "add_clip", track: "main", src: G, duration: 1 },
+    { op: "add_clip", track: "overlay", src: G, at: 0, duration: 1, mask: { shape: "circle" } },
+    { op: "update_track", id: "overlay", set: { hidden: true } },
+  ]);
+  check("a hidden clip with no sound is skipped, not baked to a silent audio file", silentHidden.result.baked?.length === 0 && silentHidden.result.skipped.length === 1, silentHidden.result);
+  const straddle = await bakeOf([
+    { op: "set_settings", duration: 1 },
+    { op: "add_clip", id: "a", track: "main", type: "color", color: "red", duration: 1.9 },
+    { op: "add_clip", id: "b", track: "main", src: G, duration: 2 },
+    { op: "add_transition", to: "b", type: "crossfade", duration: 1.0 },
+  ]);
+  check("a clip whose cut lies past the project end is baked for its dissolve only, not also reported as cut short",
+    JSON.stringify(straddle.result.baked?.map((b) => [b.id, b.reasons.map((r) => r.type).join("+")])) === JSON.stringify([["a", "color"], ["b", "transition"]]), straddle.result.baked);
+  const ntscBed = await (async () => {
+    const project = join(tmp, "bake-case-" + ++n), c = api.create(project, { width: 160, height: 90, fps: 29.97 });
+    await api.apply(project, [{ op: "set_settings", duration: 1.7 }, { op: "add_clip", track: "main", type: "color", color: "red", duration: 2 },
+      { op: "add_clip", id: "bed", track: "music", src: MU, at: 0, duration: 3 }], { revision: c.revision });
+    const out = join(tmp, `case-${n}.fcpxml`);
+    await api.exportTimeline(project, { out, bake: true });
+    return readFileSync(out, "utf8").match(/<asset-clip[^>]*name="bed"[^>]*>/)?.[0] ?? "";
+  })();
+  check("native audio-only clips stop at the project end's sample, not at the next picture frame", ntscBed.includes('duration="27227/16000s"'), ntscBed);
+  for (const [fps, speed, startAttr, timept] of [[30, 2, 'start="21/4000s"', 'value="2021/2000s"'], [29.97, 1.5, 'start="7/1000s"', 'value="1521/2000s"']] as const) {
+    const project = join(tmp, "bake-case-" + ++n), c = api.create(project, { width: 160, height: 90, fps });
+    await api.apply(project, [{ op: "add_clip", track: "main", type: "color", color: "red", duration: 1 },
+      { op: "add_clip", id: "cue", track: "voice", src: MU, in: 0.0105, at: 0.2, duration: 0.5, speed }], { revision: c.revision });
+    const out = join(tmp, `case-${n}.fcpxml`);
+    await api.exportTimeline(project, { out, bake: true });
+    const cue = readFileSync(out, "utf8").match(/<asset-clip[^>]*name="cue"[\s\S]*?<\/asset-clip>/)?.[0] ?? "";
+    check(`a retimed audio clip beside baked picture keeps its sub-frame source start and time map in samples (${fps} fps, speed ${speed})`, cue.includes(startAttr) && cue.includes(timept), cue);
+  }
+  const below = await (async () => {
+    const project = join(tmp, "bake-case-" + ++n), c = api.create(project, { width: 160, height: 90, fps: 30 });
+    await api.apply(project, [{ op: "add_track", id: "under", kind: "video", index: 0 }, { op: "add_clip", track: "main", src: G, duration: 3 },
+      ...[{ id: "first", at: 0, duration: 1 }, { id: "middle", at: 0.5, duration: 2 }, { id: "last", at: 1.5, duration: 1 }].map((g) => ({ op: "add_clip", track: "under", type: "color", color: "red", ...g }))],
+      { revision: c.revision });
+    const out = join(tmp, `case-${n}.fcpxml`);
+    await api.exportTimeline(project, { out, bake: true });
+    return [...readFileSync(out, "utf8").matchAll(/<asset-clip[^>]*name="(first|middle|last)"[^>]*lane="(-?\d+)"|<asset-clip[^>]*lane="(-?\d+)"[^>]*name="(first|middle|last)"/g)]
+      .map((x) => (x[1] ?? x[4]) + "@" + (x[2] ?? x[3])).sort();
+  })();
+  check("baked layers of a track below the storyline stack downward in draw order (the top one nearest the storyline)",
+    JSON.stringify(below) === JSON.stringify(["first@-3", "last@-1", "middle@-2"]), below);
+  { // the output check runs before the media folder beside the output is staged: a refused output leaves nothing in the project's history folder
+    const project = join(tmp, "bake-case-" + ++n), c = api.create(project, { width: 160, height: 90, fps: 30 });
+    await api.apply(project, [{ op: "add_clip", track: "main", src: G, duration: 1 }, { op: "add_clip", track: "overlay", type: "color", color: "red", at: 0, duration: 1 }], { revision: c.revision });
+    const hist = join(project, ".agentcut"), before = readdirSync(hist).sort().join();
+    const err = await api.exportTimeline(project, { out: join(hist, "handoff", "x.otio"), bake: true }).then(() => null, (e) => e);
+    check("a bake into the history folder is refused before anything is written there", err?.code === "output_is_source" && readdirSync(hist).sort().join() === before,
+      { err: err?.code, before, after: readdirSync(hist) });
+  }
+  const plain = await bakeOf([{ op: "add_clip", track: "main", src: G, duration: 1 }]);
+  check("a bake that bakes nothing leaves no media folder", plain.result.baked?.length === 0 && !readdirSync(tmp).some((f) => f.startsWith(`case-${n}.otio.media`)), plain.result);
+  const cut = await bakeOf([{ op: "set_settings", duration: 1.7 }, { op: "add_clip", track: "main", src: G, duration: 1.7 }, { op: "add_clip", id: "bed", track: "music", src: MU, duration: 14 }]);
+  const bed = JSON.parse(cut.text).tracks.children.find((t: any) => t.name === "music")?.children.find((c: any) => c.name === "bed");
+  check("a bake that bakes nothing still stops native audio at the project end", cut.result.baked?.length === 0 && bed?.source_range.duration.value === 51, bed?.source_range);
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all export checks passed"}  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
