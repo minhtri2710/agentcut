@@ -1,7 +1,7 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
@@ -2458,6 +2458,215 @@ console.log("restore_range");
   const clips = load().tracks.flatMap((tr) => tr.clips), picture = clips.find((c) => c.id === right), sound = clips.find((c) => c.attach_to === right);
   check("a repeat removal that brings the lead exactly to zero preserves sync",
     near(picture?.start, 0.75) && near(sound?.start, 0) && near(sound?.in, 2.25), [picture, sound]);
+}
+console.log("cut provenance: validation, what other ops keep of it, and what restore_range refuses");
+{
+  const A = join(m, "a.mp4"), B = join(m, "b.mp4"), C = join(m, "prov.wav");
+  ff("-f", "lavfi", "-i", "sine=frequency=330:duration=6", C);
+  let n = 0;
+  const project = async (ops: any[]) => { const q = join(tmp, "prov-" + n++); api.create(q, { preset: "720p" }); if (ops.length) await applyLatest(q, ops); return q; };
+  const clipsOf = (q: string) => api.openProject(q).load().tracks.flatMap((t: any) => t.clips) as any[];
+  const by = (q: string, id: string) => clipsOf(q).find((c) => c.id === id);
+  /** applies ops to a copy of project q: {code} when refused, else the copy's clips and settings */
+  const tryOn = async (q: string, ops: any[], o: { allowInvalid?: boolean } = {}) => {
+    const f = join(tmp, "prov-" + n++);
+    cpSync(q, f, { recursive: true });
+    try {
+      await applyLatest(f, ops, o);
+      const cs = clipsOf(f);
+      return { clips: cs, at: (id: string) => cs.find((c) => c.id === id), added: cs.filter((c) => !clipsOf(q).some((x) => x.id === c.id)), settings: api.openProject(f).load().settings } as any;
+    } catch (e: any) { return { code: e.code as string, paths: (e.details?.issues ?? []).map((i: any) => i.path).join(" ") } as any; }
+  };
+  const marks = (c: any) => JSON.stringify(c?.cut_ranges ?? null);
+
+  const v = await project([{ op: "add_clip", id: "v", track: "overlay", src: A, at: 0, duration: 2 }]);
+  const asset = by(v, "v").asset;
+  const bad: Record<string, unknown> = { "no group": { asset }, "a number group": { group: 1, asset }, "no asset": { group: "g" },
+    "a reversed range": { group: "g", asset, head: [2, 1, "seam"] }, "a negative start": { group: "g", asset, head: [-1, 1, "seam"] },
+    "four entries": { group: "g", asset, head: [1, 2, "seam", 0] }, "an unknown head kind": { group: "g", asset, head: [1, 2, "cut"] },
+    "an unknown tail kind": { group: "g", asset, tail: [1, 2, "x"] }, "detached false": { group: "g", asset, detached: false }, "an unknown key": { group: "g", asset, extra: 1 } };
+  const verdicts: Record<string, string> = {};
+  for (const [k, r] of Object.entries(bad)) { const x = await tryOn(v, [{ op: "update_clip", id: "v", set: { cut_ranges: r } }]); verdicts[k] = `${x.code} ${/cut_ranges$/.test(x.paths)}`; }
+  const good = await tryOn(v, [{ op: "update_clip", id: "v", set: { cut_ranges: { group: "g", asset, head: [1, 2, "edge"], tail: [3, 4, "seam"], detached: true } } }]);
+  check("cut_ranges is refused unless it is {group, asset, head?, tail?, detached?: true} with [start >= 0, end > start, edge|seam] ranges",
+    Object.values(verdicts).every((x) => x === "validation_failed true") && !good.code, { verdicts, good: good.code });
+  const xf: Record<string, unknown> = {};
+  for (const ms of [0, 20, 20.5, -1]) { const x = await tryOn(v, [{ op: "set_settings", cut_crossfade_ms: ms }]); xf[ms] = x.code ?? x.settings.cut_crossfade_ms; }
+  check("set_settings saves cut_crossfade_ms 0..20 and refuses values outside", xf[0] === 0 && xf[20] === 20 && xf[20.5] === "validation_failed" && xf[-1] === "validation_failed", xf);
+
+  // k plays 1.5..5 of a.mp4 after a leading cut: head [1, 1.5, edge]
+  const k = await project([{ op: "add_clip", id: "k", track: "overlay", src: A, at: 0, in: 1, duration: 4 }, { op: "add_clip", id: "w", track: "overlay", src: B, at: 6, duration: 1 },
+    { op: "remove_range", id: "k", start: 0, end: 0.5 }]);
+  const restoreK = { op: "restore_range", id: "k", start: 1, end: 1.5 };
+  const refusedK: Record<string, string> = {};
+  for (const [why, ops, o] of [
+    ["reversed", [{ op: "update_clip", id: "k", set: { reverse: true } }]], ["frozen", [{ op: "update_clip", id: "k", set: { freeze: true } }]],
+    ["looped", [{ op: "update_clip", id: "k", set: { loop: true } }]], ["speed ramp", [{ op: "set_keyframes", id: "k", prop: "speed", keyframes: [[0, 1], [1, 2]] }]],
+    ["another file", [{ op: "update_clip", id: "k", set: { asset: by(k, "w").asset } }]], ["trimmed at the cut", [{ op: "trim_clip", id: "k", trim_start: 0.1 }]],
+    ["until_end", [{ op: "update_clip", id: "k", set: { until_end: true } }]], ["end_at", [{ op: "update_clip", id: "k", set: { end_at: "w" } }]],
+    ["match_duration", [{ op: "update_clip", id: "k", set: { match_duration: "w" } }]],
+    ["no group (saved with allow_invalid)", [{ op: "update_clip", id: "k", set: { cut_ranges: { group: null } } }], { allowInvalid: true }],
+  ] as [string, any[], any][]) refusedK[why] = (await tryOn(k, [...ops, restoreK], o)).code;
+  const spans: string[] = [];
+  for (const [start, end] of [[1.5, 1], [1.2, 1.5], [1, 1.4]]) spans.push((await tryOn(k, [{ op: "restore_range", id: "k", start, end }])).code);
+  check("restore_range finds a cut only on a clip that plays its file forward at one speed from the cut, with a length of its own, at the exact source span",
+    Object.values(refusedK).every((c) => c === "cut_not_found") && JSON.stringify(spans) === '["bad_value","cut_not_found","cut_not_found"]', { refusedK, spans });
+  const keyed = await tryOn(k, [{ op: "set_keyframes", id: "k", prop: "opacity", keyframes: [[0, 0], [1, 1]] }, restoreK]);
+  check("  restoring a leading cut keeps the keyframes on their content", JSON.stringify(keyed.at?.("k").keyframes) === '{"opacity":[[0.5,0],[1.5,1]]}', keyed.at?.("k"));
+
+  // s plays 0..2 and vid1 3..6 of a.mp4 (2..3 removed), with detached sound aud1 / aud2
+  const s = await project([{ op: "add_clip", id: "s", track: "overlay", src: A, at: 0, duration: 6 }, { op: "detach_audio", id: "s" }, { op: "remove_range", id: "s", start: 2, end: 3 }]);
+  check("cutting a picture with detached sound marks its pieces detached and the sound's pieces with the same seam",
+    by(s, "s").cut_ranges.detached === true && by(s, "vid1").cut_ranges.detached === true && JSON.stringify([by(s, "aud1").cut_ranges.tail, by(s, "aud2").cut_ranges.head]) === '[[2,3,"seam"],[2,3,"seam"]]',
+    clipsOf(s));
+  const splitR = await tryOn(s, [{ op: "split_clip", id: "vid1", at: 3.5 }]), splitL = await tryOn(s, [{ op: "split_clip", id: "s", at: 1 }]);
+  const dup = await tryOn(s, [{ op: "duplicate_clip", id: "vid1", at: 7 }]), frz = await tryOn(s, [{ op: "freeze_frame", id: "vid1", at: 3, duration: 0.5 }]);
+  check("split leaves a cut's mark on the piece beside it only; a duplicate and a freeze frame carry no mark",
+    splitR.added.length === 2 && splitR.added.every((c: any) => !c.cut_ranges.head && !c.cut_ranges.tail) && !!splitR.at("vid1").cut_ranges.head && !!splitR.at("aud2").cut_ranges.head &&
+    splitL.added.length === 2 && splitL.added.every((c: any) => c.cut_ranges.tail?.[1] === 3) && !splitL.at("s").cut_ranges.tail && !splitL.at("aud1").cut_ranges.tail &&
+    dup.added.length === 2 && dup.added.every((c: any) => !c.cut_ranges) && frz.added.filter((c: any) => c.freeze).length === 1 && frz.added.every((c: any) => !c.freeze || !c.cut_ranges),
+    { splitR: splitR.added, splitL: splitL.added, dup: dup.added, frz: frz.added });
+  const restoreS = { op: "restore_range", id: "vid1", start: 2, end: 3 };
+  const lone: Record<string, string> = {};
+  for (const [why, ops] of [
+    ["both sounds removed", [{ op: "remove_clip", id: "aud1" }, { op: "remove_clip", id: "aud2" }, restoreS]],
+    ["both sounds unlinked", [{ op: "update_clip", id: "aud1", set: { attach_to: null } }, { op: "update_clip", id: "aud2", set: { attach_to: null } }, restoreS]],
+    ["only the left sound attached back", [{ op: "attach_audio", id: "s" }, restoreS]],
+    ["the sounds removed, then the picture cut again", [{ op: "remove_clip", id: "aud1" }, { op: "remove_clip", id: "aud2" }, { op: "remove_range", id: "s", start: 1, end: 1.5 },
+      { op: "restore_range", id: "s", start: 1, end: 1.5 }]],
+  ] as [string, any[]][]) lone[why] = (await tryOn(s, ops)).code;
+  const reattached = await tryOn(s, [{ op: "attach_audio", id: "s" }, { op: "attach_audio", id: "vid1" }, restoreS]);
+  check("restore_range of a picture cut with detached sound needs that sound (audio_cut once it is removed, unlinked or half attached back); attached back whole, it restores",
+    Object.values(lone).every((c) => c === "audio_cut") && near(reattached.at?.("s").duration, 3) && !reattached.at?.("s").cut_ranges.detached, { lone, reattached: reattached.code ?? reattached.at("s") });
+  const again = [{ op: "remove_clip", id: "aud1" }, { op: "remove_clip", id: "aud2" }, { op: "update_clip", id: "s", set: { muted: null } }, { op: "detach_audio", id: "s" }];
+  const redetached = await tryOn(s, again), sound = redetached.clips.find((c: any) => c.attach_to === "s");
+  const soundCut = await tryOn(s, [...again, { op: "remove_range", id: sound.id, start: 0.5, end: 1 }, { op: "restore_range", id: sound.id, start: 0.5, end: 1 }]);
+  check("  a sound detached from a picture marked detached is not marked detached, so a cut of the sound alone restores",
+    !!sound?.cut_ranges && !sound.cut_ranges.detached && near(soundCut.at?.(sound.id).duration, 1) && soundCut.clips?.filter((c: any) => c.attach_to === "s").length === 2, { sound, soundCut: soundCut.code ?? soundCut.clips });
+  const later = await project([{ op: "add_clip", id: "d", track: "overlay", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "d", start: 2, end: 3 },
+    { op: "detach_audio", id: "d" }, { op: "detach_audio", id: "vid1" }]);
+  const laterRestore = await tryOn(later, [restoreS]);
+  check("detach_audio after a cut gives each sound piece its picture's marks, so the cut still restores picture and sound",
+    marks(by(later, "aud1")).includes('"tail":[2,3,"seam"]') && !by(later, "aud1").cut_ranges.detached && near(laterRestore.at?.("aud1").duration, 3), { aud1: by(later, "aud1"), restore: laterRestore.code });
+
+  const notCut: Record<string, string> = {};
+  for (const [why, ops] of [
+    ["the left piece on another track", [{ op: "add_track", id: "top" }, { op: "move_clip", id: "d", track: "top", at: 0 }, restoreS]],
+    ["the right piece on another track", [{ op: "add_track", id: "top" }, { op: "move_clip", id: "vid1", track: "top", at: 2 }, { op: "restore_range", id: "d", start: 2, end: 3 }]],
+    ["the pieces apart", [{ op: "move_clip", id: "vid1", shift: 0.5 }, { op: "restore_range", id: "d", start: 2, end: 3 }]],
+    ["the right piece at another speed", [{ op: "update_clip", id: "vid1", set: { speed: 2 } }, { op: "restore_range", id: "d", start: 2, end: 3 }]],
+  ] as [string, any[]][]) notCut[why] = (await tryOn(later, ops)).code;
+  // two copies of a.mp4 cut at the same span; the left piece of one now touches the right piece of the other
+  const twins = await project([{ op: "add_clip", id: "p", track: "overlay", src: A, at: 0, duration: 6 }, { op: "add_clip", id: "o", track: "overlay", src: A, at: 0, duration: 6 },
+    { op: "remove_range", id: "p", start: 2, end: 3 }, { op: "remove_range", id: "o", start: 2, end: 3 }, { op: "remove_clip", id: "vid1" }, { op: "remove_clip", id: "o" }]);
+  for (const id of ["p", "vid2"]) notCut["pieces of two cuts, from " + id] = (await tryOn(twins, [{ op: "restore_range", id, start: 2, end: 3 }])).code;
+  // one group on two files: x of a.mp4 cut on track top, then a new x of b.mp4 cut on overlay, in one batch
+  const files = await project([{ op: "add_track", id: "top" }, { op: "add_clip", id: "x", track: "top", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "x", start: 2, end: 3 },
+    { op: "remove_clip", id: "x" }, { op: "add_clip", id: "x", track: "overlay", src: B, at: 0, duration: 6 }, { op: "remove_range", id: "x", start: 2, end: 3 }]);
+  notCut["pieces of two files"] = (await tryOn(files, [{ op: "remove_clip", id: "vid2" }, { op: "move_clip", id: "vid1", track: "overlay", at: 2 }, { op: "restore_range", id: "x", start: 2, end: 3 }])).code;
+  // one clip cut at 2..3 and again at 4..5 of its file; the middle piece removed and the last moved beside the first: their marks differ
+  const gap = await project([{ op: "add_clip", id: "g", track: "overlay", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "g", start: 2, end: 3 },
+    { op: "remove_range", id: "vid1", start: 3, end: 4 }, { op: "remove_clip", id: "vid1" }, { op: "move_clip", id: "vid2", at: 2 }]);
+  for (const [id, start, end] of [["vid2", 4, 5], ["g", 2, 3]] as const) notCut["marks that differ, from " + id] = (await tryOn(gap, [{ op: "restore_range", id, start, end }])).code;
+  check("restore_range of a seam joins only two touching pieces of one cut of one file, on one track at one speed, whose marks agree",
+    Object.values(notCut).every((c) => c === "cut_not_found"), notCut);
+  const recut = { twins: (await tryOn(twins, [{ op: "remove_range", id: "p", start: 1, end: 2 }])).at("vid2"), gap: (await tryOn(gap, [{ op: "remove_range", id: "g", start: 1, end: 1.5 }])).at("vid2") };
+  check("  a repeat cut neither moves nor re-marks a touching piece of another cut, or of a mark that differs",
+    near(recut.twins.start, 2) && marks(recut.twins) === marks(by(twins, "vid2")) && near(recut.gap.start, 2), recut);
+
+  const align: Record<string, string> = {};
+  const otherAudio = (to: string, track = "voice") => ({ op: "add_clip", id: "x2", type: "audio", track, asset, attach_to: to, offset: 0, in: 5.5, duration: 0.5 });
+  for (const [why, ops] of [
+    ["the right sound on another track", [{ op: "add_track", id: "snd", kind: "audio" }, { op: "move_clip", id: "aud2", track: "snd" }]],
+    ["the right sound moved", [{ op: "update_clip", id: "aud2", set: { offset: 0.25 } }]],
+    ["the sound's seam widened", [{ op: "remove_range", id: "aud2", start: 2, end: 2.5 }]],
+    ["the right sound slipped", [{ op: "slip_clip", id: "aud2", by: 0.25 }]],
+    ["a second sound of the file on the left picture", [otherAudio("s")]],
+  ] as [string, any[]][]) align[why] = (await tryOn(s, [...ops, restoreS])).code;
+  // the right sound of the other copy put on this picture
+  const swapped = await project([{ op: "add_clip", id: "p", track: "overlay", src: A, at: 0, duration: 6 }, { op: "add_clip", id: "o", track: "overlay", src: A, at: 0, duration: 6 },
+    { op: "detach_audio", id: "p" }, { op: "detach_audio", id: "o" }, { op: "remove_range", id: "p", start: 2, end: 3 }, { op: "remove_range", id: "o", start: 2, end: 3 }]);
+  const sw = clipsOf(swapped), rightOf = (g: string) => sw.find((c) => c.type === "video" && c.start === 2 && c.cut_ranges.group.endsWith(g))!.id;
+  const soundOf = (id: string) => sw.find((c) => c.attach_to === id)!.id;
+  align["the other cut's sound"] = (await tryOn(swapped, [{ op: "remove_clip", id: soundOf(rightOf(":p")) }, { op: "update_clip", id: soundOf(rightOf(":o")), set: { attach_to: rightOf(":p") } },
+    { op: "restore_range", id: rightOf(":p"), start: 2, end: 3 }])).code;
+  // h plays 1.5..5 of a.mp4 after a leading cut, with its sound aud1
+  const h = await project([{ op: "add_track", id: "fx", kind: "audio" }, { op: "add_clip", id: "h", track: "overlay", src: A, at: 1, in: 1, duration: 4 }, { op: "detach_audio", id: "h" },
+    { op: "remove_range", id: "h", start: 1, end: 1.5 }]);
+  for (const [why, ops] of [
+    ["a leading cut whose sound moved", [{ op: "update_clip", id: "aud1", set: { offset: 0.25 } }]],
+    ["a leading cut whose sound lost another span", [{ op: "remove_range", id: "aud1", start: 1, end: 1.25 }]],
+    ["a leading cut with a second sound of the file on a later track", [otherAudio("h", "fx")]],
+    ["a leading cut with a second sound of the file later on its track", [{ ...otherAudio("h", "dialogue"), offset: 3 }]],
+  ] as [string, any[]][]) align[why] = (await tryOn(h, [...ops, { op: "restore_range", id: "h", start: 1, end: 1.5 }])).code;
+  // a J-cut lead split off by a leading cut: aud1 the lead, aud2 the body
+  const jl = await project([{ op: "add_clip", id: "jl", track: "overlay", src: A, at: 2, in: 2, duration: 4 }, { op: "detach_audio", id: "jl" }, { op: "j_cut", id: "jl", seconds: 0.5 },
+    { op: "remove_range", id: "jl", start: 2, end: 2.5 }]);
+  for (const [why, ops] of [["a J-cut lead moved off the body", [{ op: "update_clip", id: "aud1", set: { offset: -0.9 } }]], ["a J-cut with a third sound of the file", [otherAudio("jl")]]] as [string, any[]][])
+    align[why] = (await tryOn(jl, [...ops, { op: "restore_range", id: "jl", start: 2, end: 2.5 }])).code;
+  // the sound lost its tail on its own (an edge 2..3), then the picture was cut at the same span
+  const first = await project([{ op: "add_clip", id: "f", track: "overlay", src: A, at: 0, duration: 6 }, { op: "detach_audio", id: "f" }, { op: "trim_clip", id: "aud1", duration: 3 },
+    { op: "remove_range", id: "aud1", start: 2, end: 3 }, { op: "remove_range", id: "f", start: 2, end: 3 }]);
+  align["the sound cut on its own before the picture"] = (await tryOn(first, [{ op: "restore_range", id: "f", start: 2, end: 3 }])).code;
+  // an L-cut sound cut at the picture's end on its own and its tail piece removed; then the picture's tail cut at that span
+  const lc = await project([{ op: "add_clip", id: "l", track: "overlay", src: A, at: 0, duration: 4 }, { op: "l_cut", id: "l", seconds: 1 }, { op: "remove_range", id: "aud1", start: 3, end: 4 }]);
+  await applyLatest(lc, [{ op: "remove_clip", id: clipsOf(lc).find((c) => c.type === "audio" && c.id !== "aud1").id }, { op: "remove_range", id: "l", start: 3, end: 4 }]);
+  align["an L-cut whose sound was cut on its own"] = (await tryOn(lc, [{ op: "restore_range", id: "l", start: 3, end: 4 }])).code;
+  // x plays 0.5..2.5 and vid1 3..6, joined at equal edges (2.5..3), each with its sound; the right sound then moved under the left picture
+  const joined = await project([{ op: "add_clip", id: "x", track: "overlay", src: A, at: 0, duration: 6 }, { op: "detach_audio", id: "x" }, { op: "remove_range", id: "x", start: 0, end: 0.5 },
+    { op: "split_clip", id: "x", at: 2.5 }, { op: "remove_range", id: "x", start: 2, end: 2.5 }, { op: "trim_clip", id: "vid1", trim_start: -0.5 }, { op: "remove_range", id: "vid1", start: 2, end: 2.5 }]);
+  align["two sounds of a picture joined to the next at an edge"] = (await tryOn(joined, [{ op: "update_clip", id: clipsOf(joined).find((c) => c.attach_to === "vid1").id, set: { attach_to: "x", offset: 2 } },
+    { op: "restore_range", id: "x", start: 2.5, end: 3 }])).code;
+  check("restore_range refuses (audio_cut) when the detached sound is no longer one aligned cut of the same span on the picture's track",
+    Object.values(align).every((c) => c === "audio_cut"), align);
+  // hand-written provenance (validation takes it): hh lost 1..1.000008 at its head; a 1 us sound piece claims that cut on both of its sides
+  const hh = await project([{ op: "add_clip", id: "hh", track: "overlay", src: A, at: 1, in: 1.000008, duration: 4 }, { op: "detach_audio", id: "hh" },
+    { op: "update_clip", id: "hh", set: { cut_ranges: { group: "g", asset, head: [1, 1.000008, "edge"], detached: true } } }]);
+  const both = (id: string) => [{ op: "add_clip", id, type: "audio", track: "dialogue", asset, attach_to: "hh", offset: 0, in: 1.000004, duration: 0.000001 },
+    { op: "update_clip", id, set: { cut_ranges: { group: "s", asset, head: [1, 1.000008, "seam"], tail: [1, 1.000008, "seam"] } } }];
+  const selfJoin = { beside: (await tryOn(hh, [...both("t"), { op: "restore_range", id: "hh", start: 1, end: 1.000008 }])).code,
+    alone: (await tryOn(hh, [{ op: "remove_clip", id: "aud1" }, ...both("t"), ...both("u"), { op: "restore_range", id: "hh", start: 1, end: 1.000008 }])).code };
+  check("  a sound piece that marks a cut on both of its sides is not its own other half, nor are two of them one cut", selfJoin.beside === "audio_cut" && selfJoin.alone === "audio_cut", selfJoin);
+  const fromSound = { moved: await tryOn(h, [{ op: "update_clip", id: "aud1", set: { offset: 0.25 } }, { op: "restore_range", id: "aud1", start: 1, end: 1.5 }]),
+    longer: await tryOn(h, [{ op: "remove_range", id: "aud1", start: 1, end: 1.25 }, { op: "restore_range", id: "aud1", start: 1, end: 1.75 }]) };
+  check("  a sound whose cut no longer lines up with its picture's restores alone; a second leading cut of the sound extends its edge",
+    near(fromSound.moved.at?.("aud1").in, 1) && near(fromSound.moved.at?.("h").in, 1.5) && near(fromSound.longer.at?.("aud1").in, 1) && near(fromSound.longer.at?.("h").in, 1.5),
+    { moved: fromSound.moved.code ?? fromSound.moved.clips, longer: fromSound.longer.code ?? fromSound.longer.clips });
+
+  const e = await project([{ op: "add_clip", id: "e", track: "overlay", src: A, at: 0, in: 1, duration: 5 }, { op: "remove_range", id: "e", start: 0, end: 1 }, { op: "remove_range", id: "e", start: 0, end: 1 },
+    { op: "remove_range", id: "e", start: 2, end: 3 }, { op: "remove_range", id: "e", start: 1, end: 1.5 }]);
+  check("repeat cuts extend the edges they touch and keep the rest: head 1..3 and tail 5..6 edges, a 4..4.5 seam between the pieces",
+    JSON.stringify([by(e, "e").cut_ranges.head, by(e, "e").cut_ranges.tail, by(e, "vid1").cut_ranges.head, by(e, "vid1").cut_ranges.tail]) === '[[1,3,"edge"],[4,4.5,"seam"],[4,4.5,"seam"],[5,6,"edge"]]',
+    [by(e, "e"), by(e, "vid1")]);
+  const inner = await tryOn(twins, [{ op: "remove_range", id: "vid2", start: 3.5, end: 4 }]);
+  check("  a cut inside a right piece keeps its head mark", marks(inner.at("vid2")).includes('"head":[2,3,"seam"]'), inner.at("vid2"));
+  const repointed = await tryOn(s, [{ op: "add_clip", id: "bb", track: "overlay", src: B, at: 7, duration: 1 }, { op: "update_clip", id: "s", set: { asset: "b" } }, { op: "remove_range", id: "s", start: 0.5, end: 1 }]);
+  const onB = repointed.clips?.filter((c: any) => c.cut_ranges?.asset === "b") ?? [];
+  check("  a piece put on another file starts a new cut: a new group, not detached, no mark of the old file",
+    onB.length === 2 && onB.every((c: any) => c.cut_ranges.group !== by(s, "s").cut_ranges.group && !c.cut_ranges.detached && !marks(c).includes("[2,3")), repointed.code ?? repointed.clips);
+  const reused = await project([{ op: "add_clip", id: "x", track: "overlay", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "x", start: 2, end: 3 }, { op: "remove_clip", id: "x" },
+    { op: "add_clip", id: "x", track: "overlay", src: A, at: 0, duration: 2 }, { op: "remove_range", id: "x", start: 1, end: 1.5 }]);
+  check("  an id reused in one batch gets a group of its own on the track", by(reused, "x").cut_ranges.group !== by(reused, "vid1").cut_ranges.group, clipsOf(reused));
+  const speech = await tryOn(v, [{ op: "remove_silence", id: "v" }]);
+  check("  remove_silence that keeps all of a clip records no cut", !!speech.at?.("v") && !speech.at("v").cut_ranges, speech.code ?? speech.at("v"));
+
+  // a repeat cut moves the later pieces of the cut only on a free track, and refuses only to move the picture's own J-cut sound before 0
+  const leadCut = async (track: string, lead: (right: string, a: string) => any[]) => {
+    const q = await project([{ op: "add_clip", id: "pic", track, src: track === "voice" ? C : A, ...(track === "main" ? {} : { at: 0 }), in: 1, duration: 4 }, { op: "remove_range", id: "pic", start: 1, end: 2 }]);
+    await applyLatest(q, lead(clipsOf(q).find((c) => c.cut_ranges?.head)!.id, by(q, "pic").asset));
+    return (await tryOn(q, [{ op: "remove_range", id: "pic", start: 0.25, end: 1 }])).code ?? "ok";
+  };
+  const leads = {
+    magnetic: await leadCut("main", (r) => [{ op: "j_cut", id: r, seconds: 0.75 }]),
+    otherFile: await leadCut("overlay", (r) => [{ op: "add_clip", id: "sfx", track: "voice", src: C, attach_to: r, offset: -0.75, duration: 1 }]),
+    onAudio: await leadCut("voice", (r, a) => [{ op: "add_clip", id: "echo", type: "audio", track: "music", asset: a, attach_to: r, offset: -0.75, duration: 1 }]),
+  };
+  const edges = await project([{ op: "add_clip", id: "x", track: "overlay", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "x", start: 0, end: 0.5 }, { op: "split_clip", id: "x", at: 2.5 },
+    { op: "remove_range", id: "x", start: 2, end: 2.5 }, { op: "trim_clip", id: "vid1", trim_start: -0.5 }, { op: "remove_range", id: "vid1", start: 2, end: 2.5 }]);
+  const edgeCut = await tryOn(edges, [{ op: "remove_range", id: "x", start: 1, end: 1.5 }]);
+  check("a repeat cut with a J-cut lead on a later piece is refused only on a free track for the picture's own sound; a piece joined at edges stays",
+    leads.magnetic === "ok" && leads.otherFile === "ok" && leads.onAudio === "ok" && marks(by(edges, "vid1")).includes('"head":[2.5,3,"edge"]') && near(edgeCut.at?.("vid1").start, 2),
+    { leads, edges: edgeCut.code ?? edgeCut.at("vid1") });
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);

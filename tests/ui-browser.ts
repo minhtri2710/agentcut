@@ -1508,15 +1508,21 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
       await click("#tab-media");
       await click("#tab-transcript");
+      // "two" picked, then cut by another writer: the clip no longer plays it, so nothing stays picked to cut
       await js(`document.querySelectorAll("#words .word")[1].click()`);
-      await click("#txcut");
+      await applyLatest(dir, [{ op: "remove_range", id: "talk", start: 21, end: 21.4 }]);
       await until("word struck through", `!!document.querySelector('#words button.removed s') && document.querySelector('#words button.removed s').textContent === "two"`);
+      check("  a pick on a word the clip no longer plays is dropped: Cut is disabled", await js(`$("txcut").disabled && !document.querySelector("#words .pick")`), await js(`$("words").innerHTML`));
       const revRestore = load().revision;
+      await js(`document.querySelectorAll("#words .word")[0].click()`);
       await js(`document.querySelector("#words button.word").focus()`);
       const tabbed = await tabTo(`e.matches("#words button.removed")`, 2);
+      const ring = await js(`(function(){ var s = getComputedStyle(document.activeElement); return s.outlineStyle + " " + s.outlineWidth; })()`);
       await ENTER();
-      check("  at 1024x768 a keyboard-activated struck-through word restores its cut", tabbed && await untilFile((tl) => tl.revision === revRestore + 1 && parts(tl).length === 2 && parts(tl)[0].duration === 1.4 && parts(tl)[1].start === 21.4), parts(load()));
+      check("  at 1024x768 a keyboard-focused struck-through word shows a focus ring, and Enter restores its cut", tabbed && ring === "solid 2px"
+        && await untilFile((tl) => tl.revision === revRestore + 1 && parts(tl).length === 2 && parts(tl)[0].duration === 1.4 && parts(tl)[1].start === 21.4), { ring, parts: parts(load()) });
       await until("restore seen", `${atRev(load().revision)} && !document.querySelector('#words button.removed')`);
+      check("  and the restore drops the pick made before it", await js(`$("txcut").disabled && !document.querySelector("#words .pick")`), await js(`$("words").innerHTML`));
       await viewport(1440);
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
       asr('{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}');
