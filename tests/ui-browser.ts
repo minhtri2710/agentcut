@@ -941,20 +941,42 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   {
     await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5); // the playhead at the end: a poster there would be past the last frame
     await click("#exportb");
     await pick(`$("export-mode")`, "Publish kit");
+    check("publish panel offers no Build until a title is entered", await until("build off", `__off("publish-build")`));
     await typeIn(`$("publish-title")`, "Reviewed in browser");
     await typeIn(`$("publish-tags")`, "local, video");
     await click("#poster-playhead");
     check("publish panel picks the current playhead and fits inside the viewport", await js(`$("poster-time").value !== "" && $("export").getBoundingClientRect().bottom <= innerHeight`));
+    check("  a playhead at the end gives the last frame's time, inside the timeline", await js(`(function(){var v = parseFloat($("poster-time").value), d = parseFloat($("dur").textContent); return v < d && v > d - 0.05;})()`),
+      await js(`[$("poster-time").value, $("dur").textContent]`));
     await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await until("publish closed", `!$("export").open`);
     await click("#exportb");
     check("publish draft survives Escape and reopening the dialog", await until("publish draft", `$("publish-title")?.value === "Reviewed in browser" && $("publish-tags").value === "local, video"`));
     await typeIn(`$("poster-time")`, "0.25s");
+    const said = `(function(){var s = $("export").querySelector('[role="status"]'); return s ? s.textContent : "";})()`;
+    await js(`window.__fetch = window.fetch; window.fetch = function (u, o) { return u === "/api/publish-kit" ? Promise.resolve(new Response(JSON.stringify({ ok: false, error: { code: "busy", message: "refused for zed" } }))) : window.__fetch(u, o); }`);
+    await click("#publish-build");
+    check("a publish the server refuses at once shows why, and Build is offered again", await until("start refused", `$("msg").textContent.indexOf("refused for zed") >= 0 && !__off("publish-build") && !$("publish-progress")`),
+      await js(`[$("msg").textContent, __off("publish-build")]`));
+    await js(`window.fetch = window.__fetch`);
+    await pick(`$("publish-subtitles")`, "VTT");
+    await click("#publish-build");
+    check("a VTT sidecar is asked for, and with no captions the job's error shows in the panel", await until("sidecar error", `${said}.indexOf("no caption cues") >= 0`, 60_000), await js(said));
+    await pick(`$("publish-subtitles")`, "None");
+    await click("#publish-build");
+    check("while a kit builds, its progress shows and Build is off", await until("building", `!!$("publish-progress") && __off("publish-build")`, 30_000));
+    await js(`[].filter.call($("export").querySelectorAll("button"), function (b) { return b.textContent.trim() === "Cancel"; })[0].click()`);
+    check("  and Cancel stops the job: the panel says it was cancelled and Build is offered again", await until("publish cancelled", `${said}.indexOf("cancelled") >= 0 && !$("publish-progress") && !__off("publish-build")`, 30_000), await js(said));
     await click("#publish-build");
     check("publish panel links the completed local ZIP for download", await until("publish download", `$("publish-download")?.hasAttribute("download") && $("publish-download").href.endsWith("/publish-kit.zip")`, 120_000));
+    const kitDir = join(dir, decodeURIComponent(String(await js(`$("publish-download").getAttribute("href")`))).replace(/^\/files\//, "").replace(/\/publish-kit\.zip$/, ""));
+    const sent = existsSync(kitDir) ? { copy: JSON.parse(readFileSync(join(kitDir, "post-copy.json"), "utf8")), manifest: JSON.parse(readFileSync(join(kitDir, "manifest.json"), "utf8")) } : { kitDir };
+    check("  the kit carries the panel's title, its tags split at commas, the poster time typed, and no sidecar", (sent as any).copy?.title === "Reviewed in browser" && JSON.stringify((sent as any).copy?.tags) === '["local","video"]'
+      && (sent as any).manifest?.poster.time === 0.25 && !(sent as any).manifest?.files.subtitles, sent);
     await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await viewport(1440);

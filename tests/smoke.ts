@@ -380,6 +380,33 @@ for (const f of ["full.mp4", "part.webm", "clip.gif", "master.mov", "fast.mp4"])
 const pr = cli(["probe", "renders/full.mp4"], C);
 check("output 1080x1080 with audio", pr.width === 1080 && pr.has_audio, pr);
 
+{ // zed: publish-kit and export-outline read their request from a file or stdin, check the command line first, and report progress on stderr
+  const K = join(tmp, "cli-publish"), KC = { cwd: K };
+  cli(["init", K, "--width", "320", "--height", "180", "--fps", "12"]);
+  const added = cliLatest(["add", "track=main", "type=color", "color=black", "duration=1"], KC);
+  const req = { revision: added.revision, copy: { title: "Reviewed", description: "", tags: [] } };
+  const reqFile = join(tmp, "publish-request.json"), badFile = join(tmp, "publish-bad.json");
+  writeFileSync(reqFile, JSON.stringify(req)); writeFileSync(badFile, "{ not json");
+  const run = (args: string[], input?: string) => {
+    const { AGENTCUT_AUTHOR: _inherited, ...env } = process.env;
+    const r = spawnSync(CLI[0], [...CLI.slice(1), ...args], { cwd: K, input, encoding: "utf8", env: { ...env, AGENTCUT_AUTHOR: "smoke" } });
+    let out: any;
+    try { out = JSON.parse(r.stdout); } catch { out = { stdout: r.stdout.slice(0, 300) }; }
+    return { ...out, status: r.status, progress: r.stderr.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l).progress) };
+  };
+  const refused = [
+    ["no request", run(["publish-kit"]), "usage"], ["two requests", run(["export-outline", reqFile, reqFile]), "usage"],
+    ["an unknown flag", run(["publish-kit", reqFile, "--zip"]), "usage"], ["--quiet on export-outline", run(["export-outline", reqFile, "--quiet"]), "usage"],
+    ["a missing file", run(["publish-kit", join(tmp, "no-such-request.json")]), "not_found"], ["a file that is not JSON", run(["export-outline", badFile]), "bad_json"],
+    ["stdin that is not JSON", run(["publish-kit", "-"], "{ not json"), "bad_json"],
+  ] as const;
+  for (const [what, r, code] of refused) check(`CLI publish-kit/export-outline with ${what}: ${code}, exit 1, nothing built`, r.error?.code === code && r.status === 1 && !existsSync(join(K, "renders")), r);
+  const viaStdin = run(["publish-kit", "-"], JSON.stringify(req));
+  check("CLI publish-kit - reads the request from stdin and builds the kit, reporting progress on stderr", viaStdin.ok && existsSync(join(viaStdin.output, "video.mp4")) && viaStdin.progress.length > 0, viaStdin);
+  const quiet = run(["publish-kit", reqFile, "--quiet"]);
+  check("CLI publish-kit --quiet builds a new kit from a file with no progress lines", quiet.ok && quiet.output !== viaStdin.output && existsSync(join(quiet.output, "manifest.json")) && quiet.progress.length === 0, quiet);
+}
+
 console.log("templates");
 const T = join(tmp, "tpl");
 cli(["init", T, "--preset", "reels"]);
