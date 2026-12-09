@@ -150,7 +150,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   const sr = Number(tl.settings.sample_rate ?? 48000), fps = Number(tl.settings.fps);
   const srcs = audioSources(tl);
   const maxFade = Math.round(Number(tl.settings.cut_crossfade_ms ?? CUT_CROSSFADE_MS) * sr / 1000);
-  const heads: number[] = [], tails: [offset: number, length: number, sourceLimit: number][] = [];
+  const heads: number[] = [], tails: [offset: number, length: number][] = [];
   const starts = new Map<Track, Map<string, number[]>>();
   const key = (s: typeof srcs[number], r: RemovedRange) =>
     JSON.stringify([s.path, s.clip.asset, s.clip.cut_ranges!.group, r[0], r[1]]);
@@ -178,7 +178,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
       const n = Math.min(maxFade, Math.floor((from[1] - from[0]) / speed * sr), Math.floor(parseTime(r.duration) * sr / 2));
       if (n <= 1) continue;
       heads[j] = n;
-      tails[i] = [Math.round(seam * sr) - Math.round(leftStart * sr), n, from[1]];
+      tails[i] = [Math.round(seam * sr) - Math.round(leftStart * sr), n];
       break;
     }
   }
@@ -235,10 +235,10 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, dur - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
     // Opposing qsin ramps + the existing amix are a sample-aligned acrossfade. The outgoing handle plays after the cut under the incoming clip; neither clip moves.
     if (tailFade) {
-      const [seam, n, limit] = tailFade, end = seam + n;
+      const [seam, n] = tailFade, end = seam + n;
       // atempo can flush short on its last window. Give it removed source for lookahead, then keep only the exact output samples of the seam.
       const lookahead = tempo.length ? 0.125 : 0;
-      ch[ch.indexOf(trim)] = `atrim=start=${cin}:duration=${Math.min(limit - cin, (end / sr + lookahead) * speed)}`;
+      ch[ch.indexOf(trim)] = `atrim=start=${cin}:duration=${(end / sr + lookahead) * speed}`;
       if (fx("pitch")) ch[ch.indexOf(`atrim=duration=${dur}`)] = `atrim=end_sample=${end}`;
       ch.push(`apad=whole_len=${end}`, `atrim=end_sample=${end}`, `afade=t=out:ss=${seam}:ns=${n}:curve=qsin`);
     }
