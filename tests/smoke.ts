@@ -309,12 +309,12 @@ console.log("frame time and caption file format");
   {
     const H = join(tmp, "handoff-bake");
     cli(["init", H, "--width", 160, "--height", 90]);
-    cliLatest(["add", "type=color", "color=red", "duration=1"], { cwd: H });
-    cliLatest(["add", "type=color", "color=blue", "duration=1", "track=overlay", "at=0", "blend=multiply"], { cwd: H });
+    cliLatest(["add", `src=${join(m, "a.mp4")}`, "duration=1"], { cwd: H });
+    cliLatest(["add", "id=tint", "type=color", "color=blue", "duration=1", "track=overlay", "at=0", "blend=multiply"], { cwd: H });
     const baked = cli(["export", "-o", "baked.otio", "--bake"], { cwd: H }), plain = cli(["export", "-o", "plain.otio"], { cwd: H });
     const notBool = cli(["export", "-o", "maybe.otio", "--bake=maybe"], { ok: false, cwd: H }).error;
     check("export --bake is a switch that bakes (baked listed, plain export unchanged); --bake=maybe is bad_value and writes nothing",
-      baked.baked?.length === 1 && plain.baked === undefined && notBool?.code === "bad_value" && !existsSync(join(H, "maybe.otio")), { baked, plain, notBool });
+      baked.baked?.map((b: any) => b.id).join() === "tint" && plain.baked === undefined && notBool?.code === "bad_value" && !existsSync(join(H, "maybe.otio")), { baked, plain, notBool });
     check("templates lists the user template library", Array.isArray(cli(["templates"], { cwd: H }).templates));
   }
   // a render quality is one of the named levels, whatever the output (a still reads it too); nothing is written for a refused one

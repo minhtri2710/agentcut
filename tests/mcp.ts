@@ -64,11 +64,11 @@ const exNoFormat = await call("export_timeline", { output: join(tmp, "inferred.o
 check("export_timeline infers otio from the extension when no format is given", exNoFormat.json.ok && exNoFormat.json.format === "otio" && JSON.parse(readFileSync(join(tmp, "inferred.otio"), "utf8")).OTIO_SCHEMA === "Timeline.1", exNoFormat.json);
 {
   const B = join(tmp, "bake-proj"), made = await call("create_project", { path: B, width: 160, height: 90 });
-  await call("apply_ops", { project: B, revision: made.json.revision, ops: [{ op: "add_clip", track: "main", type: "color", color: "red", duration: 1 },
-    { op: "add_clip", track: "overlay", type: "color", color: "blue", at: 0, duration: 1, blend: "multiply" }] });
+  await call("apply_ops", { project: B, revision: made.json.revision, ops: [{ op: "add_clip", track: "main", src: join(tmp, "a.mp4"), duration: 1 },
+    { op: "add_clip", id: "tint", track: "overlay", type: "color", color: "blue", at: 0, duration: 1, blend: "multiply" }] });
   await call("open_project", { path: join(tmp, "p") }); // the rows after this one use the remembered project
   const exBake = await call("export_timeline", { project: B, output: join(tmp, "baked.otio"), bake: true });
-  check("export_timeline bake:true bakes the clip a handoff cannot express", exBake.json.ok && exBake.json.baked?.length === 1, exBake.json);
+  check("export_timeline bake:true bakes the clip a handoff cannot express", exBake.json.ok && exBake.json.baked?.map((b: any) => b.id).join() === "tint", exBake.json);
 }
 const exTxt = await call("export_timeline", { output: join(tmp, "edit.txt") });
 check("export_timeline to an unknown extension with no format is refused and writes nothing", exTxt.json.error?.code === "bad_format" && !existsSync(join(tmp, "edit.txt")), exTxt.json);
