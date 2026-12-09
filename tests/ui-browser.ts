@@ -1416,6 +1416,9 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
     await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await until("screen clip seen", `${atRev(load().revision)} && !!${node("screen")}`);
+    // at 1024 px the tool panel opened above is an overlay over the viewer's left side: shut it, as a person would, before drawing there
+    if (await js(`$("panel-toggle").getAttribute("aria-expanded") === "true"`)) await click("#panel-toggle");
+    await until("tool panel shut for the zoom editor", `$("panel-toggle").getAttribute("aria-expanded") === "false" && !$("lpanel").getBoundingClientRect().width`);
     await js(`$("scroll").scrollTo(0, 0)`);
     await seekTo(0);
     await clickClip("screen");
