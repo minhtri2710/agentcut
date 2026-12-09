@@ -976,7 +976,10 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await pick(`$("publish-subtitles")`, "None");
     await click("#publish-build");
     check("while a kit builds, its progress shows and Build is off", await until("building", `!!$("publish-progress") && __off("publish-build")`, 30_000));
-    await js(`[].filter.call($("export").querySelectorAll("button"), function (b) { return b.textContent.trim() === "Cancel"; })[0].click()`);
+    // Cancel is offered once the server has answered with the running job (the progress shows from the click on)
+    const cancelButton = `[].filter.call($("export").querySelectorAll("button"), function (b) { return b.textContent.trim() === "Cancel"; })[0]`;
+    check("  and once the job runs, the panel offers Cancel", await until("cancel offered", `!!${cancelButton}`, 30_000));
+    await js(`${cancelButton}.click()`);
     check("  and Cancel stops the job: the panel says it was cancelled and Build is offered again", await until("publish cancelled", `${said}.indexOf("cancelled") >= 0 && !$("publish-progress") && !__off("publish-build")`, 30_000), await js(said));
     await click("#publish-build");
     check("publish panel links the completed local ZIP for download", await until("publish download", `$("publish-download")?.hasAttribute("download") && $("publish-download").href.endsWith("/publish-kit.zip")`, 120_000));
