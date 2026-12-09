@@ -553,6 +553,12 @@ console.log("local publish kit and chapters");
   const manifest = JSON.parse(readFileSync(join(kit.output, "manifest.json"), "utf8"));
   check("a poster with no time is the middle frame, its title fully shown, and the manifest names time, text and preset", kit.poster.time === 1 && corner.join() === "255,255,255" && box
     && JSON.stringify(manifest.poster) === JSON.stringify({ time: 1, text: "Middle", preset: "subtitle_box" }), { poster: kit.poster, corner, box, manifest: manifest.poster });
+  check("  and the kit passes on the render's warnings (a timeline with no sound)", Array.isArray(kit.warnings) && (kit.warnings as string[]).some((w) => /no audible clips/.test(w)), kit.warnings);
+  const first = await api.publishKit(pub, { revision: edit.revision, copy: { title: "Reviewed", description: "", tags: [] }, poster: { time: 0, text: "First", preset: "subtitle_box" } });
+  const img0 = await loadImage(readFileSync(join(first.output, "poster.png"))), ctx0 = createCanvas(img0.width, img0.height).getContext("2d");
+  ctx0.drawImage(img0, 0, 0);
+  const rgba0 = ctx0.getImageData(0, 0, img0.width, img0.height).data;
+  check("a poster at 0 s shows its title whole: the preset's enter animation is not drawn", rgba0.some((v, i) => i % 4 === 0 && v === 255 && rgba0[i + 1] === 214 && rgba0[i + 2] === 10));
 }
 { // zed: a kit draws text in a font from the project's fonts/ folder, as a render does
   const pub = join(tmp, "publish-font");

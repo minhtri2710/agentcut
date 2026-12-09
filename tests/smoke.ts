@@ -400,7 +400,8 @@ check("output 1080x1080 with audio", pr.width === 1080 && pr.has_audio, pr);
     ["a missing file", run(["publish-kit", join(tmp, "no-such-request.json")]), "not_found"], ["a file that is not JSON", run(["export-outline", badFile]), "bad_json"],
     ["stdin that is not JSON", run(["publish-kit", "-"], "{ not json"), "bad_json"],
   ] as const;
-  for (const [what, r, code] of refused) check(`CLI publish-kit/export-outline with ${what}: ${code}, exit 1, nothing built`, r.error?.code === code && r.status === 1 && !existsSync(join(K, "renders")), r);
+  const built = () => readdirSync(join(K, "renders")).length;
+  for (const [what, r, code] of refused) check(`CLI publish-kit/export-outline with ${what}: ${code}, exit ${code === "usage" ? 2 : 1}, nothing built`, r.error?.code === code && r.status === (code === "usage" ? 2 : 1) && built() === 0, r);
   const viaStdin = run(["publish-kit", "-"], JSON.stringify(req));
   check("CLI publish-kit - reads the request from stdin and builds the kit, reporting progress on stderr", viaStdin.ok && existsSync(join(viaStdin.output, "video.mp4")) && viaStdin.progress.length > 0, viaStdin);
   const quiet = run(["publish-kit", reqFile, "--quiet"]);

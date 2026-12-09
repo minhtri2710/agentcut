@@ -941,7 +941,14 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   }
   {
     await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
-    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5); // the playhead at the end: a poster there would be past the last frame
+    // the playhead at the end (a poster there would be past the last frame): the timeline is long here, so it is zoomed all the way out (Home on
+    // the zoom slider) to bring its end into view, clicked past the end, and zoomed back
+    const zoomWas = Number(await js(zoomPps));
+    await js(`$("zoom").focus()`);
+    await press("Home", "Home", 36);
+    await js(`$("scroll").scrollLeft = 0`);
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 2);
+    await zoomTo(zoomWas);
     await click("#exportb");
     await pick(`$("export-mode")`, "Publish kit");
     check("publish panel offers no Build until a title is entered", await until("build off", `__off("publish-build")`));
@@ -957,7 +964,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await click("#exportb");
     check("publish draft survives Escape and reopening the dialog", await until("publish draft", `$("publish-title")?.value === "Reviewed in browser" && $("publish-tags").value === "local, video"`));
     await typeIn(`$("poster-time")`, "0.25s");
-    const said = `(function(){var s = $("export").querySelector('[role="status"]'); return s ? s.textContent : "";})()`;
+    const said = `[].map.call($("export").querySelectorAll('[role="status"]'), function (s) { return s.textContent; }).join(" ")`; // the design system's buttons have a status node too
     await js(`window.__fetch = window.fetch; window.fetch = function (u, o) { return u === "/api/publish-kit" ? Promise.resolve(new Response(JSON.stringify({ ok: false, error: { code: "busy", message: "refused for zed" } }))) : window.__fetch(u, o); }`);
     await click("#publish-build");
     check("a publish the server refuses at once shows why, and Build is offered again", await until("start refused", `$("msg").textContent.indexOf("refused for zed") >= 0 && !__off("publish-build") && !$("publish-progress")`),
