@@ -191,8 +191,10 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .lclips{position:relative;flex:1}
 .lane.locked .lclips{background:repeating-linear-gradient(135deg,transparent 0 8px,#ffffff06 8px 16px)}.lane.locked .clip{opacity:.6;cursor:not-allowed}
 .clip{position:absolute;top:3px;height:calc(100% - 6px);border-radius:4px;overflow:hidden;font-size:11px;padding:2px 7px;color:#fff;cursor:grab;
-  background-color:var(--hue);border:1px solid var(--hue-line);background-repeat:repeat-x;background-size:auto 100%;white-space:nowrap;box-sizing:border-box}
+  background-color:var(--hue);border:1px solid var(--hue-line);white-space:nowrap;box-sizing:border-box}
 .clip .clabel{position:relative;font-weight:500;text-shadow:0 1px 2px #000c;display:inline-flex;gap:4px;align-items:center}
+.clip-thumbs{position:absolute;inset:0;display:flex;pointer-events:none}
+.clip-thumbs img{display:block;flex:none;height:100%;object-fit:cover}
 .clip .wave{position:absolute;left:0;bottom:0;pointer-events:none}.wave path{stroke:var(--hue-line);stroke-width:1}
 .clip .fx{position:absolute;right:10px;top:3px;font-size:9px;background:rgba(0,0,0,.6);border-radius:3px;padding:0 4px}
 .clip.sel{border:2px solid #fff;box-shadow:0 0 0 1px #000;z-index:1;padding:1px 6px 1px 12px}
