@@ -1095,10 +1095,8 @@ op("restore_range", "Restore one complete removal using its source range on eith
         throw new EditError("detached audio no longer covers this removal as one aligned cut", "audio_cut", "restore the removal with undo, or edit the detached sound and picture separately");
       }
     }
-    if (!tr.magnetic) {
-      const shift = followingCutPieces(tr, li);
-      if (shift.length) shiftClips(tl, tr, shift, added);
-    }
+    const shift = followingCutPieces(tr, li);
+    if (shift.length) shiftClips(tl, tr, shift, added);
     grow(left, added, side, r);
     if (right) delete right.cut_ranges!.head;
     resolve(tl);
