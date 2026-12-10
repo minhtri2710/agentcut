@@ -13,7 +13,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { CHAT_CLIS, type ChatCli, chatEngine, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { libraryStill } from "./library.ts";
-import { AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
+import { alphaDecoder, AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
 import { run } from "./proc.ts";
@@ -43,6 +43,7 @@ const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only out
 const UPLOAD_EXT = new Set([...IMAGE_EXT, ...AUDIO_EXT, ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".gif", ".json"]);
 const THUMB_CONCURRENCY = 4;
 const THUMB_TIMEOUT_MS = 30_000;
+const THUMB_PLACEHOLDER = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#23252a"/><path d="M48 62l22-23 12 12 12-8 18 19z" fill="#535963"/></svg>';
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /** Simple async semaphore so bursts of thumbnail/preview requests do not spawn unbounded ffmpeg processes. */
@@ -117,13 +118,20 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     }
     if (req.method === "GET" && path.startsWith("/api/thumb/")) {
       const a = asset(path.slice("/api/thumb/".length));
-      if (a.kind === "image") return sendFile(req, res, a.abs);
-      const t = Math.max(0, Number(url.searchParams.get("t")) || 0);
-      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(2)}`; // the file changing (relinked, or replaced in place) is a new picture
-      if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, a.kind === "video" ? (a as Dict as VideoFacts) : undefined, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
-      const jpg = await thumbs.get(key); // a failure here is an error response, not an empty cached 200
-      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-cache" });
-      return res.end(jpg);
+      const image = a.kind === "image", requested = Math.max(0, Number(url.searchParams.get("t")) || 0);
+      const t = image ? 0 : requested;
+      const alpha = a.alpha === true, facts = a.kind === "video" ? (a as Dict as VideoFacts) : undefined;
+      const st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}|${t.toFixed(6)}`; // the file changing (relinked, or replaced in place) is a new picture
+      if (!thumbs.has(key)) { if (thumbs.size > 500) thumbs.clear(); thumbs.set(key, thumbnail(a.abs, t, alpha, facts, a.fps).catch((e) => { thumbs.delete(key); throw e; })); }
+      try {
+        const thumb = await thumbs.get(key);
+        res.writeHead(200, { "content-type": alpha ? "image/png" : "image/jpeg", "cache-control": "no-cache" });
+        return res.end(thumb);
+      } catch (e) {
+        if (!url.searchParams.has("placeholder")) throw e;
+        res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store" });
+        return res.end(THUMB_PLACEHOLDER);
+      }
     }
     if (req.method === "GET" && path.startsWith("/api/peaks/")) { // a clip's waveform: PEAK_RATE peaks per second of the asset's sound, computed once per file version
       const a = asset(path.slice("/api/peaks/".length)), st = statSync(a.abs, { throwIfNoEntry: false }), key = `${a.abs}|${st?.mtimeMs}|${st?.size}`;
@@ -517,14 +525,17 @@ function pipe(rs: ReturnType<typeof createReadStream>, res: ServerResponse) {
   rs.pipe(res);
 }
 
-function thumbnail(abs: string, t: number, facts?: VideoFacts, fps?: number | null): Promise<Buffer> {
+function thumbnail(abs: string, t: number, alpha: boolean, facts?: VideoFacts & { codec?: string }, fps?: number | null): Promise<Buffer> {
   return limitThumb(async () => {
     const ss = seekArgs(t, facts, fps);
+    const decoder = alphaDecoder(facts?.codec, alpha, abs);
+    // rgba keeps a palette's transparency (a pal8 PNG keeps pal8 and drops its tRNS); yuvj420p keeps the JPEG of a 4:4:4 source (a PNG, a 4:4:4 video) small
+    const filter = "scale=160:160:force_original_aspect_ratio=decrease," + (alpha ? "format=rgba" : "format=yuvj420p");
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(new Error(`thumbnail timed out for ${abs}`)), THUMB_TIMEOUT_MS);
     timer.unref?.();
     try {
-      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ss.input, ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", "scale=160:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"],
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ss.input, ...(decoder ? ["-c:v", decoder] : []), ...inp(abs), ...VIDEO_MAP, ...ss.output, "-frames:v", "1", "-vf", filter, "-f", "image2pipe", "-c:v", alpha ? "png" : "mjpeg", "-"],
         { binary: true, maxBuffer: 4 << 20, signal: ctl.signal });
       if (r.status === 0 && r.stdout.length) return r.stdout;
       throw new Error(`thumbnail failed for ${abs}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ""}`);

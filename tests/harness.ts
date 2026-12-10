@@ -1,7 +1,8 @@
 // What every suite shares: the check reporter and its failure count, the ffmpeg fixture runner, and applyLatest.
 // A suite still owns its tmp dir, its summary line and its exit (`process.exit(failures() ? 1 : 0)`).
 import { spawnSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type * as Api from "./author-api.ts";
 
 let count = 0;
@@ -29,8 +30,16 @@ export async function settled<T>(f: () => T): Promise<T> {
   }
 }
 
-/** removes a suite's tmp dir, through settled */
-export const removeTmp = (dir: string) => settled(() => rmSync(dir, { recursive: true, force: true }));
+/** removes a suite's tmp dir, through settled; when it cannot, the error names each entry left and its folder's mode (what blocked it) */
+export async function removeTmp(dir: string) {
+  try { await settled(() => rmSync(dir, { recursive: true, force: true })); }
+  catch (e: any) {
+    const left: string[] = [];
+    const walk = (d: string): void => { for (const n of readdirSync(d)) { const p = join(d, n); if (lstatSync(p).isDirectory() && readdirSync(p).length) walk(p); else left.push(`${p} (folder mode ${(lstatSync(d).mode & 0o777).toString(8)})`); } };
+    try { walk(dir); } catch (w: any) { left.push(`(listing stopped: ${w.code ?? w})`); }
+    throw new Error(`could not remove the tmp dir ${dir} (${e.code}); left: ${left.slice(0, 10).join(", ") || "nothing"}`, { cause: e });
+  }
+}
 
 /** apply at the project's current revision, for rows that are not about concurrency (the rows about revisions pass theirs by hand).
  *  The API is imported on first call, after the suite has set AGENTCUT_HOME / AGENTCUT_CACHE.

@@ -27,10 +27,15 @@ function pump(dragging: boolean) {
     frame.src = URL.createObjectURL(b); frame.classList.remove("none"); if (old.indexOf("blob:") === 0) URL.revokeObjectURL(old);
     $("vstat").textContent = t("msPerFrame", Math.round(performance.now() - t0));
     if (!st.prep && st.needPrepare) { st.needPrepare = false; changed(); }
+    pictureSettled();
   }, (e) => {
     if (ctl.signal.aborted) return;
     frame.classList.add("none"); // no frame for this revision: no stale or empty picture, the state text says why
     $("vstat").textContent = frameFailText(e);
     if (e && e.code === "not_prepared") { st.needPrepare = true; changed(); }
+    pictureSettled();
   }).finally(() => { if (pending === ctl) pending = undefined; });
 }
+
+/** the first frame request has an answer (a picture, or the reason there is none): the thumbnails, which wait for it, may load now */
+function pictureSettled() { if (!st.firstPictureReady) { st.firstPictureReady = true; changed(); } }

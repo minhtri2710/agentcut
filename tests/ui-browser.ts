@@ -7,7 +7,7 @@
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
 import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
@@ -207,6 +207,9 @@ try {
     window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); return e; };
     var play = HTMLMediaElement.prototype.play; window.__cutPlays = 0;
     HTMLMediaElement.prototype.play = function () { var p = play.apply(this, arguments); if (window.__pauseAfterPlay) { window.__cutPlays++; this.pause(); } return p; };
+    // a browser with no HEVC decoder (Chrome on a host without one) until a row says otherwise; every question about hvc1 is counted
+    var canPlay = HTMLMediaElement.prototype.canPlayType; window.__hvcAsked = 0; window.__hvcOk = false;
+    HTMLMediaElement.prototype.canPlayType = function (type) { if (/hvc1/.test(type)) { window.__hvcAsked++; return window.__hvcOk ? "probably" : ""; } return canPlay.apply(this, arguments); };
   })()` });
   await page("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 
@@ -217,8 +220,16 @@ try {
   const tks = load().tracks as any[];
   check("lanes follow the tracks as CapCut lays them out: picture tracks above, the top layer first, the audio tracks below", JSON.stringify(await js(`[].map.call(document.querySelectorAll(".lane"), function (l) { return l.dataset.track; })`)) ===
     JSON.stringify(tks.filter((t) => t.kind !== "audio").reverse().concat(tks.filter((t) => t.kind === "audio")).map((t) => t.id)));
-  const stripTimes = await js(`(${node("vid1")}.style.backgroundImage.match(/\\?t=[0-9.]+/g) || []).join()`);
+  const stripTiles = `${node("vid1")}.querySelectorAll(".clip-thumbs img")`;
+  await until("thumbnail strip", `${stripTiles}.length > 0`);
+  const stripTimes = await js(`Array.from(${stripTiles}, tile => new URL(tile.src).searchParams.get("t")).map(t => "?t=" + t).join()`);
   check("a video clip shows a thumbnail strip: one frame per tile, at the source time each tile plays", stripTimes === "?t=0.50,?t=1.50,?t=2.00", stripTimes);
+  const tiles = await js(`(function(){var c=${node("vid1")}, s=c.querySelector(".clip-thumbs"), b=c.getBoundingClientRect(), l=c.querySelector(".clabel").getBoundingClientRect(), im=[].map.call(s.querySelectorAll("img"), function (i) { return i.getBoundingClientRect(); });
+    var top=document.elementFromPoint(l.left+3, l.top+l.height/2), hit=document.elementFromPoint(im[1].left+im[1].width/2, im[1].bottom-4);
+    return {hidden:s.getAttribute("aria-hidden"), lefts:im.map(function (r) { return Math.round(r.left - b.left - c.clientLeft); }), tops:im.map(function (r) { return Math.round(r.top - b.top - c.clientTop); }), heights:im.map(function (r) { return Math.round(r.height); }), inner:c.clientHeight,
+      label:!!top && !!top.closest(".clabel") && l.bottom <= b.bottom, hit:hit === c};})()`);
+  check("  its tiles fill the clip from its left edge, side by side 68 px apart and as tall as the clip, under the clip's label; a press on a tile is a press on the clip; hidden from assistive tech",
+    tiles.hidden === "true" && tiles.lefts.join() === "0,68,136" && tiles.tops.every((y: number) => y === 0) && tiles.heights.every((h: number) => h === tiles.inner) && tiles.label && tiles.hit, tiles);
   check("viewer shows a rendered frame", await until("frame", `$("frame").src.indexOf("blob:") === 0 && $("frame").naturalWidth > 0`));
   const lang = (l: string) => js(`$("lang").querySelector('[data-value="${l}"]').click()`);
   const langNow = `$("lang").querySelector('[aria-checked="true"]').dataset.value`;
@@ -582,6 +593,44 @@ try {
     await js(`[document.activeElement.id, __off("render"), $("play").textContent]`));
   check("  it sends the Draft checkbox (ticked by default) as draft", await js(`window.renderBodies.length === 1 && window.renderBodies[0].draft === true && $("draft").checked`), await js(`window.renderBodies`));
   check("  that render finishes", await until("render done", `!!document.querySelector("#out a") && !__off("render")`, 120_000), await js(`[$("msg").textContent, __off("render")]`));
+  check("  an h264 MP4 offers View in editor without asking the browser about HEVC", await js(`!!$("view-output") && window.__hvcAsked === 0`), await js(`[!!$("view-output"), window.__hvcAsked]`));
+  await click("#view-output");
+  check("the draft loads as a playable MP4 inside the editor and has a download action",
+    await until("draft player", `$("render-player").open && $("render-video").readyState >= 2 && $("render-video").duration > 0`)
+    && await js(`document.querySelector("#out a[download]").href === $("render-video").src`));
+  await viewport(1440, 500);
+  check("  in a short window the whole player, controls included, stays on screen",
+    await until("player fits", `$("render-video").getBoundingClientRect().height > 100 && $("render-video").getBoundingClientRect().bottom <= innerHeight && $("render-player").scrollHeight <= $("render-player").clientHeight`),
+    await js(`[JSON.stringify($("render-video").getBoundingClientRect()), innerHeight, $("render-player").scrollHeight, $("render-player").clientHeight]`));
+  await viewport(1440);
+  await press("Escape", "Escape", 27);
+  check("  Escape closes the player and unloads the video", await until("draft player closed", `!$("render-player").open && !$("render-video")`), await js(`[$("render-player").open, !!$("render-video")]`));
+  await click("#view-output");
+  await until("draft player again", `$("render-player").open && !!$("render-video")`);
+  const closeBtn = `#render-player button[aria-label="Close"]`;
+  check("  its Close button closes it too", await until("Close button", `!!document.querySelector(${JSON.stringify(closeBtn)})`)
+    && (await click(closeBtn), await until("draft player closed by Close", `!$("render-player").open && !$("render-video")`)), await js(`[$("render-player").open, !!$("render-video")]`));
+  await click("#play");
+  await until("timeline playing", `$("play").textContent === "Stop"`, 120_000);
+  await click("#view-output");
+  await until("player over the timeline", `$("render-player").open`);
+  // read once, as soon as the player is open: the timeline's draft lasts seconds, and its own end would stop it too
+  check("viewing the render stops the timeline's playback first", await js(`$("play").textContent === "Play" && $("video").paused && $("video").style.display === "none"`),
+    await js(`[$("render-player").open, $("play").textContent, $("video").paused]`));
+  await press("Escape", "Escape", 27);
+  await until("draft player closed after the stop", `!$("render-player").open`);
+  // a Play still being prepared would start the timeline's video behind the player: the request is held here, so the button is seen while it waits
+  await js(`(function(){ var f = window.fetch; window.__heldPlays = 0; window.fetch = function (u, o) { var self = this, a = arguments;
+    if (String(u) === "/api/render" && JSON.parse(o.body).play && !window.__releasePlay) { window.__heldPlays++; return new Promise(function (ok) { window.__releasePlay = ok; }).then(function () { return f.apply(self, a); }); }
+    return f.apply(this, arguments); }; return true; })()`);
+  await click("#play");
+  check("  while a Play is being prepared, View in editor is disabled",
+    await until("play held", `window.__heldPlays === 1 && $("play").textContent !== "Play" && $("play").textContent !== "Stop"`) && await js(`__off("view-output")`),
+    await js(`[window.__heldPlays, $("play").textContent, __off("view-output")]`));
+  await js(`window.__releasePlay && window.__releasePlay()`);
+  await until("held play playing", `$("play").textContent === "Stop"`, 120_000);
+  await click("#play");
+  await until("held play stopped", `$("play").textContent === "Play" && !__off("view-output")`);
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await until("marker seen", `${atRev(load().revision)} && !__off("undo")`);
   const rev0 = load().revision;
@@ -805,6 +854,10 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       const loaded = await onUntil(`document.getElementById("rev").textContent.indexOf("rev ") === 0 && document.getElementById("dur").textContent === "0.00 s"`);
       await sleep(500); // the viewer waits 60 ms before it asks
       check("an empty timeline: the viewer sends no frame request", loaded && await on(`window.frameRequests.length`) === 0 && await on(`document.getElementById("vstat").textContent`) === "", { loaded, requests: await on(`window.frameRequests`) });
+      await applyLatest(emptyDir, [{ op: "import_media", path: join(media, "p.jpg") }]);
+      check("  an asset imported into it shows its thumbnail in the media pool, though no frame will come to let the thumbnails go",
+        await onUntil(`document.querySelectorAll("#mlist .asset img").length === 1 && document.querySelector("#mlist .asset img").naturalWidth > 0`) && await on(`window.frameRequests.length`) === 0,
+        await on(`[].map.call(document.querySelectorAll("#mlist .asset img"), function (i) { return [i.getAttribute("src"), i.naturalWidth]; })`));
       await applyLatest(emptyDir, [{ op: "add_clip", track: "main", type: "color", color: "red", duration: 1 }]);
       check("  and once the project has a clip, the same page asks for a frame", await onUntil(`window.frameRequests.length > 0`), await on(`window.frameRequests`));
     } finally {
@@ -813,6 +866,72 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await new Promise((ok) => empty.server.close(ok));
     }
   }
+  // The first picture goes first: until the viewer's first /api/frame has its answer, the page asks for no thumbnail (timeline strip or media pool); then they load,
+  // at low priority, and a clip far off screen asks for none until it is scrolled to. A page on a project of its own, whose far clip's file has moved away (so the answer is an error,
+  // and that clip's pool thumbnail fails); the DevTools Fetch domain holds that page's /api/frame requests until the row lets them go.
+  console.log("first picture before thumbnails");
+  {
+    const firstDir = join(tmp, "first"), far = join(media, "far.mp4");
+    ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4", "-pix_fmt", "yuv420p", far);
+    api.create(firstDir, { preset: "square" });
+    await applyLatest(firstDir, [
+      { op: "add_clip", track: "main", src: join(media, "a.mp4"), id: "fa", in: 1, duration: 2 }, // tiles at 1.5, 2.5 and 3.0 s of a 3 s file: the last is past its last frame
+      { op: "add_clip", track: "main", src: join(media, "p.jpg"), id: "fp", duration: 1.5 },
+      { op: "add_clip", track: "overlay", src: far, id: "far", in: 1, duration: 2, at: 120 }, // 120 s at 80 px/s: 9600 px right of the view
+    ]);
+    const farAsset = clipOf(JSON.parse(readFileSync(join(firstDir, "project.json"), "utf8")), "far").asset as string;
+    renameSync(far, far + ".away");
+    const fu = await startUi(firstDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (expr: string, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } return false; };
+    const waitFor = async (cond: () => boolean, ms = 8000) => { const t0 = Date.now(); while (!cond() && Date.now() - t0 < ms) await sleep(40); return cond(); };
+    const held: string[] = [], thumbs = new Map<string, { url: string; priority: string[]; status?: number; type?: string }>(); // request id -> the thumbnail's path and query, every priority Chrome gave it, its answer
+    const listen = (m: MessageEvent) => {
+      const msg = JSON.parse(String(m.data));
+      if (msg.sessionId !== sid) return;
+      if (msg.method === "Fetch.requestPaused") held.push(msg.params.requestId);
+      if (msg.method === "Network.requestWillBeSent" && msg.params.request.url.includes("/api/thumb/")) { const u = new URL(msg.params.request.url); thumbs.set(msg.params.requestId, { url: u.pathname + u.search, priority: [msg.params.request.initialPriority] }); }
+      if (msg.method === "Network.resourceChangedPriority") thumbs.get(msg.params.requestId)?.priority.push(msg.params.newPriority);
+      if (msg.method === "Network.responseReceived") { const r = thumbs.get(msg.params.requestId); if (r) Object.assign(r, { status: msg.params.response.status, type: msg.params.response.mimeType }); }
+    };
+    ws!.addEventListener("message", listen);
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Network.enable", {}, sid);
+      await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] }, sid);
+      await cdp("Page.navigate", { url: fu.url }, sid);
+      const shown = await onUntil(`document.querySelectorAll("#lanes .clip").length === 3 && document.querySelectorAll("#mlist .asset").length === 3`);
+      const frameHeld = await waitFor(() => held.length > 0);
+      // a seek while that frame is on its way aborts it for a newer one: an aborted request is no answer, so the thumbnails still wait
+      const rb = await on(`(function(){var r=document.getElementById("ruler").getBoundingClientRect();return {x:r.left+1*+document.getElementById("zoom").getAttribute("aria-valuenow"),y:r.top+r.height/2}})()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: rb.x, y: rb.y, button: "left", clickCount: 1 }, sid);
+      const reHeld = await waitFor(() => held.length > 1);
+      await sleep(300); // a thumbnail the abort let go would be asked for within this
+      const srcs = await on(`[].filter.call(document.querySelectorAll(".clip img, #mlist img"), function (i) { return i.getAttribute("src") !== null; }).length`);
+      check("while the viewer's first frame is on its way, the page asks for no thumbnail, also after a seek replaced that request", shown && frameHeld && reHeld && thumbs.size === 0 && srcs === 0, { shown, frameHeld, reHeld, thumbs: [...thumbs.values()], srcs });
+      await cdp("Fetch.disable", {}, sid); // the held frame and every later one go through
+      for (const id of held.splice(0)) await cdp("Fetch.continueRequest", { requestId: id }, sid).catch(() => {});
+      const pool = `/api/thumb/${encodeURIComponent(farAsset)}?t=0.00&placeholder`;
+      const loaded = await onUntil(`document.getElementById("vstat").textContent !== "" && [].every.call(document.querySelectorAll('.clip:not([data-id="far"]) img, #mlist img'), function (i) { return i.complete; })`)
+        && await waitFor(() => [...thumbs.values()].some((r) => r.url === pool) && [...thumbs.values()].every((r) => r.status !== undefined));
+      const got = [...thumbs.values()], failing = ["/api/thumb/a?t=3.00&placeholder", pool]; // past the 3 s file's last frame; the file that moved away
+      check("  once it has its answer (here an error: a file is missing), the strips and the media pool load, at low priority; a frame that cannot be made is a placeholder, not a broken image",
+        loaded && got.length > 0 && got.every((r) => r.priority.every((p) => p === "Low") && r.status === 200 && r.type === (failing.includes(r.url) ? "image/svg+xml" : "image/jpeg"))
+        && failing.every((u) => got.some((r) => r.url === u)), { loaded, got, vstat: await on(`document.getElementById("vstat").textContent`) });
+      const still = await on(`[].map.call(document.querySelectorAll('[data-id="fp"] .clip-thumbs img'), function (i) { return new URL(i.src).searchParams.get("t"); }).join()`);
+      check("  a still's strip asks for its one picture in every tile", still === "0.00,0.00", still);
+      const farTiles = await on(`document.querySelectorAll('[data-id="far"] .clip-thumbs img').length`);
+      check("  the strip of a clip far off screen is in the page but asks for no frame", farTiles > 0 && got.every((r) => !r.url.startsWith(`/api/thumb/${encodeURIComponent(farAsset)}?t=`) || r.url === pool), { farTiles, got: got.map((r) => r.url) });
+    } finally {
+      ws!.removeEventListener("message", listen);
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      fu.server.closeAllConnections?.();
+      await new Promise((ok) => fu.server.close(ok));
+    }
+  }
+
   // The media pool: the project's assets, an import by path, a file dropped from the desktop (uploaded into media/, then imported), an asset dragged onto a lane
   console.log("media pool");
   {
@@ -938,6 +1057,19 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       && await js(`$("qa").className === "qaok"`) && Math.abs(parseFloat(await js(`$("out").querySelector(".mut").textContent`)) - 0.5) < 0.05,
       await js(`[$("msg").textContent, $("out").textContent.slice(0, 300)]`));
     await lang("en");
+    await click("#exportb");
+    await until("export open for hevc", `$("export").open`);
+    await pick(`$("eformat")`, "mp4");
+    await pick(`$("ecodec")`, "hevc");
+    await click("#ego");
+    check("an HEVC MP4 export in a browser that cannot decode HEVC offers only the download, and says why",
+      await until("hevc exported", `!$("export").open && !!document.querySelector('#out a[download][href$=".mp4"]') && !__off("render")`, 120_000)
+      && await js(`!$("view-output") && window.__hvcAsked > 0 && $("out").textContent.indexOf("does not support HEVC playback") >= 0`),
+      await js(`[!!$("view-output"), window.__hvcAsked, $("msg").textContent, $("out").textContent.slice(0, 300)]`));
+    await js(`window.__hvcOk = true`);
+    await lang("vi"); await lang("en"); // a redraw: the page asks again
+    check("  and in a browser that can, it offers View in editor", await until("hevc playable", `!!$("view-output") && $("out").textContent.indexOf("does not support HEVC playback") < 0`),
+      await js(`[!!$("view-output"), window.__hvcAsked]`));
   }
   console.log("review and history panels");
   {
