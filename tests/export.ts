@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ARGS, fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { check, failures, ff, removeTmp } from "./harness.ts";
@@ -678,7 +678,7 @@ ${passThrough(realBin("ffmpeg"))}`);
     { op: "add_clip", id: "after", track: "main", src: G, duration: 1 },
   ]);
   check("a chain of dissolves out of a baked clip bakes as one layer, each clip with its own reason",
-    JSON.stringify(chain.result.baked?.map((b) => [b.id, b.file.split("/").pop(), b.reasons.map((r) => r.id + ":" + r.type)])) ===
+    JSON.stringify(chain.result.baked?.map((b) => [b.id, basename(b.file), b.reasons.map((r) => r.id + ":" + r.type)])) ===
     JSON.stringify([["x", "bake-1.mov", ["x:color"]], ["y", "bake-1.mov", ["y:transition"]], ["z", "bake-1.mov", ["z:transition"]]]), chain.result.baked);
   const off = await bakeOf([
     { op: "add_clip", id: "a", track: "main", type: "color", color: "red", duration: 1 },
