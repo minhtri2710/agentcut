@@ -2580,7 +2580,7 @@ console.log("cut provenance: validation, what other ops keep of it, and what res
     ["the right sound on another track", [{ op: "add_track", id: "snd", kind: "audio" }, { op: "move_clip", id: "aud2", track: "snd" }]],
     ["the right sound moved", [{ op: "update_clip", id: "aud2", set: { offset: 0.25 } }]],
     ["the sound's seam widened", [{ op: "remove_range", id: "aud2", start: 2, end: 2.5 }]],
-    ["the right sound slipped", [{ op: "slip_clip", id: "aud2", by: 0.25 }]],
+    ["the right sound slipped", [{ op: "slip_clip", id: "aud2", by: -0.25 }]],
     ["a second sound of the file on the left picture", [otherAudio("s")]],
   ] as [string, any[]][]) align[why] = (await tryOn(s, [...ops, restoreS])).code;
   // the right sound of the other copy put on this picture
