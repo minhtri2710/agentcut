@@ -7,7 +7,7 @@ import { ops } from "./api.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
-import { $, changed, st } from "./state.ts";
+import { $, changed, st, total } from "./state.ts";
 import type { ApiError } from "./types.ts";
 
 /** the drag type that carries an asset id from the media pool to a lane */
@@ -60,7 +60,9 @@ export function Media() {
         {shown.map(([id, a]) => (
           <div key={id} className="asset" data-asset={id} draggable title={a.path} onDragStart={(e) => { e.dataTransfer.setData(ASSET_DRAG, id); e.dataTransfer.effectAllowed = "copy"; }}>
             <div className="athumb">
-              {a.kind === "video" || a.kind === "image" ? <img src={"/api/thumb/" + encodeURIComponent(id) + "?t=0.00"} alt="" loading="lazy" /> : <div className="aicon">{ico(FileAudio)}</div>}
+              {a.kind === "video" || a.kind === "image"
+                ? <img src={st.firstPictureReady || !total() ? "/api/thumb/" + encodeURIComponent(id) + "?t=0.00&placeholder" : undefined} alt="" loading="lazy" fetchPriority="low" />
+                : <div className="aicon">{ico(FileAudio)}</div>}
               <span className="akind">{a.kind}</span>
               {a.duration ? <span className="adur mono">{fmt(a.duration)}</span> : null}
             </div>

@@ -135,11 +135,18 @@ function Wave({ c, path, width }: { c: Clip; path: string; width: number }) {
 const TILE = 68; // px: one thumbnail of the strip (16:9 at the clip's height)
 /** a video clip's thumbnail strip: one frame per tile, at the source time the tile's middle plays (rounded to 0.5 s, so zooming reuses frames).
  *  A clip whose source does not run forward at one speed (freeze, reverse, loop, speed ramp) shows its in-point frame. */
-function thumbs(c: Clip, id: string, kind: string, width: number, k: number, pps: number): { image: string; position: string } {
-  const url = (t: number) => "url(/api/thumb/" + encodeURIComponent(id) + "?t=" + t.toFixed(2) + ")", in0 = num(c.in || 0);
-  if (kind === "image" || c.freeze || c.reverse || c.loop || (c.keyframes && c.keyframes.speed)) return { image: url(in0), position: "" };
-  const sp = Number(c.speed || 1) || 1, n = Math.min(24, Math.max(1, Math.ceil(width / TILE))), xs = Array.from({ length: n }, (_, i) => i * TILE);
-  return { image: xs.map((x) => url(Math.round((in0 + ((x + TILE / 2) / (k * pps)) * sp) * 2) / 2)).join(","), position: xs.map((x) => x + "px 0").join(",") };
+function thumbs(c: Clip, id: string, kind: string, width: number, k: number, pps: number) {
+  const url = (t: number) => "/api/thumb/" + encodeURIComponent(id) + "?t=" + t.toFixed(2) + "&placeholder", in0 = num(c.in || 0);
+  const single = kind === "image" || c.freeze || c.reverse || c.loop || (c.keyframes && c.keyframes.speed);
+  const sp = Number(c.speed || 1) || 1, n = Math.min(24, Math.max(1, Math.ceil(width / TILE)));
+  return (
+    <span className="clip-thumbs" aria-hidden="true">
+      {Array.from({ length: n }, (_, i) => (
+        <img key={i} alt="" loading="lazy" fetchPriority="low" width={TILE}
+          src={url(single ? in0 : Math.round((in0 + ((i * TILE + TILE / 2) / (k * pps)) * sp) * 2) / 2)} />
+      ))}
+    </span>
+  );
 }
 
 function ClipBox({ tr, c, i }: { tr: Track; c: Clip; i: number }) {
@@ -150,15 +157,16 @@ function ClipBox({ tr, c, i }: { tr: Track; c: Clip; i: number }) {
   else if (d && d.mode === "r") width = Math.max(4, w * pps + d.dx);
   const off = c.enabled === false || x0 + w <= v.lo + 1e-6 || x0 >= v.hi - 1e-6; // disabled, or outside the opened compound's window
   const a = c.asset && S().timeline.assets[c.asset];
-  const strip = a && (a.kind === "video" || a.kind === "image") && c.type !== "audio" ? thumbs(c, c.asset, a.kind, width, v.k, pps) : null;
+  const strip = st.firstPictureReady && a && (a.kind === "video" || a.kind === "image") && c.type !== "audio" ? thumbs(c, c.asset, a.kind, width, v.k, pps) : null;
   const label = c.text || c.name || (a ? (a.path || "").split("/").pop() : c.type);
   const trn = c.transition && playsFrom(tr, i, PAIR) ? c.transition : null; // the cue shows a transition that plays (pair.ts, as the renderer pairs)
   return (
     <div className={"clip" + (c.id === st.sel ? " sel" : "") + (st.picked.includes(c.id) ? " pick" : "") + (off ? " off" : "")} data-id={c.id} role="button"
       aria-label={t("clipLabel", c.id, c.type, start(c).toFixed(2))} title={c.id + " " + c.type + "  " + start(c).toFixed(2) + "-" + (start(c) + dur(c)).toFixed(2) + "s"}
-      style={{ left: left + "px", width: width + "px", ["--hue" as string]: "var(--color-background-" + (HUE[c.type] || "gray") + ")", ["--hue-line" as string]: "var(--color-border-" + (HUE[c.type] || "gray") + ")", backgroundImage: strip ? strip.image : "", backgroundPosition: strip ? strip.position : "", backgroundRepeat: strip && strip.position ? "no-repeat" : "", transform: d && d.mode === "move" ? "translate(" + d.dx + "px,0px)" : "" }}
+      style={{ left: left + "px", width: width + "px", ["--hue" as string]: "var(--color-background-" + (HUE[c.type] || "gray") + ")", ["--hue-line" as string]: "var(--color-border-" + (HUE[c.type] || "gray") + ")", transform: d && d.mode === "move" ? "translate(" + d.dx + "px,0px)" : "" }}
       onMouseDown={(ev) => clipDown(ev.nativeEvent, tr, c)}
       onMouseMove={v.nested ? undefined : (ev) => { const b = ev.currentTarget; b.style.cursor = edgeAt(ev.nativeEvent, b) === "move" ? "" : "ew-resize"; }}>
+      {strip}
       {c.type === "audio" && a && <Wave c={c} path={a.path || ""} width={width} />}
       {c.type === "video" && a && <ZoomHeat clip={c} path={a.path || ""} />}
       <span className="clabel">{c.id + " · " + String(label).slice(0, 60)}</span>
