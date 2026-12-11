@@ -101,10 +101,14 @@ const wavOf = (name: string, x: Float32Array) => {
     { op: "remove_range", id: "seam", start: 1, end: 2 },
   ]);
   const p = api.openProject(q), timeline = p.absolutized(p.load());
+  // a mix that fails is recorded here and read as empty, so the row about it fails by name and the rows after it still run
+  const failedMixes: Record<string, string> = {};
   const readMix = async (name: string, fade?: number, source = timeline) => {
     const tl = structuredClone(source);
     if (fade !== undefined) tl.settings.cut_crossfade_ms = fade;
-    const f = await buildAudio(tl, join(tmp, name + ".wav"));
+    let f: string;
+    try { f = await buildAudio(tl, join(tmp, name + ".wav")); }
+    catch (e: any) { failedMixes[name] = String(e.code ?? e.message); return new Int16Array(0); }
     const r = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-af", "pan=mono|c0=c0", "-f", "s16le", "-"], { maxBuffer: 1 << 20 });
     if (r.status !== 0) throw new Error(String(r.stderr));
     return new Int16Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 2);
@@ -115,8 +119,8 @@ const wavOf = (name: string, x: Float32Array) => {
     return peak / 32768;
   };
   const smooth = await readMix("seam-default"), hard = await readMix("seam-off", 0), long = await readMix("seam-10ms", 10);
-  check(`default 5 ms removal crossfade lowers peak sample difference (${delta(hard).toFixed(6)} -> ${delta(smooth).toFixed(6)})`,
-    delta(hard) > 0.99 && delta(smooth) < 0.01 && delta(long) < delta(smooth) * 0.6);
+  check(`default 5 ms removal crossfade lowers peak sample difference (${delta(hard).toFixed(6)} -> ${delta(smooth).toFixed(6)}); cut_crossfade_ms 0 mixes a hard step`,
+    !failedMixes["seam-off"] && delta(hard) > 0.99 && delta(smooth) < 0.01 && delta(long) < delta(smooth) * 0.6, failedMixes);
   check("crossfade preserves exact sample length and does not move either side", smooth.length === 2 * rate &&
     smooth.length === hard.length && long.length === hard.length && smooth[rate - 10] === hard[rate - 10] && smooth[rate + 480] === hard[rate + 480]);
   const reordered = structuredClone(timeline);
@@ -166,11 +170,12 @@ const wavOf = (name: string, x: Float32Array) => {
     await applyLatest(q, [{ op: "set_settings", loudness: null }, { op: "add_clip", id: "s", track: "voice", src: step, at: 0, duration: 3 / speed, speed }, { op: "remove_range", id: "s", start: 1 / speed, end: (1 + removed) / speed }]);
     const p = api.openProject(q), tl = p.absolutized(p.load()), soft = await readMix(name, undefined, tl), hard = await readMix(name + "-0", 0, tl);
     const differ = [...soft.keys()].filter((i) => soft[i] !== hard[i]);
-    return { soft, differ: differ.length ? [differ[0], differ[differ.length - 1]] : [] };
+    return { soft, differ: differ.length ? [differ[0], differ[differ.length - 1]] : [], error: failedMixes[name] ?? failedMixes[name + "-0"] };
   };
-  const ms1 = await shortCut("1ms", 0.001), tiny = await shortCut("10us", 0.00001);
-  check("a crossfade is no longer than the removed span (1 ms: 48 samples), and a removal under a sample makes none",
-    ms1.differ[0] >= rate && ms1.differ[1] < rate + 48 && tiny.differ.length === 0, { ms1: ms1.differ, tiny: tiny.differ });
+  const ms1 = await shortCut("1ms", 0.001), two = await shortCut("30us", 0.00003), tiny = await shortCut("10us", 0.00001);
+  check("a crossfade is no longer than the removed span (1 ms: 48 samples); a removal under two samples mixes with no crossfade and does not fail",
+    !ms1.error && !two.error && !tiny.error && ms1.differ[0] >= rate && ms1.differ[1] < rate + 48 && two.differ.length === 0 && tiny.differ.length === 0,
+    { ms1: ms1.error ?? ms1.differ, two: two.error ?? two.differ, tiny: tiny.error ?? tiny.differ });
     const slow = await shortCut("slow", 0.01, 0.5);
   check(`a 10 ms removal at half speed keeps its length and crossfades without a dropout, peak ${delta(slow.soft, 2 * rate).toFixed(6)}`,
     slow.soft.length === Math.round((6 - 0.02) * rate) && delta(slow.soft, 2 * rate) < 0.01, { length: slow.soft.length, peak: delta(slow.soft, 2 * rate) });

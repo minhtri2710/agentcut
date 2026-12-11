@@ -2661,6 +2661,20 @@ console.log("cut provenance: validation, what other ops keep of it, and what res
     otherFile: await leadCut("overlay", (r) => [{ op: "add_clip", id: "sfx", track: "voice", src: C, attach_to: r, offset: -0.75, duration: 1 }]),
     onAudio: await leadCut("voice", (r, a) => [{ op: "add_clip", id: "echo", type: "audio", track: "music", asset: a, attach_to: r, offset: -0.75, duration: 1 }]),
   };
+  // a magnetic track that holds attached pieces (replace_timeline saves them; validation only warns): a restore moves the later piece of the cut back to the
+  // restored end, as it was before the cut, and a title on another track attached to that piece moves with it
+  const mag = await project([{ op: "add_clip", id: "bg", track: "overlay", src: B, at: 0, duration: 8 }, { op: "add_clip", id: "m", track: "main", src: A, in: 1, duration: 4 },
+    { op: "add_clip", id: "m2", track: "main", src: B, duration: 1 }]);
+  const magTl = api.openProject(mag).load(), onMain = magTl.tracks.find((t: any) => t.id === "main")!.clips[0];
+  onMain.attach_to = "bg"; onMain.offset = 0.5;
+  await applyLatest(mag, [{ op: "replace_timeline", timeline: magTl }]);
+  await applyLatest(mag, [{ op: "remove_range", id: "m", start: 1.5, end: 2.5 }]);
+  const uncut = clipsOf(mag).find((c) => c.id === "vid1")!.start;
+  await applyLatest(mag, [{ op: "remove_range", id: "m", start: 0.75, end: 1 }, { op: "add_clip", id: "tt", text: "T", track: "text", attach_to: "vid2", offset: 0.1, duration: 0.3 }]);
+  const magRestored = await tryOn(mag, [{ op: "restore_range", id: "m", start: 1.25, end: 1.5 }]);
+  check("restore_range on a magnetic track with attached pieces puts the later piece back at the restored end, with what is attached to it",
+    near(magRestored.at?.("m").duration, 0.5) && near(magRestored.at?.("vid2").start, 1) && near(magRestored.at?.("tt").start, 1.1) && near(magRestored.at?.("vid1").start, uncut),
+    magRestored.code ?? magRestored.clips.map((c: any) => [c.id, c.start, c.duration]));
   const edges = await project([{ op: "add_clip", id: "x", track: "overlay", src: A, at: 0, duration: 6 }, { op: "remove_range", id: "x", start: 0, end: 0.5 }, { op: "split_clip", id: "x", at: 2.5 },
     { op: "remove_range", id: "x", start: 2, end: 2.5 }, { op: "trim_clip", id: "vid1", trim_start: -0.5 }, { op: "remove_range", id: "vid1", start: 2, end: 2.5 }]);
   const edgeCut = await tryOn(edges, [{ op: "remove_range", id: "x", start: 1, end: 1.5 }]);
