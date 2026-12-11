@@ -90,6 +90,106 @@ const wavOf = (name: string, x: Float32Array) => {
   if (r.status !== 0) throw new Error(`ffmpeg failed: ${r.stderr}`);
   return f;
 };
+{
+  console.log("removal seam");
+  const rate = 48000, q = join(tmp, "seams");
+  const step = wavOf("seam.wav", Float32Array.from({ length: 3 * rate }, (_, i) => i < 1.5 * rate ? 0.5 : -0.5));
+  api.create(q, { width: 320, height: 240, fps: 24 });
+  await applyLatest(q, [
+    { op: "set_settings", loudness: null },
+    { op: "add_clip", id: "seam", track: "voice", src: step, at: 0, duration: 3 },
+    { op: "remove_range", id: "seam", start: 1, end: 2 },
+  ]);
+  const p = api.openProject(q), timeline = p.absolutized(p.load());
+  // a mix that fails is recorded here and read as empty, so the row about it fails by name and the rows after it still run
+  const failedMixes: Record<string, string> = {};
+  const readMix = async (name: string, fade?: number, source = timeline) => {
+    const tl = structuredClone(source);
+    if (fade !== undefined) tl.settings.cut_crossfade_ms = fade;
+    let f: string;
+    try { f = await buildAudio(tl, join(tmp, name + ".wav")); }
+    catch (e: any) { failedMixes[name] = String(e.code ?? e.message); return new Int16Array(0); }
+    const r = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-af", "pan=mono|c0=c0", "-f", "s16le", "-"], { maxBuffer: 1 << 20 });
+    if (r.status !== 0) throw new Error(String(r.stderr));
+    return new Int16Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 2);
+  };
+  const delta = (a: Int16Array, at = rate) => {
+    let peak = 0;
+    for (let i = at - 1000; i < at + 1000; i++) peak = Math.max(Math.abs(a[i] - a[i - 1]), peak);
+    return peak / 32768;
+  };
+  const smooth = await readMix("seam-default"), hard = await readMix("seam-off", 0), long = await readMix("seam-10ms", 10);
+  check(`default 5 ms removal crossfade lowers peak sample difference (${delta(hard).toFixed(6)} -> ${delta(smooth).toFixed(6)}); cut_crossfade_ms 0 mixes a hard step`,
+    !failedMixes["seam-off"] && delta(hard) > 0.99 && delta(smooth) < 0.01 && delta(long) < delta(smooth) * 0.6, failedMixes);
+  check("crossfade preserves exact sample length and does not move either side", smooth.length === 2 * rate &&
+    smooth.length === hard.length && long.length === hard.length && smooth[rate - 10] === hard[rate - 10] && smooth[rate + 480] === hard[rate + 480]);
+  const reordered = structuredClone(timeline);
+  const voice = reordered.tracks.find((tr) => tr.id === "voice")!;
+  const [left, right] = voice.clips;
+  const interleaved = { ...left, id: "interleaved", start: 0.25, duration: 0.5, cut_ranges: undefined };
+  voice.clips = [right, left];
+  check("reversed source list order still smooths a touching removal seam", delta(await readMix("seam-reordered", undefined, reordered)) < 0.01);
+  voice.clips = [left, interleaved, right];
+  check("an unrelated overlapping clip listed between the cut pieces does not block smoothing", delta(await readMix("seam-interleaved", undefined, reordered)) < 0.01);
+  for (const speed of [0.5, 2]) {
+    const retimed = structuredClone(timeline);
+    for (const c of retimed.tracks.find((tr) => tr.id === "voice")!.clips) {
+      c.speed = speed; c.duration = Number(c.duration) / speed; c.start = Number(c.start) / speed;
+    }
+    const mixed = await readMix(`seam-speed-${speed}`, undefined, retimed), peak = delta(mixed, rate / speed);
+    check(`atempo at ${speed}x has enough source lookahead to smooth the cut without a dropout, peak ${peak.toFixed(6)}`,
+      peak < 0.01 && mixed.length === 2 * rate / speed);
+  }
+  // what decides a crossfade: each case is mixed with the default 5 ms and with 0 ms; equal mixes mean no crossfade was made
+  const edited = (edit: (clips: any[], tl: any) => void) => { const tl = structuredClone(timeline); edit(tl.tracks.find((tr) => tr.id === "voice")!.clips, tl); return tl; };
+  const same = (a: Int16Array, b: Int16Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const crossfaded: Record<string, boolean> = {};
+  for (const [name, edit] of [
+    ["the right piece's head marked an edge", (v) => { v[1].cut_ranges.head[2] = "edge"; }],
+    ["the left piece's tail marked an edge", (v) => { v[0].cut_ranges.tail[2] = "edge"; }],
+    ["the pieces apart", (v) => { v[1].start = 1.5; }],
+    ["the right piece on another track", (v, tl) => { tl.tracks.find((tr: any) => tr.id === "music").clips.push(v.pop()); }],
+    ["a fade-in on the right piece", (v) => { v[1].fade_in = 0.5; }],
+    ["a fade-out on the left piece", (v) => { v[0].fade_out = 0.5; }],
+  ] as [string, (v: any[], tl: any) => void][]) {
+    const tl = edited(edit);
+    crossfaded[name] = !same(await readMix(name + "-5", undefined, tl), await readMix(name + "-0", 0, tl));
+  }
+  check("a removal seam is crossfaded only between touching seam marks of one track, and not where a fade of the piece's own takes the seam",
+    Object.values(crossfaded).every((x) => !x), crossfaded);
+  const twice = edited((v) => { const [l, r] = v; v.splice(0, 2, l, { ...structuredClone(l), id: "l2" }, r, { ...structuredClone(r), id: "r2" }); });
+  const stacked = await readMix("seam-twice", undefined, twice);
+  check("two stacked copies of a cut each crossfade with a piece of their own", delta(stacked) < 0.02, delta(stacked));
+  const shifted = await readMix("seam-pitch", undefined, edited((v) => { for (const c of v) c.pitch = 2; }));
+  check("a pitched seam keeps the left piece's handle through the pitch filters: no drop at the seam", shifted[rate] > 8000 && Math.abs(shifted[rate] - shifted[rate - 1]) < 400,
+    Array.from(shifted.slice(rate - 2, rate + 3)));
+  /** the step source cut at 1..1+removed s of a clip at the given speed, mixed with 5 ms and 0 ms: the samples where they differ and the 5 ms mix */
+  const shortCut = async (name: string, removed: number, speed = 1) => {
+    const q = join(tmp, "seam-" + name);
+    api.create(q, { width: 320, height: 240, fps: 24 });
+    await applyLatest(q, [{ op: "set_settings", loudness: null }, { op: "add_clip", id: "s", track: "voice", src: step, at: 0, duration: 3 / speed, speed }, { op: "remove_range", id: "s", start: 1 / speed, end: (1 + removed) / speed }]);
+    const p = api.openProject(q), tl = p.absolutized(p.load()), soft = await readMix(name, undefined, tl), hard = await readMix(name + "-0", 0, tl);
+    const differ = [...soft.keys()].filter((i) => soft[i] !== hard[i]);
+    return { soft, differ: differ.length ? [differ[0], differ[differ.length - 1]] : [], error: failedMixes[name] ?? failedMixes[name + "-0"] };
+  };
+  const ms1 = await shortCut("1ms", 0.001), two = await shortCut("30us", 0.00003), tiny = await shortCut("10us", 0.00001);
+  check("a crossfade is no longer than the removed span (1 ms: 48 samples); a removal under two samples mixes with no crossfade and does not fail",
+    !ms1.error && !two.error && !tiny.error && ms1.differ[0] >= rate && ms1.differ[1] < rate + 48 && two.differ.length === 0 && tiny.differ.length === 0,
+    { ms1: ms1.error ?? ms1.differ, two: two.error ?? two.differ, tiny: tiny.error ?? tiny.differ });
+    const slow = await shortCut("slow", 0.01, 0.5);
+  check(`a 10 ms removal at half speed keeps its length and crossfades without a dropout, peak ${delta(slow.soft, 2 * rate).toFixed(6)}`,
+    slow.soft.length === Math.round((6 - 0.02) * rate) && delta(slow.soft, 2 * rate) < 0.01, { length: slow.soft.length, peak: delta(slow.soft, 2 * rate) });
+  // music ducked under a voice from 1.2525 s: the duck ramp starts 2.5 ms into the 5 ms seam, so the left piece's handle past the seam is ducked too
+  const bedQ = join(tmp, "seam-duck");
+  api.create(bedQ, { width: 320, height: 240, fps: 24 });
+  await applyLatest(bedQ, [{ op: "set_settings", loudness: null }, { op: "add_clip", id: "bed", track: "music", src: step, at: 0, duration: 3 }, { op: "remove_range", id: "bed", start: 1, end: 2 },
+    { op: "add_clip", id: "talk", track: "voice", src: step, at: 1.2525, duration: 0.5, volume: 0.0001 }]);
+  const bp = api.openProject(bedQ), bed = bp.absolutized(bp.load()), flat = structuredClone(bed);
+  delete flat.tracks.find((tr) => tr.id === "music")!.duck;
+  const ducked = await readMix("seam-ducked", undefined, bed), level = await readMix("seam-flat", undefined, flat);
+  const gains = [130, 150, 170, 190, 210, 230, 300].map((k) => ducked[rate + k] / level[rate + k]);
+  check("music ducking covers the left piece's crossfade handle after the seam: one gain across the crossfade", gains[0] < 0.999 && gains.every((g) => Math.abs(g - gains[6]) < 5e-4), gains);
+}
 /** one-clip project (denoise on/off), mixed with the loudness master off; returns the mixed wav */
 const project = async (name: string, src: string, dur: number, denoise: boolean) => {
   const proj = join(tmp, name);

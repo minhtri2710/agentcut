@@ -2,12 +2,13 @@
 import { parseKfs, speedIntegral } from "./anim.ts";
 import { audioFxIssues } from "./audiofx.ts";
 import { COLOR_SPACES, colourIssue, GRADE_FIELDS, gradeIssues, LOOKS, NO_MATRIX } from "./color.ts";
+import { isRemovedRange } from "./cut-ranges.ts";
 import { ease } from "./ease.ts";
 import { clipDur, clipStart, lengthTarget, PAIR, playedCut, playsFrom, sameCut } from "./layout.ts";
 import { own } from "./own.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
 import {
-  allClips, ANIMATABLE, ASSET_FIELDS, ASSET_KINDS, ASSET_NUMBERS, BLENDS, CAPTION_STYLES, type Clip, CLIP_RANGES, CLIP_TYPES,
+  allClips, ANIMATABLE, ASSET_FIELDS, ASSET_KINDS, ASSET_NUMBERS, BLENDS, CAPTION_STYLES, type Clip, CLIP_RANGES, CLIP_TYPES, CUT_CROSSFADE_MAX_MS,
   EASINGS, EFFECTS, effectTable, ENTER_EXIT, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MASKS, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
@@ -132,6 +133,8 @@ export function validate(tl: Timeline, o: ValidateOpts = {}): Issue[] {
   if (typeof st.fps !== "number" || st.fps < 1 || st.fps > 120) issues.push({ level: "error", path: "$.settings.fps", message: "fps must be 1..120" });
   if (typeof st.sample_rate === "number" && !(Number.isInteger(st.sample_rate) && st.sample_rate >= SAMPLE_RATE_MIN && st.sample_rate <= SAMPLE_RATE_MAX))
     issues.push({ level: "error", path: "$.settings.sample_rate", message: `sample_rate must be an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} Hz`, hint: "48000 (default) or 44100" });
+  if (typeof st.cut_crossfade_ms === "number" && !(st.cut_crossfade_ms >= 0 && st.cut_crossfade_ms <= CUT_CROSSFADE_MAX_MS))
+    issues.push({ level: "error", path: "$.settings.cut_crossfade_ms", message: `cut_crossfade_ms must be 0..${CUT_CROSSFADE_MAX_MS} ms`, hint: "use 5 ms or 0 to disable" });
   const assets = tl.assets || {};
   const colour: Issue[] = [];
   for (const [aid, a] of Object.entries(assets)) {
@@ -227,6 +230,13 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
       checkFields(c, fieldsFor(c.type), p, issues, c.type);
       clipColorIssues(c, p, issues);
       rangeIssues(c, p, issues);
+      if (c.cut_ranges && typeof c.cut_ranges === "object" && (c.type === "video" || c.type === "audio")) {
+        const r = c.cut_ranges;
+        if (!r.group || typeof r.group !== "string" || !r.asset || typeof r.asset !== "string" ||
+          (r.head !== undefined && !isRemovedRange(r.head)) || (r.tail !== undefined && !isRemovedRange(r.tail)) ||
+          (r.detached !== undefined && r.detached !== true) || Object.keys(r).some((k) => !["group", "asset", "head", "tail", "detached"].includes(k)))
+          issues.push({ level: "error", path: `${p}.cut_ranges`, message: "invalid removal provenance", hint: "omit cut_ranges; removal ops record it automatically" });
+      }
       for (const k of ["x", "y"]) if (typeof c[k] === "string" && !/^\s*-?(\d+(\.\d*)?|\.\d+)(px|%)?\s*$/.test(c[k]))
         issues.push({ level: "error", path: `${p}.${k}`, message: `${k} ${JSON.stringify(c[k])} is not a length`, hint: "use px (540) or percent ('50%')" });
       if (typeof c.speed === "number" && !(Number.isFinite(c.speed) && c.speed >= SPEED_MIN && c.speed <= SPEED_MAX)) issues.push({ level: "error", path: `${p}.speed`, message: `speed must be ${SPEED_MIN}..${SPEED_MAX}` });

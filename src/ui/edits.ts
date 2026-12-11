@@ -1,3 +1,4 @@
+import { cutEdge, type CutSide, nearCut, sameCut, sameRange } from "../cut-ranges.ts";
 import { near, packKf, pts } from "./keyframes.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Dict, Op, Track } from "./types.ts";
@@ -111,4 +112,21 @@ export function clipWords(c: Clip, words: { text: string; start: number; end: nu
 export function cutWords(c: Clip, ws: TlWord[], i: number, j: number): Op {
   const a = Math.min(i, j), b = Math.max(i, j), s = start(c), e = s + dur(c);
   return { op: "remove_range", id: c.id, start: +Math.max(s, ws[a].t0).toFixed(3), end: +Math.min(e, ws[b].t1).toFixed(3) };
+}
+
+export function removedWords(c: Clip, clips: Clip[], words: { start: number; end: number }[]): (Op | undefined)[] {
+  const i = clips.indexOf(c), speed = (p: Clip) => Number(p.speed ?? 1);
+  const source = (p: Clip, side: CutSide) => num(p.in ?? 0) + (side === "tail" ? dur(p) * speed(p) : 0);
+  const cuts = (["head", "tail"] as const).flatMap((side) => {
+    const range = cutEdge(c, side, source(c, side));
+    if (!range) return [];
+    if (range[2] === "seam") {
+      const head = side === "head", peer = clips[i + (head ? -1 : 1)], other = head ? "tail" : "head";
+      if (!peer || !sameCut(c, peer) || speed(c) !== speed(peer) ||
+        !nearCut(head ? start(peer) + dur(peer) : start(c) + dur(c), head ? start(c) : start(peer)) ||
+        !sameRange(range, cutEdge(peer, other, source(peer, other)))) return [];
+    }
+    return [{ op: "restore_range", id: c.id, start: range[0], end: range[1] }];
+  });
+  return words.map((w) => cuts.find((cut) => w.start >= cut.start - 1e-3 && w.end <= cut.end + 1e-3));
 }

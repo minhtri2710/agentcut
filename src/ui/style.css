@@ -87,6 +87,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #words{margin:0;line-height:2}
 .word{border:0;background:transparent;color:var(--color-text-primary);padding:1px 3px;border-radius:4px;font:inherit;font-size:13px;cursor:pointer}
 .word:hover{background:var(--color-overlay-hover)}.word.off{color:var(--mut);opacity:.5}.word.now{background:#0f3a40}.word.pick{background:var(--accent);color:var(--color-on-accent)}
+.word.removed{color:var(--mut)}.word.removed:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 
 /* chat */
 #clog{flex:1;overflow:auto;display:flex;flex-direction:column;gap:6px;min-height:80px}
