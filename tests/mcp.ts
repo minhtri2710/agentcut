@@ -62,6 +62,14 @@ const ex = await call("export_timeline", { format: "otio", output: join(tmp, "ed
 check("export_timeline otio", ex.json.ok && ex.json.format === "otio" && JSON.parse(readFileSync(join(tmp, "edit.otio"), "utf8")).OTIO_SCHEMA === "Timeline.1", ex.json);
 const exNoFormat = await call("export_timeline", { output: join(tmp, "inferred.otio") });
 check("export_timeline infers otio from the extension when no format is given", exNoFormat.json.ok && exNoFormat.json.format === "otio" && JSON.parse(readFileSync(join(tmp, "inferred.otio"), "utf8")).OTIO_SCHEMA === "Timeline.1", exNoFormat.json);
+{
+  const B = join(tmp, "bake-proj"), made = await call("create_project", { path: B, width: 160, height: 90 });
+  await call("apply_ops", { project: B, revision: made.json.revision, ops: [{ op: "add_clip", track: "main", src: join(tmp, "a.mp4"), duration: 1 },
+    { op: "add_clip", id: "tint", track: "overlay", type: "color", color: "blue", at: 0, duration: 1, blend: "multiply" }] });
+  await call("open_project", { path: join(tmp, "p") }); // the rows after this one use the remembered project
+  const exBake = await call("export_timeline", { project: B, output: join(tmp, "baked.otio"), bake: true });
+  check("export_timeline bake:true bakes the clip a handoff cannot express", exBake.json.ok && exBake.json.baked?.map((b: any) => b.id).join() === "tint", exBake.json);
+}
 const exTxt = await call("export_timeline", { output: join(tmp, "edit.txt") });
 check("export_timeline to an unknown extension with no format is refused and writes nothing", exTxt.json.error?.code === "bad_format" && !existsSync(join(tmp, "edit.txt")), exTxt.json);
 const exBare = await call("export_timeline", { output: join(tmp, "bare-name") });
@@ -419,6 +427,13 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
+  const ls = await callL("list_templates", {});
+  const ins = await callL("apply_ops", { revision: li.json.revision, ops: [{ op: "insert_template", template: "elsewhere" }] });
+  const sav = await callL("apply_ops", { revision: li.json.revision, ops: [{ op: "save_template", name: "Out", start: 0, end: 1 }] });
+  check("locked MCP cannot read, insert into or save to the global template library", ls.json.error?.code === "forbidden" && ins.json.error?.code === "forbidden"
+    && sav.json.error?.code === "forbidden", { list: ls.json, insert: ins.json, save: sav.json });
+  const malformed = await callL("apply_ops", { revision: li.json.revision, ops: [{ op: ["add_marker"], t: 0.25 }] });
+  check("locked MCP rejects non-string op names without dispatching", malformed.json.error?.code === "bad_op", malformed.json);
   await cLocked.close();
   for (const project of [undefined, ""]) { // a lock with no project to lock to fails closed: the server does not start
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };

@@ -11,6 +11,7 @@ import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
 import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
 import { EditError } from "./model.ts";
+import { resolveOpName } from "./ops.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
@@ -145,6 +146,8 @@ export function buildServer() {
   s.registerTool("capabilities", { description: "Every clip type, transition, animation, motion, effect, filter/look, mask, text & caption preset, template, canvas preset and op name. `engines` says which transcription, TTS and vision engines are usable now." },
     wrap(() => api.capabilities()));
   s.registerTool("ops_reference", { description: "Every edit op accepted by apply_ops, with arguments." }, wrap(() => api.opsDoc()));
+  s.registerTool("list_templates", { description: "List saved user timeline templates and their ids for insert_template.", inputSchema: z.strictObject({}) },
+    wrap(() => { requireUnlocked("list_templates"); return { templates: api.listTemplates() }; }));
   s.registerTool("timeline_schema", { description: "The timeline JSON format (fields per clip type, units, enums)." }, wrap(() => api.schema()));
 
   s.registerTool("create_project", {
@@ -159,7 +162,13 @@ export function buildServer() {
     description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
       revision: REV },
-  }, wrap((a, signal) => api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal })));
+  }, wrap((a, signal) => {
+    if (lockedRoot) for (const o of a.ops) {
+      const name = resolveOpName(o.op);
+      if (name === "save_template" || name === "insert_template") requireUnlocked(name);
+    }
+    return api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal });
+  }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
   s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.undo(proj(a.project), a.steps, a.revision, who())));
   s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.redo(proj(a.project), a.steps, a.revision, who())));
@@ -238,9 +247,9 @@ export function buildServer() {
     inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional() },
   }, wrap((a) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than }) : api.cache.info(proj(a.project)))));
   s.registerTool("export_timeline", {
-    description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
-    inputSchema: { project: P, format: z.enum(["fcpxml", "otio"]).optional().describe("default: from the output extension (.fcpxml, .otio); fcpxml when there is no output"), output: z.string().optional() },
-  }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") })));
+    description: "Hand the edit to a human editor as FCPXML or OTIO. Set bake=true to render otherwise unsupported clips or transition groups to linked media while keeping native clips editable. Check baked (files, frame ranges and reasons), skipped and approximated.",
+    inputSchema: z.strictObject({ project: P, format: z.enum(["fcpxml", "otio"]).optional().describe("default: from the output extension (.fcpxml, .otio); fcpxml when there is no output"), output: z.string().optional(), bake: z.boolean().optional() }),
+  }, wrap((a, signal) => api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output"), bake: a.bake, signal })));
   s.registerTool("export_captions", {
     description: "Write the captions clips as a subtitle file (.srt or .vtt) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.",
     inputSchema: { project: P, output: z.string().optional().describe(".srt or .vtt path"), format: z.enum(["srt", "vtt"]).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },

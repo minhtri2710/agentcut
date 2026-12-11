@@ -19,6 +19,13 @@ import { writeFile } from "./safe-write.ts";
 export interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
 export type InterchangeFormat = "fcpxml" | "otio";
 
+export const firstSampleFrame = (sec: number, fps: number) => Math.ceil((sec - 1e-9) * fps);
+
+export function handoffFindings(tl: Timeline, format: InterchangeFormat) {
+  const { skipped, approximated } = buildPlan(tl, format, "discover");
+  return [...skipped, ...approximated];
+}
+
 // ------------------------------------------------------------------ time
 interface Rate { fps: number; num: number; den: number; ntsc: boolean } // frameDuration = num/den seconds
 export function rateOf(fps: unknown): Rate {
@@ -50,6 +57,9 @@ interface Placed {
   start: number; dur: number;         // timeline frames (after transition trims)
   srcIn: number;                       // source in-point, frames at the timeline rate, after the head trim
   speed: number;
+  sampleRate?: number;                // audio-only items in a baked handoff use the audio sample clock
+  sampleEndFrame?: number;            // quantized endpoint, converted directly without adding fractional frames
+  clippedFadeOut?: boolean;
   video: boolean; audio: boolean;      // which components of the source are used
   volume: number; enabled: boolean;
 }
@@ -71,9 +81,37 @@ const DROPPED: Record<string, string> = {
   stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
 
-function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
+const endFrame = (p: Placed) => p.sampleEndFrame ?? (p.start + p.dur);
+
+function layerOrderedLanes(placed: Placed[]) {
+  const lanes: Placed[][] = [];
+  const after = (lane: Placed[], start: number) => {
+    let lo = 0, hi = lane.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1, p = lane[mid];
+      if (endFrame(p) <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  for (const p of placed) {
+    let i = lanes.length - 1;
+    for (; i >= 0; i--) {
+      const hit = lanes[i][after(lanes[i], p.start)];
+      if (hit && hit.start < endFrame(p)) break;
+    }
+    const lane = (lanes[i + 1] ??= []);
+    lane.splice(after(lane, p.start), 0, p);
+  }
+  return lanes;
+}
+
+function buildPlan(tl: Timeline, fmt: InterchangeFormat, mode: "native" | "discover" | "baked" = "native"): Plan {
   const rate = rateOf(tl.settings?.fps);
   const F = (sec: number) => Math.round(sec * rate.fps + 1e-9);
+  const sampled = mode !== "native", sampleRate = Number(tl.settings.sample_rate ?? 48000);
+  const pictureFrame = sampled ? (sec: number) => firstSampleFrame(sec, rate.fps) : F;
+  const audioFrame = (sec: number) => Math.round(sec * sampleRate) * rate.fps / sampleRate;
   const skipped: Skipped[] = [], approximated: Skipped[] = [];
   const exported = new Set<string>();
   const assets = tl.assets || {};
@@ -131,10 +169,12 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
       const wantAudio = hasAudio && !c.muted && !(tr.muted && !audioTrack) && (c.volume ?? 1) > 0;
       if (!wantVideo && !wantAudio) { skipped.push({ id: c.id, type: c.type, reason: hasAudio ? "muted: nothing left to export" : "no audio stream" }); return null; }
       notes(c, "media");
-      const inF = F(parseTime(c.in ?? 0));
+      const sampleAccurate = sampled && wantAudio && !wantVideo;
+      const inF = (sampleAccurate ? audioFrame : F)(parseTime(c.in ?? 0));
       return {
         ...base, kind: "media", srcIn: inF + head * speed, speed, video: wantVideo, audio: wantAudio,
         volume: Number(c.volume ?? 1) * Number(tr.volume ?? 1),
+        ...(sampleAccurate && { sampleRate, sampleEndFrame: end }),
       };
     }
     const why: Record<string, string> = {
@@ -151,22 +191,30 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   let total = 0;
   for (const tr of tracks) for (const c of tr.clips || []) if (c.enabled !== false || tr === main) total = Math.max(total, F(clipStart(c) + clipDur(c)));
   if (tl.settings?.duration) total = F(parseTime(tl.settings.duration));
+  const limit = total;
+  const audioLimit = tl.settings?.duration
+    ? Math.floor(limit * sampleRate * rate.num / rate.den) * rate.fps / sampleRate : Infinity;
   if (main) {
     const cs = main.clips || [];
-    const S = cs.map((c) => F(clipStart(c))), E = cs.map((c) => F(clipStart(c) + clipDur(c)));
+    const S = cs.map((c) => pictureFrame(clipStart(c))), E = cs.map((c) => pictureFrame(clipStart(c) + clipDur(c)));
     // raw overlaps (frames) between consecutive clips; cut at the overlap midpoint
     const ov = cs.map((c, i) => (i > 0 ? Math.max(0, E[i - 1] - S[i]) : 0));
     const cutStart = cs.map((_, i) => S[i] + Math.floor(ov[i] / 2));
     const cutEnd = cs.map((_, i) => (i + 1 < cs.length && ov[i + 1] > 0 ? cutStart[i + 1] : E[i]));
     let t = 0;
     cs.forEach((c, i) => {
+      if (sampled && S[i] >= limit) return;
+      if (sampled && ov[i] > 0 && E[i - 1] > limit)
+        skipped.push({ id: c.id, type: "transition", reason: "project ends during this transition; a shortened dissolve would reach the next shot too soon" });
+      const end = sampled ? Math.min(limit, cutEnd[i]) : cutEnd[i];
+      if (sampled && cutStart[i] >= limit) return;
       if (cutStart[i] > t) { spine.entries.push(gapEntry(main, t, cutStart[i])); spine.trans.push(null); }
-      if (cutEnd[i] <= cutStart[i]) { skipped.push({ id: c.id, type: c.type, reason: "too short after transition trims" }); return; }
+      if (end <= cutStart[i]) { skipped.push({ id: c.id, type: c.type, reason: "too short after transition trims" }); return; }
       const head = cutStart[i] - S[i];
-      let p = place(c, main, cutStart[i], cutEnd[i], head);
+      let p = place(c, main, cutStart[i], end, head);
       if (p && p.kind === "media" && !p.video) approximated.push({ id: c.id, type: c.type, reason: "audio-only clip on the primary storyline exported as a gap" });
       if (!p || p.kind === "gap" || (p.kind === "media" && !p.video)) {
-        p = gapEntry(main, cutStart[i], cutEnd[i]);
+        p = gapEntry(main, cutStart[i], end);
         p.c = { id: c.id, type: "gap", duration: 0, name: c.type === "gap" ? c.name : `${c.name ?? c.id} (${c.type})` };
       }
       let tr: Trans | null = null;
@@ -179,7 +227,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
       spine.entries.push(p);
       spine.trans.push(tr);
       if (p.kind !== "gap") exported.add(c.id);
-      t = cutEnd[i];
+      t = end;
     });
     // clamp transitions that would overlap each other or exceed their clips (NLEs reject that)
     for (let i = 1; i < spine.entries.length; i++) {
@@ -211,25 +259,41 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     const placed: Placed[] = [];
     for (const c of tr.clips || []) {
       if (c.type === "gap") continue;
-      const s = F(clipStart(c)), e = F(clipStart(c) + clipDur(c));
+      const audioOnly = sampled && (tr.kind === "audio" || c.type === "audio");
+      const bound = audioOnly ? audioFrame : pictureFrame;
+      const s = bound(clipStart(c)), end = bound(clipStart(c) + clipDur(c));
+      const e = sampled ? Math.min(audioOnly ? audioLimit : limit, end) : end;
       if (e <= s) continue;
       const p = place(c, tr, s, e);
       if (!p) continue;
+      if (fmt === "fcpxml" && p.sampleRate && c.fade_out && e < end) {
+        p.clippedFadeOut = true;
+        const fadeStart = Math.round(Math.max(0, clipDur(c) - Number(c.fade_out)) * sampleRate);
+        if (Math.round(p.dur * sampleRate / rate.fps) > fadeStart)
+          skipped.push({ id: c.id, type: "fade_out", reason: "project ends during the audio fade-out; shortening the clip would move the fade earlier" });
+      }
       if (c.transition && normAnim(c.transition, 0.5)) skipped.push({ id: c.id, type: "transition", reason: "transitions are only exported on the primary (magnetic) storyline" });
       placed.push(p);
       exported.add(c.id);
     }
+    if (mode === "baked" && tr.kind !== "audio") {
+      lanesOf.set(ti, layerOrderedLanes(placed));
+      continue;
+    }
     placed.sort((a, b) => a.start - b.start);
     const lanes: Placed[][] = []; // greedy interval colouring: overlapping clips go to extra lanes
     for (const p of placed) {
-      let l = lanes.find((ln) => ln.at(-1)!.start + ln.at(-1)!.dur <= p.start);
+      let l = lanes.find((ln) => endFrame(ln.at(-1)!) <= p.start);
       if (!l) lanes.push((l = []));
       l.push(p);
     }
     lanesOf.set(ti, lanes);
   }
   for (const ti of aboveIdx) for (const items of lanesOf.get(ti) ?? []) above.push({ track: tracks[ti], lane: up++, items });
-  for (const ti of [...belowIdx, ...audioIdx]) for (const items of lanesOf.get(ti) ?? []) below.push({ track: tracks[ti], lane: down--, items });
+  for (const ti of [...belowIdx, ...audioIdx]) {
+    const lanes = lanesOf.get(ti) ?? [];
+    for (const items of mode === "baked" && tracks[ti].kind !== "audio" ? lanes.slice().reverse() : lanes) below.push({ track: tracks[ti], lane: down--, items });
+  }
   for (const ti of order) {
     const tr = tracks[ti];
     if (ti === mi) { videoLanes.push({ track: tr, lane: 0, items: spine.entries }); continue; }
@@ -297,8 +361,8 @@ const col = (v: unknown, d: [number, number, number, number]) => parseColor(v, d
 const ROLE: Record<string, string> = { voice: "dialogue", dialogue: "dialogue", music: "music", sfx: "effects" };
 
 // ------------------------------------------------------------------ FCPXML 1.10
-export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "fcpxml");
+export function exportFcpxml(tl: Timeline, o: { name?: string; bakedHandoff?: boolean } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+  const plan = buildPlan(tl, "fcpxml", o.bakedHandoff ? "baked" : "native");
   const { rate, skipped, approximated } = plan;
   // FCP convention: keep the timebase denominator (e.g. 6700/3000s), whole seconds as "Ns"
   const T = (frames: number) => { const u = Math.round(frames) * rate.num; return !u ? "0s" : u % rate.den === 0 ? `${u / rate.den}s` : `${u}/${rate.den}s`; };
@@ -342,17 +406,19 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
   let tsN = 0;
 
   /** local start of an item's own timeline (what anchored offsets / `start` are measured in) */
-  const localStart = (p: Placed) => (p.kind === "media" ? Math.round(p.srcIn / p.speed) : 0);
+  const localStart = (p: Placed) => (p.kind === "media" ? p.sampleRate ? p.srcIn / p.speed : Math.round(p.srcIn / p.speed) : 0);
 
   const element = (p: Placed, offset: number, lane?: number, anchored: XEl[] = [], markers: XEl[] = []): XEl => {
     const c = p.c;
-    const common = { lane: lane || undefined, offset: T(offset), name: c.name ?? c.id };
+    const sr = p.sampleRate;
+    const time = sr ? (f: number) => rat(Math.round(f * sr / rate.fps), sr) : T;
+    const common = { lane: lane || undefined, offset: time(offset), name: c.name ?? c.id };
     const enabled = p.enabled ? undefined : "0";
     const conform = c.fit === "contain" || c.fit === "blur" ? "fit" : c.fit === "none" ? "none" : "fill";
     const blend = c.opacity !== undefined && Number(c.opacity) !== 1 ? X("adjust-blend", { amount: String(Number(c.opacity)) }) : null;
     const vol = () => {
-      const fades = [c.fade_in ? X("fadeIn", { type: "easeIn", duration: T(Number(c.fade_in) * rate.fps) }) : null,
-        c.fade_out ? X("fadeOut", { type: "easeOut", duration: T(Number(c.fade_out) * rate.fps) }) : null];
+      const fades = [c.fade_in ? X("fadeIn", { type: "easeIn", duration: time(Number(c.fade_in) * rate.fps) }) : null,
+        c.fade_out && !p.clippedFadeOut ? X("fadeOut", { type: "easeOut", duration: time(Number(c.fade_out) * rate.fps) }) : null];
       if (p.volume === 1 && !fades.some(Boolean)) return null;
       return X("adjust-volume", { amount: p.volume === 1 ? undefined : db(p.volume) }, fades.some(Boolean) ? X("param", { name: "amount" }, ...fades) : null);
     };
@@ -389,12 +455,12 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
       const [sp, sq] = frac(p.speed);
       const end = ls + p.dur;
       timeMap = X("timeMap", {}, X("timept", { time: "0s", value: "0s", interp: "linear" }),
-        X("timept", { time: T(end), value: rat(end * rate.num * sp, rate.den * sq), interp: "linear" }));
+        X("timept", { time: time(end), value: sr ? time(end * p.speed) : rat(end * rate.num * sp, rate.den * sq), interp: "linear" }));
     }
     const a = tl.assets[c.asset];
     const srcEnable = p.video && p.audio ? undefined : p.video ? (a.has_audio ? "video" : undefined) : a.kind === "audio" ? undefined : "audio";
     const role = !p.video && p.audio ? own(ROLE, String(p.tr.role ?? "")) : undefined;
-    return X("asset-clip", { ref, ...common, start: T(ls), duration: T(p.dur), enabled, srcEnable, audioRole: role },
+    return X("asset-clip", { ref, ...common, start: time(ls), duration: time(p.dur), enabled, srcEnable, audioRole: role },
       timeMap, p.video ? X("adjust-conform", { type: conform }) : null, p.video ? blend : null, p.audio ? vol() : null, ...anchored, ...markers);
   };
 
@@ -441,8 +507,8 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
 }
 
 // ------------------------------------------------------------------ OpenTimelineIO (JSON)
-export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
-  const plan = buildPlan(tl, "otio");
+export function exportOtio(tl: Timeline, o: { name?: string; bakedHandoff?: boolean } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+  const plan = buildPlan(tl, "otio", o.bakedHandoff ? "baked" : "native");
   const { rate, skipped, approximated } = plan;
   const R = rate.fps;
   const RT = (v: number) => ({ OTIO_SCHEMA: "RationalTime.1", rate: R, value: v });
@@ -490,7 +556,7 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
       if (tr && prev && prev.OTIO_SCHEMA === "Clip.2" && node.OTIO_SCHEMA === "Clip.2")
         children.push({ OTIO_SCHEMA: "Transition.1", metadata: { agentcut: { type: tr.name } }, name: tr.name, transition_type: "SMPTE_Dissolve", in_offset: RT(tr.left), out_offset: RT(tr.right) });
       children.push(node);
-      t = p.start + p.dur;
+      t = endFrame(p);
     });
     return { OTIO_SCHEMA: "Track.1", metadata: {}, name, source_range: null, effects: [], markers: [], enabled, color: null, children, kind };
   };
@@ -518,11 +584,11 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
 
 // ------------------------------------------------------------------ file output
 /** Write `tl` (resolved + absolutized) as FCPXML or OTIO to `out`; `base` is the project folder when `out` is inside it. */
-export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string) {
+export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string, bakedHandoff?: boolean) {
   const f = String(format).toLowerCase();
   let body: string, skipped: Skipped[], approximated: Skipped[], clips: number;
-  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl));
-  else if (f === "otio") ({ json: body, skipped, approximated, clips } = exportOtio(tl));
+  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl, { bakedHandoff }));
+  else if (f === "otio") ({ json: body, skipped, approximated, clips } = exportOtio(tl, { bakedHandoff }));
   else throw new EditError(`unknown interchange format '${format}'`, "bad_format", "use fcpxml (Final Cut Pro) or otio (DaVinci Resolve / Premiere / Avid)");
   if (base) refuseSource(base, tl, out);
   writeFile(out, body, base);

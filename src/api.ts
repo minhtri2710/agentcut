@@ -12,7 +12,7 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, opsDoc as opsDocs, OPS, resolveOpName } from "./ops.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as PREP from "./prepare.ts";
@@ -20,6 +20,9 @@ import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
+import { listTemplates, publishTemplate, templateDraft } from "./timeline-templates.ts";
+
+export { listTemplates };
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
 
@@ -146,6 +149,8 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
   if (!o.dryRun) { checkAuthor(o.author); requireRevision(o.revision); } // before any analysis or font work: a call with no identity or no revision does nothing
+  if (list.length > 1 && list.some((op) => resolveOpName(op?.op) === "save_template"))
+    throw new M.EditError("save_template must be sent alone", "bad_batch", "save a committed selection in its own call");
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
   const p = openProject(project);
@@ -167,6 +172,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
     let saved = false, dropped = 0; // files the ops wrote into media/ stay only when the batch is saved
     try {
       const [next, results] = await applyOps(p, tl, list);
+      if (results.some((r) => r.op === "insert_template")) await loadForText(next);
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
@@ -175,8 +181,13 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
           added[0].hint ?? "fix the listed fields and resend the whole batch", undefined, { issues: added.slice(0, 15) });
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
-        const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
-        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
+        if (results[0].op === "save_template") {
+          p.checkRevision(o.revision!, p.load().revision);
+          publishTemplate(Reflect.get(results[0], templateDraft), o.author!);
+        } else {
+          const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
+          dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
+        }
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
       return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) };
@@ -352,7 +363,8 @@ export async function review(project: string | undefined, o: { beats?: number[] 
 const INTERCHANGE: Record<string, "fcpxml" | "otio"> = { ".fcpxml": "fcpxml", ".otio": "otio" };
 
 /** Hand the edit to a human editor: FCPXML (Final Cut Pro) or OpenTimelineIO (DaVinci Resolve, Premiere, Avid...). */
-export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string } = {}) {
+export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string; bake?: boolean; signal?: AbortSignal } = {}):
+  Promise<ReturnType<typeof import("./export.ts").exportTimeline> & { baked?: Awaited<ReturnType<typeof import("./export-bake.ts").exportBaked>>["baked"] }> {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
@@ -362,6 +374,11 @@ export async function exportTimeline(project: string | undefined, o: { format?: 
   if (format !== "fcpxml" && format !== "otio") throw new M.EditError(`unknown interchange format '${o.format ?? (ext || o.out)}'`, "bad_format", "use .fcpxml (Final Cut Pro) or .otio (DaVinci Resolve / Premiere / Avid), or pass format fcpxml|otio with the output");
   const out = o.out ? (isAbsolute(o.out) ? o.out : presolve(o.out)) : p.defaultOutput(`.${format}`);
   try {
+    if (o.bake !== undefined && typeof o.bake !== "boolean") throw new M.EditError("bake must be a boolean", "bad_value", "pass bake=true to render unsupported clips");
+    if (o.bake) {
+      const { exportBaked } = await import("./export-bake.ts");
+      return await exportBaked(p.absolutized(M.resolve(tl)), format, out, p.root, o.signal);
+    }
     const { exportTimeline: ex } = await import("./export.ts");
     return ex(p.absolutized(M.resolve(tl)), format, out, p.root);
   } finally { if (!o.out) p.releaseOutput(out); }

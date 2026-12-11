@@ -24,6 +24,8 @@ For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>`
 {"op":"apply_template","name":"promo","media":["/abs/a.mp4","/abs/b.jpg","/abs/c.mp4"],"hook":"Ra mắt sản phẩm","points":["Nhẹ hơn 30%","Pin 2 ngày"],"cta":"Mua ngay","music":"/abs/song.mp3"}
 Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.templates`). Expand into normal clips; on a non-empty timeline they append a new section after main. `capabilities.engines` lists usable transcription, TTS and vision engines.
 
+Reusable timeline sections: send {"op":"save_template","name":"Intro","ids":["main#0","txt1"]} alone with the project's revision and author, or use start/end instead of ids. Saving does not edit the project. Find its id with list_templates (CLI: agentcut templates), then send {"op":"insert_template","template":"<id>","track":"main","index":0} (use at on a free track). The editable compound links original media rather than copying it.
+
 ## Workflow that works
 1. `create_project` (CLI: `agentcut init DIR --preset reels`) -> returns `revision: 0`. Pass your last-read revision on every write (`apply_ops`, `undo`, `redo`; CLI also requires `--author NAME` or `$AGENTCUT_AUTHOR`). Stale revision -> `conflict` naming who changed what; reload and resend.
 2. Inspect inputs first: `probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence` (`analyze_subject` when framing faces).

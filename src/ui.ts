@@ -139,6 +139,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (!waves.has(key)) { if (waves.size > 100) waves.clear(); waves.set(key, peaks(a.abs, PEAK_RATE).catch((e) => { waves.delete(key); throw e; })); }
       return json(res, 200, { ok: true, rate: PEAK_RATE, peaks: await waves.get(key) });
     }
+    if (req.method === "GET" && path === "/api/templates") return json(res, 200, { ok: true, templates: api.listTemplates() });
     if (req.method === "GET" && path.startsWith("/api/library/")) { // a look, effect, transition or text preset as a still (library.ts)
       const [kind, name, ...rest] = path.slice("/api/library/".length).split("/");
       if (rest.length) throw new EditError(`no library item ${path}`, "not_found");

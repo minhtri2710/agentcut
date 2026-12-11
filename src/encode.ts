@@ -217,6 +217,7 @@ export interface RenderOpts {
   codec?: Codec | string;
   /** Keep transparency. Default: on when settings.background is fully transparent and the codec/container supports alpha. */
   alpha?: boolean;
+  audioSidechain?: [number, number][];
 }
 
 /** Audio-only export: mix the range and encode it; no frames are rendered. */
@@ -294,7 +295,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root));
   try {
     const wav = join(tmp, "mix.wav");
-    const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };
+    const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal, o.audioSidechain); };
     const target = gif ? join(tmp, "tmp.mp4") : part;
     if (workers <= 1) {
       await mix(o.signal);

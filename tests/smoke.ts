@@ -306,6 +306,17 @@ console.log("frame time and caption file format");
   check("an export to an unknown extension is refused and writes nothing", code(["export", "-o", "edit.txt"]) === "bad_format" && !existsSync(join(P, "edit.txt")));
   const ev = cli(["export", "-o", "x.mp4"], { ok: false, cwd: P }).error;
   check("export writes timeline formats only: a video output is bad_format with the interchange hint, and nothing is written", ev?.code === "bad_format" && /\.fcpxml/.test(ev.hint) && !existsSync(join(P, "x.mp4")), ev);
+  {
+    const H = join(tmp, "handoff-bake");
+    cli(["init", H, "--width", 160, "--height", 90]);
+    cliLatest(["add", `src=${join(m, "a.mp4")}`, "duration=1"], { cwd: H });
+    cliLatest(["add", "id=tint", "type=color", "color=blue", "duration=1", "track=overlay", "at=0", "blend=multiply"], { cwd: H });
+    const baked = cli(["export", "-o", "baked.otio", "--bake"], { cwd: H }), plain = cli(["export", "-o", "plain.otio"], { cwd: H });
+    const notBool = cli(["export", "-o", "maybe.otio", "--bake=maybe"], { ok: false, cwd: H }).error;
+    check("export --bake is a switch that bakes (baked listed, plain export unchanged); --bake=maybe is bad_value and writes nothing",
+      baked.baked?.map((b: any) => b.id).join() === "tint" && plain.baked === undefined && notBool?.code === "bad_value" && !existsSync(join(H, "maybe.otio")), { baked, plain, notBool });
+    check("templates lists the user template library", Array.isArray(cli(["templates"], { cwd: H }).templates));
+  }
   // a render quality is one of the named levels, whatever the output (a still reads it too); nothing is written for a refused one
   for (const [what, args] of [["video", ["-o", "q.mp4", "--quality", "ultra"]], ["inherited name", ["-o", "q.mp4", "--quality", "constructor"]], ["still", ["-o", "q.png", "--quality", "ultra"]]] as const) {
     const e = cli(["render", ...args], { ok: false, cwd: P }).error;

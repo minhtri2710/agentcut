@@ -1535,6 +1535,52 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       lens.every((d: number, i: number) => mainOf(after)[i].duration === d) && added.length === 1 && added[0].duration === 2.5 && Math.abs(added[0].start - endS) < 1e-6 && Math.abs(music(after)[0].start - endS) < 1e-6,
       { lens, now: mainOf(after).map((c: any) => c.duration), added, endS, music: music(after) });
     await until("slideshow seen", atRev(load().revision));
+    await clickClip(mainOf(load())[0].id);
+    await typeIn(`$("saved-template-name")`, "Reusable opening");
+    await js(`$("saved-template-name").form.requestSubmit()`);
+    check("a selection saves as a timeline template without editing the project", await until("saved template", `!!document.querySelector("[data-saved-template]")`) && load().revision === revS + 1);
+    await click("[data-saved-template]");
+    check("a saved template can be inserted as a compound from the panel", await untilFile((tl) => tl.revision === revS + 2 && mainOf(tl).some((c: any) => c.type === "compound" && c.name === "Reusable opening")));
+    await until("saved insertion seen", atRev(load().revision));
+    await click("#undo");
+    await untilFile((tl) => tl.revision === revS + 3);
+    await until("undo seen", atRev(load().revision));
+    await viewport(1024, 768);
+    const compactShut = `$("panel-toggle").getAttribute("aria-expanded") === "false" && !$("lpanel").getBoundingClientRect().width`;
+    // Templates was picked in the wide window, and a panel picked there stays open when the window narrows: close it with its toggle first
+    await until("compact editor", `innerWidth === 1024 && innerHeight === 768 && $("panel-toggle").getAttribute("aria-expanded") === "true"`);
+    await click("#panel-toggle");
+    await until("compact editor closed", compactShut);
+    await clickClip(mainOf(load())[0].id);
+    await js(`$("panel-toggle").focus()`);
+    await ENTER();
+    check("1024x768: the panel toggle opens Templates inside the viewport",
+      await until("compact Templates", `$("panel-toggle").getAttribute("aria-expanded") === "true" && $("tab-templates").getAttribute("aria-selected") === "true"
+        && $("lpanel").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().bottom <= innerHeight`));
+    check("1024x768: the template name field is keyboard-reachable", await tabTo(`e.id === "saved-template-name"`, 6));
+    await js(`__set($("saved-template-name"), "Compact opening")`);
+    check("1024x768: Save as template is keyboard-reachable", await tabTo(`e.type === "submit" && e.form === $("saved-template-name").form`, 2));
+    await ENTER();
+    const compact = `Array.from(document.querySelectorAll("[data-saved-template]")).find((e) => e.textContent.includes("Compact opening"))`;
+    check("1024x768: a keyboard save updates the library without editing the project", await until("compact saved", `!!${compact}`) && load().revision === revS + 3);
+    check("1024x768: keyboard save keeps focus on the name field", await js(`document.activeElement.id === "saved-template-name"`));
+    await press("Escape", "Escape", 27);
+    check("1024x768: Escape works straight after a keyboard save", await until("closed after save", `${compactShut} && document.activeElement.id === "panel-toggle"`));
+    await ENTER();
+    const compactAction = `(${compact})?.querySelector('button:not([aria-disabled="true"]):not(:disabled)')`;
+    await until("reopened Templates", `$("lpanel").getBoundingClientRect().width > 0 && !!${compactAction}`);
+    await js(`$("saved-template-track").focus()`);
+    check("1024x768: the saved template's Insert action is keyboard-reachable", await tabTo(`e === (${compactAction})`, 8));
+    await ENTER();
+    check("1024x768: a keyboard insert adds the saved compound", await untilFile((tl) => tl.revision === revS + 4 && mainOf(tl).some((c: any) => c.type === "compound" && c.name === "Compact opening")));
+    await until("compact insert seen", atRev(load().revision));
+    await js(`$("tab-templates").focus()`);
+    await press("Escape", "Escape", 27);
+    check("1024x768: Escape closes the panel and returns focus", await until("compact closed", `${compactShut} && document.activeElement.id === "panel-toggle"`));
+    await viewport(1440);
+    await until("wide left panel", `$("lpanel").getBoundingClientRect().width > 0 && !$("panel-toggle").getBoundingClientRect().width`);
+    await click("#undo");
+    await untilFile((tl) => tl.revision === revS + 5);
     await click("#tab-media");
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
