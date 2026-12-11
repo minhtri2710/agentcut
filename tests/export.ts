@@ -482,6 +482,28 @@ console.log("caption sources and subtitle export");
   check("a baked compound's music ducks under voice outside the compound", Number.isFinite(before) && before - underVoice > 18, { before, underVoice, result });
 }
 {
+  // the compound's own track is a voice track (no duck finding, no bus) holding duck -20; its nested music has no duck and inherits that one, as the render does (flatClips)
+  const project = join(tmp, "bake-inherited-duck");
+  const c = api.create(project, { width: 160, height: 90, fps: 30 });
+  await api.apply(project, [
+    { op: "add_track", id: "host", kind: "video", role: "voice", duck: -20 },
+    { op: "add_track", id: "bgm", kind: "audio", role: "music" },
+    { op: "add_clip", id: "picture", track: "host", type: "color", color: "red", at: 0, duration: 3 },
+    { op: "add_clip", id: "bed", track: "bgm", src: MU, at: 0, duration: 3 },
+    { op: "make_compound", id: "section", ids: ["picture", "bed"] },
+    { op: "add_clip", id: "narration", track: "voice", src: MU, at: 1, duration: 1 },
+  ], { revision: c.revision, author: "zed" });
+  const result = await api.exportTimeline(project, { out: join(tmp, "inherited-duck.otio"), bake: true });
+  const file = result.baked?.find((x) => x.id === "section")?.file;
+  const level = (at: number) => Number(file && /mean_volume: ([-.\d]+) dB/.exec(spawnSync("ffmpeg", [
+    "-hide_banner", "-ss", String(at), "-i", file, "-t", "0.2", "-vn", "-af", "volumedetect", "-f", "null", "-",
+  ], { encoding: "utf8" }).stderr)?.[1]);
+  const before = level(0.2), underVoice = level(1.2), after = level(2.6);
+  check("a baked compound on a voice track keeps the duck its nested music inherits from that track",
+    !result.baked?.some((x) => x.id === "host") && !!file?.endsWith(".mov") && Number.isFinite(before) && before - underVoice > 18 && Math.abs(after - before) < 1,
+    { before, underVoice, after, result });
+}
+{
   const project = join(tmp, "bake-cutoff-dissolve");
   const c = api.create(project, { width: 160, height: 90, fps: 30 });
   await api.apply(project, [
