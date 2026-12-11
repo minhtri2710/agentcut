@@ -294,7 +294,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const tc2 = (await call6("transcript_cues", { asset: tc.asset, language: "vi", model, offset: 1 })).json;
   const cap = (await call6("capabilities", {})).json;
   check("the transcript tools and ops are discoverable; cue and word IDs are stable across views and pages",
-    ["transcript_cues", "rough_cut", "shortlist_to_ops"].every((n) => names.includes(n) && cap.transcript_tools[n])
+    ["transcript_cues", "rough_cut", "shortlist_to_ops"].every((n) => names.includes(n) && cap.transcript_tools?.[n])
     && cap.ops.includes("remove_words") && cap.ops.includes("shortlist_to_ops") && tc.revision === base && tc.cues[0].id === "c1" && tc.cues[0].words[0].index === 0
     && tc.cues[0].words[0].on === true && tc2.cues.length === 0 && tc2.fingerprint === tc.fingerprint, { tc, tc2 });
   const refined = (await call6("transcript_cues", { id: "dialogue", language: "vi", model, refine: true })).json;
