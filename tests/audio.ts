@@ -477,21 +477,26 @@ console.log("a clip with an in-point > 0 sounds from its own start: the mix keep
     fs.some((f: any) => f.type === "silence" && f.start === 0 && Math.abs(f.end - 3) < 0.05) && fs.some((f: any) => f.type === "cut_off" && f.id === "late" && f.t === 6), fs);
 }
 
-{
-  const src = join(tmp, "template-fade-src"), dst = join(tmp, "template-fade-dst");
+for (const [label, fades, start, end] of [
+  ["a saved range retains the original partial fade-in and fade-out", { fade_in: 1, fade_out: 1 }, 0.25, 1.75],
+  ["a saved range that cuts only a clip's tail keeps its fade-out timed to the clip's own end", { fade_out: 1 }, 0, 1.5],
+] as [string, object, number, number][]) {
+  const slug = start ? "both" : "tail";
+  const src = join(tmp, `template-fade-${slug}-src`), dst = join(tmp, `template-fade-${slug}-dst`);
   api.create(src); api.create(dst);
-  await applyLatest(src, [{ op: "add_clip", track: "music", src: join(m, "tone.wav"), duration: 2, fade_in: 1, fade_out: 1 }]);
-  const saved = await applyLatest(src, [{ op: "save_template", name: "Partial fades", start: 0.25, end: 1.75 }]);
+  await applyLatest(src, [{ op: "add_clip", track: "music", src: join(m, "tone.wav"), duration: 2, ...fades }]);
+  const saved = await applyLatest(src, [{ op: "save_template", name: `Partial fades ${slug}`, start, end }]);
   await applyLatest(dst, [{ op: "insert_template", template: saved.results[0].id, index: 0 }]);
   const withNoLoudness = (dir: string) => {
     const project = api.openProject(dir), tl = project.absolutized(project.load());
     tl.settings.loudness = null;
     return tl;
   };
-  const original = await buildAudio(withNoLoudness(src), join(tmp, "template-fade-original.wav"), 0.25, 1.75);
-  const inserted = await buildAudio(withNoLoudness(dst), join(tmp, "template-fade-inserted.wav"));
-  const differences = [0.05, 0.7, 1.35].map((a) => Math.abs(rms(original, a, a + 0.05) - rms(inserted, a, a + 0.05)));
-  check("a saved range retains the original partial fade-in and fade-out", differences.every((d) => d < 0.15), differences);
+  const original = await buildAudio(withNoLoudness(src), join(tmp, `template-fade-${slug}-original.wav`), start, end);
+  const inserted = await buildAudio(withNoLoudness(dst), join(tmp, `template-fade-${slug}-inserted.wav`));
+  const at = [0.05, (end - start) / 2 - 0.05, end - start - 0.15];
+  const differences = at.map((a) => Math.abs(rms(original, a, a + 0.05) - rms(inserted, a, a + 0.05)));
+  check(label, differences.every((d) => d < 0.15), differences);
 }
 
 console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
