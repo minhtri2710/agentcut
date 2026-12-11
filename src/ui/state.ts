@@ -10,6 +10,7 @@ export type Out = { progress?: number; result?: Dict; url?: string; sheet?: stri
 /** The page's state, in one place: what the server last sent (S) and what only this page knows. Components read it; a change calls changed(). */
 export const st = {
   S: null as State | null,
+  firstPictureReady: false,
   V: null as View | null, // the tracks shown: the timeline, or an opened compound
   path: [] as string[], // the opened compounds, outermost first
   sel: null as string | null,
