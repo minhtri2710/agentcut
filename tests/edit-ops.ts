@@ -2528,6 +2528,23 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", JSON.stringify({ resu
     const during = await cues({ id: "moving", language: "it" });
     rmSync(touch);
     check("media that changes while it is transcribed is stale_source", during === "stale_source", during);
+    // zed's stepped engine: each run first does the next step of asr-steps.json (rm a file, or write "x" to one), then answers as the stand-in.
+    // The dry run copies spoken.wav into media/, where another file already holds that name, so round 1 copies to spoken-1.wav; the first transcription
+    // removes the file in the way, so round 2 copies to spoken.wav; the second transcription writes spoken-1.wav. Only the last round's copies are the
+    // batch's to remove: the file at round 1's name is not.
+    const steps = join(tmp, "asr-steps.json"), stepBin = join(tmp, "asr-step-bin"), spoken = join(m, "spoken.wav"), inWay = join(T, "media", "spoken.wav"), round1 = join(T, "media", "spoken-1.wav");
+    fakeBin(stepBin, "whisper-cli", `{ const fs = await import("node:fs"), f = ${JSON.stringify(steps)}, list = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : [], s = list.shift();
+fs.writeFileSync(f, JSON.stringify(list)); if (s?.rm) fs.rmSync(s.rm); if (s?.write) fs.writeFileSync(s.write, "x"); }
+${engine}`);
+    copyFileSync(dialogue, spoken); writeFileSync(inWay, "another file"); writeFileSync(steps, JSON.stringify([{ rm: inWay }, { write: round1 }]));
+    process.env.PATH = `${stepBin}${delimiter}${env.PATH}`;
+    const copiedRun = await tapply([{ op: "import_media", path: spoken, copy: true, id: "spoken" }, { op: "add_clip", track: "voice", asset: "spoken", id: "spoken-clip", at: 90 },
+      { op: "remove_words", id: "spoken-clip", from: 0, to: 0, language: "da" }, { op: "remove_words", id: "talk", from: 0, to: 0, language: "nb" }], true).catch((e) => e);
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`;
+    check("a batch removes only what its last round copied into media/: a file written at an earlier round's copy name stays",
+      copiedRun.ok === true && readFileSync(steps, "utf8") === "[]" && existsSync(round1) && readFileSync(round1, "utf8") === "x" && !existsSync(inWay),
+      { copiedRun, steps: readFileSync(steps, "utf8"), round1: existsSync(round1), inWay: existsSync(inWay) });
+    rmSync(round1, { force: true });
 
     // clip audio: the stream and the clock the mixer uses (the first audio stream, from the picture's start)
     say([["one", 0, 900], ["two", 2100, 2900]]);
