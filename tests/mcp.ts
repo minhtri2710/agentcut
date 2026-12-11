@@ -267,7 +267,8 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
   const bin = join(tmp, "engine-bin"), model = join(tmp, "fake.bin"), say = process.platform === "darwin";
   writeFileSync(model, ""); // the engine is a stand-in, but the model path is checked
   spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=5", join(tmp, "talk.wav")]);
-  fakeBin(bin, "whisper-cli", `${ARGS}if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.appendFileSync(${JSON.stringify(join(tmp, "asr.runs"))}, "run\\n");
+if (after("-m")) fs.writeFileSync(${JSON.stringify(join(tmp, "asr.model"))}, after("-m") + "\\n");
 if (after("-of")) fs.writeFileSync(after("-of") + ".json", after("-l") === "en"
   ? '{"transcription":[{"text":"um","offsets":{"from":200,"to":300}},{"text":"uh","offsets":{"from":700,"to":800}}]}'
   : ${JSON.stringify('{"result":{"language":"vi"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
@@ -330,13 +331,22 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     transition.cuts.length === 2 && transition.ops[0].start === 1.7 && transition.ops[1].start === 1.5 && transitionDry.ok
     && transitionDry.results.every((x: any) => x.removed_seconds === 0.1), { transition, transitionDry });
   writeFileSync(join(tmp, "a-staged.wav"), readFileSync(join(tmp, "talk.wav")));
-  const staged = await writeLatest(call6, "apply_ops", { ops: [
+  // zed counts the stand-in engine's runs (asr.runs) during the batch: each round copies the file anew, so a round that analysed the copy instead of the original
+  // would miss every time and never settle; at a second run the call is cancelled, so such a batch is a failed row, not a hung suite
+  const asrRuns = () => (existsSync(join(tmp, "asr.runs")) ? readFileSync(join(tmp, "asr.runs"), "utf8").split("\n").length - 1 : 0), runs0 = asrRuns();
+  const cancel = new AbortController();
+  let settled = false;
+  const stagedCall = c6.callTool({ name: "apply_ops", arguments: { revision: (await call6("project_info")).json.revision, ops: [
     { op: "import_media", path: join(tmp, "a-staged.wav"), copy: true, id: "staged" },
     { op: "add_clip", track: "voice", asset: "staged", id: "copied-clip" },
     { ...edit, id: "copied-clip", fingerprint: undefined },
-  ] });
+  ] } }, undefined, { signal: cancel.signal }).then((r: any) => JSON.parse(r.content.find((x: any) => x.type === "text").text), (e) => ({ cancelled: String(e) })).finally(() => { settled = true; });
+  while (!settled && asrRuns() < runs0 + 2) await new Promise((r) => setTimeout(r, 25));
+  if (!settled) cancel.abort();
+  const staged = { json: await stagedCall };
   check("remove_words can analyze and cut media copied by the same batch",
     staged.json.ok && staged.json.results[2].removed_seconds === 0.3 && existsSync(join(TP, "media", "a-staged.wav")), staged.json);
+  check("  the batch transcribes the copy's original once: every round's fresh copy reuses that analysis", asrRuns() === runs0 + 1, { runs: asrRuns() - runs0, result: staged.json });
   const delayed = join(tmp, "delayed.mkv");
   ff("-i", join(tmp, "a.mp4"), "-itsoffset", "1", "-i", join(tmp, "talk.wav"), "-map", "0:v", "-map", "1:a", "-c", "copy", delayed);
   await writeLatest(call6, "apply_ops", { ops: [{ op: "add_clip", track: "main", src: delayed, id: "delayed" }] });
