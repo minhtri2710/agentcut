@@ -685,7 +685,8 @@ op("zoom_to", "Zoom a cover-fitted video to a normalized source rectangle or an 
     if (a.region) refuseUnknown(Object.keys(a.region), ["rect", "start", "end", "score"], "activity region");
     const time = (v: unknown, label: string) => round6(parseTime(v, label));
     resolve(tl);
-    const [, , c] = findClip(tl, a.id); // a locked track is refused by the batch's locked-track check
+    const [tr, , c] = findClip(tl, a.id);
+    if (tr.locked) throw new EditError(`track '${tr.id}' is locked`, "locked", "unlock it with update_track first"); // the batch check sees only clips that change: a move the clip already has changes none
     return setZoom(tl, c, {
       rect: zoomRect(a.rect ?? a.region?.rect), at: time(a.at, "at"),
       duration: time(a.duration === undefined ? 0.4 : a.duration, "duration"),

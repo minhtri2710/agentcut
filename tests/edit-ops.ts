@@ -145,6 +145,11 @@ console.log("screen activity and zoom_to");
   await refused("zoom_to refuses a clip with manual focus keyframes", [{ op: "set_keyframes", id: "z", prop: "focus_x", keyframes: [[0, 0.4], [2, 0.6]] }, z({})], "zoom_conflict");
   await refused("zoom_to refuses a clip with a static scale", [{ op: "update_clip", id: "z", set: { scale: 1.2 } }, z({})], "zoom_conflict");
   await refused("zoom_to refuses a clip waiting for auto_reframe", [{ op: "update_clip", id: "z", set: { size: ["50%", "100%"] } }, { op: "auto_reframe", id: "z" }, z({})], "zoom_conflict");
+  {
+    // zed: the batch's locked-track check sees only clips that change, so zoom_to refuses a locked track itself, also for a move the clip already has
+    const e: any = await api.apply(zbase, [z({ duration: 0.5, hold: 1 }), { op: "update_track", id: "main", set: { locked: true } }, z({ duration: 0.5, hold: 1 })], { dryRun: true }).catch((x) => x);
+    check("zoom_to refuses a clip on a locked track, also a move the clip already has", e?.code === "locked" && !!e.hint, { code: e?.code, message: e?.message });
+  }
   const zoomed = await api.apply(zbase, [z({ duration: 0.5, hold: 1 })], { revision: zl.revision });
   {
     const e: any = await api.apply(zbase, [{ op: "set_keyframes", id: "z", prop: "focus_x", keyframes: [[0, 0.5]] }], { revision: zoomed.revision }).catch((x) => x);
