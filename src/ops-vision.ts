@@ -9,6 +9,7 @@ import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 import { audioSources } from "./audio.ts";
 import { kfValue } from "./anim.ts";
+import { hasZoom } from "./zoom-keys.ts";
 
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
@@ -174,6 +175,8 @@ export function registerVisionOps(h: OpHelpers) {
     (p, tl, a) => {
       resolve(tl);
       const c = get(tl, a.id);
+      // before plainTarget, which would call the zoom's scale keys an animation to remove and re-add: a zoom is cleared, not re-added
+      if (hasZoom(c.keyframes?.scale)) throw new EditError(`'${c.id}' already has camera zooms`, "zoom_conflict", "clear its scale keyframes before auto_reframe");
       plainTarget(c);
       if ((c.fit ?? "cover") !== "cover") throw new EditError(`'${c.id}' has fit '${c.fit}'; reframing needs fit 'cover'`, "unsupported", `update_clip id=${c.id} set={fit:'cover'} first`);
       const L = layout(tl, c);

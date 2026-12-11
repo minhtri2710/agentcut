@@ -17,6 +17,7 @@ import type { Clip, Track } from "./types.ts";
 import { clipOrder, edgeZone, laneRows, PAIR, resolveRef, tickStep } from "./view.ts";
 import { playsFrom } from "../pair.ts";
 import { seek } from "./viewer.tsx";
+import { ZoomHeat } from "./zoom.tsx";
 
 /** a clip's colour by type: the theme's hue palette (background, border), so the lanes read like the rest of the page */
 const HUE: Record<string, string> = { video: "blue", image: "teal", text: "purple", captions: "orange", shape: "yellow", color: "pink", lottie: "cyan", audio: "green", gap: "gray", compound: "red" };
@@ -167,6 +168,7 @@ function ClipBox({ tr, c, i }: { tr: Track; c: Clip; i: number }) {
       onMouseMove={v.nested ? undefined : (ev) => { const b = ev.currentTarget; b.style.cursor = edgeAt(ev.nativeEvent, b) === "move" ? "" : "ew-resize"; }}>
       {strip}
       {c.type === "audio" && a && <Wave c={c} path={a.path || ""} width={width} />}
+      {c.type === "video" && a && <ZoomHeat clip={c} path={a.path || ""} />}
       <span className="clabel">{c.id + " · " + String(label).slice(0, 60)}</span>
       {c.effects && c.effects.length ? <span className="fx" title={c.effects.map((e: { type?: string }) => e.type).join(", ")}>fx</span> : null}
       {trn && <div className="tr" style={{ width: v.k * (typeof trn === "object" ? num(trn.duration || 0.5) : 0.5) * pps + "px" }} title={t("transition", trn.type || trn)} />}

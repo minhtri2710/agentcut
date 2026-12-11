@@ -157,6 +157,11 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       res.on("close", () => gone.abort());
       const body = await readJson(req);
       const rev = body.revision; // as sent: no revision is missing_revision, and anything but a whole number >= 0 is bad_revision that echoes it
+      if (path.startsWith("/api/activity/")) {
+        if (Object.keys(body).length) throw new EditError("activity takes no body fields", "bad_arg", "post an empty JSON object for the asset id in the URL");
+        const a = asset(path.slice("/api/activity/".length));
+        return json(res, 200, { ok: true, ...await api.analyze.activity(a.abs, undefined, gone.signal) });
+      }
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says
       if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, signal: gone.signal }));
       if (path === "/api/undo") return json(res, 200, { ok: true, ...api.undo(root, body.steps ?? 1, rev, UI_AUTHOR) }); // steps: the history panel undoes back to an entry

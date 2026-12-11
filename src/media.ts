@@ -175,7 +175,7 @@ function cutShort(path: string, size: number, format: string): boolean {
     return false;
   } finally { closeSync(fd); }
 }
-export async function probe(path: string): Promise<any> {
+export async function probe(path: string, { activity = false } = {}): Promise<any> {
   if (!existsSync(path)) throw new EditError(`file not found: ${path}`, "not_found");
   const st = statSync(path), mtime = st.mtimeMs, size = st.size;
   const hit = probeCache.get(path);
@@ -248,18 +248,18 @@ export async function probe(path: string): Promise<any> {
       if (!still && vEnd > 0 && vEnd < dur - VIDEO_END_SLACK) info.video_duration = sec(vEnd);
       // What FrameSource needs to give a slot the same source frame wherever its stream starts (see seeksBefore in model.ts).
       if (!still) {
-        // a matrix name the pipeline cannot read (one not in COLOR_SPACES) is refused here, so the record only ever holds a name matrixFor accepts
         const cs = String(v.color_space ?? "unknown");
-        if (!COLOR_SPACES.includes(cs) && !NO_MATRIX.includes(cs)) throw new EditError(`${path} names the colour matrix '${cs}', which AgentCut cannot read with`, "bad_media", `supported: ${[...NO_MATRIX, ...COLOR_SPACES].join(", ")}; re-encode the file with a tag from that list`);
+        if (!activity && !COLOR_SPACES.includes(cs) && !NO_MATRIX.includes(cs)) throw new EditError(`${path} names the colour matrix '${cs}', which AgentCut cannot read with`, "bad_media", `supported: ${[...NO_MATRIX, ...COLOR_SPACES].join(", ")}; re-encode the file with a tag from that list`);
         Object.assign(info, { container_start: cStart, video_start: Math.max(0, vStart), format: String(j.format?.format_name), reorder: Number(v.has_b_frames) || 0, pix_fmt: String(v.pix_fmt ?? "unknown"), color_space: cs,
           color_primaries: String(v.color_primaries ?? "unknown"), color_transfer: String(v.color_transfer ?? "unknown") });
-        if (!seeksBefore(info.format)) info.key_gap = (await keyGap(path, dur));
+        if (!activity && !seeksBefore(info.format)) info.key_gap = (await keyGap(path, dur));
       }
     } else if (a || AUDIO_EXT.has(ext)) {
       if (!(dur > 0) && a) dur = (await measured());
       Object.assign(info, { kind: "audio", duration: sec(dur), sample_rate: a ? +a.sample_rate : null, channels: a?.channels ?? null });
     } else throw new EditError(`no audio or video stream in ${path}`, "bad_media");
   }
+  if (activity) return info;
   if (probeCache.size >= PROBE_CACHE_MAX) probeCache.delete(probeCache.keys().next().value!);
   probeCache.set(path, { mtime, size, info });
   return { ...info };

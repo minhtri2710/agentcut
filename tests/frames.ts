@@ -1,7 +1,7 @@
 // Which source frame a timeline slot shows: the same one wherever the clip's stream started, with or without an audio track, in any container.
 // Every source frame carries its own number in the picture (16 blocks of 10 px), so FrameSource is compared with the choice rule built from the file's own timestamps.
 // Run: bun tests/frames.ts [--keep]          (needs ffmpeg and ffprobe on PATH)
-import { type Canvas, createCanvas } from "@napi-rs/canvas";
+import { type Canvas, createCanvas, loadImage } from "@napi-rs/canvas";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,10 +14,79 @@ process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set 
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
 const { FrameSource, TIE_BIAS } = await import("../src/media.ts");
+const { Project } = await import("../src/project.ts");
+const { Renderer } = await import("../src/render.ts");
 
 const t0 = performance.now();
 
 const W = 160, H = 120;
+{
+  const project = join(tmp, "camera"), src = join(tmp, "camera.mp4");
+  ff("-f", "lavfi", "-i", "color=blue:s=160x120:r=30:d=4", "-vf", "drawbox=x=0:y=0:w=64:h=120:c=red:t=fill", "-pix_fmt", "yuv420p", src);
+  const base = api.create(project, { width: W, height: H });
+  await api.apply(project, [
+    { op: "add_clip", track: "main", src, id: "screen" },
+    { op: "zoom_to", id: "screen", rect: [0, 0.35, 0.3, 0.3], at: 1, duration: 0.5, hold: 1 },
+  ], { revision: base.revision });
+  const color = async (t: number, x = 80) => {
+    const shot = await api.frameImage(project, t, { scale: 1 });
+    const canvas = createCanvas(W, H), ctx = canvas.getContext("2d");
+    ctx.drawImage(await loadImage(shot.data), 0, 0);
+    return [...ctx.getImageData(x, 60, 1, 1).data];
+  };
+  const before = await color(0.5), zoomed = await color(2), after = await color(3.5);
+  check("video preview centres the off-axis zoom target even when source and canvas aspects match, then returns home",
+    before[2] > 180 && zoomed[0] > 180 && zoomed[2] < 50 && after[2] > 180, { before, zoomed, after });
+  // zed: halfway up the ramp (t 1.25) the lens is sqrt(10/3) and the centre 0.274, so the view spans [0, 0.548] of the source and red (< 0.4) ends at x 117
+  const ramp = [await color(1.25, 90), await color(1.25, 130)];
+  check("halfway up a zoom the frame is between home and the target, scaled once", ramp[0][0] > 180 && ramp[0][2] < 50 && ramp[1][2] > 180 && ramp[1][0] < 50, ramp);
+  const p = new Project(project), renderer = new Renderer(p.absolutized(p.load()), p.root);
+  try {
+    await renderer.frame(0.5);
+    const layer = renderer.layers[0] as unknown as { photo?: Canvas; viewCanvas?: Canvas; panBuf?: Buffer };
+    const home = !layer.photo && !layer.viewCanvas && !layer.panBuf; // the source already is the view: nothing is copied
+    check("a zoom layer box is the canvas, whatever its lens", JSON.stringify(await renderer.layoutBox(renderer.layers[0], 2)) === JSON.stringify([0, 0, W, H]), await renderer.layoutBox(renderer.layers[0], 2));
+    await renderer.frame(2);
+    const allocated = !!layer.photo && !!layer.viewCanvas;
+    check("at the home lens a zoom layer draws no camera canvas and copies no window", home);
+    await renderer.frame(6);
+    check("evicting a finished zoom layer releases its camera canvases", allocated && !layer.photo && !layer.viewCanvas);
+  } finally { await renderer.close(); }
+  {
+    const zoomedKeys = (await api.info(project, "json")).timeline!.tracks[0].clips[0].keyframes;
+    const contained = await api.apply(project, [{ op: "update_clip", id: "screen", set: { fit: "contain" } }], { revision: 1 });
+    // contain draws no camera: the scale keys scale the whole picture about the centre, so at x 40 (0.25) the 3.33x view reads source 0.425 (blue)
+    const c40 = await color(2, 40);
+    const unsynced = await api.apply(project, [{ op: "update_clip", id: "screen", set: { fit: null, keyframes: { ...zoomedKeys, focus_y: [[0, 0.5]] } } }], { revision: contained.revision });
+    const loose = await api.frameImage(project, 2, { scale: 1 }).then(() => true, (e) => e.message);
+    check("a zoom whose clip is no longer cover-fitted scales the picture as plain scale keys", c40[2] > 180 && c40[0] < 50, c40);
+    check("zoom keys whose focus keys no longer line up still render", loose === true, loose);
+    await api.undo(project, 2, unsynced.revision);
+    // zed: as many focus keys as scale keys but at other times: the clip draws as plain keyframes, not as a camera
+    const shifted = (keys: any[]) => keys.map((k: any) => (Array.isArray(k) ? [k[0] + 0.05, ...k.slice(1)] : { ...k, t: k.t + 0.05 }));
+    const offbeat = await api.apply(project, [{ op: "update_clip", id: "screen", set: { keyframes: { ...zoomedKeys, focus_x: shifted(zoomedKeys.focus_x), focus_y: shifted(zoomedKeys.focus_y) } } }], { revision: (await api.info(project)).revision });
+    const q = new Project(project), r2 = new Renderer(q.absolutized(q.load()), q.root);
+    let camera: unknown = "unset";
+    try { await r2.frame(2); camera = (r2.layers[0] as unknown as { camera?: unknown }).camera; } finally { await r2.close(); }
+    check("focus keys at other times than the scale keys draw no camera", camera === undefined, camera);
+    await api.undo(project, 1, offbeat.revision);
+  }
+  const mirrored = await api.apply(project, [
+    { op: "update_clip", id: "screen", set: { filters: ["hflip"] } },
+    { op: "zoom_to", id: "screen", rect: [0, 0.35, 0.3, 0.3], at: 1, duration: 0.5, hold: 1 },
+  ], { revision: (await api.info(project)).revision });
+  const mirroredPixel = await color(2);
+  check("zooming to the source's left picks the same content after hflip",
+    mirroredPixel[0] > 180 && mirroredPixel[2] < 50 && mirrored.results[1].keyframes.scale.some((key: any) => key.zoom_rect?.[0] === 0),
+    mirroredPixel);
+  const unflipped = await api.apply(project, [{ op: "update_clip", id: "screen", set: { filters: null } }], { revision: mirrored.revision });
+  const unflippedPixel = await color(2);
+  check("removing hflip keeps an existing zoom on its source target", unflippedPixel[0] > 180 && unflippedPixel[2] < 50, unflippedPixel);
+  await api.apply(project, [{ op: "update_clip", id: "screen", set: { filters: [{ type: "hflip" }] } }], { revision: unflipped.revision });
+  const reflippedPixel = await color(2);
+  check("adding hflip keeps an existing zoom on its source target", reflippedPixel[0] > 180 && reflippedPixel[2] < 50, reflippedPixel);
+}
+
 function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canvas {
   const m = mask;
   const w = src.width, h = src.height;

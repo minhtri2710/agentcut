@@ -1,11 +1,12 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { ARGS, fakeBin, passThrough, realBin } from "./fake-bin.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "agentcut-editops-"));
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the api
@@ -57,6 +58,251 @@ async function fails(o: any, code: string, name: string) {
 }
 const tl = async () => (await api.info(P, "json")).timeline;
 const clip = async (id: string) => (await tl()).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+
+console.log("screen activity and zoom_to");
+{
+  const src = join(m, "screen.mp4"), p = join(tmp, "screen-project");
+  ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=8", "-vf", "drawbox=x=16:y=24:w=48:h=36:c=white:t=fill:enable='lt(mod(t,1),0.5)'", "-pix_fmt", "yuv420p", src);
+  const first = await api.analyze.activity(src), again = await api.analyze.activity(src), other = await api.analyze.activity(src, 4);
+  const region = first.regions[0];
+  check("activity streams localized changes and caches per sample rate", !first.cached && again.cached && !other.cached &&
+    first.regions.length === 1 && JSON.stringify(first.regions) === JSON.stringify(again.regions) &&
+    !!region && region.start >= 0.5 && region.rect[0] < 0.1 && region.rect[2] < 0.2 && region.end - region.start >= 1.5, first);
+  utimesSync(src, 1, 1);
+  check("changing the source identity invalidates the activity cache", !(await api.analyze.activity(src)).cached);
+  const late = join(m, "late-screen.mp4");
+  ff("-f", "lavfi", "-i", "anullsrc", "-itsoffset", "2", "-i", src, "-map", "1:v", "-map", "0:a", "-c:v", "copy", "-t", "10", late);
+  const timed = await api.analyze.activity(late);
+  check("activity uses the container clock even when audio starts before video",
+    (await api.probe(late)).video_start === 2 && !!region && near(timed.regions[0]?.start, region.start + 2) &&
+    near(timed.regions[0]?.end, region.end + 2), timed);
+  const tagged = join(m, "bt2020c-screen.mp4");
+  ff("-i", src, "-c:v", "copy", "-bsf:v", "h264_metadata=matrix_coefficients=10", tagged);
+  const taggedActivity = await api.analyze.activity(tagged);
+  check("activity detects the same changes with a matrix tag the renderer cannot convert",
+    JSON.stringify(taggedActivity.regions) === JSON.stringify(first.regions), taggedActivity);
+  try { await api.probe(tagged); check("activity probing does not bypass render probing validation", false); }
+  catch (e: any) { check("activity probing does not bypass render probing validation", e.code === "bad_media" && e.message.includes("bt2020c"), e.message); }
+  const made = api.create(p, { preset: "720p" });
+  const base = await api.apply(p, [{ op: "add_clip", track: "main", id: "screen", src }], { revision: made.revision });
+  const picks = await api.suggestZoomOps(p, "screen", { maxPerMinute: 1 });
+  const no = await api.suggestZoomOps(p, "screen", { cuts: [[2, 3]] });
+  check("suggestions are read-only, padded, paced and excluded by cuts", picks.revision === base.revision &&
+    picks.ops.length === 1 && picks.ops[0].rect[2] >= 0.3 && picks.ops[0].rect[3] >= 0.3 &&
+    picks.ops[0].hold + 2 * picks.ops[0].duration >= 1.5 && !no.ops.length, { picks, no });
+  const { suggestZooms } = await import("../src/ops-zoom.ts");
+  const recording = { id: "screen", type: "video", duration: 120 };
+  const bursts = [1, 7, 20, 62].map((start, i) => ({
+    start, end: start + 3, rect: [0.1, 0.1, 0.2, 0.2] as [number, number, number, number], score: 1 - i * 0.1,
+  }));
+  check("suggestions leave eight seconds between zooms and cap starts in a rolling minute",
+    suggestZooms(recording, bursts, 3, []).map((z) => z.at).join(",") === "0.6,19.6,61.6" &&
+    suggestZooms(recording, bursts, 1, []).map((z) => z.at).join(",") === "0.6,61.6");
+  const { blendCamera, zoomMoves } = await import("../src/zoom-keys.ts");
+  const mid = blendCamera([1, 0.5, 0.5], [4, 0.25, 0.25], 0.5);
+  check("smootherstep halfway interpolates scale geometrically and ties centre to lens width",
+    near(mid[0], 2) && near(mid[1], 1 / 3) && near(mid[2], 1 / 3), mid);
+  const a = { op: "zoom_to", id: "screen", region, at: 1, duration: 0.5, hold: 1.5 };
+  const b = { op: "zoom_to", id: "screen", rect: [0.55, 0.5, 0.3, 0.4], at: 3.2, duration: 0.5, hold: 1 };
+  const result = await api.apply(p, [a, b], { revision: base.revision });
+  const k = result.results[1].keyframes, poses = zoomMoves(k.scale);
+  check("back-to-back moves skip home, emit synchronized scale/focus keys, and retain their edit rectangles",
+    poses.length === 2 && near(poses[1].at, 3.2) && k.scale.find((q: any) => q.t === 3.2)?.v === k.scale.find((q: any) => q.t === 1.5)?.v &&
+    k.scale.every((q: any, i: number) => q.ease === "smootherstep" && q.t === k.focus_x[i].t && q.t === k.focus_y[i].t), k);
+  const changed = await api.apply(p, [{ ...b, rect: [0.3, 0.3, 0.4, 0.4] }], { revision: result.revision });
+  check("reusing the ramp start edits rather than adding another zoom", !!region && zoomMoves(changed.results[0].keyframes.scale).map((v) => v.rect[0]).join(",") === [region.rect[0], 0.3].join(","));
+  for (const [bad, code] of [[{ ...b, at: 2 }, "zoom_conflict"], [{ ...b, rect: [0.8, 0, 0.5, 1] }, "bad_value"], [{ ...b, typo: true }, "bad_arg"]] as const) {
+    try { await api.apply(p, [{ op: "add_marker", t: 1 }, bad], { revision: changed.revision }); check(`zoom_to rejects ${code}`, false); }
+    catch (e: any) { check(`zoom_to rejects ${code} atomically`, e.code === code && !!e.hint && (await api.info(p)).revision === changed.revision, e.message); }
+  }
+  await api.apply(p, [{ op: "split_clip", id: "screen", at: 6 }], { revision: changed.revision });
+  const right = (await api.info(p, "json")).timeline!.tracks[0].clips[1];
+  const afterSplit = suggestZooms(right, [{ ...region!, start: 6.5, end: 8 }], 1, []);
+  check("zoom keys retained before a split fragment spend none of its suggestion budget",
+    zoomMoves(right.keyframes?.scale).length === 2 && afterSplit.length === 1 && near(afterSplit[0].at, 0.1), afterSplit);
+
+  // zed: one row per guard of zoom_to, suggest_zooms and the activity reader that the rows above leave open
+  const zbase = join(tmp, "zoom-guards"), zmade = api.create(zbase, { preset: "720p" });
+  const zl = await api.apply(zbase, [
+    { op: "add_clip", track: "main", id: "z", src },
+    { op: "add_track", id: "free" }, { op: "add_clip", track: "free", id: "png", src: join(m, "p.png"), at: 0, duration: 2 },
+  ], { revision: zmade.revision });
+  const refused = async (name: string, ops: any[], code: string) => {
+    const e: any = await api.apply(zbase, ops, { revision: zl.revision }).catch((x) => x);
+    check(name, e?.code === code && !!e.hint, { code: e?.code, message: e?.message });
+  };
+  const z = (extra: any) => ({ op: "zoom_to", id: "z", rect: [0.1, 0.1, 0.3, 0.3], at: 1, ...extra });
+  await refused("zoom_to refuses a rectangle that is not four finite numbers", [z({ rect: [0.1, 0.1, 0.3] })], "bad_value");
+  await refused("zoom_to refuses a rectangle with a negative corner", [z({ rect: [-0.1, 0.1, 0.3, 0.3] })], "bad_value");
+  await refused("zoom_to refuses a rectangle that runs off the bottom", [z({ rect: [0.1, 0.8, 0.3, 0.3] })], "bad_value");
+  await refused("zoom_to refuses both rect and region", [z({ region })], "bad_value");
+  await refused("zoom_to refuses a region that is not an object", [{ op: "zoom_to", id: "z", region: [0.1, 0.1, 0.3, 0.3], at: 1 }], "bad_value");
+  await refused("zoom_to refuses a region field it does not know", [{ op: "zoom_to", id: "z", region: { ...region, tag: 1 }, at: 1 }], "bad_arg");
+  await refused("zoom_to refuses a ramp that ends past the clip", [z({ at: 7, duration: 0.5, hold: 1 })], "bad_value");
+  for (const at of [null, true, {}, [1]]) await refused(`zoom_to refuses a time that is ${JSON.stringify(at)} as bad_time, like every other time field`, [z({ at })], "bad_time");
+  await refused("zoom_to refuses an image clip", [{ ...z({}), id: "png" }], "bad_type");
+  await refused("zoom_to refuses a clip whose fit is not cover", [{ op: "update_clip", id: "z", set: { fit: "contain" } }, z({})], "bad_type");
+  await refused("zoom_to refuses a cropped clip", [{ op: "update_clip", id: "z", set: { crop: { left: 0.1 } } }, z({})], "bad_type");
+  await refused("zoom_to refuses a clip with manual focus keyframes", [{ op: "set_keyframes", id: "z", prop: "focus_x", keyframes: [[0, 0.4], [2, 0.6]] }, z({})], "zoom_conflict");
+  await refused("zoom_to refuses a clip with a static scale", [{ op: "update_clip", id: "z", set: { scale: 1.2 } }, z({})], "zoom_conflict");
+  await refused("zoom_to refuses a clip waiting for auto_reframe", [{ op: "update_clip", id: "z", set: { size: ["50%", "100%"] } }, { op: "auto_reframe", id: "z" }, z({})], "zoom_conflict");
+  {
+    // zed: the batch's locked-track check sees only clips that change, so zoom_to refuses a locked track itself, also for a move the clip already has
+    const e: any = await api.apply(zbase, [z({ duration: 0.5, hold: 1 }), { op: "update_track", id: "main", set: { locked: true } }, z({ duration: 0.5, hold: 1 })], { dryRun: true }).catch((x) => x);
+    check("zoom_to refuses a clip on a locked track, also a move the clip already has", e?.code === "locked" && !!e.hint, { code: e?.code, message: e?.message });
+  }
+  const zoomed = await api.apply(zbase, [z({ duration: 0.5, hold: 1 })], { revision: zl.revision });
+  {
+    const e: any = await api.apply(zbase, [{ op: "set_keyframes", id: "z", prop: "focus_x", keyframes: [[0, 0.5]] }], { revision: zoomed.revision }).catch((x) => x);
+    check("set_keyframes refuses one camera prop of a zoom", e?.code === "zoom_conflict", e?.message);
+    const cleared = await api.apply(zbase, [{ op: "set_keyframes", id: "z", prop: "focus_y", keyframes: null }], { dryRun: true });
+    check("clearing one camera prop of a zoom clears scale and focus together", !cleared.results[0].keyframes.scale && !cleared.results[0].keyframes.focus_x, cleared.results[0]);
+    const reframe: any = await api.apply(zbase, [{ op: "auto_reframe", id: "z" }], { dryRun: true }).catch((x) => x);
+    check("auto_reframe refuses a clip that has camera zooms with zoom_conflict", reframe?.code === "zoom_conflict", reframe?.message);
+    const again = await api.apply(zbase, [{ op: "update_clip", id: "z", set: { filters: ["vflip"] } }], { revision: zoomed.revision });
+    const fy = (await api.info(zbase, "json")).timeline!.tracks[0].clips[0].keyframes.focus_y.map((q: any) => q.v);
+    const was = zoomed.results[0].keyframes.focus_y.map((q: any) => q.v);
+    check("adding vflip mirrors a zoom's vertical focus keys", fy.every((v: number, i: number) => near(v, 1 - was[i])), { fy, was });
+    const sent = { scale: zoomed.results[0].keyframes.scale, focus_x: zoomed.results[0].keyframes.focus_x, focus_y: [[0, 0.25]] };
+    await api.apply(zbase, [{ op: "update_clip", id: "z", set: { filters: null, keyframes: sent } }], { revision: again.revision });
+    const kept = (await api.info(zbase, "json")).timeline!.tracks[0].clips[0].keyframes.focus_y;
+    check("a filter edit that also sends keyframes keeps the keyframes as sent", JSON.stringify(kept) === JSON.stringify([[0, 0.25]]), kept);
+    const arrays = { ...sent, focus_y: zoomed.results[0].keyframes.focus_y.map((q: any) => [q.t, q.v, q.ease]) };
+    const r1 = await api.apply(zbase, [{ op: "update_clip", id: "z", set: { keyframes: arrays } }], { revision: (await api.info(zbase)).revision });
+    await api.apply(zbase, [{ op: "update_clip", id: "z", set: { filters: ["vflip"] } }], { revision: r1.revision });
+    const flippedArrays = (await api.info(zbase, "json")).timeline!.tracks[0].clips[0].keyframes.focus_y;
+    check("a vflip also mirrors focus keys written as [t, v, ease] lists", flippedArrays.every((q: any, i: number) => Array.isArray(q) && near(q[1], 1 - was[i]) && q[2] === "smootherstep"), flippedArrays);
+  }
+  {
+    const { setZoom } = await import("../src/ops-zoom.ts");
+    const tl0 = (await api.info(zbase, "json")).timeline!;
+    const plain = () => { const t = structuredClone(tl0), c = t.tracks[0].clips[0]; delete c.keyframes; delete c.filters; return [t, c] as const; };
+    const [sized, c] = plain();
+    Object.assign(c, { focus: [0.2, 0.5], size: ["50%", "100%"] });
+    const keys = setZoom(sized, c, { at: 1, duration: 0.5, hold: 1, rect: [0, 0, 0.3, 0.3] }).keyframes;
+    // half the 1280 px canvas over a 16:9 picture shows half its width: home keeps focus 0.2 inside [0.25, 0.75], and a 0.3 rectangle zooms 0.5 / 0.3
+    check("zoom_to returns to the clip's own focus, kept inside the view a sized clip shows, and zooms by that view",
+      near(keys.focus_x[0].v, 0.25) && near(keys.focus_x.at(-1).v, 0.25) && near(keys.scale[1].v, 0.5 / 0.3), keys);
+    const [wide, w] = plain();
+    const tiny = setZoom(wide, w, { at: 1, duration: 0.5, hold: 1, rect: [0, 0.9, 0.05, 0.05] }).keyframes;
+    check("a tiny rectangle at the picture's edge zooms at most 1/0.3 and keeps the view inside the picture",
+      near(tiny.scale[1].v, 1 / 0.3) && near(tiny.focus_x[1].v, 0.15) && near(tiny.focus_y[1].v, 0.85), tiny);
+    const [end, e] = plain();
+    const tail = setZoom(end, e, { at: 6, duration: 0.5, hold: 1.5, rect: [0, 0, 0.5, 0.5] }).keyframes;
+    check("a zoom held to the clip's end writes no key past it", tail.scale.length === 3 && tail.scale.at(-1).t === 8, tail.scale);
+    const [two, t2] = plain();
+    setZoom(two, t2, { at: 1, duration: 0.5, hold: 1, rect: [0.1, 0.1, 0.3, 0.3] });
+    const joined = setZoom(two, t2, { at: 3, duration: 0.5, hold: 1, rect: [0.5, 0.5, 0.3, 0.3] }).keyframes;
+    check("a move that starts where the previous one is home again writes one key there", joined.scale.every((q: any, i: number, all: any[]) => !i || q.t > all[i - 1].t), joined.scale.map((q: any) => q.t));
+    const [flipped, f] = plain();
+    f.filters = [{ type: "vflip" }, "hflip", "hflip"];
+    const fk = setZoom(flipped, f, { at: 1, duration: 0.5, hold: 1, rect: [0.1, 0, 0.3, 0.3] }).keyframes;
+    check("a vflip mirrors the zoom target vertically, and two hflips cancel", near(fk.focus_x[1].v, 0.25) && near(fk.focus_y[1].v, 0.85), fk);
+    const same = blendCamera([2, 0.3, 0.3], [2, 0.7, 0.7], 0.5);
+    check("a pan between two zooms of the same scale moves the centre halfway at the ramp's middle", near(same[0], 2) && near(same[1], 0.5) && near(same[2], 0.5), same);
+  }
+  {
+    const defaults = await api.apply(zbase, [{ op: "zoom_to", id: "z", rect: [0.1, 0.1, 0.3, 0.3], at: 5 }], { dryRun: true });
+    const moves = zoomMoves(defaults.results[0].keyframes.scale).filter((v) => v.at === 5);
+    check("zoom_to's default ramp is 0.4 s and its default hold 1.5 s", moves.length === 1 && near(moves[0].duration, 0.4) && near(moves[0].hold, 1.5), moves);
+  }
+  {
+    const s = (o: any) => api.suggestZoomOps(zbase, "z", o).catch((e: any) => e);
+    const bad = [await s({ maxPerMinute: 0 }), await s({ maxPerMinute: 1.5 }), await s({ cuts: [[1]] }), await s({ cuts: [[3, 2]] })];
+    check("suggest_zooms refuses a max_per_minute that is not a positive integer, and malformed cuts", bad.every((e: any) => e?.code === "bad_value"), bad.map((e: any) => e?.code));
+    const refusedWith = async (name: string, op: any, code: string) => {
+      const r = await api.apply(zbase, [op], { revision: (await api.info(zbase)).revision });
+      const e: any = await s({});
+      check(name, e?.code === code, e?.message ?? e);
+      await api.undo(zbase, 1, r.revision);
+    };
+    for (const set of [{ reverse: true }, { loop: true }, { freeze: true }])
+      await refusedWith(`suggest_zooms refuses a ${Object.keys(set)[0]} clip, whose source time is not linear`, { op: "update_clip", id: "z", set }, "unsupported");
+    await refusedWith("suggest_zooms refuses a clip on a locked track", { op: "update_track", id: "main", set: { locked: true } }, "locked");
+    await refusedWith("suggest_zooms refuses a clip zoom_to cannot use, before any analysis", { op: "update_clip", id: "z", set: { fit: "contain" } }, "bad_type");
+  }
+  {
+    const r = (start: number, score = 1) => ({ start, end: start + 3, rect: [0.1, 0.1, 0.2, 0.2] as [number, number, number, number], score });
+    const at = (c: any, regions: any[], limit?: number) => suggestZooms(c, regions, limit, []).map((o) => o.at).join(",");
+    const long = { id: "l", type: "video", duration: 200 };
+    check("suggestions skip regions scored below 0.45", at(long, [r(10, 0.44), r(40, 0.46)], 2) === "39.6");
+    check("suggestions skip a region whose ramp would start before the clip", at(long, [r(0.2), r(40)], 2) === "39.6");
+    check("suggestions skip a region too short to hold 1.5 s", at(long, [{ ...r(10), end: 10.6 }, r(40)], 2) === "39.6");
+    const eight = [10, 30, 50, 70, 90, 110, 130, 150].map((x) => r(x));
+    // 200 s: a budget of round(200 / 45) = 4, and the default pacing of two starts in any 60 s skips 49.6 and 69.6
+    check("without max_per_minute the budget is about one zoom per 45 s, at most two starts a minute", at(long, eight) === "9.6,29.6,89.6,109.6", at(long, eight));
+    check("a suggestion holds at most 12 s", suggestZooms(long, [{ ...r(10), end: 40 }], 2, [])[0].hold === 11.2);
+    check("suggestions follow the clip's in-point and speed", at({ id: "f", type: "video", duration: 50, in: 4, speed: 2 }, [r(24)], 2) === "9.6");
+    check("a zoom already on the clip keeps suggestions eight seconds away", at({ id: "k", type: "video", duration: 100, keyframes: zoomed.results[0].keyframes }, [r(5), r(30)], 2) === "29.6");
+  }
+  {
+    const { detector } = await import("../src/activity.ts");
+    const frame = (...boxes: [number, number, number, number][]) => {
+      const b = Buffer.alloc(160 * 90);
+      for (const box of boxes) for (let y = box[1]; y < box[3]; y++) b.fill(255, y * 160 + box[0], y * 160 + box[2]);
+      return b;
+    };
+    const run = (frames: Buffer[], fps = 2) => { const d = detector(fps); frames.forEach((x, i) => i && d.diff(frames[i - 1], x, i / fps)); d.flush(frames.length / fps); return d.regions; };
+    const blink = (n: number, ...boxes: [number, number, number, number][]) => Array.from({ length: n }, (_, i) => (i % 2 ? frame(...boxes) : frame()));
+    const small: [number, number, number, number] = [8, 8, 32, 24];
+    check("a blinking small box is one region", run(blink(8, small)).length === 1, run(blink(8, small)));
+    check("a dense change over a seventh of the picture is a scene change, not activity", run(blink(8, [0, 0, 80, 45])).length === 0);
+    check("a change of a few pixels is noise", run(blink(8, [8, 8, 10, 11])).length === 0);
+    check("changes in two far corners at once are not one region", run(blink(8, [0, 0, 10, 10], [140, 80, 160, 90])).length === 0);
+    check("a single change lasting under 1.5 s is not a region", run([frame(), frame(small), frame(small), frame(small), frame(small)]).length === 0);
+    const gap = [...blink(6, small), ...Array(6).fill(frame()), ...blink(6, small)];
+    check("activity 3 s apart is two regions", run(gap).length === 2, run(gap));
+    const jump = [...blink(6, [0, 8, 10, 16]), ...blink(6, [140, 8, 150, 16])];
+    check("activity that jumps across the picture starts a new region", run(jump).length === 2, run(jump));
+  }
+  {
+    const wrongFps = await Promise.all([0, 13, NaN].map((x) => api.analyze.activity(src, x).catch((e: any) => e.code)));
+    check("activity fps must be 1..12", wrongFps.every((c) => c === "bad_value"), wrongFps);
+    check("activity of a missing file or a folder is not_found", (await api.analyze.activity(join(m, "nope.mp4")).catch((e: any) => e.code)) === "not_found" &&
+      (await api.analyze.activity(m).catch((e: any) => e.code)) === "not_found");
+    const tone = join(m, "tone.m4a");
+    ff("-f", "lavfi", "-i", "sine=d=2", tone);
+    check("activity of a picture or a sound is bad_type", (await api.analyze.activity(join(m, "p.png")).catch((e: any) => e.code)) === "bad_type" &&
+      (await api.analyze.activity(tone).catch((e: any) => e.code)) === "bad_type");
+    const dir = join(tmp, "cache", "activity"), files = () => readdirSync(dir).length, n0 = files();
+    const front = join(m, "front.mp4"), broken = join(m, "broken.mp4");
+    ff("-i", src, "-c", "copy", "-movflags", "+faststart", front); // the index first, so the zeroed frames are what fails, not the probe
+    const whole = readFileSync(front), cut = Math.floor(whole.length * 0.2);
+    writeFileSync(broken, Buffer.concat([whole.subarray(0, cut), Buffer.alloc(whole.length - cut)]));
+    const bad: any = await api.analyze.activity(broken).catch((e) => e);
+    check("a video whose frames FFmpeg cannot decode is decode_failed, and nothing is cached", bad?.code === "decode_failed" && files() === n0, bad?.message);
+    // a stand-in ffmpeg holds the frame read; a stand-in ffprobe logs its calls and hands them to the real one
+    const bin = join(tmp, "activity-bin"), pidFile = join(tmp, "activity.pid"), probes = join(tmp, "activity-probes.log"), realPath = process.env.PATH!;
+    fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("format=gray")) await hold(${JSON.stringify(pidFile)});\nelse ${passThrough(realBin("ffmpeg"))}`);
+    fakeBin(bin, "ffprobe", `${ARGS}fs.appendFileSync(${JSON.stringify(probes)}, args.join(" ") + "\\n");\n${passThrough(realBin("ffprobe"))}`);
+    const held = join(m, "held-screen.ts"); // mpegts: a format whose render probe scans the packets for the keyframe gap
+    ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=3", "-pix_fmt", "yuv420p", held);
+    process.env.PATH = bin + delimiter + realPath;
+    let pid = 0, took = -1, error: any;
+    try {
+      const pre: any = await api.analyze.activity(held, 2, AbortSignal.abort()).catch((e) => e);
+      check("an aborted signal stops activity before it probes, reads or caches anything", pre?.name === "AbortError" && !existsSync(probes) && files() === n0, pre?.message);
+      const ac = new AbortController(), done = api.analyze.activity(held, 2, ac.signal).catch((x) => { error = x; });
+      for (let i = 0; i < 400 && !pid; i++) { await new Promise((ok) => setTimeout(ok, 25)); if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, "utf8")) || 0; }
+      const t0 = Date.now();
+      ac.abort();
+      await done;
+      took = Date.now() - t0;
+    } finally { process.env.PATH = realPath; }
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    check("aborting activity while FFmpeg reads frames rejects with the abort within 5 s and stops FFmpeg", pid > 0 && error?.name === "AbortError" && took >= 0 && took < 5000 && !alive && files() === n0, { pid, took, alive, error: error?.message });
+    const calls = existsSync(probes) ? readFileSync(probes, "utf8") : "";
+    check("activity probes the video without the packet scan renders need", calls.length > 0 && !calls.includes("packet=pts_time"), calls);
+    const moved = join(tmp, "activity-elsewhere"), before = (await api.analyze.activity(src)).regions;
+    renameSync(dir, moved); symlinkSync(moved, dir, "junction");
+    try {
+      const through = await api.analyze.activity(src);
+      check("a symlinked activity cache is neither read nor written through; the result still comes back",
+        !through.cached && JSON.stringify(through.regions) === JSON.stringify(before) && readdirSync(moved).length === n0, { cached: through.cached, n: readdirSync(moved).length, n0 });
+    } finally { rmSync(dir); renameSync(moved, dir); }
+  }
+}
 
 await apply([
   { op: "add_clip", track: "main", src: join(m, "a.mp4"), in: 1, duration: 3 },   // vid1 0..3

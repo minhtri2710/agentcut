@@ -1537,6 +1537,83 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     await until("slideshow seen", atRev(load().revision));
     await click("#tab-media");
   }
+  console.log("screen zoom");
+  {
+    const screen = join(media, "screen.mp4");
+    ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=4", "-vf", "drawbox=x=16:y=24:w=48:h=36:c=white:t=fill:enable='lt(mod(t,1),0.5)'", "-pix_fmt", "yuv420p", screen);
+    await applyLatest(dir, [
+      { op: "add_track", id: "screen-test" },
+      { op: "add_clip", track: "screen-test", src: screen, id: "screen", at: 0 },
+    ]);
+    await page("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await until("screen clip seen", `${atRev(load().revision)} && !!${node("screen")}`);
+    // at 1024 px the tool panel opened above is an overlay over the viewer's left side: shut it, as a person would, before drawing there
+    if (await js(`$("panel-toggle").getAttribute("aria-expanded") === "true"`)) await click("#panel-toggle");
+    await until("tool panel shut for the zoom editor", `$("panel-toggle").getAttribute("aria-expanded") === "false" && !$("lpanel").getBoundingClientRect().width`);
+    await js(`$("scroll").scrollTo(0, 0)`);
+    await seekTo(0);
+    await clickClip("screen");
+    const zoomControl = (label: string) => `[...document.querySelectorAll(".zoom-controls button")].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+    const zoomDisabled = (button: string) => `(${button}).matches(':disabled,[aria-disabled="true"]')`;
+    const zoomButton = async (label: string) => {
+      const button = zoomControl(label);
+      if (!await until(label, `!!(${button}) && !${zoomDisabled(button)}`))
+        throw new Error(`Missing enabled zoom control "${label}"; selection: ${await js(`$("selinfo").textContent`)}`);
+      await js(`(${button}).click()`);
+    };
+    await zoomButton("Analyze activity");
+    check("analyzing the clip paints a localized activity heat strip", await until("activity heat", `!!${node("screen")}.querySelector(".zoom-heat span")`));
+    await zoomButton("Add camera zoom");
+    check("the camera overlay fits in the 1024x768 viewer and can take keyboard focus",
+      await js(`(function(){const svg=document.querySelector(".zoom-editor"), a=svg.getBoundingClientRect(), b=$("stage").getBoundingClientRect(); svg.focus(); return document.activeElement===svg && a.width>0 && a.height>0 && a.left>=b.left && a.right<=b.right && a.bottom<=b.bottom;})()`));
+    await press("ArrowRight", "ArrowRight", 39);
+    const rectX = () => js(`+document.querySelector(".zoom-rect").getAttribute("x")`);
+    check("the focused zoom rectangle moves with the keyboard", Math.abs(await rectX() - 99.2) < 0.1);
+    const draftRev = load().revision;
+    await zoomButton("Close editor");
+    await applyLatest(dir, [{ op: "add_marker", t: 0, label: "external screen edit" }]);
+    await until("external screen edit", atRev(draftRev + 1));
+    await zoomButton("Resume zoom draft");
+    check("closing the editor keeps the draft, but a stale draft cannot overwrite the new revision",
+      Math.abs(await rectX() - 99.2) < 0.1 && await js(zoomDisabled(zoomControl("Save zoom"))));
+    await zoomButton("Use current revision");
+    await zoomButton("Save zoom");
+    const targets = (tl: any) => clipOf(tl, "screen")?.keyframes?.scale?.filter((key: any) => key.zoom_rect) ?? [];
+    check("Save applies the rebased zoom as an edit", await untilFile((tl) => tl.revision === draftRev + 2 && targets(tl).length === 1));
+    await until("screen zoom revision", atRev(draftRev + 2));
+    await zoomButton("Edit camera zoom");
+    await js(`document.querySelector(".zoom-editor").focus()`);
+    await press("ArrowDown", "ArrowDown", 40, undefined, 8);
+    await zoomButton("Save zoom");
+    check("editing a zoom in the viewer replaces its rectangle instead of adding a move",
+      await untilFile((tl) => tl.revision === draftRev + 3 && targets(tl).length === 1 && Math.abs(targets(tl)[0].zoom_rect[3] - 0.41) < 0.001));
+    await until("keyboard edit revision", atRev(draftRev + 3));
+    await zoomButton("Edit camera zoom");
+    const dragZoom = async (from: [number, number], to: [number, number]) => {
+      const screenPoint = ([x, y]: [number, number]) => js(`(function(){const svg=document.querySelector(".zoom-editor"), b=svg.viewBox.baseVal;
+        const p=new DOMPoint(${x}*b.width,${y}*b.height).matrixTransform(svg.getScreenCTM());return {x:p.x,y:p.y};})()`);
+      await page("Input.dispatchMouseEvent", { type: "mousePressed", ...await screenPoint(from), button: "left", buttons: 1, clickCount: 1 });
+      const end = await screenPoint(to);
+      await page("Input.dispatchMouseEvent", { type: "mouseMoved", ...end, button: "left", buttons: 1 });
+      await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", clickCount: 1 });
+    };
+    const zoomRectIs = (rect: number[]) => js(`(function(){const svg=document.querySelector(".zoom-editor"), r=svg.querySelector(".zoom-rect"), b=svg.viewBox.baseVal;
+      return ${JSON.stringify(rect)}.every((v,i)=>Math.abs(v-r.getAttribute(["x","y","width","height"][i])/(i%2?b.height:b.width))<0.01);})()`);
+    await dragZoom([0.5, 0.5], [0.55, 0.55]);
+    check("dragging inside an existing zoom moves it without resizing", await zoomRectIs([0.36, 0.35, 0.4, 0.41]));
+    await dragZoom([0.76, 0.76], [0.86, 0.86]);
+    check("dragging the bottom-right handle resizes from the opposite corner", await zoomRectIs([0.36, 0.35, 0.5, 0.51]));
+    await dragZoom([0.1, 0.1], [0.28, 0.28]);
+    check("dragging outside the zoom draws a replacement rectangle", await zoomRectIs([0.1, 0.1, 0.18, 0.18]));
+    await zoomButton("Save zoom");
+    check("saving a pointer-edited rectangle updates the same move", await untilFile((tl) =>
+      tl.revision === draftRev + 4 && targets(tl).length === 1 && Math.abs(targets(tl)[0].zoom_rect[0] - 0.1) < 0.01));
+    await applyLatest(dir, [{ op: "remove_track", id: "screen-test" }]);
+    await until("screen clip removed", atRev(load().revision));
+    await page("Emulation.setEmulatedMedia", { features: [] });
+    await viewport(1440);
+  }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
   console.log("transcript");
   {

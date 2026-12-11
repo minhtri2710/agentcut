@@ -16,6 +16,7 @@ export const EASE: Record<string, (t: number) => number> = {
   ease_in: (t) => t ** 3,
   ease_out: (t) => 1 - (1 - t) ** 3,
   ease_in_out: (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2),
+  smootherstep: (t) => t ** 3 * (10 + t * (6 * t - 15)),
   back_out: backOut, bounce_out: bounceOut, elastic_out: elasticOut,
   hold: (t) => (t < 1 ? 0 : 1),
 };

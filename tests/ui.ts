@@ -10,6 +10,7 @@ import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
 import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
 import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
+import { dragRect } from "../src/ui/zoom-gesture.ts";
 
 const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
@@ -86,7 +87,39 @@ const raw = (path: string, o: { method?: string; host?: string; body?: unknown; 
 });
 const jget = async (path: string, o?: any) => { const r = await raw(path, o); return { status: r.status, j: JSON.parse(r.body.toString()) }; };
 
+{
+  const current = await api.info(dir, "json"), asset = current.timeline!.tracks[0].clips[0].asset;
+  const path = "/api/activity/" + encodeURIComponent(asset);
+  const request = (path: string, body: unknown = {}) => jget(path, { method: "POST", body });
+  const first = await request(path), second = await request(path), invalid = await request(path, { src: "/elsewhere" });
+  check("UI activity reads a registered asset, caches the result without editing and refuses arbitrary input paths",
+    first.status === 200 && first.j.fps === 2 && !first.j.cached && second.j.cached &&
+    JSON.stringify(first.j.regions) === JSON.stringify(second.j.regions) && invalid.j.error?.code === "bad_arg" &&
+    (await api.info(dir)).revision === current.revision, { first: first.j, invalid: invalid.j });
+  // zed: the page's own Analyze button is offered on video clips only; a picture asset asked for by URL is refused as the file it is
+  const picture = current.timeline!.tracks[0].clips[1].asset, still = await request("/api/activity/" + encodeURIComponent(picture));
+  check("UI activity of a picture asset is bad_type", still.j.error?.code === "bad_type", still.j);
+}
+
 check("bound to 127.0.0.1", ui.url.startsWith("http://127.0.0.1:"));
+{
+  const rect: [number, number, number, number] = [0.25, 0.25, 0.5, 0.5];
+  const same = (got: number[], expected: number[]) => got.every((value, i) => Math.abs(value - expected[i]) < 1e-9);
+  check("zoom pointer movement clamps to the picture without changing rectangle size",
+    same(dragRect(rect, [0.5, 0.5], [1, 0], "move"), [0.5, 0, 0.5, 0.5]));
+  check("zoom grips resize only their own edges and cannot cross the opposite edge",
+    same(dragRect(rect, [0.25, 0.25], [1, 0], [-1, -1]), [0.74, 0, 0.01, 0.75]) &&
+    same(dragRect(rect, [0.75, 0.75], [1, 1], [1, 1]), [0.25, 0.25, 0.75, 0.75]) &&
+    same(dragRect(rect, [0.75, 0.5], [1, 0], [1, 0]), [0.25, 0.25, 0.75, 0.5]));
+  // zed: each grip stops one minimum width short of the opposite edge
+  check("the top, right and bottom grips stop at the opposite edge too",
+    same(dragRect(rect, [0.5, 0.25], [0.5, 1], [0, -1]), [0.25, 0.74, 0.5, 0.01]) &&
+    same(dragRect(rect, [0.75, 0.5], [0, 0.5], [1, 0]), [0.25, 0.25, 0.01, 0.5]) &&
+    same(dragRect(rect, [0.5, 0.75], [0.5, 0], [0, 1]), [0.25, 0.25, 0.5, 0.01]));
+  check("drawing outside replaces the rectangle, but a pointer click does not",
+    same(dragRect(rect, [0.2, 0.25], [0.1, 0.2], "draw"), [0.1, 0.2, 0.1, 0.05]) &&
+    dragRect(rect, [0, 0], [0, 0], "draw") === rect);
+}
 const page = await raw("/");
 const assetUrls = [...page.body.toString().matchAll(/\/assets\/app\.[0-9a-f]{12}\.(?:css|js)/g)].map((m) => m[0]);
 const pageJs = await raw(assetUrls.find((u) => u.endsWith(".js"))!), pageCss = await raw(assetUrls.find((u) => u.endsWith(".css"))!);
@@ -808,6 +841,32 @@ console.log("cancel");
   const pc = await jget(`/api/jobs/${p1.id}/cancel`, { method: "POST", port: uk.port, body: {} });
   const shared = (await jget(`/api/jobs/${p2.id}`, { port: uk.port })).j;
   check("a play job shared by two requests is cancelled for both", p1.id === p2.id && pc.j.status === "cancelled" && shared.status === "cancelled" && !played().length, { p1: p1.id, p2: p2.id, pc, shared });
+  // zed: an activity scan whose page has gone (the request's connection closed) stops its FFmpeg; a stand-in holds the frame read and records its pid
+  {
+    const bin = join(tmp, "stub-activity-bin"), pidFile = join(tmp, "stub-activity.pid"), screen = join(media, "gone-screen.mp4");
+    fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("format=gray")) await hold(${JSON.stringify(pidFile)});
+else ${passThrough(realBin("ffmpeg"))}`);
+    ff("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=3", "-pix_fmt", "yuv420p", screen);
+    const dirG = join(tmp, "activity-gone");
+    api.create(dirG, { preset: "720p" });
+    await applyLatest(dirG, [{ op: "import_media", path: screen, id: "gone_screen" }]);
+    const ug = await startUi(dirG, { port: 0 });
+    const was = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${was}`;
+    let pid = 0, gone = false;
+    try {
+      const rq = request({ agent: false, host: "127.0.0.1", port: ug.port, path: "/api/activity/gone_screen", method: "POST",
+        headers: { host: `127.0.0.1:${ug.port}`, "content-type": "application/json" } });
+      rq.on("error", () => {});
+      rq.end("{}");
+      await poll(() => existsSync(pidFile) && (pid = Number(readFileSync(pidFile, "utf8")) || 0) > 0);
+      rq.destroy();
+      gone = await poll(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
+    } finally { process.env.PATH = was; }
+    check("closing the page's activity request stops its FFmpeg", pid > 0 && gone, { pid, gone });
+    ug.server.closeAllConnections?.();
+    await new Promise((ok) => ug.server.close(ok));
+  }
   // a cancel takes effect until the output is written: with the loudness pass held by a stand-in ffmpeg on PATH, the cancel gives a done job with the output
   {
     const bin = join(tmp, "stub-bin"), mark = join(tmp, "stub-loud.mark"), tone = join(media, "with-audio.mp4");

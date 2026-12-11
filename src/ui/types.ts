@@ -4,7 +4,7 @@ export type Dict = Record<string, any>;
 export type Op = Dict;
 export type Clip = { id: string; type: string; [field: string]: any };
 export type Track = { id: string; kind?: string; magnetic?: boolean; muted?: boolean; hidden?: boolean; locked?: boolean; denoise?: unknown; clips: Clip[] };
-export type Asset = { kind: string; path?: string; duration?: number };
+export type Asset = { kind: string; path?: string; duration?: number; width?: number; height?: number };
 export type Timeline = {
   name?: string;
   settings: { width: number; height: number; fps: number };
