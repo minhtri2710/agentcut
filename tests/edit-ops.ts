@@ -139,6 +139,7 @@ console.log("screen activity and zoom_to");
   await refused("zoom_to refuses a region that is not an object", [{ op: "zoom_to", id: "z", region: [0.1, 0.1, 0.3, 0.3], at: 1 }], "bad_value");
   await refused("zoom_to refuses a region field it does not know", [{ op: "zoom_to", id: "z", region: { ...region, tag: 1 }, at: 1 }], "bad_arg");
   await refused("zoom_to refuses a ramp that ends past the clip", [z({ at: 7, duration: 0.5, hold: 1 })], "bad_value");
+  for (const at of [null, true, {}, [1]]) await refused(`zoom_to refuses a time that is ${JSON.stringify(at)} as bad_time, like every other time field`, [z({ at })], "bad_time");
   await refused("zoom_to refuses an image clip", [{ ...z({}), id: "png" }], "bad_type");
   await refused("zoom_to refuses a clip whose fit is not cover", [{ op: "update_clip", id: "z", set: { fit: "contain" } }, z({})], "bad_type");
   await refused("zoom_to refuses a cropped clip", [{ op: "update_clip", id: "z", set: { crop: { left: 0.1 } } }, z({})], "bad_type");
