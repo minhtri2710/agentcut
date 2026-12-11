@@ -2495,7 +2495,7 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", JSON.stringify({ resu
     const newModel = await core.transcriptCues(T, { asset, language: "fr" });
     check("  a changed model file (same path) runs the engine again", runCount() === n0 + 2 && newModel.fingerprint !== fr.fingerprint, { now: runCount() });
     const tools = join(tmp, "asr-tools"), cpp = join(tmp, "asr-cpp");
-    mkdirSync(tools); for (const b of ["ffmpeg", "ffprobe"]) symlinkSync(realBin(b, env.PATH), join(tools, b));
+    mkdirSync(tools); for (const b of ["ffmpeg", "ffprobe"]) fakeBin(tools, b, passThrough(realBin(b, env.PATH))); // a stand-in, not a symlink: on Windows the name needs .exe
     fakeBin(cpp, "whisper-cpp", engine);
     process.env.PATH = `${cpp}${delimiter}${tools}`;
     const otherEngine = await core.transcriptCues(T, { asset, language: "fr" });
