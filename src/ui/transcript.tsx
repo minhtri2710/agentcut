@@ -31,7 +31,8 @@ function cut(c: Clip) {
   api("/api/transcript", { asset: c.asset }).then((r) => {
     const now = findClip(c.id); // the project may have changed while the words were checked: cut only the clip the words were picked on
     if (JSON.stringify(r.words) !== JSON.stringify(had) || timing(now) !== timing(c)) { st.tx[k] = { words: r.words }; st.txSel = null; changed(); fail({ code: "stale", message: t("txStale") }); return; }
-    ops([cutWords(now!, clipWords(now!, had), a, b)], "cut words from " + c.id).then((x) => { if (x) { st.txSel = null; changed(); } });
+    const endpoints = clipWords(now!, [had[Math.min(a, b)], had[Math.max(a, b)]]);
+    ops([cutWords(now!, endpoints, 0, 1)], "cut words from " + c.id).then((x) => { if (x) { st.txSel = null; changed(); } });
   }, (e: ApiError) => fail(e));
 }
 

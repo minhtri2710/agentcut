@@ -1573,6 +1573,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       await click("#undo");
       check("  and undo restores the whole clip", await untilFile((tl) => tl.revision === revCut + 2 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await until("undo seen", atRev(load().revision));
+      check("  transcript word indices remain in source order after undo", await until("stable transcript indices", `[].map.call(document.querySelectorAll("#words .word"), function (w) { return w.dataset.i + ":" + w.textContent; }).join() === "0:one,1:two,2:three"`));
       // plain Delete on picked words is the page's: it cuts the same stretch as the button
       await js(`document.querySelectorAll("#words .word")[1].click()`);
       await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);

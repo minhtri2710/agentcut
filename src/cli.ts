@@ -36,6 +36,7 @@ Export:      render [-o out.mp4|.mov|.webm|.gif|.mp3|.wav|.png|.webp] [--start S
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
+Transcript:  transcript_cues '{"id":"vid1"}' · rough_cut '{"id":"vid1"}' · shortlist_to_ops 'JSON' (dry-run by default; see guide captions)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema · ops · capabilities · mcp (start the MCP server on stdio)
@@ -284,6 +285,14 @@ export async function main(argv = process.argv.slice(2)) {
       case "silence": res = await api.analyze.silence(need(pos[0], "FILE", "silence FILE", { file: true }), num(f["noise-db"], "--noise-db"), num(f["min-silence"], "--min-silence"), signal); break;
       case "loudness": res = await api.analyze.loudness(need(pos[0], "FILE", "loudness FILE", { file: true }), signal); break;
       case "transcribe": res = await api.analyze.transcribe(need(pos[0], "FILE", "transcribe FILE", { file: true }), f.language, f.model, f.start, f.end, signal); break;
+      case "transcript_cues": case "rough_cut": case "shortlist_to_ops": {
+        const allowed = ["project", "pretty", ...(cmd === "shortlist_to_ops" ? ["author"] : [])], unknown = Object.keys(f).filter((k) => !allowed.includes(k));
+        if (pos.length !== 1 || unknown.length) throw new EditError(`${cmd} needs one JSON argument${unknown.length ? `; unknown flags: ${unknown.map((k) => "--" + k).join(", ")}` : ""}`, "usage", `agentcut ${cmd} 'JSON' [-p PROJECT]${cmd === "shortlist_to_ops" ? " [--author NAME]" : ""}; see guide captions`);
+        const input = JSON.parse(pos[0]);
+        res = cmd === "transcript_cues" ? await api.transcriptCues(P, input, signal) : cmd === "rough_cut" ? await api.roughCut(P, input, signal)
+          : await api.shortlistToOps(P, input, signal, input?.dry_run === false ? who() : undefined);
+        break;
+      }
       case "subject": { // cached in the project: -p / $AGENTCUT_PROJECT must name one (else no_project); with neither, the nearest project.json, else the user cache
         const file = need(pos[0], "FILE", "subject FILE", { file: true });
         let root: string | undefined;

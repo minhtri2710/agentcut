@@ -17,6 +17,68 @@ const { applyOps } = await import("../src/ops.ts");
 const { PAIR, playsFrom } = await import("../src/model.ts");
 const { newTimeline, validate, resolve, canLoop, parseColor, totalDuration } = await import("../src/model.ts");
 
+{
+  const { detectCuts } = await import("../src/rough-cut.ts"), { roughOpts, planShortlist, makeCues } = await import("../src/transcript-plan.ts");
+  const { refineWords } = await import("../src/refine-words.ts");
+  const texts = ["Ờ,", "thì", "là", "I", "I", "we", "can", "start", "we", "can", "start", "today."];
+  const words = texts.map((text, i) => ({ text, start: i * 0.2 + (i >= 8 ? 0.6 : 0), end: i * 0.2 + 0.16 + (i >= 8 ? 0.6 : 0) }));
+  const cuts = detectCuts(words, 0, words.length - 1, [[3.5, 7.5]], roughOpts({}));
+  check("rough_cut: Vietnamese filler phrases, repeated words and a restarted sequence; long silence retains margins",
+    cuts.some((c) => c.kind === "filler" && c.from === 0 && c.to === 0) && cuts.some((c) => c.kind === "filler" && c.from === 1 && c.to === 2)
+    && cuts.some((c) => c.kind === "stutter" && c.from === 3) && cuts.some((c) => c.kind === "retake" && c.from === 0 && c.to === 7) === false
+    && cuts.some((c) => c.kind === "silence" && c.start === 3.9 && c.end === 7.1), cuts);
+  const repeated = words.slice(5);
+  const retakes = detectCuts(repeated, 0, repeated.length - 1, [], roughOpts({ fillers: [] }));
+  check("rough_cut: an exact normalized prefix at a pause drops the earlier take", retakes.some((c) => c.kind === "retake" && c.from === 0 && c.to === 2), retakes);
+  check("rough_cut: filler and repeat detection can be disabled", !detectCuts(words, 0, words.length - 1, [], roughOpts({ fillers: [], retakes: false })).length);
+  const pcm = new Float32Array(1000).fill(0.12, 200, 400).fill(0.12, 540, 680), raw = [{ text: "one", start: 0.25, end: 0.36 }, { text: "two", start: 0.51, end: 0.72 }];
+  const refined = refineWords(raw, pcm, 1000, 100, -38);
+  check("word refinement finds actual onsets and offsets in PCM without changing raw words or indices",
+    refined[0].start === 0.2 && refined[0].end === 0.4 && refined[1].start === 0.54 && refined[1].end === 0.68 && raw[0].start === 0.25, refined);
+  const cues = [0, 1, 2].map((k) => ({ id: `c${k + 1}`, start: k, end: k + 1, from: k, to: k, text: "test" }));
+  const pick = (start_cue: string, end_cue = start_cue) => ({ start_cue, end_cue, title: start_cue, reason: "test" });
+  const plan = planShortlist(cues, [pick("c3"), pick("c2", "c3"), pick("c1"), pick("c3")]);
+  check("shortlist overlap priority is submission order; surviving segments are in source order",
+    JSON.stringify(plan.accepted.map((x) => x.index)) === "[2,0]" && JSON.stringify(plan.dropped) === '[{"index":1,"overlaps":0},{"index":3,"overlaps":0}]', plan);
+  const code = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e.code; } };
+  check("shortlist refuses an empty or over-long list, a cue ID not written as transcript_cues writes it, and a reversed range",
+    [[], Array.from({ length: 51 }, () => pick("c1")), [pick("c01")], [pick("x2")], [pick("c3", "c1")]].map((s) => code(() => planShortlist(cues, s))).join()
+    === "bad_value,bad_value,out_of_range,out_of_range,bad_value");
+  // zed's takes: words 0.2 s apart, each 0.16 s long; gaps adds seconds before word k
+  const take = (texts: string[], gaps: Record<number, number> = {}) => { let at = 0; return texts.map((text, k) => { at += gaps[k] ?? 0; const w = { text, start: +at.toFixed(3), end: +(at + 0.16).toFixed(3) }; at += 0.2; return w; }); };
+  const found = (ws: { text: string; start: number; end: number }[], o: Record<string, unknown> = {}, silences: number[][] = []) =>
+    detectCuts(ws, 0, ws.length - 1, silences, roughOpts({ fillers: [], ...o })).map((c) => `${c.kind}:${c.from ?? c.start}-${c.to ?? c.end}`).join(" ");
+  const restarts = {
+    sentence: found(take(["Hello.", "we", "can", "start.", "we", "can", "start", "today."])), pause: found(take(["we", "can", "start", "we", "can", "start", "today."], { 3: 1 })),
+    unfinished: found(take(["we", "can", "go", "now", "we", "can", "start", "today."], { 4: 1 })), late: found(take(["we", "can", "start.", "we", "can", "start."], { 3: 15 })),
+    shared: found(take(["we", "can", "start", "now.", "we", "can", "start", "today."])),
+  };
+  check("rough_cut: a restart after a sentence end or a pause is a retake; a short shared opening, one 12 s later, or one that starts a new sentence is not",
+    JSON.stringify(restarts) === '{"sentence":"retake:1-3 retake:1-3","pause":"retake:0-2","unfinished":"","late":"","shared":""}', restarts);
+  const repeats = { slow: found(take(["I", "I", "said"], { 1: 0.24 })), sentence: found(take(["Yes.", "yes", "please"])), inner: found(take(["I", "saw", "the", "big", "the", "big", "dog."])),
+    partial: found(take(["we", "can", "we", "will", "go."])), marks: found(take(["-", "-", "go"])) };
+  check("rough_cut: no stutter across a pause over 0.25 s or a sentence end, no repeat inside a sentence or of half a phrase, none between words with no letters",
+    Object.values(repeats).every((v) => v === ""), repeats);
+  const fillers = { split: found(take(["thì", "là", "đi"], { 1: 0.3 }), { fillers: ["thì là"] }), sentence: found(take(["thì.", "là", "đi"]), { fillers: ["thì là"] }),
+    longest: found(take(["kiểu", "như", "đi"]), { fillers: ["kiểu", "kiểu như"] }), short: found(take(["a"]), { max_silence: 0.5, keep_silence: 0.8 }, [[1, 1.6]]), under: found(take(["a"]), {}, [[1, 2]]) };
+  check("rough_cut: a filler phrase is not joined over a 0.3 s gap or a sentence end, the longest phrase wins; a silence under max_silence or under its two margins stays",
+    JSON.stringify(fillers) === '{"split":"","sentence":"","longest":"filler:0-1","short":"","under":""}', fillers);
+  const words20 = Array.from({ length: 20 }, (_, k) => ({ text: "w" + k, start: +(k * 0.2).toFixed(3), end: +(k * 0.2 + 0.16).toFixed(3) }));
+  const cueWords = [...words20, { text: "after", start: 4.6, end: 4.76 }, { text: "the", start: 4.8, end: 4.96 }, { text: "gap.", start: 5, end: 5.16 }, { text: "next", start: 5.2, end: 5.36 },
+    { text: "dot", start: 6.5, end: 6.5 }, ...Array.from({ length: 14 }, (_, k) => ({ text: "long" + k, start: 8 + k * 0.5, end: 8.46 + k * 0.5 })),
+    { text: "edge", start: 15.1, end: 15.6 }, { text: "past", start: 15.62, end: 15.8 }];
+  const cueList = makeCues(cueWords, 15.5).map((c) => `${c.id}:${c.from}-${c.to}@${c.start}-${c.end}`).join(" ");
+  check("cues: at most 16 words and 6 s, split at a 0.55 s gap and a sentence end, a word with no length dropped, ended at the media's end",
+    cueList === "c1:0-15@0-3.16 c2:16-19@3.2-3.96 c3:20-22@4.6-5.16 c4:23-23@5.2-5.36 c5:25-36@8-13.96 c6:37-39@14-15.5", cueList);
+  const rate = 1000, pcm2 = new Float32Array(1200).fill(0.001), voice = (a: number, b: number) => pcm2.fill(0.12, a * rate, b * rate);
+  voice(0.1, 0.16); voice(0.2, 0.3); voice(0.4, 0.5); voice(0.62, 0.66); voice(0.7, 0.8); voice(1, 1.01); voice(1.05, 1.15);
+  const snapped = refineWords([{ text: "A", start: 0.12, end: 0.34 }, { text: "B", start: 0.38, end: 0.47 }, { text: "C", start: 0.49, end: 0.72 }, { text: "D", start: 1.02, end: 1.12 }],
+    pcm2, rate, 100, -38).map((w) => `${w.text}:${w.start}-${w.end}`).join(" ");
+  const far = refineWords([{ text: "E", start: 0.25, end: 0.5 }], new Float32Array(600).fill(0.12, 100, 500), rate, 100, -38)[0];
+  check("word refinement: the nearest edge between -60 dB room tone and speech, not a 10 ms click, not past halfway to a neighbour, not beyond search_ms",
+    snapped === "A:0.1-0.3 B:0.4-0.47 C:0.49-0.66 D:1.05-1.15" && far.start === 0.25 && far.end === 0.5, { snapped, far });
+}
+
 const t0 = performance.now();
 const near = (a: unknown, b: number, eps = 1e-3) => typeof a === "number" && Math.abs(a - b) < eps;
 
@@ -2374,6 +2436,216 @@ console.log("update_clip speed keeps the source a clip plays; ripple_delete is r
   check("ripple_delete runs remove_clip: the same timeline and results, on a magnetic track and with ripple=true on another",
     JSON.stringify(dt) === JSON.stringify(rt) && JSON.stringify(dr) === JSON.stringify(rr) && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1), dr);
 }
+console.log("transcript tools: the guards of transcript_cues, rough_cut, remove_words and shortlist_to_ops (a stand-in whisper-cli)");
+{
+  const { ARGS, fakeBin, passThrough, realBin } = await import("./fake-bin.ts");
+  const { delimiter } = await import("node:path");
+  const { renameSync, rmSync, utimesSync } = await import("node:fs");
+  const core = await import("../src/api.ts");
+  const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), said = join(tmp, "asr-words.json"), runs = join(tmp, "asr-runs"), touch = join(tmp, "asr-touch");
+  writeFileSync(model, "");
+  // zed's stand-in engine: says the words in asr-words.json ([text, from ms, to ms]), logs each run, and appends to the file named in asr-touch if there is one
+  const engine = `${ARGS}fs.appendFileSync(${JSON.stringify(runs)}, "run " + after("-l") + "\\n");
+if (fs.existsSync(${JSON.stringify(touch)})) fs.appendFileSync(fs.readFileSync(${JSON.stringify(touch)}, "utf8"), "x");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", JSON.stringify({ result: { language: after("-l") }, transcription: JSON.parse(fs.readFileSync(${JSON.stringify(said)}, "utf8")).map(([text, from, to]) => ({ text, offsets: { from, to } })) }));`;
+  fakeBin(bin, "whisper-cli", engine);
+  const say = (ws: [string, number, number][]) => writeFileSync(said, JSON.stringify(ws));
+  const runCount = () => (existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0);
+  const env = { PATH: process.env.PATH ?? "", model: process.env.AGENTCUT_WHISPER_MODEL };
+  process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+  const T = join(tmp, "transcript-proj");
+  api.create(T, { preset: "720p" });
+  const tapply = (ops: any[], dryRun = false) => applyLatest(T, ops, { dryRun });
+  const code = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e.code ?? String(e); } };
+  const clipOf = async (id: string) => (await api.info(T, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+  try {
+    // speech.wav: sound for 1 s, then 2 s of silence; gapped.wav: silence from 1 to 2 s; dialogue.wav: 3 s of tone;
+    // delayed.mkv: gapped.wav 1 s after its picture; multi.mkv: gapped.wav first, the tone after it marked default
+    const speech = join(m, "speech.wav"), gapped = join(m, "gapped.wav"), dialogue = join(m, "dialogue.wav"), pic = join(m, "pic.mp4"), delayed = join(m, "delayed.mkv"), multi = join(m, "multi.mkv");
+    ff("-f", "lavfi", "-i", "aevalsrc=if(lt(t\\,1)\\,0.2*sin(2000*t)\\,0):d=3", speech);
+    ff("-f", "lavfi", "-i", "aevalsrc=if(between(t\\,1\\,2)\\,0\\,0.2*sin(2000*t)):d=3", gapped);
+    ff("-f", "lavfi", "-i", "sine=frequency=500:duration=3", dialogue);
+    ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=4", "-pix_fmt", "yuv420p", pic);
+    ff("-i", pic, "-itsoffset", "1", "-i", gapped, "-map", "0:v", "-map", "1:a", "-c", "copy", delayed);
+    ff("-i", pic, "-i", gapped, "-i", dialogue, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-disposition:a:0", "0", "-disposition:a:1", "default", "-c", "copy", multi);
+    say([["One.", 0, 900], ["Two.", 1100, 1900], ["Three.", 2100, 2900]]);
+    const made = await tapply([{ op: "add_clip", track: "voice", id: "talk", src: dialogue }, { op: "add_clip", track: "overlay", id: "still", src: join(m, "p.png"), at: 0, duration: 1 },
+      { op: "add_clip", track: "text", id: "title", text: "Hi", at: 0, duration: 1 }, { op: "add_clip", track: "music", id: "back", src: dialogue, at: 5, reverse: true }, { op: "add_track", id: "held", kind: "audio" }, { op: "add_clip", track: "held", id: "kept", src: dialogue },
+      { op: "update_track", id: "held", set: { locked: true } }, { op: "add_clip", track: "overlay", id: "two-sounds", src: join(m, "a.mp4"), at: 10, duration: 4 },
+      { op: "detach_audio", id: "two-sounds" }]);
+    await tapply([{ op: "split_clip", id: made.results.at(-1)!.audio, at: 12 }]); // the sound of two-sounds in two pieces
+    const asset = (await clipOf("talk")).asset, imageAsset = (await clipOf("still")).asset;
+    const cues = (o: unknown) => code(() => core.transcriptCues(T, o));
+    const asked = [await cues({}), await cues({ asset, id: "talk" }), await cues({ asset, limit: 0 }), await cues({ asset, limit: 201 }), await cues({ asset, limit: 1.5 }), await cues({ asset, offset: -1 }),
+      await cues({ asset, language: " " }), await cues({ asset, refine: { search_ms: 5 } }), await cues({ asset: imageAsset }), await cues({ id: "still" }), await cues({ id: "title" }), await cues({ id: "back" }),
+      await cues({ asset: "nope" }), await cues([asset]), await cues({ asset, page: 2 })];
+    check("transcript_cues takes one source (asset or id) of forward-playing speech, an integer limit 1..200, offset >= 0, a language with text and refine in bounds; else it refuses",
+      asked.join() === "bad_arg,bad_arg,bad_value,bad_value,bad_value,bad_value,bad_arg,bad_value,bad_type,bad_type,bad_type,unsupported,not_found,bad_arg,bad_arg", asked);
+    const page1 = await core.transcriptCues(T, { asset, limit: 1 }), all = await core.transcriptCues(T, { asset, limit: 200 }), timed = await core.transcriptCues(T, { id: "talk" });
+    check("transcript_cues: next_offset is the next page, null on the last; a clip id adds each word's timeline times and whether the clip plays it",
+      page1.next_offset === 1 && all.next_offset === null && page1.count === 3 && timed.cues[1].words[0].timeline_start === 1.1 && timed.cues[1].words[0].on === true
+      && !("timeline_start" in page1.cues[0].words[0]), { page1, all, timed });
+    const unrefined = await core.transcriptCues(T, { asset, refine: false }).catch((e) => e);
+    check("  refine false is no refinement", unrefined.fingerprint === page1.fingerprint, unrefined);
+
+    // the transcript cache: one engine run per media version, language, model file and engine
+    const n0 = runCount(), fr = await core.transcriptCues(T, { asset, language: "fr" }), fr2 = await core.transcriptCues(T, { asset, language: "fr" });
+    check("the transcript is cached per language: a new language runs the engine once, asking again does not", runCount() === n0 + 1 && fr.fingerprint === fr2.fingerprint && fr.fingerprint !== page1.fingerprint, { n0, now: runCount() });
+    writeFileSync(model, "retrained"); utimesSync(model, new Date(), new Date(Date.now() + 5000));
+    const newModel = await core.transcriptCues(T, { asset, language: "fr" });
+    check("  a changed model file (same path) runs the engine again", runCount() === n0 + 2 && newModel.fingerprint !== fr.fingerprint, { now: runCount() });
+    const tools = join(tmp, "asr-tools"), cpp = join(tmp, "asr-cpp");
+    mkdirSync(tools); for (const b of ["ffmpeg", "ffprobe"]) fakeBin(tools, b, passThrough(realBin(b, env.PATH))); // a stand-in, not a symlink: on Windows the name needs .exe
+    fakeBin(cpp, "whisper-cpp", engine);
+    process.env.PATH = `${cpp}${delimiter}${tools}`;
+    const otherEngine = await core.transcriptCues(T, { asset, language: "fr" });
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`;
+    check("  another engine program with the same model runs again", runCount() === n0 + 3 && otherEngine.fingerprint !== newModel.fingerprint, { now: runCount() });
+    const version = join(m, "version.wav"); copyFileSync(dialogue, version);
+    await tapply([{ op: "add_clip", track: "voice", id: "ver", src: version, at: 20 }]);
+    const v1 = await core.transcriptCues(T, { id: "ver" }); utimesSync(version, new Date(), new Date(Date.now() + 9000)); const v2 = await core.transcriptCues(T, { id: "ver" });
+    check("  a media file with a new mtime is transcribed again", runCount() === n0 + 5 && v1.fingerprint !== v2.fingerprint, { now: runCount() });
+    const dir = join(T, "previews", "ui", "transcripts"), cached = readdirSync(dir).find((f) => readFileSync(join(dir, f), "utf8").includes(v2.fingerprint))!;
+    writeFileSync(join(dir, cached), "{damaged");
+    const healed = await core.transcriptCues(T, { id: "ver" }).catch((e) => e);
+    check("a damaged cache file is computed again, not an error", healed.fingerprint === v2.fingerprint && runCount() === n0 + 6, { now: runCount() });
+    rmSync(join(dir, cached)); mkdirSync(join(dir, cached));
+    const folder = await code(() => core.transcriptCues(T, { id: "ver" }));
+    check("  a folder in a cache file's place is never read as one", folder === "unsafe_path", folder);
+    rmSync(join(dir, cached), { recursive: true });
+    await core.transcriptCues(T, { id: "ver" });
+    const away = join(tmp, "transcripts-away"); renameSync(dir, away); symlinkSync(away, dir);
+    const n1 = runCount(), linked = await code(() => core.transcriptCues(T, { id: "ver" }));
+    check("  a cache folder that is a symlink is not read through", linked === "unsafe_path" && runCount() === n1 + 1, { linked, now: runCount() });
+    rmSync(dir); renameSync(away, dir);
+    const hole = join(m, "hole.wav"); copyFileSync(dialogue, hole);
+    await tapply([{ op: "add_clip", track: "voice", id: "hole", src: hole, at: 30 }]); rmSync(hole); mkdirSync(hole);
+    check("media whose file is now a folder is not_found", await cues({ id: "hole" }) === "not_found");
+    rmSync(hole, { recursive: true });
+    const moving = join(m, "moving.wav"); copyFileSync(dialogue, moving);
+    await tapply([{ op: "add_clip", track: "voice", id: "moving", src: moving, at: 35 }]);
+    writeFileSync(touch, moving);
+    const during = await cues({ id: "moving", language: "it" });
+    rmSync(touch);
+    check("media that changes while it is transcribed is stale_source", during === "stale_source", during);
+    // zed's stepped engine: each run first does the next step of asr-steps.json (rm a file, or write "x" to one), then answers as the stand-in.
+    // The dry run copies spoken.wav into media/, where another file already holds that name, so round 1 copies to spoken-1.wav; the first transcription
+    // removes the file in the way, so round 2 copies to spoken.wav; the second transcription writes spoken-1.wav. Only the last round's copies are the
+    // batch's to remove: the file at round 1's name is not.
+    const steps = join(tmp, "asr-steps.json"), stepBin = join(tmp, "asr-step-bin"), spoken = join(m, "spoken.wav"), inWay = join(T, "media", "spoken.wav"), round1 = join(T, "media", "spoken-1.wav");
+    fakeBin(stepBin, "whisper-cli", `{ const fs = await import("node:fs"), f = ${JSON.stringify(steps)}, list = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : [], s = list.shift();
+fs.writeFileSync(f, JSON.stringify(list)); if (s?.rm) fs.rmSync(s.rm); if (s?.write) fs.writeFileSync(s.write, "x"); }
+${engine}`);
+    copyFileSync(dialogue, spoken); writeFileSync(inWay, "another file"); writeFileSync(steps, JSON.stringify([{ rm: inWay }, { write: round1 }]));
+    process.env.PATH = `${stepBin}${delimiter}${env.PATH}`;
+    const copiedRun = await tapply([{ op: "import_media", path: spoken, copy: true, id: "spoken" }, { op: "add_clip", track: "voice", asset: "spoken", id: "spoken-clip", at: 90 },
+      { op: "remove_words", id: "spoken-clip", from: 0, to: 0, language: "da" }, { op: "remove_words", id: "talk", from: 0, to: 0, language: "nb" }], true).catch((e) => e);
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`;
+    check("a batch removes only what its last round copied into media/: a file written at an earlier round's copy name stays",
+      copiedRun.ok === true && readFileSync(steps, "utf8") === "[]" && existsSync(round1) && readFileSync(round1, "utf8") === "x" && !existsSync(inWay),
+      { copiedRun, steps: readFileSync(steps, "utf8"), round1: existsSync(round1), inWay: existsSync(inWay) });
+    rmSync(round1, { force: true });
+
+    // clip audio: the stream and the clock the mixer uses (the first audio stream, from the picture's start)
+    say([["one", 0, 900], ["two", 2100, 2900]]);
+    await tapply([{ op: "add_clip", track: "overlay", id: "late", src: delayed, at: 40 }, { op: "add_clip", track: "overlay", id: "multi", src: multi, at: 40 }]);
+    const silences = async (id: string) => (await core.roughCut(T, { id, options: { max_silence: 0.5, keep_silence: 0, breath: 0.1 } })).cuts.map((c: any) => [c.start - 40, c.end - 40].map((x) => +x.toFixed(3)));
+    const snapped = async (id: string) => (await core.transcriptCues(T, { id, refine: { search_ms: 300 } })).cues.flatMap((c: any) => c.words.map((w: any) => [w.start, w.end]));
+    const heard = { late: await silences("late"), multi: await silences("multi"), lateWords: await snapped("late"), multiWords: await snapped("multi") };
+    check("silences and refined word edges come from the first audio stream on the picture's clock (a 1 s lead-in kept, a later default stream ignored)",
+      JSON.stringify(heard) === '{"late":[[0.1,0.9],[2.1,2.9]],"multi":[[1.1,1.9]],"lateWords":[[1,2],[3.55,4]],"multiWords":[[0,1],[2.65,3]]}', heard);
+    const wider = await core.transcriptCues(T, { id: "late", refine: { search_ms: 50 } }), narrow = await core.transcriptCues(T, { id: "late", refine: { search_ms: 300 } });
+    check("  refinement is cached per search_ms", wider.fingerprint !== narrow.fingerprint, { wider: wider.fingerprint, narrow: narrow.fingerprint });
+    say([["one", 0, 900]]);
+    await tapply([{ op: "add_clip", track: "voice", id: "pause", src: speech, at: 45 }]);
+    const long = await core.roughCut(T, { id: "pause", options: { max_silence: 60 } }), short = await core.roughCut(T, { id: "pause", options: { max_silence: 0.5 } });
+    check("  silences are cached per max_silence: a lower one finds the pause a higher one skipped", long.cuts.length === 0 && short.cuts.length === 1, { long, short });
+    const shifting = join(m, "shifting.wav"); copyFileSync(speech, shifting);
+    await tapply([{ op: "add_clip", track: "voice", id: "shifting", src: shifting, at: 46 }]);
+    await core.transcriptCues(T, { id: "shifting" });
+    const ffBin = join(tmp, "ff-bin"), real = realBin("ffmpeg", env.PATH), ffTouch = join(tmp, "ff-touch");
+    // zed's ffmpeg: a run on the file named in ff-touch whose arguments hold its marker (silencedetect, f32le) first appends to that file, then the real ffmpeg runs
+    fakeBin(ffBin, "ffmpeg", `{ const fs = await import("node:fs"), args = process.argv.slice(2), t = fs.existsSync(${JSON.stringify(ffTouch)}) && JSON.parse(fs.readFileSync(${JSON.stringify(ffTouch)}, "utf8"));
+if (t && args.includes(t.file) && args.some((a) => a.includes(t.marker))) fs.appendFileSync(t.file, "x"); }
+${passThrough(real)}`);
+    const changing = async (marker: string, file: string, f: () => unknown) => {
+      writeFileSync(ffTouch, JSON.stringify({ file, marker })); process.env.PATH = `${ffBin}${delimiter}${bin}${delimiter}${env.PATH}`;
+      try { return await code(f); } finally { rmSync(ffTouch); process.env.PATH = `${bin}${delimiter}${env.PATH}`; }
+    };
+    const scanned = await changing("silencedetect", shifting, () => core.roughCut(T, { id: "shifting", options: { max_silence: 0.5 } }));
+    check("rough_cut: media that changes while its silences are scanned is stale_source", scanned === "stale_source", scanned);
+    const refining = await changing("f32le", shifting, () => core.transcriptCues(T, { id: "shifting", refine: true }));
+    check("transcript_cues: media that changes while its words are refined is stale_source", refining === "stale_source", refining);
+
+    // rough_cut
+    say([["one", 0, 900], ["two", 1100, 1900], ["three", 2100, 2900]]);
+    const rough = (o: unknown) => code(() => core.roughCut(T, o));
+    const refused = [await rough({ id: "kept" }), await rough({ id: "two-sounds" }), await rough({ id: "back" }), await rough({ id: "talk", options: [] }), await rough({ id: "talk", options: { fillers: "um" } }),
+      await rough({ id: "talk", options: { fillers: Array(101).fill("um") } }), await rough({ id: "talk", options: { retakes: "no" } }), await rough({ id: "talk", options: { max_silence: 0 } })];
+    check("rough_cut refuses a clip on a locked track, one whose sound is in two pieces, one that does not play forward, and malformed options",
+      refused.join() === "locked,audio_pieces,unsupported,bad_arg,bad_value,bad_value,bad_value,bad_value", refused);
+    say([["um", 0, 300], ["uh", 300, 600], ["ok", 700, 900]]);
+    await tapply([{ op: "add_clip", track: "voice", id: "ums", src: speech, at: 50 }]);
+    const merged = (await core.roughCut(T, { id: "ums", language: "en", options: { max_silence: 60 } })).cuts.map((c: any) => [c.start, c.end, c.reasons.map((x: any) => x.kind).join("+")]);
+    check("rough_cut: cuts that touch are one cut with both reasons, from the clip's own start", JSON.stringify(merged) === '[[50,50.6,"filler+filler"]]', merged);
+    say([["um", 0, 300], ["uh", 301, 600], ["ok", 700, 900]]);
+    const slowed = join(m, "slowed.wav"); copyFileSync(dialogue, slowed);
+    await tapply([{ op: "add_clip", track: "voice", id: "slowed", src: slowed, at: 55, speed: 0.5, duration: 2 }]);
+    const slow = (await core.roughCut(T, { id: "slowed", options: { max_silence: 60 } })).cuts;
+    check("  at half speed a 1 ms gap in the media (2 ms on the timeline) still joins the cuts", slow.length === 1 && slow[0].reasons.length === 2, slow);
+    say([["um", 1000, 1300], ["uh", 1300, 1600]]);
+    await tapply([{ op: "add_clip", track: "voice", id: "flat", src: speech, at: 60, speed: 0.5, duration: 4 }]);
+    const flat = (await core.roughCut(T, { id: "flat", language: "nl", options: { max_silence: 60 } })).cuts;
+    check("  a word with no length (whisper put it in a stripped silence) gives no cut", flat.length === 1 && flat[0].reasons.length === 1, flat);
+    say([["um", 1, 1000], ["uh", 1000, 1999]]);
+    const short1 = join(m, "short.wav"); ff("-i", dialogue, "-t", "2", short1);
+    await tapply([{ op: "add_clip", track: "voice", id: "all", src: short1, at: 65, speed: 2, duration: 1 }]);
+    const whole = await core.roughCut(T, { id: "all", language: "de", options: { max_silence: 60 } });
+    check("  cuts covering the whole clip but for 0.5 ms at each edge give no ops and a warning", whole.ops.length === 0 && /whole clip/.test(whole.warning ?? "") && whole.cuts[0].start === 65 && whole.cuts[0].end === 66, whole);
+
+    say([["so", 0, 400], ["we", 600, 800], ["go", 800, 1000], ["so", 1500, 1700], ["we", 1700, 1900], ["go", 1900, 2100], ["home.", 2100, 2500]]);
+    await tapply([{ op: "add_clip", track: "voice", id: "late-start", src: dialogue, at: 68, in: 0.5, duration: 2.5 }]);
+    const unheard = (await core.roughCut(T, { id: "late-start", language: "fi", options: { max_silence: 60 } })).cuts;
+    check("  a retake is looked for only in the words the clip plays: a first take whose start is cut off is no retake", unheard.length === 0, unheard);
+
+    // remove_words
+    say([["one", 0, 900], ["two", 1100, 1900], ["three", 2100, 2900]]);
+    const fp = (await core.transcriptCues(T, { id: "talk" })).fingerprint;
+    const cut = (o: Record<string, unknown>, id = "talk") => code(() => tapply([{ op: "remove_words", id, ...o }], true));
+    const cutCodes = [await cut({ from: 1.5, to: 2 }), await cut({ from: -1, to: 0 }), await cut({ from: 2, to: 1 }), await cut({ from: 0, to: 3 }), await cut({ from: 0, to: 0, fingerprint: "f".repeat(64) }),
+      await cut({ from: 0, to: 0, fingerprint: "f".repeat(65) }), await cut({ from: 0, to: 0 }, "kept"), await cut({ from: 0, to: 0 }, "two-sounds")];
+    check("remove_words refuses fractional, negative, reversed or too-high indices, a fingerprint that does not match or is too long, and a clip that cannot be cut",
+      cutCodes.join() === "out_of_range,out_of_range,out_of_range,out_of_range,stale_source,bad_arg,locked,audio_pieces", cutCodes);
+    await tapply([{ op: "add_clip", track: "voice", id: "part", src: dialogue, at: 70, in: 1, duration: 1 }]);
+    check("  a word the clip does not play is out_of_range", await cut({ from: 0, to: 1 }, "part") === "out_of_range");
+    await tapply([{ op: "add_clip", track: "voice", id: "fast", src: dialogue, at: 75, speed: 3, duration: 1 }]);
+    const exact = (await tapply([{ op: "remove_words", id: "fast", from: 1, to: 1, fingerprint: fp }], true)).results[0];
+    check("  the cut is the word's own time to the microsecond (0.8 s of media at speed 3)", Math.abs(exact.removed_seconds - 0.8 / 3) < 2e-6, exact);
+    const pieces = await code(() => tapply([{ op: "remove_words", id: "two-sounds", from: 0, to: 0, language: "sv" }], true));
+    check("  a clip whose sound is in two pieces is refused before the engine runs", pieces === "audio_pieces" && !readFileSync(runs, "utf8").includes("run sv"), pieces);
+    await tapply([{ op: "add_track", id: "lane", kind: "audio" }, { op: "add_clip", track: "lane", id: "later", src: dialogue, at: 80 }]);
+    const moved = await code(() => tapply([{ op: "update_track", id: "lane", set: { magnetic: true } }, { op: "remove_words", id: "later", from: 2, to: 2 }], true));
+    check("  a clip that an earlier op of the batch moved (its track made magnetic) is cut where it now is", moved === "ok", moved);
+
+    // shortlist_to_ops
+    const pick = [{ start_cue: "c1", end_cue: "c1", title: "Hook", reason: "stands alone" }];
+    const sl = (o: Record<string, unknown>) => code(() => core.shortlistToOps(T, { asset, fingerprint: fp, selections: pick, ...o }, undefined, "zed"));
+    const n2 = runCount(), slCodes = [await sl({ dry_run: "no" }), await sl({ dry_run: false }), await sl({ fingerprint: "" }), await sl({ fingerprint: undefined, language: "pt" }), await sl({ fingerprint: "f".repeat(65), language: "pt" })];
+    check("shortlist_to_ops refuses a dry_run that is not a boolean, a save with no revision, and an empty, missing or too long fingerprint before any engine runs",
+      slCodes.join() === "bad_arg,missing_revision,bad_arg,bad_arg,bad_arg" && runCount() === n2, { slCodes, runs: runCount() - n2 });
+    const video = (await tapply([{ op: "import_media", path: join(m, "b.mp4") }])).results[0].asset;
+    say([["one", 0, 900]]);
+    const vfp = (await core.transcriptCues(T, { asset: video })).fingerprint;
+    const toMain: any = await core.shortlistToOps(T, { asset: video, fingerprint: vfp, selections: pick }), toVoice: any = await core.shortlistToOps(T, { asset, fingerprint: fp, selections: pick });
+    check("  a video's shortlist goes to main, a sound's to voice", toMain.ops[0].track === "main" && toVoice.ops[0].track === "voice", { toMain, toVoice });
+    const stale = await code(() => core.shortlistToOps(T, { asset: video, fingerprint: fp, selections: pick }));
+    check("  a fingerprint from another transcript is stale_source", stale === "stale_source", stale);
+  } finally {
+    process.env.PATH = env.PATH;
+    if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model;
+  }
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);
