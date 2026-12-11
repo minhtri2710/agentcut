@@ -499,9 +499,20 @@ console.log("caption sources and subtitle export");
     "-hide_banner", "-ss", String(at), "-i", file, "-t", "0.2", "-vn", "-af", "volumedetect", "-f", "null", "-",
   ], { encoding: "utf8" }).stderr)?.[1]);
   const before = level(0.2), underVoice = level(1.2), after = level(2.6);
-  check("a baked compound on a voice track keeps the duck its nested music inherits from that track",
-    !result.baked?.some((x) => x.id === "host") && !!file?.endsWith(".mov") && Number.isFinite(before) && before - underVoice > 18 && Math.abs(after - before) < 1,
-    { before, underVoice, after, result });
+  // zed: the same range as the render mixes it: the compound's track alone (the narration's own sound left out), ducked against the whole timeline's voice
+  const { buildAudio, voiceSpans } = await import("../src/audio.ts");
+  const p = new Project(project), tl = p.absolutized(p.load()), voice = voiceSpans(tl);
+  tl.settings.loudness = null;
+  tl.tracks = tl.tracks.filter((tr) => tr.id === "host");
+  const reference = await buildAudio(tl, join(tmp, "inherited-duck-render.wav"), 0, 3, undefined, voice);
+  const rendered = (at: number) => Number(/mean_volume: ([-.\d]+) dB/.exec(spawnSync("ffmpeg", [
+    "-hide_banner", "-ss", String(at), "-i", reference, "-t", "0.2", "-af", "volumedetect", "-f", "null", "-",
+  ], { encoding: "utf8" }).stderr)?.[1]);
+  const render = [rendered(0.2), rendered(1.2), rendered(2.6)];
+  check("a baked compound on a voice track keeps the duck its nested music inherits from that track, at the levels the render mixes",
+    !result.baked?.some((x) => x.id === "host") && !!file?.endsWith(".mov") && Number.isFinite(before) && before - underVoice > 18 && Math.abs(after - before) < 1 &&
+    [before, underVoice, after].every((v, k) => Number.isFinite(render[k]) && Math.abs(v - render[k]) < 1),
+    { bake: [before, underVoice, after], render, result });
 }
 {
   const project = join(tmp, "bake-cutoff-dissolve");
