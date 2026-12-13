@@ -9,7 +9,7 @@
 - No raw `writeFileSync`/`cpSync` inside `src/` outside `src/safe-write.ts`
 - No Bun-only APIs (`Bun.*`) inside `src/` (must run on Node >= 22)
 - This file changes only in a commit of its own
-- The full check before a review or a merge runs `bun run test` with every environment-gated row on, and its output has no line that reports a skipped row (`SKIPPED:` or `- ... skipped`; E1 is the only exception). The environment-gated rows are `AGENTCUT_FCPXML_DTD`, `AGENTCUT_OTIO_PY`, a whisper engine (`whisper-cli` with `AGENTCUT_WHISPER_MODEL`, or openai-whisper), and `AGENTCUT_TEST_VISION=1` with `AGENTCUT_TEST_VISION_FACE` and `AGENTCUT_TEST_VISION_PERSON`. CI may run without them; there each unset one prints its skipped line (user decision, 2026-12-02)
+- The full check before a review or a merge runs `bun run test` with every environment-gated row on, and its output has no line that reports a skipped row (`SKIPPED:` or `- ... skipped`; E1 is the only exception). The environment-gated rows are `AGENTCUT_FCPXML_DTD`, `AGENTCUT_OTIO_PY`, a whisper engine (`whisper-cli` with `AGENTCUT_WHISPER_MODEL`, or openai-whisper), `AGENTCUT_TEST_VISION=1` with `AGENTCUT_TEST_VISION_FACE` and `AGENTCUT_TEST_VISION_PERSON`, and the macOS voice Linh for `say` (`tests/smoke.ts` voiceover, `tests/realmedia.ts`). CI may run without them; there each unset one prints its skipped line (user decision, 2026-12-02)
 
 ## Enforced with numbers
 
@@ -19,7 +19,7 @@
 | Static & architecture gate | errors <= 0 | `bun run check` | edit | enforces zero circular value imports, `safe-write.ts` invariant, Node portability, `AGENTS.md` sync, UI bundle freshness, and secret scan |
 | UI bundle parity | diffs <= 0 | `bun run ui --check` | edit | committed `src/ui/page.gen.ts` must match a fresh build |
 | Node build | errors <= 0 | `bun run build` | pre-push | verifies shipped `dist/` ESM bundles build cleanly |
-| Test suites | failed <= 0 | `bun run test` | pre-push | all 19 suites (unit, render, audio, MCP, CLI launchers, security writes, realmedia) |
+| Test suites | failed <= 0 | `bun run test` | pre-push | every suite of this OS in scripts/test.ts SUITES (unit, render, audio, MCP, CLI launchers, test runner, security writes, realmedia) |
 | External browser E2E | failed <= 0 | `bun --no-install tests/ui-browser.ts` | pre-push | real Chrome under macOS `sandbox-exec` verifies UI, CSP, colour playback, and OS network containment |
 
 ## Measured and held
