@@ -6,33 +6,34 @@ import * as AN from "./analyze.ts";
 import { loadDarkMemo, saveDarkMemo } from "./cache.ts";
 import { ffmpegVersion, HWACCEL, HW_DECODE_MIN, type FrameSource } from "./media.ts";
 import {
-  type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, normAnim, PAIR, parseTime, playsFrom, resolve, TEXTY, type Timeline, totalDuration, type Track,
+  type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, PAIR, parseTime, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf,
 } from "./model.ts";
-import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, reviewScale, tileSize } from "./render.ts";
+import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, tileSize } from "./render.ts";
+import { playsFrom, transitionSpan } from "./pair.ts";
 import { cachedFaces } from "./ops-vision.ts";
-import { safeZones } from "./safe.ts";
+import { reviewScale, safeCentredWidth, safeZones, TITLE_INSET } from "./safe-area.ts";
 import { VERSION } from "./version.ts";
 
 const r3 = (x: number) => +x.toFixed(3);
 const visual = (tl: Timeline) => tl.tracks.filter((t) => !t.hidden && (t.kind ?? "video") !== "audio");
 
 // ------------------------------------------------------------------ motion strips
-export interface Window { label: string; start: number; end: number }
+interface Window { label: string; start: number; end: number }
 
 /** Every transition on a visual track: the overlap plus `pad` s either side. tl must be resolved. */
 export function transitionWindows(tl: Timeline, pad = 0.15): Window[] {
   const out: Window[] = [];
   for (const tr of visual(tl)) tr.clips.forEach((c, i) => {
-    const from = c.transition ? playsFrom(tr, i, PAIR) : null, spec = from ? normAnim(c.transition, 0.5) : null;
+    const from = c.transition ? playsFrom(tr, i, PAIR) : null, spec = from ? transitionOf(c) : null;
     if (!spec || !from) return;
-    const d = Math.min(spec.duration, clipDur(c), clipDur(from)), s = clipStart(c);
+    const d = transitionSpan(spec.duration, clipDur(c), clipDur(from)), s = clipStart(c);
     out.push({ label: `${spec.type} ${from.id} -> ${c.id} (${tr.id})`, start: s - pad, end: s + d + pad });
   });
   return out.sort((a, b) => a.start - b.start);
 }
 
 /** One strip (row of `frames` time-labelled frames) per window; rows are paged `perImage` to an image. tl absolutized. */
-export async function motionStrips(tl: Timeline, root: string, windows: Window[], o: { frames?: number; tileWidth?: number; perImage?: number } = {}) {
+export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?: number; tileWidth?: number; perImage?: number } = {}) {
   resolve(tl);
   const T = totalDuration(tl), fps = Number(tl.settings.fps) || 30;
   const n = o.frames ?? 10; // api.motion refuses a count outside 2..24
@@ -41,7 +42,7 @@ export async function motionStrips(tl: Timeline, root: string, windows: Window[]
   const times = ws.map((w) => Array.from({ length: n }, (_, i) => +Math.min(w.start + ((w.end - w.start) * i) / (n - 1), T - 1 / fps).toFixed(3)));
   const tileW = o.tileWidth ?? Math.max(80, Math.min(320, Math.floor(1800 / n))), gap = 3, head = 20, per = Math.max(1, o.perImage ?? 6), rowsMax = Math.min(per, ws.length);
   refuseJpegSize("a motion image", tileW, (w) => { const t = tileSize(tl, w); return [n * t.W + (n - 1) * gap, rowsMax * (head + t.H + gap)]; }, { width: ["fewer frames"], height: [] });
-  const tiles = await renderTiles(tl, root, times.flat(), tileW);
+  const tiles = await renderTiles(tl, times.flat(), tileW);
   const tw = tiles[0].width, th = tiles[0].height;
   const images: Buffer[] = [];
   for (let p = 0; p < ws.length; p += per) {
@@ -60,12 +61,12 @@ export async function motionStrips(tl: Timeline, root: string, windows: Window[]
 }
 
 // ------------------------------------------------------------------ review
-export interface ReviewOpts {
+interface ReviewOpts {
   beats?: number[] | "music"; minShot?: number; maxShot?: number; cps?: number; black?: boolean; issues?: Issue[]; signal?: AbortSignal;
   progress?: (done: number, total: number) => void; // black-frame samples taken of all to take
   stats?: ScanStats; // filled with how the black-frame samples were answered
 }
-export interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string } // text_ids: black_frames only, the text and captions clips over the stretch
+interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string } // text_ids: black_frames only, the text and captions clips over the stretch
 
 /** Beat times on the timeline: explicit list, "music" (analyse the music-role tracks' clips), else markers named beat*. */
 async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: AbortSignal): Promise<{ beats: number[]; from: string }> {
@@ -123,7 +124,7 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
 
   // text: reading time + safe area (boxes measured by the renderer's own layout at a small scale)
   const cps = o.cps ?? 15;
-  const r = new Renderer(structuredClone(tl), root, reviewScale(W));
+  const r = new Renderer(structuredClone(tl), reviewScale(W));
   let faceChecks: { clips: number; unchecked?: { id: string; reason: string }[] } = { clips: 0 };
   try {
     const z = safeZones(W, H), [sx, sy, sw, sh] = z.title, tol = Math.max(0.5, 1 / r.k); // the preview is drawn at scale k with its height rounded to an even size: a box edge is known to one preview pixel
@@ -140,13 +141,13 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
         if (!b) continue;
         const [x, y, w, h] = b.map((v) => v / r.k);
         const where: string[] = [], yIn = y >= sy - tol && y + h <= sy + sh + tol;
-        if (x < sx - tol || !yIn || x + w > sx + sw + tol) where.push("outside the title-safe area (5% inset)");
+        if (x < sx - tol || !yIn || x + w > sx + sw + tol) where.push(`outside the title-safe area (${TITLE_INSET * 100}% inset)`);
         const hits = z.ui.filter(([, ux, uy, uw, uh]) => x < ux + uw - tol && x + w > ux + tol && y < uy + uh - tol && y + h > uy + tol);
         for (const [name] of hits) where.push(`under the ${name}`);
         if (where.length) {
           // a centred box flagged only across (title-safe sides, side zones) is too wide: moving it does not help
           const wide = Math.abs(x + w / 2 - W / 2) <= tol && yIn && hits.every(([, , , uw]) => uw < W);
-          const fit = Math.floor(2 * (Math.min(sx + sw, ...hits.map(([, ux]) => ux)) - W / 2) - L.ring(c.highlight_bg)); // the box adds its ring to the wrap width
+          const fit = Math.floor(safeCentredWidth(W, H, L.ring(c.highlight_bg), hits.length > 0)); // wide: every hit is a side zone; the box adds its ring to the wrap width
           const hint = wide ? `the box is centred and too wide: set max_width to at most ${fit}px (or shrink font_size); check with preview_frame guides=true`
             : "move it toward the centre (position/margin or y: \"40%\"-\"75%\"), shrink font_size/max_width; check with preview_frame guides=true";
           out.push({ type: "text_unsafe", t: r3(L.start + t), id: c.id, message: `${c.id} box [${[x, y, w, h].map(Math.round).join(", ")}] is ${where.join(" and ")}`, hint });
@@ -227,7 +228,7 @@ const PLAIN_KEYS = new Set(["id", "type", "name", "start", "duration", "enabled"
 const PLAIN_FILTERS = new Set(["eq", "blur", "sharpen", "grayscale", "vignette", "hflip", "vflip"]);
 const BRIGHT = 24, DARK = 0.03; // a pixel is bright above this luma; a picture is dark when fewer than this fraction is
 
-export interface ScanStats { frames: number; memo: number; read: number; rendered: number } // frames decoded for the memo; samples answered by the memo, by a read of this scan, by the renderer
+interface ScanStats { frames: number; memo: number; read: number; rendered: number } // frames decoded for the memo; samples answered by the memo, by a read of this scan, by the renderer
 
 const brightCount = (px: ArrayLike<number>) => {
   let bright = 0;
@@ -245,7 +246,7 @@ function plainOf(L: Layer, r: Renderer): Plain | null {
   if (L.type !== "video" || a?.kind !== "video" || a.format === "concat" || !L.opaque || (c.fit ?? "cover") !== "cover" && c.fit !== "fill") return null;
   if (Object.keys(c).some((k) => !PLAIN_KEYS.has(k)) || Number(c.speed ?? 1) !== 1) return null;
   if (Object.keys(c.keyframes ?? {}).some((k) => k !== "volume") || (c.filters ?? []).some((f: any) => !PLAIN_FILTERS.has(typeof f === "string" ? f : f?.type))) return null;
-  const path = r.path(a.path), st = statSync(path, { throwIfNoEntry: false });
+  const path = a.path, st = statSync(path, { throwIfNoEntry: false });
   if (!st?.isFile()) return null;
   const x = parseTime(c.in ?? 0) * r.fps, near = Math.round(x), phase = Math.abs(x - near) < 1e-6 ? 0 : x - Math.floor(x);
   const src = L.media(), base = phase ? Math.floor(x) : near;
@@ -268,7 +269,7 @@ function textSpans(tracks: Track[], map: (u: number) => number, lo: number, hi: 
 }
 
 /** Seconds from the layer's start during which its own transition runs. */
-const transitionLen = (L: Layer) => { const s = L.prev ? normAnim(L.c.transition, 0.5) : null; return s ? Math.min(s.duration, L.dur, L.prev!.dur) : 0; };
+const transitionLen = (L: Layer) => { const s = L.prev ? transitionOf(L.c) : null; return s ? transitionSpan(s.duration, L.dur, L.prev!.dur) : 0; };
 
 function compositeKey(r: Renderer, times: number[], drawn: number[]): string | undefined {
   const files = new Map<string, number[]>(), assets = new Map<string, Timeline["assets"][string]>();
@@ -290,7 +291,7 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
     const a = r.tl.assets[c.asset], m = c._matte;
     if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && (m?.w ?? a.width ?? 0) * (m?.h ?? a.height ?? 0) >= HW_DECODE_MIN)) return false;
     assets.set(c.asset, a);
-    return addFile(r.path(a.path)) && (!m || addFile(m.path)) &&
+    return addFile(a.path) && (!m || addFile(m.path)) &&
       (c.filters ?? []).every((f: any) => f?.type !== "lut" || addFile(f.path));
   }));
   if (!eligible(r.tl.tracks)) return;
@@ -309,11 +310,11 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
  */
 async function blackRuns(tl: Timeline, root: string, T: number, fps: number, o: ReviewOpts): Promise<Finding[]> {
   await hwDecodeWorks(tl); // before the keys are taken: a key names the decoder, and one that fell back at its first read would never be saved
-  const step = 0.2, r = new Renderer(structuredClone(tl), root, Math.min(1, 64 / tl.settings.width), true);
+  const step = 0.2, r = new Renderer(structuredClone(tl), Math.min(1, 64 / tl.settings.width), true);
   const dips: [number, number][] = [];
   for (const tr of visual(tl)) tr.clips.forEach((c, i) => {
-    const s = c.transition && playsFrom(tr, i, PAIR) ? normAnim(c.transition, 0.5) : null;
-    if (s && s.type === "dip_black") dips.push([clipStart(c), clipStart(c) + s.duration]);
+    const from = c.transition ? playsFrom(tr, i, PAIR) : null, s = from ? transitionOf(c) : null;
+    if (s && s.type === "dip_black") dips.push([clipStart(c), clipStart(c) + transitionSpan(s.duration, clipDur(c), clipDur(from!))]);
   });
   const times: number[] = [];
   for (let t = 0; t < T - 1e-6; t += step) times.push(t);

@@ -2,25 +2,25 @@
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
-import { AUDIO_FX_KEYS } from "./audiofx.ts";
-import { firstCovering } from "./fonts.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
 import {
-  allClips, type Asset, CLIP_TYPES, type Clip, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
-  normAnim, PAIR, blendsFrom, blendStart, playsFrom, parseTime, PRESETS, reposition, presetSize, playedCut, resolve, round6, SCHEMA_VERSION, soleAudio, sourceLen, suggest, type Timeline, totalDuration, lengthTarget, type Track, TRANSITIONS, unfollow, computedDuration, ownDuration, hasSourceTime, wordsOnTimeline,
+  allClips, ANIMATABLE, type Asset, CLIP_PREFIX, CLIP_TYPES, type Clip, DEFAULT_TRACKS, dropLengthRules, lengthRuled, placeRuled, retarget, SETTINGS_FIELDS, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
+  normAnim, PAIR, transitionOf, parseTime, PRESETS, reposition, presetSize, playedCut, resolve, ROLES, round6, SCHEMA_VERSION, soleAudio, sourceLen, suggest, type Timeline, totalDuration, lengthTarget, type Track, TRANSITIONS, unfollow, computedDuration, ownDuration, hasSourceTime, wordsOnTimeline,
 } from "./model.ts";
-import { expandPreset, TEMPLATES } from "./presets.ts";
+import { CAPTION_DEFAULT, CAPTION_PRESETS, expandPreset, TEMPLATES } from "./presets.ts";
 import type { Project } from "./project.ts";
 import { copyFile, lexists } from "./safe-write.ts";
 import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
 import { speedIntegral } from "./anim.ts";
+import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS } from "./pair.ts";
+import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerVisionOps } from "./ops-vision.ts";
 
-const PREFIX: Record<string, string> = { video: "vid", image: "img", text: "txt", captions: "cap", shape: "shp", color: "col", audio: "aud", gap: "gap", lottie: "lot", compound: "cmp" };
+const PREFIX: Record<string, string> = CLIP_PREFIX;
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
 export const OPS: Record<string, { fn: OpFn; doc: string; args: Dict }> = {};
 /** The argument names an op declares: a key "a|b" declares both; "..." makes the op open (any key, which the op checks itself). */
@@ -76,7 +76,7 @@ function sameFile(x: string, y: string): boolean {
 const SLUG_LETTERS: Record<string, string> = { đ: "d", ł: "l", ø: "o", ß: "ss", æ: "ae", œ: "oe" };
 const slug = (name: string) => name.toLowerCase().replace(/[đłøßæœ]/g, (c) => SLUG_LETTERS[c]).normalize("NFD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 24);
 
-export async function importAsset(p: Project, tl: Timeline, path: string, id?: string, copy = false): Promise<string> {
+async function importAsset(p: Project, tl: Timeline, path: string, id?: string, copy = false): Promise<string> {
   if (id) plainKey(id);
   const src = mediaSource(p, path);
   for (const [k, a] of Object.entries(tl.assets)) if (sameFile(presolve(p.abs(a.path)), src)) {
@@ -141,7 +141,7 @@ op("set_settings", "Change canvas/output settings. effects: whole-frame effects 
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win
-    for (const k of ["width", "height", "fps", "background", "duration", "loudness", "sample_rate", "effects"] as const) if (k in a) st[k] = a[k];
+    for (const k of Object.keys(SETTINGS_FIELDS)) if (k in a) st[k] = (a as Dict)[k];
     if (a.name) tl.name = a.name;
     return { settings: st };
   });
@@ -154,7 +154,7 @@ function addTrack(tl: Timeline, a: Dict): { track: string; index: number } {
   const id = a.id || newId(tl, "track");
   if (tl.tracks.some((t) => t.id === id)) throw new EditError(`track '${id}' already exists`, "exists");
   const tr: Track = { id, kind: a.kind ?? "video", clips: [] };
-  for (const k of ["magnetic", "role", "duck", "volume", "muted", "hidden", "name", ...AUDIO_FX_KEYS]) if (k in a) tr[k] = a[k];
+  for (const k of Object.keys(TRACK_FIELDS)) if (!(k in tr) && k in a) tr[k] = a[k];
   let idx: number;
   if (a.above) idx = tl.tracks.indexOf(findTrack(tl, a.above)) + 1;
   else if (a.below) idx = tl.tracks.indexOf(findTrack(tl, a.below));
@@ -166,7 +166,7 @@ function addTrack(tl: Timeline, a: Dict): { track: string; index: number } {
 }
 
 op("add_track", "Add a track. Later tracks draw on top.",
-  { id: "track id", kind: "video|audio", magnetic: "bool", role: "voice|music|sfx|titles|dialogue", duck: "dB", index: "position", above: "track id", below: "track id", "...": "any other track field (volume, muted, hidden, name, audio processing)" },
+  { id: "track id", kind: "video|audio", magnetic: "bool", role: ROLES.join("|"), duck: "dB", index: "position", above: "track id", below: "track id", "...": "any other track field (volume, muted, hidden, name, audio processing)" },
   (_p, tl, a) => addTrack(tl, a));
 
 /** The fields an update op writes: `set`, or the other arguments (shorthand). Both at once is refused, so one never silently wins. */
@@ -233,7 +233,7 @@ function defaultDuration(tl: Timeline, c: Clip): number {
   return 3;
 }
 
-export const trackEnd = (tr: Track) => Math.max(0, ...tr.clips.map(clipEnd));
+const trackEnd = (tr: Track) => Math.max(0, ...tr.clips.map(clipEnd));
 
 async function makeClip(p: Project, tl: Timeline, a: Dict): Promise<Clip> {
   const given = Object.keys(a);
@@ -285,7 +285,7 @@ function place(tl: Timeline, tr: Track, c: Clip, a: Dict) {
 }
 
 function ensureTrack(tl: Timeline, id: string, type: string): Track {
-  if (!tl.tracks.some((t) => t.id === id)) addTrack(tl, { id, kind: type === "audio" ? "audio" : "video", ...(id === "music" ? { role: "music", duck: -20 } : id === "voice" ? { role: "voice" } : {}) });
+  if (!tl.tracks.some((t) => t.id === id)) addTrack(tl, { ...DEFAULT_TRACKS.find((t) => t.id === id), id, kind: type === "audio" ? "audio" : "video" }); // a default track comes back as a new timeline has it
   return findTrack(tl, id);
 }
 
@@ -326,7 +326,7 @@ function lengthOnce(c: Clip) {
 }
 
 /** a clip whose length was computed (it followed a clip, or its attach_to target, or ended at one) or stretched (until_end) becomes a plain-duration clip (its resolved length stays) */
-function dropFollow(c: Clip) { if (computedDuration(c)) { delete c.match_duration; delete c.end_offset; } delete c.until_end; delete c.end_at; }
+const dropFollow = (c: Clip) => dropLengthRules(c, computedDuration(c));
 
 /** Put a piece cut from a clip at timeline time `start`. An attached piece keeps its target and moves by offset (resolve() recomputes its start from the target); others set start on non-magnetic tracks. */
 function placeAt(tl: Timeline, tr: Track, piece: Clip, start: number) {
@@ -463,7 +463,7 @@ op("update_clip", "Merge fields into a clip: set {field: value}; null deletes. S
     return { id: c.id, start: c.start, duration: c.duration };
   });
 
-op("remove_clip", "Remove a clip (and clips attached to it, and those attached to them; clips whose match_duration names it keep their last length as a plain number, listed in unlinked_durations). Magnetic tracks close the gap; ripple=true does it on other tracks too. Alias: ripple_delete.", { id: "clip id", ripple: "bool", keep_attached: "detach instead of removing attached clips" }, (p, tl, a) => {
+op("remove_clip", "Remove a clip (and clips attached to it, and those attached to them; clips whose match_duration names it keep their last length as a plain number, listed in unlinked_durations). Magnetic tracks close the gap; ripple=true does it on other tracks too.", { id: "clip id", ripple: "bool", keep_attached: "detach instead of removing attached clips" }, (p, tl, a) => {
   const [tr, ci, c] = findClip(tl, a.id);
   tr.clips.splice(ci, 1);
   const attached: string[] = [], gone = new Set([c.id]), top = tl.tracks.flatMap((t) => t.clips);
@@ -536,7 +536,7 @@ op("trim_clip", "Trim: trim_start cuts N s from the head (moves in-point of vide
     return { ...out, start: c.start, duration: c.duration };
   });
 
-/** Give every clip nested in a copied compound a fresh id (ids are unique project-wide); fixes nested attach_to and match_duration references. */
+/** Give every clip nested in a copied compound a fresh id (ids are unique project-wide); fixes the nested references (CLIP_REFS). */
 function renameNested(tl: Timeline, c: Clip) {
   if (c.type !== "compound") return;
   const map = new Map<string, string>();
@@ -545,7 +545,7 @@ function renameNested(tl: Timeline, c: Clip) {
     if (x.type === "compound") walk(x.tracks ?? []);
   } };
   walk(c.tracks ?? []);
-  const fix = (tracks: Track[]) => { for (const t of tracks) for (const x of t.clips) { if (x.attach_to && map.has(x.attach_to)) x.attach_to = map.get(x.attach_to); if (typeof x.match_duration === "string" && map.has(x.match_duration)) x.match_duration = map.get(x.match_duration); if (typeof x.end_at === "string" && map.has(x.end_at)) x.end_at = map.get(x.end_at); if (x.type === "compound") fix(x.tracks ?? []); } };
+  const fix = (tracks: Track[]) => { for (const t of tracks) for (const x of t.clips) { retarget(x, (id) => map.get(id)); if (x.type === "compound") fix(x.tracks ?? []); } };
   fix(c.tracks ?? []);
 }
 
@@ -597,7 +597,7 @@ function splitAt(tl: Timeline, id: string, t: number): [Clip, Clip, Track, numbe
     const as = clipStart(au), ae = as + clipDur(au), asp = Number(au.speed ?? 1) || 1;
     if (as < t - 1e-6 && t < ae - 1e-6) {
       const ar: Clip = structuredClone(au);
-      ar.id = newId(tl, "aud");
+      ar.id = newId(tl, PREFIX.audio);
       ar.in = round6(parseTime(au.in ?? 0) + (t - as) * asp);
       ar.duration = round6(ae - t); au.duration = round6(t - as);
       dropFollow(au); dropFollow(ar);
@@ -662,7 +662,7 @@ op("duplicate_clip", "Copy a clip (optionally to another track/time); a video wi
 });
 
 op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative to clip start. prop 'speed' = speed ramp (video only; its sound follows the ramp and changes pitch with it).",
-  { id: "clip id", prop: "x|y|scale|scale_x|scale_y|rotation|opacity|blur|volume|speed", keyframes: "list or null" }, (p, tl, a) => {
+  { id: "clip id", prop: ANIMATABLE.join("|"), keyframes: "list or null" }, (p, tl, a) => {
     const [, , c] = findClip(tl, a.id);
     const k = (c.keyframes ??= {});
     plainKey(a.prop);
@@ -673,7 +673,7 @@ op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative 
 
 op("add_transition", "Set the transition into a clip from the clip it follows: on a magnetic track the previous clip; on another track the clip that started before it " +
   "and ends last by its end, and the clip moves to start the transition's length before that one ends. An attached clip moves by its offset and stays attached.",
-  { to: "incoming clip id", type: TRANSITIONS.join("|"), duration: "s (0.5)" }, (p, tl, a) => {
+  { to: "incoming clip id", type: TRANSITIONS.join("|"), duration: `s (${TRANSITION_SECONDS})` }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.to);
     const t = a.type ?? "crossfade";
     resolve(tl);
@@ -682,7 +682,7 @@ op("add_transition", "Set the transition into a clip from the clip it follows: o
     if (t === "none") delete c.transition;
     else {
       if (!TRANSITIONS.includes(t)) { const s = suggest(t, TRANSITIONS); throw new EditError(`unknown transition '${t}'`, "bad_transition", s ? `did you mean '${s}'?` : TRANSITIONS.join(", ")); }
-      c.transition = { type: t, duration: parseTime(a.duration ?? 0.5) };
+      c.transition = { type: t, duration: parseTime(a.duration ?? TRANSITION_SECONDS) };
       // on a free track the clip starts the transition's length before the end of the clip it blends from, not before its start (pair.ts then pairs them by
       // time; the renderer shortens a transition longer than a clip, as on a magnetic track)
       if (!tr.magnetic) {
@@ -759,7 +759,7 @@ async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, time
   const words = captionWords(a);
   if (cap !== undefined && a.duration === undefined && words.length) a.duration = round6(Math.min(holdEnd(words), cap));
   const sample = words.map((w) => w.text).join(" ");
-  const presetName = a.preset ?? "tiktok";
+  const presetName = a.preset ?? CAPTION_DEFAULT;
   delete a.preset;
   const given = Object.fromEntries(Object.entries(a).filter(([k]) => !["op", "track", "at"].includes(k)));
   const spec = { ...expandPreset("captions", presetName, sample, given), track: a.track ?? "captions", at: a.at ?? 0, type: "captions" };
@@ -771,7 +771,7 @@ async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, time
   }
   return unmapped.length ? { ...res, unmapped } : res;
 }
-op("add_captions", "Add animated captions from word timings, .srt/.vtt, or by transcribing media (needs whisper). preset: tiktok (default), bold_pop, pill, clean, reveal, neon.",
+op("add_captions", `Add animated captions from word timings, .srt/.vtt, or by transcribing media (needs whisper). preset: ${Object.keys(CAPTION_PRESETS).map((k) => k === CAPTION_DEFAULT ? `${k} (default)` : k).join(", ")}.`,
   { words: "[{text,start,end}]", srt: "path", transcribe: "media path or asset id; where clips on the timeline play that media the words follow them (see GUIDE), else they are media seconds from at", transcribe_range: "[start, end] seconds of the media to transcribe: only the speech; silences are left out, but whisper may invent text over a long music-only stretch and times words early after a music lead-in", language: "for transcribe", preset: "caption preset", track: "captions", at: "start (0); refused with a transcribe of media that plays on the timeline", style: "karaoke|word|reveal|line", "...": "text style overrides" },
   addCaptions);
 
@@ -863,7 +863,7 @@ op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats
       if (i + 1 >= starts.length) return;
       if (computedDuration(c)) { kept.push(c.id); return; } // its length is computed; retiming it would be overwritten
       const nxt = clips[i + 1];
-      const td = nxt?.transition ? normAnim(nxt.transition, 0.5)!.duration : 0;
+      const td = transitionOf(nxt)?.duration ?? 0;
       c.duration = round6(starts[i + 1] - starts[i] + td); delete c.until_end; changed.push(c);
     });
     resolve(tl);
@@ -874,7 +874,7 @@ op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats
 
 /** A video/audio clip that keep segments can cut: its source runs forward at one speed, and its detached audio (if any) is one forward piece. Returns that audio. */
 function cuttable(tl: Timeline, c: Clip, opName: string) {
-  if (c.reverse || c.freeze || c.loop || c.keyframes?.speed) throw new EditError(`${opName} cannot cut '${c.id}': it plays ${c.reverse ? "reversed" : c.freeze ? "a frozen frame" : c.loop ? "looped" : "with a speed ramp"}`, "unsupported", `update_clip id=${c.id} to remove ${c.reverse ? "reverse" : c.freeze ? "freeze" : c.loop ? "loop" : "keyframes.speed"} first`);
+  if (!playsForward(c)) throw new EditError(`${opName} cannot cut '${c.id}': it plays ${c.reverse ? "reversed" : c.freeze ? "a frozen frame" : c.loop ? "looped" : "with a speed ramp"}`, "unsupported", `update_clip id=${c.id} to remove ${c.reverse ? "reverse" : c.freeze ? "freeze" : c.loop ? "loop" : "keyframes.speed"} first`);
   const la = soleAudio(tl, c, opName);
   if (la?.[1].reverse) throw new EditError(`the detached audio '${la[1].id}' of '${c.id}' plays reversed, so it cannot be cut into the same segments`, "reversed_audio", `update_clip id=${la[1].id} set={reverse: null}, or remove_clip id=${la[1].id}`);
   return la;
@@ -916,7 +916,7 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
     atr.clips.splice(at, 1);
     parts.forEach(({ j, lo, hi, off }, k) => {
       const ap: Clip = structuredClone(au);
-      if (k) ap.id = newId(tl, "aud");
+      if (k) ap.id = newId(tl, PREFIX.audio);
       if (k || j) ap.name = `audio of ${ids[j]}`; // a piece named after the segment it attaches to; the first piece of the first segment keeps its name
       ap.in = round6(parseTime(au.in ?? 0) + (lo - as) * asp); ap.duration = round6(hi - lo);
       ap.attach_to = ids[j]; ap.offset = round6(off);
@@ -1006,27 +1006,20 @@ op("replace_timeline", "Replace the whole timeline JSON (validated, undoable). T
 });
 
 // ---------------------------------------------------------------- pro editing ops (separate modules, registered here)
-export interface OpHelpers {
-  op: typeof op; PREFIX: typeof PREFIX; parseAt: typeof parseAt; place: typeof place; resolveRef: typeof resolveRef;
-  ensureTrack: typeof ensureTrack; splitAt: typeof splitAt; trackEnd: typeof trackEnd; addClip: typeof addClip; importAsset: typeof importAsset;
-  refuseAttachedMagnetic: typeof refuseAttachedMagnetic;
-}
-const helpers: OpHelpers = { op, PREFIX, parseAt, place, resolveRef, ensureTrack, splitAt, trackEnd, addClip, importAsset, refuseAttachedMagnetic };
+export interface OpHelpers { op: typeof op; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic }
+const helpers: OpHelpers = { op, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic };
 registerEditOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerVisionOps(helpers);
 
 // ---------------------------------------------------------------- runner
-/** Other names an op is called by: the op runs as its own name, with the same args and result. */
-const ALIASES: Record<string, string> = { ripple_delete: "remove_clip" };
-
 /** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip). */
 /** `magnetic`: the tracks' magnetic flags before the op, so a track the op turns magnetic or not compares its clips by the same rule on both sides. */
 function lockedClips(tl: Timeline, all = false, magnetic?: Map<string, boolean>): Map<string, string> {
   return new Map(tl.tracks.filter((tr) => all || tr.locked === true).map((tr) => [tr.id, JSON.stringify(tr.clips.map((c) => {
     const { start, duration, ...rest } = c;
-    return { ...rest, ...((magnetic?.get(tr.id) ?? tr.magnetic) || c.attach_to ? {} : { start }), ...(c.until_end || c.match_duration || c.end_at !== undefined ? {} : { duration }) };
+    return { ...rest, ...((magnetic?.get(tr.id) ?? tr.magnetic) || placeRuled(c) ? {} : { start }), ...(lengthRuled(c) ? {} : { duration }) };
   }))]));
 }
 
@@ -1051,7 +1044,7 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
   const results: Dict[] = [];
   for (const [i, o] of ops.entries()) {
     if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
-    const name: string = own(ALIASES, o.op) ?? o.op, def = own(OPS, name);
+    const name: string = o.op, def = own(OPS, name);
     if (!def) { const s = suggest(o.op, Object.keys(OPS)); throw new EditError(`ops[${i}]: unknown op '${o.op}'`, "unknown_op", `${s ? `did you mean '${s}'? ` : ""}ops: ${Object.keys(OPS).join(", ")}`, `ops[${i}]`); }
     try {
       const { op: _n, ...args } = o;
@@ -1095,4 +1088,3 @@ export function applyPendingOps(p: Project, tl: Timeline, ops: Dict[]): [Timelin
 }
 
 export const opsDoc = () => Object.fromEntries(Object.entries(OPS).map(([k, v]) => [k, { doc: v.doc, args: v.args }]));
-export { firstCovering };

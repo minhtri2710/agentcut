@@ -5,28 +5,26 @@ import { setCanvas } from "./canvas.ts";
 import { splitWords } from "./captions.ts";
 import { cssFont, type FontSpec, resolveFont } from "./fonts.ts";
 import { css, type Dict, parseColor, parseLen } from "./model.ts";
+import { bgPad, textBox, textMargin } from "./safe-area.ts";
 
 setCanvas(Skia);
-export { captionPages, captionWords, type CWord, pageSpans, parseSrt, phrasesToWords, splitWords } from "./captions.ts";
 
 export class TextStyle {
   font: FontSpec; size: number; fill: string; gradient?: Dict; strokeW: number; strokeC?: string;
   bg?: Dict; shadow?: { color: string; x: number; y: number; blur: number }; glow?: { color: string; blur: number };
   align: "left" | "center" | "right"; lineHeight: number; letterSpacing: number; uppercase: boolean; k: number;
   constructor(c: Dict, k: number, baseMin: number) {
+    const b = textBox(c, k, baseMin);
     this.k = k;
     this.font = resolveFont(c.font, c.weight, c.italic);
-    this.size = Number(c.font_size ?? Math.round(0.065 * baseMin)) * k;
+    this.size = b.size;
     this.fill = css(c.color ?? "white");
     this.gradient = c.gradient;
-    const st = c.stroke;
-    this.strokeW = st ? Number(st.width ?? 0) * k : 0;
-    this.strokeC = st ? css(st.color ?? "black") : undefined;
-    this.bg = typeof c.background === "string" ? { color: c.background } : c.background ?? undefined;
-    const sh = c.shadow === true ? {} : c.shadow;
-    if (sh) this.shadow = { color: css(sh.color ?? "#000000aa"), x: Number(sh.x ?? 0) * k, y: Number(sh.y ?? 4) * k, blur: Number(sh.blur ?? 10) * k };
-    const gl = typeof c.glow === "string" ? { color: c.glow } : c.glow;
-    if (gl) this.glow = { color: css(gl.color ?? "#00e5ff"), blur: Number(gl.blur ?? 24) * k };
+    this.strokeW = b.strokeW;
+    this.strokeC = c.stroke ? css(c.stroke.color ?? "black") : undefined;
+    this.bg = b.bg;
+    if (b.shadow) this.shadow = { ...b.shadow, color: css(b.shadow.color ?? "#000000aa") };
+    if (b.glow) this.glow = { ...b.glow, color: css(b.glow.color ?? "#00e5ff") };
     this.align = c.align ?? "center";
     this.lineHeight = Number(c.line_height ?? 1.15);
     this.letterSpacing = Number(c.letter_spacing ?? 0) * k;
@@ -122,16 +120,8 @@ export function layout(text: string, style: TextStyle, maxWidth: number) {
   return { lines, width: Math.max(1, ...lines.map((l) => l.w)), lh, asc, glyphH: asc + desc, count: idx };
 }
 
-export interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
+interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
 
-const bgPad = (style: TextStyle) => (style.bg ? (style.bg.padding !== undefined ? Number(style.bg.padding) * style.k : 0.35 * style.size) : 0);
-
-/** px between the wrapped text and the edge of its canvas: stroke, background padding, shadow or glow, highlight pill */
-export function textMargin(style: TextStyle, highlightBg?: string): number {
-  const sh = style.shadow, gl = style.glow;
-  const fx = Math.max(sh ? Math.abs(sh.x) + Math.abs(sh.y) + sh.blur * 2 : 0, gl ? gl.blur * 2 : 0);
-  return Math.ceil(style.strokeW + 2 + bgPad(style) + fx + (highlightBg ? style.size * 0.25 : 0));
-}
 
 /** canvas px of the widest word of `text` (as renderText cases it) that layout keeps whole: a wrap width below it breaks that word (CJK breaks anyway) */
 export const widestWord = (text: string, style: TextStyle) =>
@@ -224,4 +214,3 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
 }
 
 export const maxWidthPx = (c: Dict, W0: number, k: number, d = "88%") => parseLen(c.max_width ?? d, W0) * k;
-export { parseColor };

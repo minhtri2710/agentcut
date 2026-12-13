@@ -1,13 +1,16 @@
 // Timeline layout resolution: magnetic tracks, connected clips (attach_to), computed lengths (match_duration, until_end, end_at),
 // free-track draw order, and played-cut mapping for transcription.
-import { blendsFrom, blendStart, playsFrom } from "./pair.ts";
-import { EditError, normAnim, parseTime } from "./parse.ts";
-import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track, VISUAL_TYPES } from "./schema.ts";
+import { pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
+import { playsForward } from "./playback.ts";
+import { type Anim, EditError, normAnim, parseTime } from "./parse.ts";
+import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track } from "./schema.ts";
 
 export const clipStart = (c: Clip) => parseTime(c.start ?? 0);
 export const clipDur = (c: Clip) => parseTime(c.duration ?? 0);
 export const clipEnd = (c: Clip) => clipStart(c) + clipDur(c);
 export const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
+/** The transition into `c`, its length defaulted (TRANSITION_SECONDS), or null. */
+export const transitionOf = (c: Clip | undefined): Anim | null => (c ? normAnim(c.transition, TRANSITION_SECONDS) : null);
 
 /** How the clips of a resolved timeline play the sound of one asset: `cut` lists [in, out, start, speed] (ms), ordered by start; `unmapped` names non-linear clips. */
 export function playedCut(tl: Timeline, asset: string): { cut: number[][]; unmapped: string[] } {
@@ -16,7 +19,7 @@ export function playedCut(tl: Timeline, asset: string): { cut: number[][]; unmap
     if (c.enabled === false) continue;
     if (c.type === "compound") { if ([...allClips(c.tracks ?? [])].some((x) => (x.type === "video" || x.type === "audio") && x.asset === asset)) unmapped.push(c.id); continue; }
     if ((c.type !== "video" && c.type !== "audio") || c.asset !== asset || linkedAudio(tl, c).length) continue;
-    if (c.reverse || c.freeze || c.loop || c.keyframes?.speed) { unmapped.push(c.id); continue; }
+    if (!playsForward(c)) { unmapped.push(c.id); continue; }
     const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
     cut.push([ms(cin), ms(cin + clipDur(c) * speed), ms(clipStart(c)), speed]);
   }
@@ -119,20 +122,47 @@ export const hasSourceTime = (c: Clip) => "in" in fieldsFor(c.type);
 export function ownDuration(c: Clip) {
   if (typeof c.match_duration === "string") throw new EditError(`'${c.id}' has a computed duration`, "computed_duration", `its length follows '${c.match_duration}': change end_offset, or update_clip id=${c.id} match_duration=null first`);
   if (c.match_duration === true && c.attach_to) throw new EditError(`'${c.id}' has a computed duration`, "computed_duration", `its length follows its attach_to target '${c.attach_to}': change offset or end_offset, or update_clip id=${c.id} match_duration=null first`);
-  delete c.until_end; delete c.end_at;
+  dropLengthRules(c, false);
+}
+
+/** The clip fields that name another clip by id, and what the field does: "place" puts the clip where its target is (it goes with its target,
+ *  or is cut loose); "length" sets its length (a clip whose target goes keeps its last length). match_duration names a clip only as a string: true
+ *  follows attach_to. Every rewrite of clip ids and every dangling-id check reads this table. */
+export const CLIP_REFS = { attach_to: "place", match_duration: "length", end_at: "length" } as const;
+export type ClipRef = keyof typeof CLIP_REFS;
+export const REF_FIELDS = Object.keys(CLIP_REFS) as ClipRef[];
+const LENGTH_REFS = REF_FIELDS.filter((k) => CLIP_REFS[k] === "length");
+/** A length rule other than the clip's own duration: until_end, or a set length reference (match_duration true follows attach_to). */
+export const lengthRuled = (c: Clip) => !!c.until_end || LENGTH_REFS.some((k) => c[k] !== undefined && c[k] !== false);
+/** Placed by another clip (attached), so its stored start is not its own. */
+export const placeRuled = (c: Clip) => REF_FIELDS.some((k) => CLIP_REFS[k] === "place" && !!c[k]);
+/** Drop every length rule but a computed match_duration (`computed`: drop that too, with its end_offset); the resolved length stays as a plain duration. */
+export function dropLengthRules(c: Clip, computed: boolean) {
+  if (computed) delete c.end_offset;
+  for (const k of LENGTH_REFS) if (k !== "match_duration" || computed) delete c[k];
+  delete c.until_end;
+}
+/** The id field `k` of `c` names, if any. */
+export const refOf = (c: Clip, k: ClipRef): string | undefined => (typeof c[k] === "string" ? c[k] : undefined);
+/** Point every reference to a clip that `to` renames at its new id. */
+export function retarget(c: Clip, to: (id: string) => string | undefined) {
+  for (const k of REF_FIELDS) { const id = refOf(c, k), n = id === undefined ? undefined : to(id); if (n !== undefined) c[k] = n; }
 }
 
 export function unfollow(clips: Iterable<Clip>, gone: (id: string) => boolean): string[] {
   const out: string[] = [];
-  for (const c of clips) {
-    if (typeof c.match_duration === "string" && gone(c.match_duration)) { delete c.match_duration; delete c.end_offset; out.push(c.id); }
-    if (typeof c.end_at === "string" && gone(c.end_at)) { delete c.end_at; out.push(c.id); }
+  for (const c of clips) for (const k of REF_FIELDS) {
+    const id = refOf(c, k);
+    if (CLIP_REFS[k] !== "length" || id === undefined || !gone(id)) continue;
+    delete c[k];
+    if (k === "match_duration") delete c.end_offset;
+    out.push(c.id);
   }
   return out;
 }
 
-export const PAIR = { start: (c: Clip) => clipStart(c), end: (c: Clip) => clipEnd(c), drawn: (c: Clip) => c.enabled !== false && c.type !== "gap" && VISUAL_TYPES.has(c.type) };
-export { blendsFrom, blendStart, playsFrom };
+/** pair.ts with resolved clip times */
+export const PAIR = pairOps<Clip>(clipStart, clipDur);
 
 export function reposition(tr: Track, c: Clip) {
   if (tr.magnetic) return;
@@ -152,9 +182,9 @@ function resolveMagnetic(tl: Timeline, end?: number) {
     if (!tr.magnetic) continue;
     let t = 0;
     tr.clips.forEach((c, i) => {
-      const spec = i > 0 ? normAnim(c.transition, 0.5) : null;
-      const over = spec ? Math.min(spec.duration, clipDur(tr.clips[i - 1])) : 0;
-      const start = Math.max(0, t - Math.min(over, c.until_end ? Infinity : clipDur(c)));
+      const spec = i > 0 ? transitionOf(c) : null;
+      const over = spec ? transitionSpan(spec.duration, c.until_end ? Infinity : clipDur(c), clipDur(tr.clips[i - 1])) : 0; // until_end: its length follows the overlap
+      const start = Math.max(0, t - over);
       c.start = round6(start);
       if (end !== undefined && c.until_end) c.duration = round6(Math.max(0.1, end - c.start, over));
       t = start + clipDur(c);

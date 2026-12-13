@@ -8,7 +8,7 @@ For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>`
 `pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/prepare/cache) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 ## Mental model
-- Canvas: settings.width x height @ fps. Presets: reels/tiktok/shorts 1080x1920, youtube 1920x1080, square, portrait 1080x1350, 4k.
+- Canvas: settings.width x height @ fps. Presets: reels|tiktok|shorts|story 1080x1920, youtube|landscape 1920x1080, 720p 1280x720, 4k 3840x2160, square 1080x1080, portrait 1080x1350.
 - Tracks are layers: tracks[0] is BOTTOM; later tracks draw ON TOP. Audio tracks are not drawn. A track with locked: true refuses clip changes (code locked); leave it alone unless asked (`update_track set={locked:false}`).
 - Default tracks: main (magnetic) · overlay · text · voice (audio, role=voice) · music (audio, ducks -20 dB under voice).
 - Magnetic track (primary storyline): clips play back-to-back in list order, start is computed; a transition overlaps the previous clip. Reorder with move_clip index; gap clips = pauses.
@@ -33,8 +33,8 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
    - `scopes` t (luma avg ~0.4-0.6, p90 < 0.95, cast u/v ~0) for exposure/colour.
    - `review` (editorial lint: safe area, reading speed, shot length, off-beat cuts, black frames, `text_over_face` from cached subject analysis), `audio_check` (waveforms + mix + clipping/silences/ducking), `motion_strip` (10 frames/transition).
 5. `render` with `draft=true` first, then final. Check `has_audio`, `contact_sheet`, `loudness` (~ -14 LUFS), `qa` (size/fps/duration/audio match + `frozen_picture`), and `warnings`.
-   - Formats by extension: `.mp4` (h264|hevc), `.mov` (ProRes; transparent bg `"#00000000"` -> ProRes 4444 alpha), `.webm` (VP9, alpha ok), `.mkv`, `.gif`, audio-only `.wav/.mp3/.m4a/.flac`, or still frame `.png/.webp` at `start`.
-   - Human hand-off: `export_timeline` (`.fcpxml` or `.otio`); pass `skipped` and `approximated` to the editor.
+   - Formats by extension: .mp4 (H.264; codec=hevc for H.265), .m4v (H.264), .mov (ProRes 422; codec=prores_4444 keeps alpha with a transparent background), .webm (VP9, alpha ok), .mkv, `.gif`, audio-only `.wav/.mp3/.m4a/.aac/.flac`, or still frame `.png/.webp` at `start`.
+   - Human hand-off: `export_timeline` (.fcpxml or .otio); pass `skipped` and `approximated` to the editor.
 6. Fix with `update_clip` / `trim_clip` / `undo`. Moved/replaced media: `relink_asset` (same kind only; returns `changed` + `recheck`). Looping is refused on non-seek-before formats (remux `.ts/.m2ts/.mpg` to mp4/mkv) and cannot be combined with `reverse`.
 
 ## Ops cheat-sheet

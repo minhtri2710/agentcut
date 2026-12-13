@@ -1,3 +1,4 @@
+import { pairOps } from "../pair.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Track } from "./types.ts";
 
@@ -70,6 +71,5 @@ export function edgeZone(x: number, left: number, width: number, border = 0, dra
   return x - left < z ? "l" : left + width - x <= z ? "r" : "move";
 }
 
-const DRAWN = new Set(["video", "image", "text", "captions", "shape", "color", "lottie", "compound"]); // model.ts VISUAL_TYPES
-/** pair.ts with the page's clip times (model.ts PAIR) */
-export const PAIR = { start, end: (c: Clip) => start(c) + dur(c), drawn: (c: Clip) => c.enabled !== false && DRAWN.has(c.type) };
+/** pair.ts with the page's clip times (layout.ts PAIR has the resolved ones) */
+export const PAIR = pairOps<Clip>(start, dur);

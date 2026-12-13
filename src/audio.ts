@@ -6,9 +6,62 @@ import * as FX from "./audiofx.ts";
 import { inp } from "./ffinput.ts";
 import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
-import { type Clip, EditError, hasSound, isRetimed, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
+import { type Clip, EditError, hasSound, isRetimed, isSpeech, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
 
 const { atempo } = FX;
+
+// ------------------------------------------------------------------ measurement (cached per file version below)
+// noiseFloor constants (see the docstring). Measured on ~21k synthetic and Linh clips: pauses, 5-30 s clips with a 300 ms lead-in, -95..-40 dBFS noise,
+// dither, partly-zero windows, fades and dropouts.
+const FLOOR_SILENCE_DB = -90, FLOOR_RUN = 3, FLOOR_BAND_DB = 1, FLOOR_SPAN_DB = 3;
+/** Noise floor estimate in dBFS from 50 ms RMS windows; null when there is no signal. Two bounds hold in every branch: the result is never above
+ * the plain 10th percentile of all windows > -100 dBFS (final window included, the estimate before the plateau rule), and it is taken from
+ * the noise, not from soft speech, whenever the clip has 3+ noise-only windows above -90 dBFS and fewer than 10% of windows at or below -90
+ * (see Limits).
+ * Stationary noise is a flat bottom of the sorted windows (3 windows within 1 dB), speech is not. The floor is the median of the lowest such
+ * run, taken with every window up to FLOOR_SPAN_DB above its start. The final window (may be partial) is ignored for the run, and so are
+ * windows at or below FLOOR_SILENCE_DB (-90, under the 16-bit floor): dither or digital padding, not noise.
+ * Clean recording: only when that 10th percentile is itself at or below FLOOR_SILENCE_DB are the windows below -90 the pauses, and the floor
+ * is their median.
+ * Limits (measured on the D-i grid, 3162 cells; each leaves the floor too LOW, i.e. less noise reduction, never extra clipping, unless noted):
+ * - 3 equal dropouts inside pauses: up to 4.1 dB low; 8: up to 5.0 dB; dither or gated pauses at 3-7% of the clip, aligned to
+ *   the 50 ms windows: up to 1.5 dB low; unaligned blocks (edits, mutes, gate release ramps) leave partial boundary windows below the noise,
+ *   up to 6.9 dB low (measured on the earlier grid, not rerun on the D-i grid);
+ * - fades baked into the source: 1 s linear up to 13.0 dB low, 1 s linear in dB up to 29.1; 2 s linear 2.5 dB low on median and up to 19.0,
+ *   2 s linear in dB 16.8 on median and up to 29.9;
+ * - dither or a closed upstream gate at 10% of the clip or more: the 10th percentile lands in it, so the floor is that percentile (about
+ *   -91..-96 dBFS, as before) and the gate and afftdn do almost nothing;
+ * - a clip with no 3 noise-only windows (150 ms) returns the 10th percentile, and so does a clean recording (noise below -90) whose lead-in
+ *   is under 10% of the clip, where the lead-in counts as dither: the floor then sits on speech and can clip soft endings, but it is
+ *   never higher than before. */
+export async function noiseFloor(path: string, start: number, len: number, signal?: AbortSignal): Promise<number | null> {
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-af",
+    `atrim=start=${start}:duration=${len},aresample=48000,aformat=channel_layouts=mono,asetnsamples=n=2400:p=0,` +
+    "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+    "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  const all = [...r.stdout.matchAll(/RMS_level=(-?[\d.]+)/g)].map((m) => +m[1]).filter((x) => x > -100);
+  if (!all.length) return null;
+  const byLevel = (a: number[]) => a.sort((x, y) => x - y), p10 = byLevel([...all])[Math.floor(all.length * 0.1)]; // c98537e's estimate: the ceiling
+  const kept = all.length > 1 ? all.slice(0, -1) : all, low = byLevel(kept.filter((x) => x <= FLOOR_SILENCE_DB));
+  if (p10 <= FLOOR_SILENCE_DB) return low.length ? Math.min(low[low.length >> 1], p10) : p10;
+  const v = byLevel(kept.filter((x) => x > FLOOR_SILENCE_DB));
+  for (let i = 0; i + FLOOR_RUN <= v.length; i++) {
+    if (v[i + FLOOR_RUN - 1] - v[i] > FLOOR_BAND_DB) continue;
+    let j = i + FLOOR_RUN;
+    while (j < v.length && v[j] - v[i] <= FLOOR_SPAN_DB) j++;
+    return Math.min(v[i + ((j - i) >> 1)], p10);
+  }
+  return p10;
+}
+
+/** Integrated loudness (LUFS) of `input` args through filter chain `af`; null when too short/quiet to measure. */
+async function loudness(input: string[], af: string, signal?: AbortSignal): Promise<number | null> {
+  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...input, "-vn", "-af", `${af ? af + "," : ""}ebur128`, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  const txt = r.stderr.slice(r.stderr.lastIndexOf("Summary:"));
+  const m = /I:\s+(-?[\d.]+)\s+LUFS/.exec(txt);
+  return m && +m[1] > -70 ? +m[1] : null;
+}
+
 export const measureCache = new Map<string, number | null>();
 function rememberMeasure(key: string, value: number | null) {
   if (!measureCache.has(key) && measureCache.size >= 1024) measureCache.delete(measureCache.keys().next().value!);
@@ -16,19 +69,19 @@ function rememberMeasure(key: string, value: number | null) {
 }
 async function measuredFloor(path: string, start: number, len: number, signal?: AbortSignal) {
   let st;
-  try { st = statSync(path); } catch { return FX.noiseFloor(path, start, len, signal); }
+  try { st = statSync(path); } catch { return noiseFloor(path, start, len, signal); }
   const key = JSON.stringify(["floor", path, st.size, st.mtimeMs, start, len]);
   if (measureCache.has(key)) return measureCache.get(key)!;
-  const value = await FX.noiseFloor(path, start, len, signal);
+  const value = await noiseFloor(path, start, len, signal);
   rememberMeasure(key, value);
   return value;
 }
 async function measuredLoudness(path: string, input: string[], af: string, signal?: AbortSignal) {
   let st;
-  try { st = statSync(path); } catch { return FX.loudness(input, af, signal); }
+  try { st = statSync(path); } catch { return loudness(input, af, signal); }
   const key = JSON.stringify(["loud", path, st.size, st.mtimeMs, input, af]);
   if (measureCache.has(key)) return measureCache.get(key)!;
-  const value = await FX.loudness(input, af, signal);
+  const value = await loudness(input, af, signal);
   rememberMeasure(key, value);
   return value;
 }
@@ -116,7 +169,7 @@ export function audioSources(tl: Timeline) {
 export function voiceSpans(tl: Timeline): [number, number][] {
   const out: [number, number][] = [];
   for (const { track: tr, clip: c } of flatClips(tl.tracks))
-    if ((tr.role === "voice" || tr.role === "dialogue") && (c.type === "audio" || c.type === "video")) { const s = parseTime(c.start ?? 0); out.push([s, s + parseTime(c.duration)]); }
+    if (isSpeech(tr.role) && (c.type === "audio" || c.type === "video")) { const s = parseTime(c.start ?? 0); out.push([s, s + parseTime(c.duration)]); }
   return out;
 }
 
@@ -156,7 +209,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   // gain 1 outside the voice intervals; only intervals within a ramp of [from, to] matter, so a clip is not charged for the whole project's intervals
   const duck = (track: Track, from = -Infinity, to = Infinity) => {
     const r = 0.25, near = merged.filter(([a0, a1]) => a1 + r > from && a0 - r < to);
-    if (!track.duck || !near.length || track.role === "voice" || track.role === "dialogue") return [];
+    if (!track.duck || !near.length || isSpeech(track.role)) return [];
     const g = 10 ** (Number(track.duck) / 20);
     const terms = near.map(([a0, a1]) => `clip(min((t-${(a0 - r).toFixed(3)})/${r},(${(a1 + r).toFixed(3)}-t)/${r}),0,1)`);
     const maxOf = (xs: string[]): string => (xs.length === 1 ? xs[0] : `max(${maxOf(xs.slice(0, xs.length >> 1))},${maxOf(xs.slice(xs.length >> 1))})`); // balanced: ffmpeg rejects expressions nested ~100 deep

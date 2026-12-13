@@ -2,8 +2,12 @@
 // `agentcut` CLI. Prints exactly one JSON object on stdout; progress goes to stderr.
 // Exit codes: 0 ok · 1 edit/validation error · 2 usage error · 3 internal error.
 import { existsSync, readFileSync, writeSync } from "node:fs";
+import { extname } from "node:path";
 import { recordCall } from "./feedback.ts";
-import { EditError, setDotted } from "./model.ts";
+import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
+import type { DownloadProgress } from "./prepare.ts";
+import { CODEC_NAMES, extsOf, formatOfExt, INTERCHANGE_FORMATS, INTERCHANGE_NAMES, QUALITIES, RENDER_EXTS, SUB_FORMATS, SUB_NAMES } from "./formats.ts";
+import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
@@ -16,7 +20,7 @@ const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revis
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
 Start here:  agentcut guide
-Project:     init DIR [--preset reels|youtube|square|portrait|4k] · info [--text|--json] · validate · undo [n] · redo [n] · history
+Project:     init DIR [--preset ${Object.keys(PRESETS).join("|")}] · info [--text|--json] · validate · undo [n] · redo [n] · history
 Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · add key=value... · set ID key=value... · rm ID
              --revision N is required (missing_revision without it; a dry run may leave it out) on apply/op/add/set/rm/undo/redo/beats --markers: the revision you last read, from info or
              from the previous result's "revision" (init returns 0). If the project moved past N the call fails with code "conflict", names who changed what, and changes nothing
@@ -28,18 +32,18 @@ Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cp
 Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
              separate_audio need; preview and render fail with code not_prepared until it ran, audio-only renders only for missing stems)
              cache [info] · cache prune [--max-mb N] [--older-than 7d]  (.agentcut/cache + previews/; unreferenced files first)
-Export:      render [-o out.mp4|.mov|.webm|.gif|.mp3|.wav|.png|.webp] [--start S --end S] [--draft] [--fast] [--quality draft|standard|high]
-                    [--codec auto|h264|hevc|prores|prores_4444|vp9] [--alpha] [--subtitles] [--workers N] [--no-sheet]
+Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draft] [--fast] [--quality ${QUALITIES.join("|")}]
+                    [--codec ${CODEC_NAMES.join("|")}] [--alpha] [--subtitles] [--workers N] [--no-sheet]
              (the result has has_audio, contact_sheet in previews/ and loudness; a timeline with no audible clip gets no audio track)
-             captions -o subs.srt|subs.vtt [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
-             export -o edit.fcpxml|edit.otio  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
+             captions -o subs${extsOf(SUB_FORMATS, "|subs")} [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
+             export -o edit${extsOf(INTERCHANGE_FORMATS, "|edit")}  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema · ops · capabilities · mcp (start the MCP server on stdio)
-Feedback:    feedback add kind=bug|missing_feature|friction|performance|docs|idea title="..." [details=... suggestion=... area=... severity=...]
+Feedback:    feedback add kind=${FEEDBACK_KINDS.join("|")} title="..." [details=... suggestion=... area=... severity=...]
              feedback summary [--md out.md] [--days N] · feedback list [--status open|all] · feedback resolve ID [--status wontfix] [--note ...]
 Global:      -p/--project DIR (or $AGENTCUT_PROJECT, or nearest folder with project.json) · --pretty`;
 
@@ -219,7 +223,7 @@ export async function main(argv = process.argv.slice(2)) {
   const based = (dry?: boolean) => { const r = num(f.revision, "--revision"); if (!dry) requireRevision(r); return r; };
   const signal = cmd === "ui" ? undefined : onSignals(); // ui is a server: a signal ends it the default way
   let last = 0;
-  const progress = f.quiet ? undefined : (d: number, n: number, download?: { model: string; bytes: number; total_bytes: number }) => { const now = Date.now(); if (now - last > 400 || d === n || (download && download.bytes === download.total_bytes)) { last = now; notice(JSON.stringify({ progress: +(d / n).toFixed(3), frame: d, frames: n, ...(download && { download }) })); } }; // render, prepare, review: one line per 0.4 s on stderr
+  const progress = f.quiet ? undefined : (d: number, n: number, download?: DownloadProgress) => { const now = Date.now(); if (now - last > 400 || d === n || (download && download.bytes === download.total_bytes)) { last = now; notice(JSON.stringify({ progress: +(d / n).toFixed(3), frame: d, frames: n, ...(download && { download }) })); } }; // render, prepare, review: one line per 0.4 s on stderr
   let res: any;
   try {
     switch (cmd) {
@@ -247,8 +251,8 @@ export async function main(argv = process.argv.slice(2)) {
       case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width") }); break;
       case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output }); break;
       case "render": {
-        if (f.format === "fcpxml" || f.format === "otio" || /\.(fcpxml|otio)$/i.test(f.output ?? "")) { res = await api.exportTimeline(P, { format: f.format, out: f.output }); break; }
-        if (f.format === "srt" || f.format === "vtt") { res = api.exportCaptions(P, { format: f.format, out: f.output }); break; }
+        if ((INTERCHANGE_NAMES as string[]).includes(f.format) || formatOfExt(INTERCHANGE_FORMATS, extname(f.output ?? ""))) { res = await api.exportTimeline(P, { format: f.format, out: f.output }); break; }
+        if ((SUB_NAMES as string[]).includes(f.format)) { res = api.exportCaptions(P, { format: f.format, out: f.output }); break; }
         res = await api.render(P, {
           out: f.output, start: f.start, end: f.end, scale: num(f.scale, "--scale"), quality: f.quality, draft: f.draft, sheet: !f["no-sheet"],
           workers: num(f.workers, "--workers"), fast: f.fast, codec: f.codec, alpha: f.alpha, subtitles: f.subtitles, signal,
@@ -277,7 +281,7 @@ export async function main(argv = process.argv.slice(2)) {
           const { ok: _ok, project: _project, dry_run: _dry, results: _results, duration: _duration, ...write } = await api.apply(P, res.beats.map((t: number, i: number) => ({ op: "add_marker", t, label: `beat ${i}` })), { author, revision });
           res = { ...res, ...write, markers_added: res.beats.length };
         }
-        if (!f.full && res.beats.length > 64) { res.beats = res.beats.slice(0, 64); res.beats_truncated = true; }
+        if (!f.full) res = api.cutBeats(res, 64);
         break;
       }
       case "scenes": res = await api.analyze.scenes(need(pos[0], "FILE", "scenes FILE", { file: true }), num(f.threshold, "--threshold"), signal); break;

@@ -9,21 +9,32 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COMPRESSORS, EQ_PRESETS } from "../src/audiofx.ts";
-import { GRADE_FIELDS, LOOKS } from "../src/color.ts";
+import { GRADE_FIELDS, GRADE_RANGES, LOOKS } from "../src/color.ts";
+import { FIELD_SECTION_NAMES } from "../src/field-sections.ts";
+import { CODECS, MP4_FAMILY, QUALITIES, RENDER_EXTS, SUBTITLED } from "../src/formats.ts";
 import { LIBRARY } from "../src/library.ts";
 import { TEMPLATES } from "../src/presets.ts";
 import * as M from "../src/model.ts";
 
-/** The inspector form's tables, from the model's own: each section's fields once ([json types, doc]), the sections and keys each clip type has (fieldsFor), and the value lists of the fields that name one. */
-const SECTIONS: [string, Record<string, [string[], string]>][] = [["clip", M.COMMON_FIELDS], ["layer", M.VISUAL_FIELDS], ["media", M.MEDIA_FIELDS], ["audio", M.AUDIO_FX_FIELDS],
-  ["text", M.TEXT_FIELDS], ["captions", M.CAPTION_FIELDS], ["shape", M.SHAPE_FIELDS], ["color", M.COLOR_FIELDS], ["lottie", M.LOTTIE_FIELDS], ["compound", M.COMPOUND_FIELDS]];
+/** The inspector form's tables, from the model's own: each section's fields once ([json types, doc]), the sections and keys each clip type has (fieldsFor), the value lists of the fields that name one,
+ *  the keyframe props and easings, and the boolean fields that are on unless set false. */
+const SECTIONS = FIELD_SECTION_NAMES.map((n) => [n, M.FIELD_SECTIONS[n]] as const);
 const FORM = {
   fields: Object.fromEntries(SECTIONS),
   types: Object.fromEntries(M.CLIP_TYPES.map((t) => { const has = M.fieldsFor(t), seen = new Set<string>(); return [t, SECTIONS.map(([n, f]) => [n, Object.keys(f).filter((k) => k in has && !seen.has(k) && seen.add(k))]).filter(([, ks]) => ks.length)]; })),
-  enums: { position: M.POSITIONS, blend: M.BLENDS, fit: M.FITS, stem: M.STEMS, align: ["left", "center", "right"], style: M.CAPTION_STYLES, shape: M.SHAPES, enter: M.ENTER_EXIT, exit: M.ENTER_EXIT,
+  enums: { position: M.POSITIONS, blend: M.BLENDS, fit: M.FITS, stem: M.STEMS, align: M.ALIGNS, style: M.CAPTION_STYLES, shape: M.SHAPES, enter: M.ENTER_EXIT, exit: M.ENTER_EXIT,
     transition: M.TRANSITIONS, motion: M.MOTIONS, eq: Object.keys(EQ_PRESETS), compressor: Object.keys(COMPRESSORS), look: Object.keys(LOOKS) },
+  animatable: M.ANIMATABLE,
+  easings: M.EASINGS,
+  onUnlessFalse: M.ON_UNLESS_FALSE,
+  ranges: { speed: [M.SPEED_MIN, M.SPEED_MAX], volume: [0, M.VOLUME_MAX] },
+  gradeRanges: GRADE_RANGES,
   grade: Object.entries(GRADE_FIELDS).filter(([, [t]]) => t.length === 1 && (t[0] === "number" || t[0] === "string")).map(([k, [, doc]]) => [k, doc]),
 };
+
+/** The export dialog's lists (src/formats.ts): what render writes, the outputs that take a subtitle track, the codecs an .mp4 takes, the qualities, and the
+ *  MP4 family the page plays in its own player and offers to download. */
+const OUT = { formats: RENDER_EXTS, subtitled: SUBTITLED, mp4Codecs: Object.entries(CODECS).filter(([, c]) => c.exts.includes(".mp4")).map(([k]) => k), qualities: QUALITIES, playable: MP4_FAMILY };
 
 export const PINNED_BUN = "1.4.5";
 const ui = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "ui");
@@ -63,11 +74,14 @@ export async function buildPage(): Promise<{ html: string; assets: Record<string
   const from = process.cwd();
   process.chdir(join(ui, "..", ".."));
   const res = await Bun.build({
-    entrypoints: [join(ui, "main.tsx")], target: "browser", format: "iife", minify: true, sourcemap: "none",
-    define: { "process.env.NODE_ENV": '"production"', ENUM: JSON.stringify({ animatable: M.ANIMATABLE, easings: M.EASINGS }), FORM: JSON.stringify(FORM), LIB: JSON.stringify(LIBRARY),
-      TPL: JSON.stringify(Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }]))) },
+    entrypoints: [join(ui, "main.tsx")], target: "browser", format: "iife", minify: true, sourcemap: "none", metafile: true,
+    define: { "process.env.NODE_ENV": '"production"', __FORM__: JSON.stringify(FORM), __OUT__: JSON.stringify(OUT), __LIB__: JSON.stringify(LIBRARY),
+      __TPL__: JSON.stringify(Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }]))) },
   }).finally(() => process.chdir(from));
   if (!res.success) throw new Error(res.logs.map(String).join("\n"));
+  // the browser target polyfills some node: modules (path, events) without a word: the page imports none, so a server module pulled in by a page import fails here
+  const nodeIn = Object.entries(res.metafile!.inputs).flatMap(([f, i]) => i.imports.filter((x) => x.path.startsWith("node:")).map((x) => `${f} imports ${x.path}`));
+  if (nodeIn.length) throw new Error(`the page bundle reaches node built-ins (keep src/ui's imports to node-free modules):\n${nodeIn.join("\n")}`);
   const js = '"use strict";\n' + (await res.outputs[0].text()).trim(), css = pageCss(js).trimEnd();
   const jsName = assetName(js, ".js"), cssName = assetName(css, ".css");
   return { html: assemble(readFileSync(join(ui, "shell.html"), "utf8"), cssName, jsName), assets: { [cssName]: css, [jsName]: js } };

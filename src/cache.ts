@@ -4,19 +4,20 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { EditError, STEMS, type Timeline } from "./model.ts";
+import { EditError, type Timeline } from "./model.ts";
 import { missingFor } from "./prepare.ts";
 import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
-import { alive, type Project } from "./project.ts";
-import { IN_USE_WAIT_MS, whileHeld, writeFile } from "./safe-write.ts";
-import { cacheDir, stemFile } from "./vision.ts";
+import type { Project } from "./project.ts";
+import { alive } from "./reaper.ts";
+import { IN_USE_WAIT_MS, partPid, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
+import { cacheDir, outputFiles } from "./vision.ts";
 
 const MB = 1 << 20;
-export const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
+const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
 interface Entry { area: "cache" | "previews"; root: string; path: string; bytes: number; mtime: number; referenced: boolean }
 
-/** temp output of a write that is still running (pid in the name: safe-write.ts `.part-<pid>-`) */
-const inFlight = (f: string) => { const m = /\.part-(\d+)-/.exec(f); return !!m && alive(Number(m[1])); };
+/** temp output of a write that is still running (pid in the name: safe-write.ts partPid) */
+const inFlight = (f: string) => { const pid = partPid(f); return pid !== null && alive(pid); };
 
 /** regular files under dir; symlinks (files or directories) are never followed, counted or deleted */
 function files(dir: string): string[] {
@@ -38,7 +39,7 @@ function areaRoot(p: Project, dir: string): string | null {
 
 /** analyses the pending vision requests need, cached or not (none if a request no longer applies: prepare reports that) */
 function pendingFiles(p: Project, tl: Timeline) {
-  try { return collectAnalyses(() => missingFor(p, tl))[1].map((d) => d.file); } catch (e) { if (e instanceof EditError) return []; throw e; }
+  try { return collectAnalyses(() => missingFor(p, tl))[1].flatMap(outputFiles); } catch (e) { if (e instanceof EditError) return []; throw e; }
 }
 
 function entries(p: Project, area?: "cache" | "previews"): Entry[] {
@@ -46,7 +47,7 @@ function entries(p: Project, area?: "cache" | "previews"): Entry[] {
   if (area !== "previews") {
     const tl = p.load();
     const at = p.absolutized(tl);
-    ref = new Set([...mattesFor(at, p.root).map((m) => m.job.file), ...stemsFor(at, p.root).flatMap((m) => STEMS.map((s) => stemFile(m.job, s))), ...pendingFiles(p, tl)]);
+    ref = new Set([...[...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => outputFiles(m.job)), ...pendingFiles(p, tl)]);
   }
   const out: Entry[] = [];
   for (const [a, dir] of [["cache", cacheDir(p.root)], ["previews", join(p.root, "previews")]] as const) {
@@ -67,12 +68,12 @@ export function cacheInfo(p: Project) {
   const detail = (a: string) => ({ ...sum(area(a)), referenced: sum(area(a).filter((e) => e.referenced)),
     oldest_days: area(a).length ? +((Date.now() - Math.min(...area(a).map((e) => e.mtime))) / 864e5).toFixed(2) : null });
   // render scratch dirs: not pruned by size or age (a render may be using them); `cache prune` and each render or prepare remove those of a process that is gone (sweepStale), so they are counted apart from `total`
-  const tmpDir = join(p.root, ".agentcut", "tmp"), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
+  const tmpDir = scratchRoot(p.root), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
   return { project: p.root, total: sum(es), cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) } };
 }
 
 /** "7d", "12h", "30m", "90s" or plain seconds -> ms */
-export function parseAge(v: string | number): number {
+function parseAge(v: string | number): number {
   const m = /^(\d+(?:\.\d+)?)\s*(d|h|m|s)?$/.exec(String(v).trim());
   if (!m) throw new EditError(`bad age '${v}'`, "bad_value", "use e.g. 7d, 12h, 30m, 90s or seconds");
   return Number(m[1]) * { d: 864e5, h: 36e5, m: 6e4, s: 1e3 }[(m[2] ?? "s") as "d"];
@@ -86,8 +87,6 @@ function contained(e: Pick<Entry, "root" | "path">) {
   return true;
 }
 
-const PART_FILE = /\.part-(\d+)-/;                // safe-write.ts tmpSibling: <name>.part-<pid>-<rand><ext>
-const SCRATCH_TMP = /^(?:render|upload)-(\d+)-[A-Za-z0-9]{6}$/; // encode.ts renderTmp and ui.ts upload: <kind>-<pid>-<mkdtemp suffix>
 
 /** Remove what a dead process left behind (SIGKILL, crash, power loss; catchable stops clean up after themselves), run at the
  *  start of prepare, of render and of cache prune. Deletes only (a) `.part-<pid>-` files in the project cache dir and (b) `render-<pid>-xxxxxx` and `upload-<pid>-xxxxxx`
@@ -112,13 +111,13 @@ export function sweepStale(p: Project) {
   }, undefined);
   const cache = cacheDir(p.root), cacheRoot = plain(cache);
   if (cacheRoot) for (const d of list(cache)) { // the cache dir is flat: direct children only, regular files only
-    const m = PART_FILE.exec(d.name);
-    if (d.isFile() && m && !alive(Number(m[1]))) rm({ root: cacheRoot, path: join(cache, d.name) }, false);
+    const pid = partPid(d.name);
+    if (d.isFile() && pid !== null && !alive(pid)) rm({ root: cacheRoot, path: join(cache, d.name) }, false);
   }
-  const tmp = join(p.root, ".agentcut", "tmp"), tmpRoot = plain(tmp);
+  const tmp = scratchRoot(p.root), tmpRoot = plain(tmp);
   if (tmpRoot) for (const d of list(tmp)) {
-    const m = SCRATCH_TMP.exec(d.name);
-    if (d.isDirectory() && m && !alive(Number(m[1]))) rm({ root: tmpRoot, path: join(tmp, d.name) }, true);
+    const pid = scratchPid(d.name);
+    if (d.isDirectory() && pid !== null && !alive(pid)) rm({ root: tmpRoot, path: join(tmp, d.name) }, true);
   }
   return sum(swept);
 }

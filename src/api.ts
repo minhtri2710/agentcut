@@ -4,6 +4,7 @@ import * as AN from "./analyze.ts";
 import * as AFX from "./audiofx.ts";
 import { loadCanvas } from "./canvas.ts";
 import * as FB from "./feedback.ts";
+import * as FMT from "./formats.ts";
 import { fontsKnown, listFonts, needsProbe } from "./fonts.ts";
 import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, renderCachedFrame } from "./frame-cache.ts";
 import { LOOKS } from "./color.ts";
@@ -195,7 +196,9 @@ export async function validate(project?: string) {
 }
 
 const stillFmt = (out: string) => (/\.png$/i.test(out) ? "png" : "jpeg");
-const outPath = (p: Project, out: string | undefined, dflt: string) => (out ? (isAbsolute(out) ? out : presolve(out)) : join(p.root, dflt));
+/** A caller's output path: an absolute one as given (the OS resolves its symlinks before any ".."), a relative one against the working directory. */
+const given = (out: string) => (isAbsolute(out) ? out : presolve(out));
+const outPath = (p: Project, out: string | undefined, dflt: string) => (out ? given(out) : join(p.root, dflt));
 
 /** Output scale: a finite number in (0, 4]; `undefined` takes `dflt`. Frames, sheets, scopes and renders share it. */
 const scaleOf = (v: number | undefined, dflt: number) => {
@@ -229,7 +232,7 @@ export async function frameImage(project: string | undefined, t: number | string
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
-  return { t: tt, revision: tl.revision, data: await renderFrame(drawable(p, tl), p.root, tt, scaleOf(o.scale, 0.5), !!o.guides, o.format ?? "jpeg") };
+  return { t: tt, revision: tl.revision, data: (await renderFrame(drawable(p, tl), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
 }
 
 export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean } = {}) {
@@ -244,7 +247,7 @@ export async function frame(project: string | undefined, t: number | string, o: 
  *  (a clip placed by a position preset or a % has no px the page can compute: the box depends on the rendered size). */
 export async function placedAt(project: string | undefined, id: string, tl: number) {
   const p = openProject(project), tl0 = p.load(), { Renderer } = await renderMod();
-  const r = new Renderer(p.absolutized(tl0), p.root, 1); // full scale: the centre is exact to the project pixel
+  const r = new Renderer(p.absolutized(tl0), 1); // full scale: the centre is exact to the project pixel
   try {
     const at = await r.placedCentre(id, Math.max(0, tl));
     if (!at) throw new M.EditError(`clip '${id}' is not drawn at ${tl} s of it`, "not_found", "pick a visual clip on a visible track, inside its length");
@@ -261,7 +264,7 @@ export async function scopes(project: string | undefined, t: number | string, o:
   const { renderFrame } = await renderMod();
   const out = outPath(p, o.out, `previews/scopes-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   refuseSource(p.root, tl, out);
-  const png = await renderFrame(drawable(p, tl), p.root, tt, scaleOf(o.scale, 0.5), false, "png");
+  const { data: png } = await renderFrame(drawable(p, tl), tt, scaleOf(o.scale, 0.5), "png");
   const res = { t: tt, ...(await frameScopes(png, out, p.root, o.signal)) };
   CACHE.capPreviews(p, out);
   return res;
@@ -288,7 +291,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   else { const n = Math.max(1, o.count ?? 12); ts = Array.from({ length: n }, (_, i) => +((T * (i + 0.5)) / n).toFixed(3)); }
   const { contactSheet } = await renderMod();
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
-  const png = await contactSheet(drawable(p, tl), p.root, ts, o.cols ?? 4, o.tileWidth ?? 320, !!o.guides, stillFmt(out));
+  const png = await contactSheet(drawable(p, tl), ts, o.cols ?? 4, o.tileWidth ?? 320, !!o.guides, stillFmt(out));
   writeOut(p, out, png);
   return { image: out, times: ts, duration: T };
 }
@@ -305,7 +308,7 @@ export async function audioCheck(project: string | undefined, o: { source?: stri
   const res = await inspectAudio(p && tl ? attachStems(p.absolutized(tl), p.root) : null, {
     source: o.source ? presolve(o.source) : undefined, spectrogram: o.spectrogram, width: o.width, minSilence: o.minSilence, signal: o.signal,
     start: o.start !== undefined ? M.parseTime(o.start) : undefined, end: o.end !== undefined ? M.parseTime(o.end) : undefined });
-  const out = o.out ? (isAbsolute(o.out) ? o.out : presolve(o.out)) : p ? join(p.root, `previews/audio-${Date.now()}.png`) : presolve(`${o.source}.audio.png`);
+  const out = o.out ? given(o.out) : p ? join(p.root, `previews/audio-${Date.now()}.png`) : presolve(`${o.source}.audio.png`);
   writeOut(p, out, res.image);
   const { image, ...rest } = res;
   return { image: out, ...rest };
@@ -324,8 +327,8 @@ export async function motion(project: string | undefined, o: { start?: number | 
   const windows = o.start !== undefined || o.end !== undefined
     ? [{ label: "range", start: M.parseTime(o.start ?? 0), end: o.end !== undefined ? M.parseTime(o.end) : M.totalDuration(at) }]
     : transitionWindows(at, o.pad ?? 0.15);
-  const r = await motionStrips(at, p.root, windows, { frames: o.frames, tileWidth: o.tileWidth });
-  const base = o.out ? (isAbsolute(o.out) ? o.out : presolve(o.out)) : join(p.root, `previews/motion-${Date.now()}.jpg`);
+  const r = await motionStrips(at, windows, { frames: o.frames, tileWidth: o.tileWidth });
+  const base = outPath(p, o.out, `previews/motion-${Date.now()}.jpg`);
   const images = r.images.map((buf, i) => {
     const f = i ? base.replace(/(\.[^.]+)?$/, `-${i + 1}$1`) : base;
     writeOut(p, f, buf);
@@ -349,8 +352,6 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   return rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues });
 }
 
-const INTERCHANGE: Record<string, "fcpxml" | "otio"> = { ".fcpxml": "fcpxml", ".otio": "otio" };
-
 /** Hand the edit to a human editor: FCPXML (Final Cut Pro) or OpenTimelineIO (DaVinci Resolve, Premiere, Avid...). */
 export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string } = {}) {
   const p = openProject(project);
@@ -358,9 +359,9 @@ export async function exportTimeline(project: string | undefined, o: { format?: 
   p.requireValid(tl);
   const ext = o.out ? extname(o.out).toLowerCase() : "";
   // an explicit format is the caller's word whatever the file is called; the extension alone must name one (no silent fcpxml)
-  const format = (o.format ?? (o.out ? INTERCHANGE[ext] : "fcpxml") ?? "").toLowerCase();
-  if (format !== "fcpxml" && format !== "otio") throw new M.EditError(`unknown interchange format '${o.format ?? (ext || o.out)}'`, "bad_format", "use .fcpxml (Final Cut Pro) or .otio (DaVinci Resolve / Premiere / Avid), or pass format fcpxml|otio with the output");
-  const out = o.out ? (isAbsolute(o.out) ? o.out : presolve(o.out)) : p.defaultOutput(`.${format}`);
+  const format = (o.format ?? (o.out ? FMT.formatOfExt(FMT.INTERCHANGE_FORMATS, ext) : "fcpxml") ?? "").toLowerCase() as FMT.InterchangeFormat;
+  if (!own(FMT.INTERCHANGE_FORMATS, format)) throw new M.EditError(`unknown interchange format '${o.format ?? (ext || o.out)}'`, "bad_format", `use ${FMT.interchangeDoc(" or ")}, or pass format ${FMT.INTERCHANGE_NAMES.join("|")} with the output`);
+  const out = o.out ? given(o.out) : p.defaultOutput(FMT.INTERCHANGE_FORMATS[format].ext);
   try {
     const { exportTimeline: ex } = await import("./export.ts");
     return ex(p.absolutized(M.resolve(tl)), format, out, p.root);
@@ -374,11 +375,11 @@ export function exportCaptions(project: string | undefined, o: { out?: string; f
   p.requireValid(tl);
   const ext = o.out ? extname(o.out).toLowerCase() : "";
   // an explicit format is the caller's word and names the content whatever the file is called; the extension alone must be one we know
-  const format = (o.format ?? (o.out ? SUB.SUB_FORMATS[ext] : "srt") ?? "").toLowerCase();
-  if (format !== "srt" && format !== "vtt") throw new M.EditError(`unknown subtitle format '${o.format ?? (ext || o.out)}'`, "bad_format", "use .srt or .vtt, or pass format srt|vtt with the output");
+  const format = (o.format ?? (o.out ? FMT.formatOfExt(FMT.SUB_FORMATS, ext) : "srt") ?? "").toLowerCase() as FMT.SubFormat;
+  if (!own(FMT.SUB_FORMATS, format)) throw new M.EditError(`unknown subtitle format '${o.format ?? (ext || o.out)}'`, "bad_format", `use ${FMT.extsOf(FMT.SUB_FORMATS, " or ")}, or pass format ${FMT.SUB_NAMES.join("|")} with the output`);
   const cues = SUB.captionCues(p.absolutized(M.resolve(tl)), o.ids);
   if (!cues.length) throw new M.EditError(o.ids ? `no caption cues in ${o.ids.join(", ")}` : "the timeline has no captions clips", "empty", "add captions first: add_captions words=[...] | srt=... | transcribe=...");
-  const out = o.out ? presolve(o.out) : p.defaultOutput(`.${format}`);
+  const out = o.out ? presolve(o.out) : p.defaultOutput(FMT.SUB_FORMATS[format].ext);
   try {
     refuseSource(p.root, tl, out);
     writeFile(out, SUB.formatCues(cues, format), p.root);
@@ -395,16 +396,16 @@ async function renderStill(project: string | undefined, out: string, o: { start?
   const ext = extname(out).toLowerCase();
   if (o.codec && o.codec.toLowerCase() !== "auto") throw new M.EditError(`codec '${o.codec}' doesn't apply to ${ext}`, "bad_codec", "omit codec for a still image, or render a video");
   if (o.end !== undefined) throw new M.EditError(`end doesn't apply to ${ext}: a still renders one frame at start`, "bad_value", "omit end, or render a video");
-  if (o.subtitles) throw new M.EditError(`subtitles don't apply to ${ext}`, "bad_value", "omit subtitles, or render .mp4/.mov/.mkv/.webm");
+  if (o.subtitles) throw new M.EditError(`subtitles don't apply to ${ext}`, "bad_value", `omit subtitles, or render ${FMT.SUBTITLED.join("/")}`);
   const t = M.frameTime(tl, o.start ?? 0, "start");
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }
   const at = drawable(p, tl);
-  const { stillFrame } = await renderMod();
+  const { renderFrame } = await renderMod();
   const { ALPHA_ON_OPAQUE, isTransparent, flattenIfOpaque } = await import("./encode.ts");
   const transparent = isTransparent(tl);
   const alpha = o.alpha ?? transparent;
-  const img = await stillFrame(flattenIfOpaque(at, alpha), p.root, t, scale, ext === ".png" ? "png" : quality === "high" ? "webp_lossless" : "webp");
+  const img = await renderFrame(flattenIfOpaque(at, alpha), t, scale, ext === ".png" ? "png" : quality === "high" ? "webp_lossless" : "webp");
   o.signal?.throwIfAborted();
   writeOut(p, out, img.data);
   const warnings = [...(alpha && !transparent ? [ALPHA_ON_OPAQUE] : []), ...M.colourWarnings(tl)];
@@ -417,20 +418,19 @@ export async function render(project: string | undefined, o: {
   /** abort the render (MCP shutdown): children are stopped, temp files removed, the call rejects with signal.reason */
   signal?: AbortSignal;
 } = {}) {
-  if (o.quality !== undefined) {
-    const { QUALITY } = await import("./encode.ts");
-    if (!own(QUALITY, o.quality)) throw new M.EditError(`unknown quality '${o.quality}'`, "bad_value", `quality is one of ${Object.keys(QUALITY).join(", ")}`);
-  }
-  if (o.out && INTERCHANGE[extname(o.out).toLowerCase()]) return exportTimeline(project, { out: o.out });
-  if (o.out && SUB.SUB_FORMATS[extname(o.out).toLowerCase()]) return exportCaptions(project, { out: o.out });
-  if (o.out && /^\.(png|webp)$/.test(extname(o.out).toLowerCase())) return renderStill(project, isAbsolute(o.out) ? o.out : presolve(o.out), o);
+  if (o.quality !== undefined && !own(FMT.QUALITY, o.quality))
+    throw new M.EditError(`unknown quality '${o.quality}'`, "bad_value", `quality is one of ${FMT.QUALITIES.join(", ")}`);
+  const ext = o.out ? extname(o.out).toLowerCase() : "";
+  if (FMT.formatOfExt(FMT.INTERCHANGE_FORMATS, ext)) return exportTimeline(project, { out: o.out });
+  if (FMT.formatOfExt(FMT.SUB_FORMATS, ext)) return exportCaptions(project, { out: o.out });
+  if (o.out && FMT.STILL_FORMATS.includes(ext)) return renderStill(project, given(o.out), o);
   const p = openProject(project);
   CACHE.sweepStale(p);
   const tl = p.load();
   p.requireValid(tl);
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }
-  const out = o.out ? (isAbsolute(o.out) ? o.out : presolve(o.out)) : p.defaultOutput(".mp4", o.draft ? "draft" : "");
+  const out = o.out ? given(o.out) : p.defaultOutput(".mp4", o.draft ? "draft" : "");
   try {
     const start = M.parseTime(o.start ?? 0);
     let cues: SUB.Cue[] = [];
@@ -440,9 +440,9 @@ export async function render(project: string | undefined, o: {
       if (!cues.length) throw new M.EditError("subtitles=true but the timeline has no captions clips", "empty", "add captions first, or drop subtitles");
     }
     const { contactSheet, draftSheet } = await renderMod();
-    const { renderVideo, AUDIO_FORMATS } = await import("./encode.ts");
+    const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
-    const res: M.Dict = await renderVideo(AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
+    const res: M.Dict = await renderVideo(FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
     });
@@ -466,7 +466,7 @@ export async function render(project: string | undefined, o: {
     if (!o.draft) await qa;
     FB.recordEvent({ type: "render", speed_x: res.speed_x, frames: res.frames, width: res.width, height: res.height, workers: res.workers,
       encoder: res.encoder, seconds: res.render_seconds, layers: tl.tracks.reduce((n, t) => n + t.clips.length, 0),
-      effects: tl.tracks.some((t) => t.clips.some((c) => c.effects?.length || c.mask || c.fit === "blur")) });
+      effects: tl.tracks.some((t) => t.clips.some((c) => c.effects?.length || c.mask || c.fit === "blur")) } satisfies FB.RenderEvent);
     if (o.sheet !== false && res.codec !== "gif") {
       const skipped = "skipped: cancelled after the output was written";
       const loud = res.has_audio && !o.signal?.aborted ? AN.loudness(out, o.signal) : undefined;
@@ -476,7 +476,7 @@ export async function render(project: string | undefined, o: {
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
         const png = o.draft && !res.alpha
           ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
-          : await contactSheet(drawable(p, tl), p.root, ts, 4, 300);
+          : await contactSheet(drawable(p, tl), ts, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
@@ -511,11 +511,11 @@ export function capabilities() {
     text_presets: pick(TEXT_PRESETS), caption_presets: pick(CAPTION_PRESETS),
     templates: Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }])),
     canvas_presets: Object.fromEntries(Object.entries(M.PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])),
-    output_formats: [".mp4 (H.264; codec=hevc for H.265)", ".mov (ProRes 422; codec=prores_4444 keeps alpha)", ".webm (VP9, alpha ok)", ".mkv", ".gif",
-      ".wav/.mp3/.m4a/.aac/.flac (audio only)",
-      ".png / .webp (one still frame at start; alpha kept with a transparent background; webp lossless at quality=high; no end, sheet or loudness)", ".fcpxml (Final Cut Pro project)", ".otio (OpenTimelineIO: Resolve, Premiere, Avid)"],
-    render_codecs: ["auto", "h264", "hevc", "prores", "prores_4444", "vp9"],
-    subtitle_formats: [".srt", ".vtt (export_captions)", "render subtitles=true: soft track in .mp4/.mov (mov_text), .mkv (srt), .webm (webvtt)"],
+    output_formats: [...FMT.videoFormatsList(), FMT.GIF,
+      `${Object.keys(FMT.AUDIO_FORMATS).join("/")} (audio only)`,
+      `${FMT.STILL_FORMATS.join(" / ")} (one still frame at start; alpha kept with a transparent background; webp lossless at quality=high; no end, sheet or loudness)`, ...FMT.INTERCHANGE_NAMES.map((k) => `${FMT.INTERCHANGE_FORMATS[k].ext} (${FMT.INTERCHANGE_FORMATS[k].doc} project)`)],
+    render_codecs: FMT.CODEC_NAMES,
+    subtitle_formats: [`${FMT.extsOf(FMT.SUB_FORMATS, " / ")} (export_captions)`, `render subtitles=true: soft track in ${FMT.subtitlesDoc()}`],
     audio_fx: { ...AFX.AUDIO_FX_DOC, eq_presets: AFX.EQ_PRESETS, eq_bands: Object.fromEntries(Object.entries(AFX.EQ_BANDS).map(([k, v]) => [k, v.doc])), compressor_presets: AFX.COMPRESSORS },
     matte_models: M.MATTE_MODELS.map((name) => ({ name, approx_mb: M.MATTE_MB[name], cached: modelCached(name), ...(M.MATTE_PINS[name].licence && { licence: M.MATTE_PINS[name].licence }) })),
     engines: { transcribe: AN.transcribeEngine(), tts: AN.ttsProviders(), vision: visionEngine() },
@@ -537,6 +537,11 @@ async function tts(text: string | undefined, out: string | undefined, voice?: st
   const path = presolve(out);
   if (p) refuseSource(p.root, p.load(), path);
   return AN.tts(text, path, voice, rate, p?.root, signal);
+}
+/** A beats result cut to its first `max` beats for display, flagged truncated; `count` keeps the analysed number (ops.ts beatsFile refuses a cut list by it).
+ *  Each surface picks the size: the CLI prints 64 unless --full (its output is piped to a beats.json), MCP returns max_beats (128 unless given). */
+export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & { truncated?: true } {
+  return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.beats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
   subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };

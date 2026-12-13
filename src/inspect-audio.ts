@@ -11,7 +11,7 @@ import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
 import { own } from "./own.ts";
 import { removeTemp } from "./safe-write.ts";
-import { type Clip, clipEnd, clipStart, type Dict, EditError, resolve, type Timeline, totalDuration } from "./model.ts";
+import { type Clip, clipEnd, clipStart, type Dict, EditError, isSpeech, resolve, type Role, type Timeline, totalDuration } from "./model.ts";
 
 const WIN = 0.02; // analysis window (s)
 const DUCK_MARGIN_DB = 6; // music_not_ducked fires when music power is within this many dB of the voice power
@@ -76,7 +76,7 @@ async function toWav(src: string, out: string, sr: number, signal?: AbortSignal)
   if (r.status !== 0) throw new EditError(`cannot decode audio from ${src}: ${r.stderr.slice(-300)}`, "decode_failed", "is it a media file with an audio stream?");
 }
 
-export interface AudioCheckOpts { source?: string; spectrogram?: boolean; start?: number; end?: number; width?: number; minSilence?: number; signal?: AbortSignal }
+interface AudioCheckOpts { source?: string; spectrogram?: boolean; start?: number; end?: number; width?: number; minSilence?: number; signal?: AbortSignal }
 
 /** tl must be absolutized. Returns the encoded image (PNG) + findings. */
 export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) {
@@ -141,7 +141,7 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
     // do not drag the voice level down and a quiet clip is judged by its own level. Levels are power means (then dB) over speech windows only, never a mean of dB values,
     // taken locally (+-DUCK_NEIGHBOURHOOD_S) so a short loud stretch of music is not averaged away inside long narration. A run (>= 0.5 s, gaps <= 0.3 s) of speech windows whose
     // local music power is within 6 dB of the local voice power is a finding; its levels and hint come from the run's own speech windows.
-    const voice = lanes.filter((l) => l.role === "voice" || l.role === "dialogue"), music = lanes.filter((l) => l.role === "music");
+    const voice = lanes.filter((l) => isSpeech(l.role)), music = lanes.filter((l) => l.role === "music");
     if (voice.length && music.length) {
       const n = Math.min(...[...voice, ...music].map((l) => l.rms.length));
       const comb = (ls: Lane[]) => Float64Array.from({ length: n }, (_, k) => ls.reduce((s, l) => s + l.rms[k] ** 2, 0));
@@ -187,7 +187,7 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
   } finally { await removeTemp(tmp); }
 }
 
-const COL: Record<string, string> = { voice: "#4fc3f7", dialogue: "#4fc3f7", music: "#ba68c8", sfx: "#ffb74d" };
+const COL: Partial<Record<Role, string>> = { voice: "#4fc3f7", dialogue: "#4fc3f7", music: "#ba68c8", sfx: "#ffb74d" };
 const FIND: Record<string, string> = { clipping: "#ff1744", over: "#ff9100", silence: "#9e9e9e", cut_off: "#ff9100", music_not_ducked: "#e040fb" };
 
 async function draw(a: { lanes: Lane[]; mix: Win; findings: Dict[]; markers: Dict[]; cuts: number[];

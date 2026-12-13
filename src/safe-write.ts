@@ -7,11 +7,12 @@
 // A refused path is an EditError "unsafe_path"; there is no fallback to a plain write. Lock and project files are created with a hard
 // link, so a volume without hard links is refused with "unsupported_fs".
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
 import { notice } from "./notice.ts";
+import { alive } from "./reaper.ts";
 
 const refuse = (what: string) => new EditError(`${what} is not a plain directory or file here (symlink or link?)`, "unsafe_path",
   "AgentCut never writes through symlinks or hard links: replace it with a real directory (or file)");
@@ -104,7 +105,7 @@ export function ensureRoot(root: string) {
 }
 
 /** A new name next to `file`, `<name>.part-<pid>-<rand><ext>` (the extension is kept so ffmpeg picks the muxer; cache.ts treats
- *  `.part-<pid>-` as in flight while the pid lives). Nothing exists at it. */
+ *  `.part-<pid>-` as in flight while the pid lives: partPid). Nothing exists at it. */
 const nameBeside = (file: string) => { const ext = extname(file); return `${file.slice(0, file.length - ext.length)}.part-${process.pid}-${randomBytes(6).toString("hex")}${ext}`; };
 
 /** A new name for something an external program (ffmpeg, the vision helper) writes before `commit`; the directory is ensured first. */
@@ -116,17 +117,45 @@ export function tmpSibling(file: string, base?: string): string {
 /** Short tag of this machine in the part files it writes: a pid means nothing on another machine that shares the output folder. */
 export const HOST_TAG = createHash("sha1").update(hostname()).digest("hex").slice(0, 8);
 
-/** tmpSibling for an output file that a later render sweeps after a crash (encode.ts sweepParts): `<name>.part-<pid>-<HOST_TAG>-<12 hex><ext>`,
+/** tmpSibling for an output file that a later write of it sweeps after a crash (sweepDeadParts): `<name>.part-<pid>-<HOST_TAG>-<12 hex><ext>`,
  *  HOST_TAG before the random part. */
 export function partSibling(file: string, base?: string): string {
   const p = tmpSibling(file, base), cut = p.length - extname(file).length - 13;
   return `${p.slice(0, cut)}-${HOST_TAG}${p.slice(cut)}`;
 }
 
+/** The pid in a name tmpSibling or partSibling made, or null for any other name. */
+export const partPid = (name: string) => { const m = /\.part-(\d+)-/.exec(name); return m ? Number(m[1]) : null; };
+
+const escapeRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Remove the part files a dead process of this machine left beside `file` (SIGKILL, power loss, a second signal that skipped its cleanup). Only the exact
+ *  names partSibling makes for `file` (untagged names and other machines' tags stay: a shared folder may hold their live writes), as direct regular-file
+ *  children of its directory (links are not files here), whose pid is provably gone (`alive`). Housekeeping: it never throws. */
+export function sweepDeadParts(file: string) {
+  const ext = extname(file), dir = dirname(file);
+  const re = new RegExp(`^${escapeRe(basename(file, ext))}\\.part-(\\d+)-${HOST_TAG}-[0-9a-f]{12}${escapeRe(ext)}$`);
+  try {
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      const m = re.exec(d.name);
+      if (d.isFile() && m && !alive(Number(m[1]))) rmSync(join(dir, d.name), { force: true });
+    }
+  } catch { /* no directory yet, or busy: the next write sweeps */ }
+}
+
+/** The scratch folders of a project, `<project>/.agentcut/tmp/<kind>-<pid>-<mkdtemp suffix>/`: a render's (or a library preview's) and an upload's.
+ *  cache.ts sweepStale removes one whose pid is gone (scratchPid). */
+const SCRATCH_KINDS = ["render", "upload"] as const;
+export const scratchRoot = (root: string) => join(root, ".agentcut", "tmp");
+/** A new scratch folder of `kind` under project `root` (the tmp folder is ensured first). */
+export const scratchDir = (root: string, kind: (typeof SCRATCH_KINDS)[number]) => mkdtempSync(join(ensureDir(root, scratchRoot(root)), `${kind}-${process.pid}-`));
+const SCRATCH_NAME = new RegExp(`^(?:${SCRATCH_KINDS.join("|")})-(\\d+)-[A-Za-z0-9]{6}$`);
+/** The pid in a name scratchDir made, or null for any other name. */
+export const scratchPid = (name: string) => { const m = SCRATCH_NAME.exec(name); return m ? Number(m[1]) : null; };
+
 /** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
  *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
  *  that is retried for about 1.5 s. One it gives up on is named on stderr (notice: never blocks, never ends the process). A project's render and
- *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, encode.ts sweepParts); others stay where they are. */
+ *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, sweepDeadParts); others stay where they are. */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
     try { rmSync(path, { recursive: true, force: true }); live.delete(path); return; }
@@ -148,7 +177,7 @@ const live = new Set<string>();
 export function liveTemp(path: string): string { live.add(path); return path; }
 /** Remove every listed temp now, synchronously, for a process about to exit. On Windows a file a just-killed child
  *  held can stay busy for a moment: that is retried while Date.now() is before `until` (whileHeld); one still held is named on stderr and left
- *  to the next render's sweep (sweepParts, cache.ts sweepStale), by the dead pid in its name. */
+ *  to the next render's sweep (sweepDeadParts, cache.ts sweepStale), by the dead pid in its name. */
 export function removeLiveTemps(until: number) {
   for (const path of live) {
     try { whileHeld(() => rmSync(path, { recursive: true, force: true }), until, IN_USE_CODES); }
@@ -164,6 +193,8 @@ export const IN_USE_WAIT_MS = 5000;
 /** The errors Windows gives for a file another process holds open without delete sharing. */
 export const IN_USE_CODES: readonly string[] = ["EPERM", "EBUSY", "EACCES"];
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+/** Block this thread for `ms` (a short wait inside a synchronous retry loop). */
+export const sleepSync = (ms: number) => { Atomics.wait(SLEEP, 0, 0, ms); };
 
 /** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
  *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */
@@ -172,7 +203,7 @@ export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[
     try { return fn(); }
     catch (e: any) {
       if (process.platform !== "win32" || !codes.includes(e?.code) || Date.now() >= until) throw e;
-      Atomics.wait(SLEEP, 0, 0, wait);
+      sleepSync(wait);
     }
   }
 }
@@ -245,7 +276,7 @@ function dropTemp(path: string) {
         notice(`agentcut: could not remove the temp ${path} (${e.code ?? e.message}); delete it once nothing uses it`);
         return;
       }
-      Atomics.wait(SLEEP, 0, 0, wait);
+      sleepSync(wait);
     }
   }
 }

@@ -3,13 +3,13 @@
 // Run: bun tests/frames.ts [--keep]          (needs ffmpeg and ffprobe on PATH)
 import { type Canvas, createCanvas } from "@napi-rs/canvas";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyMask, scratch, shapePath } from "../src/effects.ts";
-import { check, failures, ff, removeTmp } from "./harness.ts";
+import { PROBE_FACTS } from "../src/validate.ts";
+import { check, failures, ff, makeTmp, probeValue, removeTmp } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-frames-"));
+const tmp = makeTmp("frames");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the api
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -252,14 +252,14 @@ const exited = (p: any) => !!p && (p.exitCode !== null || p.signalCode !== null)
   const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
   const P = join(tmp, "close-layer"), made = api.create(P, { width: W, height: H, fps: 30 });
   await api.apply(P, [{ op: "add_clip", track: "main", src: v24.plain, duration: 1 }, { op: "add_clip", track: "text", text: "after", at: 1, duration: 3 }], { revision: made.revision });
-  const pj = new Project(P), R = new Renderer(pj.absolutized(resolve(pj.load())), pj.root, 1);
+  const pj = new Project(P), R = new Renderer(pj.absolutized(resolve(pj.load())), 1);
   await R.frame(0.5);
   const video = R.layers.find((L) => L.type === "video") as any, dec = video?.src?.proc;
   await R.frame(2.5); // more than 1 s past the video's end: the render loop closes its layer without waiting
   await R.close();
   check("a renderer's close() resolves only after the decoder of a layer the render loop already closed has exited", exited(dec), { pid: dec?.pid, exit: dec?.exitCode, signal: dec?.signalCode });
   // an aborted render closes its renderer while a frame may still be drawn: that frame starts no decoder afterwards
-  const R2 = new Renderer(pj.absolutized(resolve(pj.load())), pj.root, 1);
+  const R2 = new Renderer(pj.absolutized(resolve(pj.load())), 1);
   await R2.close();
   const late = await R2.frame(0.5).then(() => null, (e: Error) => e.message);
   const v2 = R2.layers.find((L) => L.type === "video") as any;
@@ -310,8 +310,8 @@ row("video that starts 2 s after the sound, with the in-point in the empty stret
   row("a loop over a video-only avi whose picture starts at 1.4 s: fresh, streamed and the rule agree across the wrap", await sweep("loop-avi-v", aviVideoLate, 25, [0, 0.9], [0, 0.5], [0, 1, 134, 135, 136, 137, 138, 170, 171, 172, 270, 271], { loop: true }));
   const a = (await api.probe(aviLate)), vo = (await api.probe(aviVideoLate)), pl = (await api.probe(aviPlain)), last = timingOf(aviVideoLate).pts.length - 1;
   const close = (x: number, want: number) => Math.abs(x - want) < 0.01;
-  const formatLen = (f: string) => Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout);
-  const pictureLen = (f: string) => Number(spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout); // the unshifted file's own picture length: the avi header's, which counts a frame more than the file holds when it has sound
+  const formatLen = (f: string) => Number(probeValue(f, "format=duration"));
+  const pictureLen = (f: string) => Number(probeValue(f, "stream=duration", { stream: "v:0" })); // the unshifted file's own picture length: the avi header's, which counts a frame more than the file holds when it has sound
   check("the probe reads an avi's picture start from its first packet: the container keeps the start ffmpeg applies, the picture starts 1.4 s in and the length counts from there; an avi with no shift is unchanged",
     a.container_start === 0 && close(a.video_start, 1.4) && close(a.duration, 1.4 + pictureLen(aviPlain)) && vo.container_start === 0 && close(vo.video_start, 1.4) && close(vo.duration, 1.4 + pictureLen(aviVideo))
     && pl.container_start === 0 && pl.video_start === 0 && Math.abs(pl.duration - formatLen(aviPlain)) < 0.001, [a, vo, pl].map((i) => [i.duration, i.container_start, i.video_start]).concat([[pictureLen(aviPlain), pictureLen(aviVideo), formatLen(aviPlain)]])); // an unshifted avi records the length ffprobe gives (the sound encoder varies it between runs)
@@ -394,7 +394,7 @@ row("a looping GIF is accepted and its frames follow the rule across a wrap", aw
   }
   { // a picture whose length is not a whole millisecond (7 frames at 29.97 fps: 7 x 1001/30000 = 0.2335667 s): the record keeps it to the microsecond, and a read that starts in a late pass shows the frame the exact period gives
     const f7 = make("ntsc7.mp4", "30000/1001", 1, [...X264, "-frames:v", "7"]);
-    const exact = Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f7], { encoding: "utf8" }).stdout);
+    const exact = Number(probeValue(f7, "format=duration"));
     const tick = 1001 / 30000, D7 = 7 * tick;
     /** The frame slot k shows by the exact period and frame times (this fixture's frames are i ticks apart); the file's own timestamps are printed to 6 digits, which drifts past a near-tie after tens of passes. */
     const exactFrame = (k: number) => {
@@ -507,10 +507,10 @@ console.log("exports, validation and relinking");
 
   const fixed = JSON.parse(readFileSync(join(P, "project.json"), "utf8"));
   const ids = Object.keys(fixed.assets), first = ids[0];
-  for (const k of ["container_start", "video_start", "format", "reorder", "color_space", "color_primaries", "color_transfer"]) delete fixed.assets[first][k];
+  for (const k of PROBE_FACTS) delete fixed.assets[first][k];
   writeFileSync(join(P, "project.json"), JSON.stringify(fixed, null, 2));
   const bare: any = await api.validate(P);
-  check("a video asset without the probe fields is a validation error that names them and points at relink_asset", !bare.valid && /container_start, video_start, format, reorder, color_space, color_primaries, color_transfer/.test(JSON.stringify(bare)) && /relink_asset id=\S+ path=/.test(JSON.stringify(bare)), bare);
+  check("a video asset without the probe fields is a validation error that names them and points at relink_asset", !bare.valid && JSON.stringify(bare).includes(PROBE_FACTS.join(", ")) && /relink_asset id=\S+ path=/.test(JSON.stringify(bare)), bare);
   const rendered = await api.render(P, { out: join(tmp, "bare.mp4"), sheet: false }).then(() => "rendered", (e: any) => e?.code ?? String(e));
   check("and it does not render", rendered !== "rendered", rendered);
   const again: any = JSON.parse(readFileSync(join(P, "project.json"), "utf8")).assets[first];

@@ -2,12 +2,11 @@
 // Run: bun tests/color-tts.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, probeValue, removeTmp } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-colortts-"));
+const tmp = makeTmp("colortts");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 for (const k of ["AGENTCUT_TTS_PROVIDER", "AGENTCUT_TTS_URL", "AGENTCUT_TTS_KEY", "AGENTCUT_TTS_MODEL", "AGENTCUT_TTS_VOICE", "AGENTCUT_PIPER_MODEL"]) delete process.env[k];
@@ -323,7 +322,7 @@ try {
   const req = JSON.parse(readFileSync(reqLog, "utf8").trim().split("\n").pop()!);
   check("POST /v1/audio/speech with bearer key + json", req.method === "POST" && req.url === "/v1/audio/speech" && req.auth === `Bearer ${KEY}` && req.type === "application/json", req);
   check("request body", JSON.stringify(req.body) === JSON.stringify({ model: "tts-test", input: "Xin chào", voice: "shimmer", response_format: "wav", speed: 1 }), req.body);
-  check("reply converted to 48 kHz stereo", r.provider === "openai" && Math.abs(r.duration - 0.7) < 0.05 && /48000/.test(spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0", out], { encoding: "utf8" }).stdout), r);
+  check("reply converted to 48 kHz stereo", r.provider === "openai" && Math.abs(r.duration - 0.7) < 0.05 && /48000/.test(probeValue(out, "stream=sample_rate,channels")), r);
   const lv = api.voices();
   check("voices lists openai as available with key status only", lv.providers.find((p: any) => p.name === "openai")?.available === true && lv.voices.some((v: any) => v.name === "openai:nova") && !JSON.stringify(lv).includes(KEY));
   await applyLatest(P, [{ op: "add_voiceover", text: "hello", voice: "openai:alloy" }]);
@@ -421,7 +420,7 @@ process.exit((await import("node:child_process")).spawnSync("ffmpeg", ["-v", "er
       check("piper: sentences are contiguous, follow each part's length and sum to the file duration (1 frame)",
         ss.length === 3 && ss[0].start === 0 && ss.every((s: any, i: number) => i === 0 || s.start === ss[i - 1].end) && Math.abs(ss[2].end - r.duration) < 1 / 30
         && [1.5, 1, 2].every((d, i) => Math.abs(ss[i].end - ss[i].start - d) < 0.05) && ss.map((s: any) => s.text).join(" ") === text, { ss, d: r.duration });
-      check("piper: the joined file is 48 kHz stereo", /48000,2/.test(spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0", join(tmp, "ps.wav")], { encoding: "utf8" }).stdout));
+      check("piper: the joined file is 48 kHz stereo", /48000,2/.test(probeValue(join(tmp, "ps.wav"), "stream=sample_rate,channels")));
 
       const V = join(tmp, "vo-piper");
       api.create(V, { preset: "720p" });
@@ -530,7 +529,7 @@ if (after("-f")) fs.copyFileSync(after("-f"), ${at("whisper.wav")});`);
   {
     const src = join(tmp, "range.wav"), given = join(tmp, "whisper.wav"), fake = join(tmp, "fake.bin"), calls = () => readFileSync(join(tmp, "whisper.calls"), "utf8").split("\n").filter(Boolean).length;
     ff("-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=2", "-f", "lavfi", "-i", "sine=frequency=300:duration=4:sample_rate=24000", "-filter_complex", "concat=n=2:v=0:a=1", src); // 2 s of silence, then 4 s of tone
-    const dur = (f: string) => +spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout;
+    const dur = (f: string) => +probeValue(f, "format=duration");
     /** peak level (dB) over the first 0.5 s of a wav: about -18 for the tone, -91 or lower for digital silence */
     const startDb = (f: string) => { const m = /max_volume: (\S+) dB/.exec(spawnSync("ffmpeg", ["-v", "info", "-nostdin", "-t", "0.5", "-i", f, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr); return m ? (m[1] === "-inf" ? -Infinity : +m[1]) : NaN; };
     const engine = [[0.2, 0.5], [0.5, 0.9], [0.9, 1.1], [1.1, 1.45], [1.8, 2.1], [2.1, 2.5], [3, 3.35]], shifted = (by: number) => engine.map(([a, b]) => [+(a + by).toFixed(3), +(b + by).toFixed(3)]);
@@ -778,7 +777,7 @@ process.exit((await import("node:child_process")).spawnSync("ffmpeg", ["-v", "er
         try { await applyLatest(V2, [{ op: "add_voiceover", text: "Một hai.", voice: "piper" }, { op: "add_voiceover", text: "Ba bốn năm sáu.", voice: "piper" }]); }
         finally { Date.now = realNow; process.env.PATH = pathNow; }
         const t2 = (await api.info(V2, "json")).timeline, files = readdirSync(join(V2, "media")), clips = t2.tracks.find((t: any) => t.id === "voice").clips;
-        const dur = (c: any) => +spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", join(V2, t2.assets[c.asset].path)], { encoding: "utf8" }).stdout;
+        const dur = (c: any) => +probeValue(join(V2, t2.assets[c.asset].path), "format=duration");
         check("two add_voiceover ops in one millisecond write two files, each clip keeping its own speech", files.length === 2 && clips.length === 2 && clips[0].asset !== clips[1].asset
           && Math.abs(dur(clips[0]) - 1) < 0.1 && Math.abs(dur(clips[1]) - 2) < 0.1, { files, assets: clips.map((c: any) => c.asset), durs: clips.map(dur) });
 

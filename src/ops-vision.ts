@@ -65,7 +65,7 @@ function canvasToSrc(tl: Timeline, c: Clip, L: ReturnType<typeof layout>, t: num
   return [(X - ox) / (x1 - ox), (Y - oy) / (y1 - oy)];
 }
 
-export type FaceBox = [number, number, number, number];
+type FaceBox = [number, number, number, number];
 /** The largest face (canvas px [x, y, w, h]) of a picture clip at timeline time T, read from a subject analysis that is already cached
  *  (auto_reframe's, track_to's or analyze_subject's of the whole file); never computes. `step` is the analysis sample spacing in seconds.
  *  `unchecked` says why there is nothing to read: no cached analysis, or a layout the vision ops cannot map. Paths must be absolute. */
@@ -136,7 +136,7 @@ function subjectTrack(tl: Timeline, c: Clip, d: V.Derived, within?: [number, num
   return { pts, face_samples: samples.filter((s) => s.kind === "face").length, n: samples.length, ...V.subjectSummary(samples) };
 }
 
-export const PREPARE_HINT = "run prepare (CLI: agentcut prepare --author NAME; MCP: prepare, then render_status) to compute it; preview and render need it";
+const PREPARE_HINT = "run prepare (CLI: agentcut prepare --author NAME; MCP: prepare, then render_status) to compute it; preview and render need it";
 let sink: V.Derived[] | null = null;
 /** Run f and collect the analyses that vision ops found missing (each recorded a pending request instead). */
 export const collectMissing = <T,>(f: () => T) => collect(f, (d) => !V.isReady(d));

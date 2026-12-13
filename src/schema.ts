@@ -1,17 +1,18 @@
 // Timeline schema tables, types, parsing, suggestions, prototype guards, and pure timeline helpers.
-// Leaf-adjacent: imports only own.ts, parse.ts, color.ts, audiofx.ts (no layout, validate, or anim).
+// Leaf-adjacent: imports only own.ts, parse.ts, color.ts, audiofx.ts, ease.ts, clip-types.ts (no layout, validate, or anim).
 import { AUDIO_FX_DOC, PER_CLIP_KEYS } from "./audiofx.ts";
 import { COLOR_SPACES, GRADE_FIELDS, LOOKS, NO_MATRIX } from "./color.ts";
+import { EASE } from "./ease.ts";
 import { own } from "./own.ts";
+import { CLIP_PREFIX, CLIP_TYPES, TEXTY, VISUAL_TYPES } from "./clip-types.ts";
+import type { FieldSection } from "./field-sections.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
 
 export const SCHEMA_VERSION = 1;
 
-export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
-export type ClipType = "video" | "image" | "text" | "captions" | "shape" | "color" | "audio" | "lottie" | "compound" | "gap";
 export interface BaseClip extends Dict {
   id: string;
-  type: ClipType | string;
+  type: string;
   name?: string;
   start?: number | string;
   duration: number | string;
@@ -23,17 +24,6 @@ export interface BaseClip extends Dict {
   match_duration?: boolean | string;
   end_offset?: number | string;
 }
-export interface VideoClip extends BaseClip { type: "video"; asset: string }
-export interface ImageClip extends BaseClip { type: "image"; asset: string }
-export interface TextClip extends BaseClip { type: "text"; text: string }
-export interface CaptionsClip extends BaseClip { type: "captions" }
-export interface ShapeClip extends BaseClip { type: "shape" }
-export interface ColorClip extends BaseClip { type: "color" }
-export interface AudioClip extends BaseClip { type: "audio"; asset: string }
-export interface LottieClip extends BaseClip { type: "lottie"; asset: string }
-export interface CompoundClip extends BaseClip { type: "compound"; tracks: Track[] }
-export interface GapClip extends BaseClip { type: "gap" }
-export type KnownClip = VideoClip | ImageClip | TextClip | CaptionsClip | ShapeClip | ColorClip | AudioClip | LottieClip | CompoundClip | GapClip;
 export interface Clip extends BaseClip { type: string }
 export interface Track extends Dict { id: string; kind?: "video" | "audio"; magnetic?: boolean; locked?: boolean; muted?: boolean; hidden?: boolean; role?: string; duck?: number; volume?: number; clips: Clip[] }
 export interface Asset extends Dict { path: string; kind: "video" | "image" | "audio" | "lottie"; duration?: number; video_duration?: number; width?: number; height?: number }
@@ -47,6 +37,12 @@ export const PRESETS: Record<string, [number, number]> = {
   youtube: [1920, 1080], landscape: [1920, 1080], "720p": [1280, 720], "4k": [3840, 2160],
   square: [1080, 1080], portrait: [1080, 1350],
 };
+/** The presets grouped by size, for the docs: "reels|tiktok|shorts|story 1080x1920, youtube|landscape 1920x1080, ...". */
+export function presetsDoc(): string {
+  const by = new Map<string, string[]>();
+  for (const [n, [w, h]] of Object.entries(PRESETS)) by.set(`${w}x${h}`, [...(by.get(`${w}x${h}`) ?? []), n]);
+  return [...by].map(([size, names]) => `${names.join("|")} ${size}`).join(", ");
+}
 /** The canvas size of preset `name`; an unknown name is bad_preset with the nearest name. */
 export function presetSize(name: unknown): [number, number] {
   const dims = own(PRESETS, name);
@@ -55,30 +51,36 @@ export function presetSize(name: unknown): [number, number] {
   throw new EditError(`unknown preset '${name}'`, "bad_preset", `${s ? `did you mean '${s}'? ` : ""}presets: ${Object.keys(PRESETS).join(", ")}`);
 }
 
-export const CLIP_TYPES = ["video", "image", "text", "captions", "shape", "color", "audio", "lottie", "compound", "gap"];
-export const VISUAL_TYPES = new Set(["video", "image", "text", "captions", "shape", "color", "lottie", "compound"]);
-/** The clips that are words on screen; a preset's box or bar behind the words is part of the clip. */
-export const TEXTY = new Set(["text", "captions"]);
+export { CLIP_PREFIX, CLIP_TYPES, drawn, TEXTY, VISUAL_TYPES } from "./clip-types.ts";
 /** The asset kinds each media clip type plays (a video clip over an image shows it as a still, with a warning); validate refuses every other pair. */
 export const PLAYS: Record<string, string[]> = { video: ["video", "image"], image: ["image"], audio: ["audio", "video"], lottie: ["lottie"] };
 export const MEDIA_TYPES = new Set(Object.keys(PLAYS));
+// The name lists below are tuples: the renderer's dispatch on each (anim.ts, effects.ts, render.ts) is typed by its union, so typecheck refuses a
+// name here that the renderer does not draw. The easing names are the curve table's own keys.
 export const ENTER_EXIT = ["fade", "slide_up", "slide_down", "slide_left", "slide_right", "pop", "zoom_in", "zoom_out",
-  "wipe_left", "wipe_right", "wipe_up", "wipe_down", "blur", "drop", "spin", "typewriter", "words", "bounce", "flip"];
+  "wipe_left", "wipe_right", "wipe_up", "wipe_down", "blur", "drop", "spin", "typewriter", "words", "bounce", "flip"] as const;
+export type EnterExit = (typeof ENTER_EXIT)[number];
 export const TRANSITIONS = ["crossfade", "dip_black", "dip_white", "slide_left", "slide_right", "slide_up", "slide_down",
   "push_left", "push_right", "push_up", "push_down", "wipe_left", "wipe_right", "wipe_up", "wipe_down", "zoom", "circle",
-  "blur", "flash", "glitch", "spin", "zoom_blur"];
+  "blur", "flash", "glitch", "spin", "zoom_blur"] as const;
+export type Transition = (typeof TRANSITIONS)[number];
 export const MOTIONS = ["ken_burns", "ken_burns_out", "pan_left", "pan_right", "pan_up", "pan_down", "pulse", "float",
-  "shake", "zoom_slow", "sway"];
-export const EASINGS = ["linear", "ease_in", "ease_out", "ease_in_out", "back_out", "bounce_out", "elastic_out", "hold"];
+  "shake", "zoom_slow", "sway"] as const;
+export type Motion = (typeof MOTIONS)[number];
+export const EASINGS = Object.keys(EASE);
 export const FITS = ["cover", "contain", "fill", "none", "blur"];
 export const STEMS = ["voice", "music"];
-export const BLENDS = ["normal", "multiply", "screen", "add", "overlay", "darken", "lighten", "color_dodge", "soft_light", "difference"];
+export const BLENDS = ["normal", "multiply", "screen", "add", "overlay", "darken", "lighten", "color_dodge", "soft_light", "difference"] as const;
+export type Blend = (typeof BLENDS)[number];
 export const POSITIONS = ["center", "top", "bottom", "left", "right", "top_left", "top_right", "bottom_left", "bottom_right"];
 export const CAPTION_STYLES = ["karaoke", "word", "reveal", "line"];
-export const SHAPES = ["rect", "circle", "ellipse", "line", "triangle", "star", "heart", "arrow"];
-export const MASKS = ["rect", "circle", "ellipse", "linear", "mirror", "heart", "star"];
+export const SHAPES = ["rect", "circle", "ellipse", "line", "triangle", "star", "heart", "arrow"] as const;
+export type Shape = (typeof SHAPES)[number];
+/** Mask shapes: the bands (linear, mirror) and shapes cut with the shape's own path. */
+export const MASKS = ["rect", "circle", "ellipse", "linear", "mirror", "heart", "star"] as const;
+export type Mask = (typeof MASKS)[number];
 /** One source of truth per effect: its doc and the parameters it reads besides type, start and duration, so add_effect and validate refuse a misspelled one. */
-export const EFFECT_SPECS: Record<string, { doc: string; params: string[] }> = {
+const EFFECT_TABLE = {
   glitch: { doc: "digital glitch slices + colour split; intensity 0..1", params: ["intensity"] },
   rgb_split: { doc: "chromatic aberration; amount px (default 12)", params: ["amount"] },
   flash: { doc: "white flash; at (s, default 0), duration (0.25)", params: ["at"] },
@@ -95,7 +97,9 @@ export const EFFECT_SPECS: Record<string, { doc: string; params: string[] }> = {
   brightness: { doc: "multiplier (1.2)", params: ["amount"] },
   contrast: { doc: "multiplier (1.2)", params: ["amount"] },
   saturate: { doc: "multiplier (1.4)", params: ["amount"] },
-};
+} satisfies Record<string, { doc: string; params: string[] }>;
+export type Effect = keyof typeof EFFECT_TABLE;
+export const EFFECT_SPECS: Record<string, { doc: string; params: string[] }> = EFFECT_TABLE;
 export const EFFECTS: Record<string, string> = Object.fromEntries(Object.entries(EFFECT_SPECS).map(([k, s]) => [k, s.doc]));
 /** The keys an effect entry may hold (add_effect and the `effects` lists of a clip and of the settings). */
 export const effectKeys = (type: string) => ["type", "start", "duration", ...EFFECT_SPECS[type].params];
@@ -187,9 +191,11 @@ export const matteSize = (model: string) => sizeText(MATTE_MB[model]);
 export const MATTE_SIZES = MATTE_MODELS.map((m) => `${m} ${matteSize(m)}`).join(", ");
 export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y"];
 
+/** The loudest linear gain a clip or track takes. */
+export const VOLUME_MAX = 4;
 export const CLIP_RANGES: Record<string, readonly [(n: number) => boolean, string]> = {
   opacity: [(n) => n >= 0 && n <= 1, "0..1"],
-  volume: [(n) => n >= 0 && n <= 4, "0..4"],
+  volume: [(n) => n >= 0 && n <= VOLUME_MAX, `0..${VOLUME_MAX}`],
   fade_in: [(n) => n >= 0, ">= 0"], fade_out: [(n) => n >= 0, ">= 0"],
   scale: [(n) => n > 0, "> 0"],
   radius: [(n) => n >= 0, ">= 0"],
@@ -241,6 +247,8 @@ export const VISUAL_FIELDS: FieldTable = {
   pending: [T("object"), "{op: args} vision requests (auto_reframe, track_to) waiting for prepare; written by those ops, cleared when prepared"],
 };
 export const SPEED_MIN = 0.1, SPEED_MAX = 8;
+/** A text box's line alignments. */
+export const ALIGNS = ["left", "center", "right"] as const;
 const SPEED_LENGTH = "update_clip speed scales the duration by old/new speed, so the clip plays the same source, and its keyframes, effect windows and fades scale with it (a duration, keyframes, effects or fades sent in the same edit are kept as sent; a freeze, a speed ramp, until_end, end_at and match_duration keep their length); detached audio at the same speed follows";
 export const OVERSHOOT = ["back_out", "elastic_out"];
 export const SAMPLE_RATE_MIN = 8000, SAMPLE_RATE_MAX = 192000;
@@ -276,7 +284,7 @@ export const TEXT_FIELDS: FieldTable = {
   stroke: [T("object"), "{color, width}"],
   glow: [T("object", "string"), "{color, blur} neon glow"],
   background: [T("object", "string"), "box behind text: colour or {color, padding, radius}"],
-  align: [T("string"), "left|center|right"],
+  align: [T("string"), ALIGNS.join("|")],
   max_width: [T("number", "string"), "wrap width px or % (default 88%, captions 84%; narrower when a centred box would leave the safe area)"],
   line_height: [T("number"), "multiplier (1.15)"],
   uppercase: [T("boolean"), "force upper case in the burned-in text and exported titles; subtitle files and the embedded subtitle stream keep the source case"],
@@ -300,6 +308,10 @@ export const SHAPE_FIELDS: FieldTable = {
 export const COLOR_FIELDS: FieldTable = {
   color: [T("string"), "solid colour"], gradient: [T("object"), "{colors: [...], angle}"], size: [T("array"), "[w, h]"],
 };
+/** The boolean clip fields that are on unless set false, and the clip types each is on for (every other is off unless set true). */
+export const ON_UNLESS_FALSE: Record<string, readonly string[]> = { enabled: Object.keys(CLIP_PREFIX), loop: ["lottie"] };
+/** Whether boolean field `k` of clip `c` is on. */
+export const isOn = (c: { type: string; [k: string]: unknown }, k: string) => (own(ON_UNLESS_FALSE, k)?.includes(c.type) ? c[k] !== false : c[k] === true);
 export const LOTTIE_FIELDS: FieldTable = {
   asset: [T("string"), "lottie asset id"], src: [T("string"), "path to a Lottie .json"],
   size: [T("array"), "[w, h] box"], speed: [T("number"), `playback speed ${SPEED_MIN}..${SPEED_MAX}; ${SPEED_LENGTH}`], loop: [T("boolean"), "loop (default true)"],
@@ -312,6 +324,12 @@ export const COMPOUND_FIELDS: FieldTable = {
   volume: ranged("volume", "gain applied to all nested audio"), muted: [T("boolean"), "drop nested audio"],
 };
 export const RAMPS = new Set(["video"]);
+
+/** The field tables fieldsFor composes, by the section the page's form shows each in. */
+export const FIELD_SECTIONS = {
+  clip: COMMON_FIELDS, layer: VISUAL_FIELDS, media: MEDIA_FIELDS, audio: AUDIO_FX_FIELDS, text: TEXT_FIELDS, captions: CAPTION_FIELDS, shape: SHAPE_FIELDS,
+  color: COLOR_FIELDS, lottie: LOTTIE_FIELDS, compound: COMPOUND_FIELDS,
+} satisfies Record<FieldSection, FieldTable>;
 
 export function fieldsFor(t: string): FieldTable {
   const f: FieldTable = { ...COMMON_FIELDS };
@@ -335,11 +353,17 @@ export function fieldsFor(t: string): FieldTable {
   return f;
 }
 
+/** Track roles: what a track carries, for ducking and mixing. */
+export const ROLES = ["dialogue", "voice", "music", "sfx", "titles", "other"] as const;
+export type Role = (typeof ROLES)[number];
+/** The roles that carry speech: music ducks under them, they are never ducked themselves, and audio_check weighs music against them. */
+const SPEECH_ROLES: ReadonlySet<string> = new Set<Role>(["voice", "dialogue"]);
+export const isSpeech = (role: unknown) => typeof role === "string" && SPEECH_ROLES.has(role);
 export const TRACK_FIELDS: FieldTable = {
   id: [T("string"), "unique track id"], kind: [T("string"), "video|audio (audio tracks are not drawn)"],
   name: [T("string"), "label"],
   magnetic: [T("boolean"), "clips play back-to-back in list order; starts are computed (Final Cut primary storyline)"],
-  role: [T("string"), "dialogue|voice|music|sfx|titles|other (ducking/mixing)"],
+  role: [T("string"), ROLES.join("|") + " (ducking/mixing)"],
   duck: [T("number"), "dB to lower this track while voice/dialogue plays (e.g. -20)"],
   volume: ranged("volume", "track gain"), muted: [T("boolean"), "mute"], hidden: [T("boolean"), "do not draw"],
   locked: [T("boolean"), "no op may change, add or remove its clips (code locked) until update_track sets it false; computed starts and lengths still follow other edits"],
@@ -452,16 +476,18 @@ export function newTimeline(width = 1920, height = 1080, fps = 30, name = "untit
     version: SCHEMA_VERSION, revision: 0, name,
     settings: { width, height, fps, background: "#000000", duration: null, loudness: -14, sample_rate: 48000 },
     assets: {},
-    tracks: [
-      { id: "main", kind: "video", magnetic: true, clips: [] },
-      { id: "overlay", kind: "video", clips: [] },
-      { id: "text", kind: "video", role: "titles", clips: [] },
-      { id: "voice", kind: "audio", role: "voice", clips: [] },
-      { id: "music", kind: "audio", role: "music", duck: -20, clips: [] },
-    ],
+    tracks: DEFAULT_TRACKS.map((t) => ({ ...t, clips: [] })),
     markers: [],
   };
 }
+/** The tracks a new timeline has; an op that names one of them when it is missing creates it like this. */
+export const DEFAULT_TRACKS: readonly { id: string; kind: "video" | "audio"; magnetic?: boolean; role?: string; duck?: number }[] = [
+  { id: "main", kind: "video", magnetic: true },
+  { id: "overlay", kind: "video" },
+  { id: "text", kind: "video", role: "titles" },
+  { id: "voice", kind: "audio", role: "voice" },
+  { id: "music", kind: "audio", role: "music", duck: -20 },
+];
 
 export function* iterClips(tl: Timeline): Generator<[Track, number, number, Clip]> {
   for (let ti = 0; ti < tl.tracks.length; ti++) {

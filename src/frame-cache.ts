@@ -8,7 +8,7 @@ import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
 
 export interface FrameResult { t: number; revision: number; data: Buffer }
-export interface FrameReuseOpts {
+interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
@@ -103,7 +103,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     entry = undefined;
   }
   if (!entry) {
-    const r = new Renderer(dt, p.root, scale);
+    const r = new Renderer(dt, scale);
     entry = { fp, validFp, r, queue: Promise.resolve(), root: p.root, failed: false };
     if (frameCache.size >= 2) {
       const oldest = frameCache.keys().next().value!;

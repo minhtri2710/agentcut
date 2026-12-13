@@ -9,8 +9,8 @@ import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
 import { commit, createFile, removeTemp, tmpSibling } from "./safe-write.ts";
 import type { Project } from "./project.ts";
-import { run } from "./proc.ts";
-import { has, httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
+import { has, run } from "./proc.ts";
+import { httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
 
 async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {
   (await needFfmpeg());
@@ -207,7 +207,7 @@ export async function loudness(path: string, signal?: AbortSignal) {
   return { source: path, integrated_lufs: grab("I"), range_lu: grab("LRA"), true_peak_dbfs: grab("Peak") };
 }
 
-export interface QaIssue { type: string; message: string; t?: number; end?: number; ids?: string[] }
+interface QaIssue { type: string; message: string; t?: number; end?: number; ids?: string[] }
 /** Seconds a picture must hold still to count as frozen. */
 const FREEZE_MIN = 1;
 
@@ -590,7 +590,7 @@ export async function transcribe(path: string, language?: string, model?: string
 // Ops are synchronous, so an op that needs transcribe, tts, silence or beats asks the Project's memo (`analysis`). A miss throws NeedsAnalysis;
 // api.apply computes it (`compute`, async, with the call's signal), keeps the outcome in the memo and re-runs the batch from a fresh load.
 // A failed analysis is kept as its EditError, so the re-run throws it from the same op and the batch error names that op as before.
-export type Request =
+type Request =
   | { kind: "transcribe"; path: string; language?: string; range?: [number, number] }
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }

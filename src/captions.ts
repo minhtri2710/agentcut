@@ -72,10 +72,13 @@ export function scriptToWords(text: string, speech: number[][]): CWord[] {
   return phrasesToWords([{ text, start: speech[0][0], end: speech[speech.length - 1][1] }]);
 }
 
+/** A caption word's times in seconds: start/end, or their short forms s/e (both are read where a words list is given). */
+export const wordTimes = (w: Dict) => ({ start: parseTime(w.start ?? w.s ?? 0, "caption word start"), end: parseTime(w.end ?? w.e ?? 0, "caption word end") });
+
 export function captionWords(c: Dict): CWord[] {
   if (c.words?.length)
     return c.words.flatMap((w: any) => {
-      const start = parseTime(w.start ?? w.s ?? 0, "caption word start"), end = parseTime(w.end ?? w.e ?? 0, "caption word end");
+      const { start, end } = wordTimes(w);
       const toks = splitWords(String(w.text ?? w.word ?? w.w ?? "").trim());
       if (toks.length <= 1) return toks.map((text) => ({ text, start, end })); // an entry with several words is shared out below: layout would split it anyway
       const total = toks.reduce((a, t) => a + t.length, 0);
@@ -89,7 +92,8 @@ export function captionWords(c: Dict): CWord[] {
 const CLAUSE_END = /[.!?,;:]$/;
 /** Pages of at most maxWords words; a page also ends at clause punctuation and at a pause over maxGap. With maxWords >= 3 a page closes one word early
  * when the word after this one ends the clause with no pause (<= maxGap/2), so that word does not stand alone. */
-export function captionPages(words: CWord[], maxWords = 3, maxGap = 0.6): number[][] {
+export function captionPages(words: CWord[], maxWords: number | undefined, maxGap = 0.6): number[][] {
+  maxWords ??= 3; // a captions clip's max_words default (schema.ts CAPTION_FIELDS documents it)
   const pages: number[][] = [];
   let cur: number[] = [];
   words.forEach((w, i) => {

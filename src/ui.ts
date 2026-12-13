@@ -2,7 +2,7 @@
 // revision the page saw, so a stale page gets a "conflict" instead of overwriting an agent's work. Changes made by other
 // processes (CLI/MCP) are picked up by polling project.json and pushed to the page over Server-Sent Events.
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -11,26 +11,26 @@ import { peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { capPreviews } from "./cache.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { CHAT_CLIS, type ChatCli, chatEngine, runChat } from "./chat.ts";
+import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, RENDER_EXTS } from "./formats.ts";
+import { CHAT_CLIS, type ChatCli, chatEngine, type ChatEvent, isChatCli, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { libraryStill } from "./library.ts";
 import { alphaDecoder, AUDIO_EXT, IMAGE_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
-import { run } from "./proc.ts";
+import { makeLimiter, run } from "./proc.ts";
 import { Project, UI_AUTHOR } from "./project.ts";
-import { copyFile, ensureDir, linkRefusal, notWritable, removeTemp, writeFile } from "./safe-write.ts";
+import { copyFile, ensureDir, linkRefusal, notWritable, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
+/** what /media/ and /files/ serve a file as: every render format's own type (src/formats.ts), and the other files the page opens */
 const MIME: Record<string, string> = {
-  ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska", ".gif": "image/gif",
-  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".json": "application/json",
-  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
-  ".fcpxml": "application/xml", ".otio": "application/json",
+  ...Object.fromEntries([...Object.entries(FORMATS), ...Object.entries(AUDIO_FORMATS), ...Object.values(INTERCHANGE_FORMATS).map((f) => [f.ext, f] as const)].map(([k, f]) => [k, f.mime])), ...IMAGE_MIME,
+  ".ogg": "audio/ogg", ".json": "application/json",
 };
 /** The largest file /api/upload takes, in MB: AGENTCUT_UPLOAD_MAX_MB, default 4096 (a long 4K phone or camera clip), 0 = no limit. A drop past it is
  *  refused, so one wrong file cannot fill the disk the project is on; a file of any size can still be imported by its path. */
-export const UPLOAD_MAX_MB = () => {
+const UPLOAD_MAX_MB = () => {
   const v = process.env.AGENTCUT_UPLOAD_MAX_MB, n = v === undefined ? 4096 : Number(v);
   // Number("") and Number(" ") are 0, which would silently mean no limit
   if (v?.trim() === "" || !Number.isFinite(n) || n < 0) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
@@ -38,7 +38,6 @@ export const UPLOAD_MAX_MB = () => {
 };
 const STATUS: Record<string, number> = { too_large: 413, conflict: 409, busy: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
 const PEAK_RATE = 50;
-const EXPORT_FORMATS = [".mp4", ".mov", ".webm", ".mkv", ".gif", ".wav", ".mp3", ".m4a", ".flac", ".png", ".webp"];
 const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only outputs are served
 /** what a file dropped on the page may be: the media import_media takes */
 const UPLOAD_EXT = new Set([...IMAGE_EXT, ...AUDIO_EXT, ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".gif", ".json"]);
@@ -47,18 +46,7 @@ const THUMB_TIMEOUT_MS = 30_000;
 const THUMB_PLACEHOLDER = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#23252a"/><path d="M48 62l22-23 12 12 12-8 18 19z" fill="#535963"/></svg>';
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-/** Simple async semaphore so bursts of thumbnail/preview requests do not spawn unbounded ffmpeg processes. */
-function makeLimiter(max: number) {
-  let active = 0;
-  const queue: (() => void)[] = [];
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    if (active >= max) await new Promise<void>((ok) => queue.push(ok));
-    active++;
-    try { return await fn(); }
-    finally { active--; queue.shift()?.(); }
-  };
-}
-const limitThumb = makeLimiter(THUMB_CONCURRENCY);
+const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail requests do not spawn unbounded ffmpeg processes
 
 export async function startUi(project: string | undefined, o: { port?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
@@ -164,7 +152,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (path === "/api/chat") return json(res, 200, { ok: true, ...startChat(body.message, body.cli) });
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
-      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, body.language, gone.signal)) });
+      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, gone.signal)) });
       if (path === "/api/review") return json(res, 200, { ok: true, revision: p.load().revision, ...(await api.review(root, { signal: gone.signal })) });
       if (path === "/api/sheet") {
         const r = await api.sheet(root, { count: Number(body.count ?? 12), cols: 4, tileWidth: 320, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
@@ -203,7 +191,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       out = join(cacheDir, `play-r${tl.revision}-f${first}-${last}${body.quick === true ? "-quick" : ""}.mp4`);
     }
     if (!body.play && body.format !== undefined) { // the export dialog names a format; the file goes in renders/ under the project's name, never a path from the page
-      if (!EXPORT_FORMATS.includes(body.format)) throw new EditError(`unknown export format ${JSON.stringify(body.format)}`, "bad_value", `one of ${EXPORT_FORMATS.join(" ")}`);
+      if (!RENDER_EXTS.includes(body.format)) throw new EditError(`unknown export format ${JSON.stringify(body.format)}`, "bad_value", `one of ${RENDER_EXTS.join(" ")}`);
       out = p.defaultOutput(body.format, body.draft ? "draft" : "");
     }
     if (body.play && existsSync(out!)) {
@@ -257,7 +245,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     let got = 0;
     const capped = async function* (body: AsyncIterable<Buffer>) { for await (const c of body) { got += c.length; if (max && got > max) throw tooLarge(); yield c; } }; // a body with no length (chunked) stops at the limit
     // written in a scratch dir that cache.ts sweepStale removes after a crash, then linked into media/: a half-written file is never there
-    const scratch = mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `upload-${process.pid}-`)), part = join(scratch, "part");
+    const scratch = scratchDir(root, "upload"), part = join(scratch, "part");
     try {
       await pipeline(req, capped, createWriteStream(part, { flags: "wx" }));
       const dir = ensureDir(root, join(root, "media")), stem = name.slice(0, -ext.length);
@@ -269,13 +257,13 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     } finally { await removeTemp(scratch); }
   }
 
-  /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version and language: whisper takes a while, the page asks again on every open. */
-  async function transcript(id: unknown, language: unknown, signal: AbortSignal) {
-    if (typeof id !== "string" || (language !== undefined && typeof language !== "string")) throw new EditError("transcript takes {asset: id, language?: code}", "bad_request");
+  /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version: whisper takes a while, the page asks again on every open. */
+  async function transcript(id: unknown, signal: AbortSignal) {
+    if (typeof id !== "string") throw new EditError("transcript takes {asset: id}", "bad_request");
     const a = asset(id), st = statSync(a.abs, { throwIfNoEntry: false });
-    const file = join(cacheDir, "transcripts", createHash("sha1").update(`${a.abs}|${st?.mtimeMs}|${st?.size}|${language ?? ""}`).digest("hex").slice(0, 24) + ".json");
+    const file = join(cacheDir, "transcripts", createHash("sha1").update(`${a.abs}|${st?.mtimeMs}|${st?.size}|`).digest("hex").slice(0, 24) + ".json");
     if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-    const r = await api.analyze.transcribe(a.abs, language, undefined, undefined, undefined, signal);
+    const r = await api.analyze.transcribe(a.abs, undefined, undefined, undefined, undefined, signal);
     const out = { language: r.language, words: r.words };
     ensureDir(root, join(cacheDir, "transcripts"));
     writeFile(file, JSON.stringify(out), root);
@@ -286,17 +274,16 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   /** one message to the chat agent: its events go to every page as "chat"; the conversation goes on from the session it reports */
   function startChat(message: unknown, cli: unknown = "claude") {
     if (typeof message !== "string" || !message.trim() || message.length > 20_000) throw new EditError("a chat message is text of 1 to 20000 characters", "bad_request");
-    if (!(CHAT_CLIS as readonly unknown[]).includes(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
+    if (!isChatCli(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
     if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
-    const which = cli as ChatCli;
-    if (chat.cli !== which) { chat.session = undefined; chat.cli = which; } // a conversation belongs to the CLI that holds it
+    if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
     const ctl = new AbortController();
-    const run = runChat(which, root, message, chat.session, (e) => {
+    const run = runChat(cli, root, message, chat.session, (e) => {
       if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
       broadcast("chat", e);
     }, ctl.signal); // throws missing_dependency before anything starts
     chat.ctl = ctl;
-    broadcast("chat", { kind: "user", text: message });
+    broadcast("chat", { kind: "user", text: message } satisfies ChatEvent);
     run.finally(() => { chat.ctl = undefined; });
     return { started: true };
   }
@@ -473,7 +460,7 @@ function page(req: IncomingMessage, res: ServerResponse, path: string, html: str
 }
 
 /** gzip is named in Accept-Encoding with a q above 0 (gzip;q=0 refuses it) */
-export const acceptsGzip = (h: string) => h.split(",").some((part) => {
+const acceptsGzip = (h: string) => h.split(",").some((part) => {
   const [enc, ...params] = part.split(";").map((x) => x.trim());
   const q = params.find((x) => x.startsWith("q="));
   return enc.toLowerCase() === "gzip" && (q === undefined || parseFloat(q.slice(2)) > 0);

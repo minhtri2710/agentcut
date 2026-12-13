@@ -3,15 +3,15 @@
 // The vision helper is a fake `uv` (AGENTCUT_UV) so this runs offline. Run: bun tests/jobs.ts [--keep]   (needs ffmpeg)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { freemem, hostname, loadavg, tmpdir, totalmem } from "node:os";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { freemem, hostname, loadavg, totalmem } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, MCP_TS, probeValue, removeTmp, runCli, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
 import { descendants } from "../scripts/proc-table.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-jobs-"));
+const tmp = makeTmp("jobs");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.XDG_RUNTIME_DIR = join(tmp, "run"); // the reapers' child lists (proc.ts childrenDir) of every process this suite starts, apart from the host's
 mkdirSync(process.env.XDG_RUNTIME_DIR);
@@ -301,7 +301,7 @@ globalThis.fetch = (async (u: unknown, init?: { signal?: AbortSignal }) => {
 }) as typeof fetch;
 `);
   const client = new Client({ name: "jobs-test", version: "1" });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", fetchStub, resolve(import.meta.dir, "../src/mcp.ts")], env }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", fetchStub, MCP_TS], env }));
   const call = async (name: string, args: Record<string, unknown> = {}) => {
     const r: any = await client.callTool({ name, arguments: args });
     return JSON.parse(r.content.find((c: any) => c.type === "text").text);
@@ -391,7 +391,6 @@ console.log("render + cache");
 process.env.AGENTCUT_UV = fake;
 const api = await import("./author-api.ts");
 // this suite's rows are about jobs, prepare and the history files, not concurrency: a call reads the project's revision (info) and uses it
-const undoLatest = async (project: string, steps = 1) => api.undo(project, steps, (await api.info(project)).revision);
 const out = join(tmp, "out.mp4");
 const rr: any = await api.render(P, { out, quality: "draft", sheet: false });
 check("render uses the prepared matte (no helper call)", rr.frames === 60 && nCalls() - extraCalls === 1, rr);
@@ -464,7 +463,7 @@ check("outputs outside previews/ are not touched by the cap", existsSync(png) &&
 delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
 
 // CLI: one JSON object
-const cli = (...a: string[]) => JSON.parse(spawnSync(process.execPath, [resolve(import.meta.dir, "../src/cli.ts"), ...a, "-p", P], { encoding: "utf8", env: { ...process.env, AGENTCUT_UV: fake } }).stdout);
+const cli = (...a: string[]) => runCli([...a, "-p", P], { author: undefined, env: { AGENTCUT_UV: fake } }).json;
 const ci = cli("cache", "info"), cp = cli("cache", "prune", "--older-than", "30d"), ps = cli("prepare", "--status");
 check("CLI cache info / prune / prepare --status print one JSON object", ci.ok && ci.total.files > 0 && cp.ok && cp.removed.files === 0 && ps.ok && ps.ready === true, { ci, cp, ps });
 // prepare resolves the pending requests of whatever timeline is there, so it takes no revision: it needs only the author and returns the revision it wrote
@@ -517,10 +516,6 @@ console.log("prepare vs concurrent edits");
 }
 
 // ---------------------------------------------------------------- the server as a raw child (stdin EOF, signals, exit code)
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// the answer is the last check, not a new one: a check can take long (tree on Windows) and the state can change after it
-const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
-const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
 // [pid, parent pid, start ms] of every process, in one read (PowerShell starts in about a second on Windows, so a query per process let a render end
 // mid-walk); the start is NaN where Windows gives none (System, Idle) and on POSIX, which needs none
 const procTable = (): number[][] => (process.platform === "win32"
@@ -541,7 +536,7 @@ const tree = (pid: number): number[] => descendants(pid, procTable(), process.pl
 const osTmp = join(tmp, "os-tmp"); // TMPDIR of every server below: nothing of AgentCut may land here
 mkdirSync(osTmp);
 function mcpProc(env: Record<string, string>, bunArgs: string[] = []) {
-  const child = spawn(process.execPath, [...bunArgs, resolve(import.meta.dir, "../src/mcp.ts")], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...bunArgs, MCP_TS], { env: { ...(process.env as Record<string, string>), TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = ""; // kept for the rows that read the server's notices, and passed on as before
   child.stderr.on("data", (d) => { stderr += d; process.stderr.write(d); });
   let buf = "", id = 0, exit: { code: number | null; signal: string | null; at: number } | null = null;
@@ -1099,14 +1094,14 @@ for (const [shift, own, name] of [
 // and a render call cancelled while it waits stops its job (once it has returned a job_id the job is detached; a cancelled render_status leaves it alone)
 console.log("cancel a render or prepare job");
 {
-  const bigSrc = join(m, "big.mp4"), cmd = join(import.meta.dir, "../src/cli.ts");
+  const bigSrc = join(m, "big.mp4");
   const mk = async (name: string, src = bigSrc, duration = 5.9) => { const P = join(tmp, name); api.create(P, { preset: "4k" }); await applyLatest(P, [{ op: "add_clip", track: "main", src, at: 0, duration }]); return P; };
   rmSync(uvLog, { force: true });
   const srv = mcpProc({ AGENTCUT_UV: slowUv, FAKE_UV_MODE: "silent", FAKE_UV_LOG: uvLog });
   await srv.init();
   const tc = (name: string, args: Record<string, unknown>) => srv.call(name, args).catch((e) => ({ ok: false, error: { code: "call_failed", message: String(e) } })) as Promise<any>;
   const stray = (d: string) => (existsSync(d) ? readdirSync(d) : []);
-  const streams = (f: string) => spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).sort().join();
+  const streams = (f: string) => probeValue(f, "stream=codec_type").split(/\r?\n/).filter(Boolean).sort().join();
   // the stream types survive a cut-off payload (the index sits up front): a whole file also decodes to its end without an error
   /** "" when FFmpeg decodes all of `f` without a word on stderr, else its exit status and stderr */
   const decodeErr = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", f, "-f", "null", "-"], { encoding: "utf8" }); return r.status === 0 && r.stderr === "" ? "" : `exit ${r.status}: ${r.stderr.trim().slice(0, 400)}`; };
@@ -1174,14 +1169,14 @@ console.log("cancel a render or prepare job");
 
   // a CLI render stopped by SIGTERM: one JSON object (code aborted), exit 143, and nothing left in renders/ or the render temp
   const cli = (P: string, args: string[], env: Record<string, string> = {}, detached = false) => {
-    const child = spawn(process.execPath, [cmd, "-p", P, ...args], { env: { ...(process.env as Record<string, string>), AGENTCUT_AUTHOR: "jobs-test", TMPDIR: osTmp, ...env }, stdio: ["pipe", "pipe", "inherit"], detached });
+    const child = spawn(SRC_CLI[0], [...SRC_CLI.slice(1), "-p", P, ...args], { env: cliEnv("jobs-test", { TMPDIR: osTmp, ...env }), stdio: ["pipe", "pipe", "inherit"], detached });
     let out = "", exit: { code: number | null; signal: string | null } | null = null;
     child.stdout.on("data", (d) => (out += d));
     child.on("close", (code, signal) => { exit = { code, signal }; });
     return { child, pid: child.pid!, get out() { return out; }, get exit() { return exit; } };
   };
   /** Windows: a killed CLI render (TerminateProcess) cleans nothing up. Its output name holds only the 0-byte name the render reserved, next to its part
-   *  file (when it had one) and its render temp; the next render to that name removes both (sweepParts, sweepStale) and writes the whole output */
+   *  file (when it had one) and its render temp; the next render to that name removes both (sweepDeadParts, sweepStale) and writes the whole output */
   const sweptAfterKill = async (name: string, ok: boolean, P: string, part: boolean, want: string) => {
     const R = join(P, "renders"), left = stray(R), reserved = left.find((f) => !f.includes(".part-"));
     check(`${name} (Windows: TerminateProcess): the output name holds only the 0-byte reservation${part ? "; its part file" : ""} and render temp remain`,
@@ -1571,14 +1566,13 @@ else if (process.argv[2] === "urlcwd") spawnChild("./utf8-shebang", ["mid-spawn"
 else if (process.argv[2] === "relinterp") spawnChild("./rel-shebang", ["mid-spawn"], { stdio: "ignore", cwd: ${JSON.stringify(tmp)} });
 else spawnChild(process.execPath, ["-e", "for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT', 'SIGPIPE']) process.on(s, () => {}); setInterval(() => {}, 1000);", "mid-spawn"], { stdio: "ignore" });
 `);
-  const up = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const readPid = () => { const n = existsSync(at) ? Number(readFileSync(at, "utf8").trim()) : 0; return Number.isInteger(n) && n > 0 ? n : 0; };
   for (const mode of ["path", "nopath", "utf8", "urlcwd", "relinterp"]) {
     rmSync(at, { force: true });
     const ch = spawn(process.execPath, ["--no-install", script, mode], { stdio: "ignore" });
     const started = await until(() => readPid() > 0, 15_000), child = started ? readPid() : 0;
     ch.kill("SIGKILL");
-    const gone = started && child > 0 && await until(() => !up(child), 5000);
+    const gone = started && child > 0 && await until(() => !isAlive(child), 5000);
     if (!gone && child > 0) try { process.kill(child, "SIGKILL"); } catch { /* gone */ }
     check(mode === "path" ? "a process killed outright after starting a child but before listing it: the gate stops it before it runs"
       : mode === "nopath" ? "  the same for a bare name started with no PATH in its environment (found on the system's default path)"
@@ -1713,7 +1707,7 @@ console.log(JSON.stringify({ pid: process.pid, reaper: reaperPid() }));
   mkdirSync(ro, { mode: 0o500 });
   chmodSync(ro, 0o500);
   const env = { ...process.env, AGENTCUT_HOME: ro };
-  const pr = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env });
+  const pr = spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env });
   const pj = (() => { try { return JSON.parse(pr.stdout); } catch { return null; } })();
   writeFileSync(script, `import { spawnChild } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
 const c = spawnChild("sleep", ["30.5"], { stdio: "ignore" });
@@ -1762,7 +1756,7 @@ setTimeout(() => {}, 60000);
 { // the runtime dir must be a real directory of this user with mode 0700 (anyone who can write there could list a pid for the reaper to kill):
   // a looser mode, a link (even to a private dir) or a file in its place starts no tool, and the error names the dir
   const uid = process.getuid!(), probe = (xdg: string) => {
-    const r = spawnSync(process.execPath, ["--no-install", resolve(import.meta.dir, "../src/cli.ts"), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env: { ...process.env, XDG_RUNTIME_DIR: xdg } });
+    const r = spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), "probe", join(m, "src.mp4")], { encoding: "utf8", timeout: 30_000, env: { ...process.env, XDG_RUNTIME_DIR: xdg } });
     return (() => { try { return JSON.parse(r.stdout); } catch { return { out: r.stdout.slice(0, 200), err: r.stderr.slice(-200) }; } })();
   };
   const bad: Record<string, (d: string) => void> = {

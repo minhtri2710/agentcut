@@ -2,18 +2,17 @@
 // so packages are fetched on demand and AgentCut core never needs them. Results are cached per file hash + params and are
 // only computed by `prepare` (prepare.ts), never inside apply_ops.
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { spawnChild, stopOnAbort } from "./proc.ts";
-import { alive } from "./project.ts";
 import { inputSeek } from "./media.ts";
 import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
-import { commit, createFile, ensureDir, HOST_TAG, notWritable, partSibling, removeTemp, tmpSibling, writeFile } from "./safe-write.ts";
-import { has, isExecutable } from "./tts.ts";
-import { VISION_PY } from "./vision-py.ts";
+import { commit, createFile, ensureDir, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFile } from "./safe-write.ts";
+import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
+import { HELPER_BAD_SHA, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
+import { own } from "./own.ts";
 
 // pinned so cached results and mattes stay reproducible; opencv 4.12 ships the YuNet face detector (cv2.FaceDetectorYN), whose model is a separate download (FACE_MODEL)
 const CV = ["opencv-contrib-python-headless==4.12.0.88", "numpy==2.2.6"];
@@ -43,15 +42,14 @@ export const STEM_MODELS = [spleeter("vocals", "bdc16ab6bf6117ddd4842c19e80e40e2
 const PINNED_MODELS: Record<string, ModelPin> = { [FACE_MODEL.name]: FACE_MODEL, ...MATTE_PINS, ...Object.fromEntries(STEM_MODELS.map((m) => [m.name, m])) };
 /** A face counts from this detector score up; below FACE_SURE a result warns that it may not be a face. Fixed, not tuned. */
 export const FACE_MIN = 0.6, FACE_SURE = 0.9;
-const mbOf = (bytes: number) => +(bytes / 1e6).toFixed(2);
-const modelsOf = (d: Derived) => d.kind === "matte" ? [String(d.job.model)] : d.kind === "subject" ? [FACE_MODEL.name] : d.kind === "stems" ? STEM_MODELS.map((m) => m.name) : [];
+const approxMb = (bytes: number) => +(bytes / 1e6).toFixed(2);
 
 /** The models these jobs need that are not in the models dir yet: a matte model for each matte job, the face model for any subject job, both stem models for a stems job. */
 export function modelsToDownload(jobs: Derived[]) {
   const need = new Map<string, { model: string; approx_mb: number; path: string }>();
   for (const d of jobs)
-    for (const model of modelsOf(d))
-      if (!modelCached(model)) need.set(model, { model, approx_mb: d.kind === "matte" ? MATTE_MB[model] : mbOf(PINNED_MODELS[model].bytes), path: modelFile(model) });
+    for (const model of KINDS[d.kind].models(d))
+      if (!modelCached(model)) need.set(model, { model, approx_mb: own(MATTE_MB, model) ?? approxMb(PINNED_MODELS[model].bytes), path: modelFile(model) });
   return [...need.values()];
 }
 /** The error for models that are missing while downloads are not allowed; `models` carries the list (model, approx_mb, path) for callers that ask for consent. */
@@ -60,19 +58,6 @@ export const modelNotCached = (need: ReturnType<typeof modelsToDownload>) => new
 
 /** No bytes for this long ends a download: a 176 MB model may take as long as it needs while data keeps arriving. */
 const DOWNLOAD_IDLE_MS = 60_000;
-/** Remove the `<name>.part-<pid>-<HOST_TAG>-<12 hex>.onnx` files a dead process of this machine left beside `file` (a kill, a crash or a second signal skips
- *  downloadModel's cleanup). Only the exact names partSibling makes for this model (untagged names and other machines' tags stay: a user cache on a shared
- *  disk may hold their live downloads), as direct regular-file children of the model dir (links are not files here), whose pid is provably gone
- *  (`alive`, as cache.ts sweepStale judges it); housekeeping never fails the download. */
-function sweepModelParts(file: string) {
-  const dir = dirname(file), re = new RegExp(`^${basename(file, ".onnx").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part-(\\d+)-${HOST_TAG}-[0-9a-f]{12}\\.onnx$`);
-  try {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const m = re.exec(d.name);
-      if (d.isFile() && m && !alive(Number(m[1]))) rmSync(join(dir, d.name), { force: true });
-    }
-  } catch { /* no model dir yet, or busy: the next download sweeps */ }
-}
 /** Fetch `m` into the models dir. The body is streamed to a temp name beside the target while its size is counted and its sha256 taken; only a body
  *  of exactly `m.bytes` bytes with the pinned sha256 is renamed into place. A failure the process survives leaves no model or temp file (empty
  *  directories may remain); a killed download's part file is removed by the next download of that model.
@@ -102,7 +87,7 @@ const downloadFailed = (m: ModelPin, why: string) => new EditError(`could not do
 async function fetchOnce(m: ModelPin, signal: AbortSignal | undefined, idleMs: number, onBytes?: (done: number) => void) {
   signal?.throwIfAborted();
   const file = modelFile(m.name), base = userCache();
-  sweepModelParts(file);
+  sweepDeadParts(file);
   const fail = (why: string) => downloadFailed(m, why);
   // one controller for the idle timer and the caller's signal
   const ctl = new AbortController(), stop = () => ctl.abort(signal?.reason);
@@ -148,7 +133,7 @@ export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cach
 const hashes = new Map<string, string>();
 const HASH_CACHE_MAX = 512;
 /** sha256 of the file content (memoized per path + size + mtime, LRU-bounded). */
-export function fileHash(path: string): string {
+function fileHash(path: string): string {
   const st = statSync(path, { throwIfNoEntry: false });
   if (!st) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
   const memo = `${path}|${st.size}|${st.mtimeMs}`;
@@ -169,10 +154,48 @@ export const cacheKey = (path: string, params: unknown) =>
 
 /** A derived asset (analysis JSON or alpha matte) in the cache: `file` exists once it was computed. Ops only look it up;
  *  `compute` (run by prepare, never inside apply_ops) produces it. `frames` estimates the helper's work for progress. */
-export interface Derived { kind: "subject" | "track" | "matte" | "stems"; file: string; job: Record<string, unknown>; pkgs: string[]; root?: string; frames: number; w?: number; h?: number }
+export interface Derived { kind: Kind; file: string; job: Record<string, unknown>; root?: string; frames: number; w?: number; h?: number }
 /** A stems job writes two files: `file` holds the voice and is committed last, beside it the music (stemFile). */
 export const stemFile = (d: Derived, stem: string) => d.file.replace(/\.voice\.flac$/, `.${stem}.flac`);
-export const isReady = (d: Derived) => existsSync(d.file) && (d.kind !== "stems" || existsSync(stemFile(d, "music")));
+
+/** Each kind of derived asset: the helper command that makes it, the op it serves (named in errors), the packages uv runs it with and what a first
+ *  run downloads, the cache file's extension, the models it loads, the files it leaves in the cache (`file` last: it marks the result ready), and
+ *  where the helper writes (`out`: the job fields naming the temp files; a JSON analysis answers on stdout instead), what must exist before it runs
+ *  (`setup`), and how its result is checked and committed from the temp `tmp` (a JSON analysis is written from the result itself). */
+interface KindSpec {
+  cmd: HelperCmd; label: string; pkgs: string[]; firstRun: string; ext: (job: Dict) => string; models: (d: Derived) => string[]; env?: Record<string, string>;
+  files: (d: Derived) => string[]; out?: (tmp: string) => Dict; setup?: () => void; commit: (d: Derived, tmp: string, r: any) => void;
+}
+const json: KindSpec["commit"] = (d, _tmp, r) => writeFile(d.file, JSON.stringify(r), baseOf(d));
+const KINDS = {
+  subject: { cmd: "subject", label: "subject analysis", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [FACE_MODEL.name], files: (d) => [d.file], commit: json },
+  track: { cmd: "track", label: "track_to", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [], files: (d) => [d.file], commit: json },
+  matte: {
+    cmd: "matte", label: "remove_background", pkgs: REMBG, firstRun: "rembg + onnxruntime", ext: (job) => (job.kind === "image" ? ".png" : ".mov"),
+    models: (d) => [String(d.job.model)], get env() { return { U2NET_HOME: userCache() }; }, files: (d) => [d.file], out: (tmp) => ({ out: tmp }),
+    setup: () => ensureDir(userCache(), join(userCache(), "models")), // rembg looks for the model under <U2NET_HOME>/models
+    commit: (d, tmp, r) => {
+      // never cache a matte that holds no frames (the cache is trusted by existence alone)
+      if (!(r?.frames >= 1)) throw new EditError(`vision helper wrote a matte with no frames (${d.job.path})`, "vision_failed", "check the media file decodes (probe_media); nothing was cached");
+      commit(tmp, d.file);
+    },
+  },
+  stems: {
+    cmd: "separate", label: "separate_audio", pkgs: ORT, firstRun: "onnxruntime", ext: () => ".voice.flac", models: () => STEM_MODELS.map((m) => m.name),
+    files: (d) => [stemFile(d, "music"), d.file], out: (tmp) => ({ out: tmp, out_music: `${tmp}.music` }),
+    commit: (d, tmp, r) => {
+      if (!(r?.samples >= 1)) throw new EditError(`separate_audio decoded no sound from ${d.job.path}`, "vision_failed", "check the media file has an audio stream (probe_media); nothing was cached");
+      commit(`${tmp}.music`, stemFile(d, "music"));
+      commit(tmp, d.file); // last: the voice file is what marks the pair ready
+    },
+  },
+} satisfies Record<string, KindSpec>;
+export type Kind = keyof typeof KINDS;
+/** The table entry of `kind`, as one KindSpec (the table's entries have their own types) */
+const specOf = (kind: Kind): KindSpec => KINDS[kind];
+/** The files `d` leaves in the cache (cache.ts counts them as referenced). */
+export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
+export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
 export const readResult = (d: Derived): { samples: Sample[] } => JSON.parse(readFileSync(d.file, "utf8"));
 
 /** `<user cache>/helper-runs`, where every run dir lives. Resolved to a canonical absolute path, then checked before anything is written:
@@ -216,22 +239,20 @@ export function checkHelper(script: string) {
   if (sha !== helperSha) throw new EditError("the vision helper script on disk is not the embedded script", "unsafe_helper", "AgentCut did not run it; retry, and check that nothing else writes to the temp dir");
 }
 
-const PROGRESS = /^AGENTCUT_PROGRESS (\d+)$/;
-const label = (cmd: unknown) => (cmd === "matte" ? "remove_background" : cmd === "track" ? "track_to" : cmd === "separate" ? "separate_audio" : "subject analysis");
+const PROGRESS = new RegExp(`^${HELPER_PROGRESS} (\\d+)$`);
 
 /** The uv to run: AGENTCUT_UV or `uv` on PATH. A path is made absolute here, because the cwd changes before the spawn. */
 const uvCommand = () => { const u = process.env.AGENTCUT_UV || "uv"; return /[\\/]/.test(u) ? resolve(u) : u; };
 /** Is uv there? A file or PATH lookup: uv is never started. */
 const uvFound = () => { const uv = uvCommand(); return /[\\/]/.test(uv) ? isExecutable(uv) : has(uv); };
 /** Names every distinct job kind of a batch and what its first run downloads. */
-const uvMissing = (cmds: unknown[]) => {
-  const all = (f: (c: unknown) => string) => [...new Set(cmds.map(f))].join(" and ");
-  return new EditError(`${all(label)} ${new Set(cmds.map(label)).size > 1 ? "need" : "needs"} uv (runs the Python vision helper)`, "missing_dependency",
-    "install uv (`brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`) or set AGENTCUT_UV=/path/to/uv; the first run downloads " +
-    all((c) => (c === "matte" ? "rembg + onnxruntime" : c === "separate" ? "onnxruntime" : "opencv (~40 MB)")));
+const uvMissing = (kinds: Kind[]) => {
+  const all = (f: (s: KindSpec) => string) => [...new Set(kinds.map((k) => f(KINDS[k])))].join(" and ");
+  return new EditError(`${all((s) => s.label)} ${new Set(kinds.map((k) => KINDS[k].label)).size > 1 ? "need" : "needs"} uv (runs the Python vision helper)`, "missing_dependency",
+    "install uv (`brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`) or set AGENTCUT_UV=/path/to/uv; the first run downloads " + all((s) => s.firstRun));
 };
 /** Jobs that must run need uv: checked before the model gate and any download, so a missing uv is reported first and nothing is fetched. */
-export function requireUv(ds: Derived[]) { if (!uvFound()) throw uvMissing(ds.map((d) => d.job.cmd)); }
+export function requireUv(ds: Derived[]) { if (!uvFound()) throw uvMissing(ds.map((d) => d.kind)); }
 
 /** What `capabilities` says about the vision engine. A file or PATH lookup: uv is never started and nothing is downloaded. */
 export function visionEngine() {
@@ -239,7 +260,7 @@ export function visionEngine() {
     available: uvFound(),
     features: ["analyze_subject (runs uv when called)", ...["auto_reframe", "track_to", "remove_background", "separate_audio"].map((o) => `${o} (records a request; prepare computes it with uv)`)],
     matte_models: "see matte_models",
-    face_model: { name: FACE_MODEL.name, approx_mb: mbOf(FACE_MODEL.bytes), cached: modelCached(FACE_MODEL.name) },
+    face_model: { name: FACE_MODEL.name, approx_mb: approxMb(FACE_MODEL.bytes), cached: modelCached(FACE_MODEL.name) },
     models_note: "no model is downloaded without allow_download",
   };
 }
@@ -249,7 +270,7 @@ export function visionEngine() {
  *  --no-config; with every ancestor of the dir owned by this user or root and closed to others, no other folder chooses uv's settings. */
 async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
   const uv = uvCommand();
-  const job: Record<string, unknown> = d.kind === "matte" ? { ...d.job, out } : d.kind === "stems" ? { ...d.job, out, out_music: `${out}.music` } : d.job;
+  const job: Dict = { ...d.job, ...specOf(d.kind).out?.(out) };
   const dir = mkdtempSync(join(root, `vision-${process.pid}-`));
   try {
     const script = join(dir, "helper.py");
@@ -260,9 +281,9 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
 
 function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
   checkHelper(script);
-  const env = { ...process.env, ...ORT_ENV, ...(d.kind === "matte" && { U2NET_HOME: userCache() }) };
+  const spec = specOf(d.kind), env = { ...process.env, ...ORT_ENV, ...spec.env };
   return new Promise((res, rej) => {
-    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...d.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
+    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...spec.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
     ch.stdin.on("error", () => {});
     stopOnAbort(ch, signal);
@@ -274,17 +295,17 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
       for (const l of lines) { const m = PROGRESS.exec(l); if (m) onFrames?.(Number(m[1])); else err += l + "\n"; }
     });
     ch.on("error", (e: any) => rej(e.code === "ENOENT"
-      ? uvMissing([job.cmd])
+      ? uvMissing([d.kind])
       : new EditError(`vision helper failed to start (${job.cmd}): ${e.message}`, "vision_failed")));
     ch.on("close", (code) => {
       if (signal?.aborted) return rej(signal.reason);
       if (code !== 0) {
-        const named = modelsOf(d).filter(modelCached).map(modelFile);
+        const named = spec.models(d).filter(modelCached).map(modelFile);
         const model = named.length ? named.join(" or ") : null; // named only when the file exists; the helper hashes it before it loads it
         const detail = `vision helper failed (${job.cmd}): ${(err + partial).trim().split("\n").slice(-4).join(" | ").slice(0, 500)}`;
-        const bad = /does not match its pinned sha256: (.+)/.exec(err + partial)?.[1]?.trim();
+        const bad = (err + partial).split(HELPER_BAD_SHA)[1]?.split("\n")[0].trim();
         if (model && bad) return rej(new EditError(detail, "vision_failed", `the model file ${bad} is not the pinned file (its sha256 differs): delete it and run with allow_download=true to fetch it again`));
-        if (/kill-on-close job object/.test(err + partial)) return rej(new EditError(detail, "vision_failed", "Windows did not let the vision helper set up the kill-on-close job object it needs so its ffmpeg processes end with it (the Windows error code is in the message); most often AgentCut itself runs inside a job that forbids nested jobs (some sandboxes and service wrappers): run it outside that, and retry"));
+        if ((err + partial).includes(HELPER_NO_JOB_OBJECT)) return rej(new EditError(detail, "vision_failed", "Windows did not let the vision helper set up the kill-on-close job object it needs so its ffmpeg processes end with it (the Windows error code is in the message); most often AgentCut itself runs inside a job that forbids nested jobs (some sandboxes and service wrappers): run it outside that, and retry"));
         if (/No interpreter found/.test(err + partial)) return rej(new EditError(detail, "vision_failed", `the vision helper needs a Python ${PYTHON}; install one with \`uv python install 3.12\` (or put one on PATH), or run with allow_download=true so uv may fetch one, and retry`));
         return rej(new EditError(detail, "vision_failed",
           "the first run needs network access for uv to download packages; check the media file decodes (probe_media)"
@@ -312,20 +333,9 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
   for (const n of need) { const pin = PINNED_MODELS[n.model]; await downloadModel(pin, signal, undefined, (bytes) => onBytes?.(pin.name, bytes, pin.bytes)); }
   if (need.length) onFrames?.(0); // the download is over: a progress report with no download field, before the helper's first frame (a first uv install can take minutes)
   const tmp = tmpSibling(d.file, baseOf(d));
-  if (d.kind === "matte") ensureDir(userCache(), join(userCache(), "models"));
+  specOf(d.kind).setup?.();
   try {
-    const r = await runHelper(root, d, tmp, allowDownload, onFrames, signal);
-    if (d.kind === "stems") {
-      if (!(r?.samples >= 1)) throw new EditError(`separate_audio decoded no sound from ${d.job.path}`, "vision_failed", "check the media file has an audio stream (probe_media); nothing was cached");
-      commit(`${tmp}.music`, stemFile(d, "music"));
-      commit(tmp, d.file); // last: the voice file is what marks the pair ready
-    }
-    else if (d.kind === "matte") {
-      // never cache a matte that holds no frames (the cache is trusted by existence alone)
-      if (!(r?.frames >= 1)) throw new EditError(`vision helper wrote a matte with no frames (${d.job.path})`, "vision_failed", "check the media file decodes (probe_media); nothing was cached");
-      commit(tmp, d.file);
-    }
-    else writeFile(d.file, JSON.stringify(r), baseOf(d));
+    KINDS[d.kind].commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal));
   } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }
@@ -349,9 +359,11 @@ function seekOf(start: number, o: { pre?: number; video_start?: number }) {
   if (!Number.isFinite(o.pre) || !Number.isFinite(o.video_start)) throw new EditError("vision job: a range read needs the pre-roll and the picture's start", "bad_media", "relink_asset with the file's path records them");
   return inputSeek(start, o.pre!, o.video_start);
 }
-const derived = (kind: Derived["kind"], ext: string, path: string, params: Dict, pkgs: string[], root: string | undefined, frames: number, extra: Partial<Derived> = {}): Derived => {
+/** A job of `kind`: its helper command goes first in the params, which (with the file's hash and the helper's) are the cache key. */
+const derived = (kind: Kind, path: string, job: Dict, root: string | undefined, frames: number, extra: Partial<Derived> = {}): Derived => {
+  const spec = specOf(kind), params = { cmd: spec.cmd, ...job };
   checkJob({ ...params, frames });
-  return { kind, file: join(cacheDir(root), `${kind}-${cacheKey(path, params)}${ext}`), job: { ...params, path }, pkgs, root, frames: Math.max(1, Math.round(frames)), ...extra };
+  return { kind, file: join(cacheDir(root), `${kind}-${cacheKey(path, params)}${spec.ext(params)}`), job: { ...params, path }, root, frames: Math.max(1, Math.round(frames)), ...extra };
 };
 
 /** Subject centre over time (the largest face YuNet finds, with its score, else the saliency centroid); x/y are 0..1 of the full source frame.
@@ -359,8 +371,8 @@ const derived = (kind: Derived["kind"], ext: string, path: string, params: Dict,
 export function subjectJob(path: string, o: { still?: boolean; start?: number; duration?: number; fps?: number; container_start?: number; pre?: number; video_start?: number; srcW: number; srcH: number; root?: string }) {
   const fps = o.still ? null : o.fps ?? 6, w = even(Math.min(480, o.srcW)), h = even((w * o.srcH) / o.srcW);
   // a still is one frame: no seek, no fps resampling (either would yield zero frames)
-  const params = { cmd: "subject", start: o.still ? null : o.start ?? 0, duration: o.still ? null : o.duration ?? null, fps, ...(o.still ? {} : { container_start: o.container_start, seek: seekOf(o.start ?? 0, o) }), w, h, face: FACE_MODEL.sha256.slice(0, 12), face_min: FACE_MIN };
-  const d = derived("subject", ".json", path, params, CV, o.root, fps ? (o.duration ?? 1) * fps : 1);
+  const params = { start: o.still ? null : o.start ?? 0, duration: o.still ? null : o.duration ?? null, fps, ...(o.still ? {} : { container_start: o.container_start, seek: seekOf(o.start ?? 0, o) }), w, h, face: FACE_MODEL.sha256.slice(0, 12), face_min: FACE_MIN };
+  const d = derived("subject", path, params, o.root, fps ? (o.duration ?? 1) * fps : 1);
   d.job.face_model = modelFile(FACE_MODEL.name);
   d.job.model_sha256 = FACE_MODEL.sha256; // the helper hashes the file it loads; neither field is part of the cache key
   return d;
@@ -395,8 +407,8 @@ export async function analyzeSubject(path: string, o: Parameters<typeof subjectJ
 /** OpenCV CSRT/KCF track of a box (fractions of the source frame) given at source time `at`, forwards and backwards. */
 export function trackJob(path: string, o: { start: number; duration: number; at: number; box: number[]; fps?: number; container_start: number; pre: number; video_start: number; tracker?: string; srcW: number; srcH: number; root?: string }) {
   const fps = o.fps ?? 15, w = even(Math.min(640, o.srcW)), h = even((w * o.srcH) / o.srcW);
-  const params = { cmd: "track", start: o.start, duration: o.duration, at: o.at, box: o.box.map((v) => +v.toFixed(5)), fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h, tracker: o.tracker ?? "csrt" };
-  return derived("track", ".json", path, params, CV, o.root, o.duration * fps);
+  const params = { start: o.start, duration: o.duration, at: o.at, box: o.box.map((v) => +v.toFixed(5)), fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h, tracker: o.tracker ?? "csrt" };
+  return derived("track", path, params, o.root, o.duration * fps);
 }
 
 /** Alpha version of a video (ProRes 4444 .mov, source audio kept) or image (.png), cached by content hash + model. */
@@ -409,8 +421,8 @@ export function matteJob(path: string, o: { kind: string; fps?: number | null; d
   // the job carries each only when there is one, and a video with no color_space, color_primaries or color_transfer is refused
   if (o.kind === "video" && (o.colorSpace === undefined || o.colorPrimaries === undefined || o.colorTransfer === undefined)) throw new EditError("a video matte job needs the asset's color_space, color_primaries and color_transfer", "bad_media", "relink_asset with the file's path records them");
   const convert = o.kind === "video" ? conversionFor(o.colorPrimaries!, o.colorTransfer!) : undefined, matrix = o.kind === "video" ? matrixFor(o.colorSpace!, o.srcW, o.srcH, convert, o.pixFmt) : undefined;
-  const params = { cmd: "matte", kind: o.kind, fps, ...(fps ? { container_start: o.container_start } : {}), w, h, model, ...(matrix ? { matrix } : {}), ...(convert ? { convert } : {}) };
-  const d = derived("matte", o.kind === "image" ? ".png" : ".mov", path, params, REMBG, o.root, fps ? (o.duration ?? 1) * fps : 1, { w, h });
+  const params = { kind: o.kind, fps, ...(fps ? { container_start: o.container_start } : {}), w, h, model, ...(matrix ? { matrix } : {}), ...(convert ? { convert } : {}) };
+  const d = derived("matte", path, params, o.root, fps ? (o.duration ?? 1) * fps : 1, { w, h });
   d.job.model_file = modelFile(model);
   d.job.model_sha256 = MATTE_PINS[model].sha256; // the helper hashes the file it loads
   return d;
@@ -418,8 +430,8 @@ export function matteJob(path: string, o: { kind: string; fps?: number | null; d
 
 /** Voice and music stems of a file's first audio stream, at 44.1 kHz stereo (Spleeter's rate), from 0 s on the clock the mix trims it by; they add up to that sound. */
 export function stemsJob(path: string, o: { duration?: number; root?: string }) {
-  const params = { cmd: "separate", models: STEM_MODELS.map((m) => m.sha256.slice(0, 12)) };
-  const d = derived("stems", ".voice.flac", path, params, ORT, o.root, Math.ceil(((o.duration ?? 1) * 44100) / 1024 / 512));
+  const params = { models: STEM_MODELS.map((m) => m.sha256.slice(0, 12)) };
+  const d = derived("stems", path, params, o.root, Math.ceil(((o.duration ?? 1) * 44100) / 1024 / 512));
   d.job.model_files = STEM_MODELS.map((m) => modelFile(m.name));
   d.job.model_sha256 = STEM_MODELS.map((m) => m.sha256); // the helper hashes the files it loads
   return d;

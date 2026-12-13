@@ -13,6 +13,7 @@ import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
 import { $, changed, findClip, openPath, S, select, st, trackOf, V } from "./state.ts";
 import { dur, start } from "./time.ts";
+import { FORM } from "./tables.ts";
 import { Out } from "./export.tsx";
 import { ClipForm } from "./form.tsx";
 import { PROP_TABS, PropTab } from "./props.tsx";
@@ -75,7 +76,7 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
     <div id="kfbox" className="isec">
       <div className="ihead">{t("keyframes")}</div>
       <div className="row">
-        <Selector id="kfprop" label={t("keyframes")} isLabelHidden size="sm" isDisabled={ro} value={st.kfProp} options={ENUM.animatable} onChange={(v) => { st.kfProp = v!; changed(); }} width="100%" />
+        <Selector id="kfprop" label={t("keyframes")} isLabelHidden size="sm" isDisabled={ro} value={st.kfProp} options={FORM.animatable} onChange={(v) => { st.kfProp = v!; changed(); }} width="100%" />
         <Button id="kfadd" size="sm" icon={ico(Plus)} label={t("addKey")} isDisabled={ro} onClick={() => addKey(c)} />
       </div>
       {Object.keys(kf).map((p) => {
@@ -90,7 +91,7 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
                   onBlur={(e) => { const x = e.currentTarget.valueAsNumber; if (Number.isFinite(x) && x !== q[0]) commitKey(c, p, list, i, { t: x }); }} />
                 <Num data-col="v" aria-label={p} step={0.05} defaultValue={q[1]} disabled={ro} onKeyDown={blurOnEnter}
                   onBlur={(e) => { const x = e.currentTarget.valueAsNumber; if (Number.isFinite(x) && x !== q[1]) commitKey(c, p, list, i, { v: x }); }} />
-                <Selector data-col="ease" size="sm" label="easing" isLabelHidden value={q[2] || "linear"} options={ENUM.easings} isDisabled={ro} onChange={(v) => commitKey(c, p, list, i, { ease: v! })} />
+                <Selector data-col="ease" size="sm" label="easing" isLabelHidden value={q[2] || "linear"} options={FORM.easings} isDisabled={ro} onChange={(v) => commitKey(c, p, list, i, { ease: v! })} />
                 <IconButton data-col="del" size="sm" variant="ghost" label={t("kfDelete")} icon={ico(X)} isDisabled={ro} onClick={() => setKf(c, p, list.filter((_, j) => j !== i))} />
               </div>
             ))}

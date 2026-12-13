@@ -2,11 +2,11 @@
 // clean cancellation vs shutdown aborts, and drain support.
 import { randomBytes } from "node:crypto";
 import { EditError, type Dict } from "./model.ts";
+import type { DownloadProgress } from "./prepare.ts";
 
 export const JOBS_KEPT = 64; // the newest finished jobs (by end) a server remembers, so a long session does not grow without bound; older ids answer not_found
 
-export interface JobDownload { model: string; bytes: number; total_bytes: number }
-export type JobStatus = "running" | "done" | "failed" | "cancelled";
+type JobStatus = "running" | "done" | "failed" | "cancelled";
 export interface JobRecord extends Dict {
   id: string;
   kind: string;
@@ -16,7 +16,7 @@ export interface JobRecord extends Dict {
   finished?: number;
   result?: unknown;
   error?: Dict;
-  download?: JobDownload;
+  download?: DownloadProgress;
 }
 export interface ManagedJob {
   record: JobRecord;
@@ -24,12 +24,12 @@ export interface ManagedJob {
   promise: Promise<void>;
 }
 
-export const newJobId = () => randomBytes(6).toString("hex");
+const newJobId = () => randomBytes(6).toString("hex");
 
-export interface StartJobOpts {
+interface StartJobOpts {
   kind: string;
   extra?: Dict;
-  run: (progress: (done: number, total: number, download?: JobDownload) => void, signal: AbortSignal) => Promise<unknown>;
+  run: (progress: (done: number, total: number, download?: DownloadProgress) => void, signal: AbortSignal) => Promise<unknown>;
   onProgress?: (job: JobRecord, downloadChanged: boolean) => void;
   onDone?: (job: JobRecord, result: unknown) => void;
   onError?: (job: JobRecord, err: unknown) => void;

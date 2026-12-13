@@ -1,4 +1,4 @@
-export const TIME_RE = /^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/;
+const TIME_RE = /^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/;
 
 export function timeValue(v: unknown): number {
   if (typeof v === "number") return v;

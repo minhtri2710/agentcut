@@ -7,6 +7,7 @@
 import { readFileSync, renameSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
+import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
 import { EditError, similarity } from "./model.ts";
 import { notice } from "./notice.ts";
 import { own } from "./own.ts";
@@ -14,7 +15,6 @@ import { withLock } from "./project.ts";
 import { appendFile, ensureDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
-export const KINDS = ["bug", "missing_feature", "friction", "performance", "docs", "idea", "praise"] as const;
 export const SEVERITIES = ["low", "medium", "high", "critical"] as const;
 const SEV_W: Record<string, number> = { low: 1, medium: 2, high: 4, critical: 8 };
 const MAX_EVENTS_BYTES = 5 * 1024 * 1024;
@@ -22,7 +22,7 @@ const MAX_EVENTS_BYTES = 5 * 1024 * 1024;
 // (bun scripts/ac render --start 0 --end 0.034, 640x360 source, square preset, three runs), and fixed startup cost makes its speed_x meaningless; the floor is about 10x that
 const RENDER_FLOOR_S = 1;
 // a command slower than this (ms) is flagged; render is judged by speed_x instead
-const SLOW_MS: Record<string, number> = { apply: 1500, apply_ops: 1500, op: 1500, add: 1500, set: 1500, info: 500, project_info: 500,
+const SLOW_MS: Record<string, number> = { apply: 1500, apply_ops: 1500, add: 1500, set: 1500, info: 500, project_info: 500,
   validate: 500, frame: 1500, preview_frame: 1500, sheet: 5000, contact_sheet: 5000, undo: 500, redo: 500, probe: 1500, probe_media: 1500 };
 
 export const home = () => process.env.AGENTCUT_HOME ?? join(homedir(), ".agentcut");
@@ -37,10 +37,10 @@ const HOME = homedir();
 const scrub = (s: unknown, n = 240) => String(s ?? "").split(HOME).join("~").slice(0, n);
 
 // ------------------------------------------------------------------ automatic events
-export interface Miss { kind: string; guess: string; suggestion?: string }
+interface Miss { kind: string; guess: string; suggestion?: string }
 
 /** Names the agent guessed that don't exist ("unknown transition 'fade_in'" + "did you mean 'crossfade'?"). */
-export function extractMisses(err: any): Miss[] {
+function extractMisses(err: any): Miss[] {
   const out: Miss[] = [];
   const scan = (msg?: string, hint?: string) => {
     const m = /unknown ([a-z_ ]+?) '([^']+)'/i.exec(msg ?? "") ?? /([a-z_ ]+) '([^']+)' not found/i.exec(msg ?? "");
@@ -52,6 +52,9 @@ export function extractMisses(err: any): Miss[] {
   for (const i of err?.issues ?? []) scan(i.message, i.hint);
   return out;
 }
+
+/** What a finished render records (api.ts render) and the summary's Render section reads. */
+export type RenderEvent = { type: "render"; speed_x: number; frames: number; width: number; height: number; workers: number; encoder: string; seconds: number; layers: number; effects: boolean };
 
 export function recordEvent(ev: Record<string, unknown>) {
   if (!telemetryOn()) return;
@@ -91,7 +94,7 @@ export function recordCall(src: "cli" | "mcp", cmd: string, ms: number, res: any
 }
 
 // ------------------------------------------------------------------ notes (from agents)
-export interface Note {
+interface Note {
   id: string; kind: string; title: string; details?: string; area?: string; severity: string; suggestion?: string;
   count: number; first_seen: string; last_seen: string; status: "open" | "resolved" | "wontfix"; examples: string[];
   sources: string[]; versions: string[]; resolution?: string;
@@ -112,7 +115,7 @@ const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").tri
 
 export function addNote(input: { kind?: string; title: string; details?: string; area?: string; severity?: string; suggestion?: string; source?: string }) {
   const kind = input.kind ?? "friction";
-  if (!(KINDS as readonly string[]).includes(kind)) throw new EditError(`unknown feedback kind '${kind}'`, "bad_kind", `kinds: ${KINDS.join(", ")}`);
+  if (!(FEEDBACK_KINDS as readonly string[]).includes(kind)) throw new EditError(`unknown feedback kind '${kind}'`, "bad_kind", `kinds: ${FEEDBACK_KINDS.join(", ")}`);
   const severity = input.severity ?? (kind === "bug" ? "high" : "medium");
   if (!(SEVERITIES as readonly string[]).includes(severity)) throw new EditError(`unknown severity '${severity}'`, "bad_severity", `severities: ${SEVERITIES.join(", ")}`);
   if (!input.title?.trim()) throw new EditError("feedback needs a short title", "missing_arg", "e.g. title='no way to detach audio from a video clip'");
@@ -187,8 +190,8 @@ export function summary(o: { sinceDays?: number; limit?: number } = {}) {
   const ev = readEvents(o.sinceDays);
   const calls = ev.filter((e) => e.type === "call");
   const jobs = ev.filter((e) => e.type === "job"); // a failed background job: an error event for the tables below, not a second call
-  const renders = ev.filter((e) => e.type === "render");
-  // naming misses -> alias candidates
+  const renders: RenderEvent[] = ev.filter((e) => e.type === "render");
+  // naming misses -> rename candidates
   const missMap = new Map<string, { kind: string; guess: string; suggestion?: string; count: number }>();
   for (const e of [...calls, ...jobs]) for (const m of e.misses ?? []) {
     const k = `${m.kind}|${m.guess}`;
@@ -230,7 +233,7 @@ export function summary(o: { sinceDays?: number; limit?: number } = {}) {
   for (const n of notes) rec.push({ priority: score(n) * 5, text: `[${n.kind}/${n.severity}] ${n.title}${n.suggestion ? ` - suggested: ${n.suggestion}` : ""}`, evidence: `${n.id}, reported ${n.count}x` });
   for (const m of misses) if (m.count >= 2) rec.push({ priority: 10 * m.count, evidence: `${m.count} failed calls`, text: / format$/.test(m.kind) // a format is not a name: an alias cannot make an unsupported one work
     ? `Agents ask for unsupported ${m.kind} '${m.guess}': support it or point the docs and hint at the supported ones`
-    : `Agents guess ${m.kind} '${m.guess}'${m.suggestion ? ` (meant '${m.suggestion}')` : ""}: add it as an alias or rename` });
+    : `Agents guess ${m.kind} '${m.guess}'${m.suggestion ? ` (meant '${m.suggestion}')` : ""}: rename it, or name it in the hint and docs` });
   for (const r of rejections) if (r.count >= 3) rec.push({ priority: 4 * r.count, text: `Frequent rejected batch: ${r.issue} - clarify docs/defaults or accept this input`, evidence: `${r.count}x` });
   for (const l of latency) if (l.slow >= 2 || (own(SLOW_MS, l.cmd) && l.p95_ms > SLOW_MS[l.cmd])) rec.push({ priority: 6 * l.slow + 5, text: `Speed up '${l.cmd}': p95 ${l.p95_ms} ms`, evidence: `${l.slow}/${l.calls} calls over ${own(SLOW_MS, l.cmd) ?? "?"} ms` });
   if (renderPerf?.slow_renders) rec.push({ priority: 8 * renderPerf.slow_renders, text: `Render slower than 0.5x realtime in ${renderPerf.slow_renders} job(s)`, evidence: JSON.stringify(renderPerf.slowest[0]) });

@@ -1,54 +1,20 @@
 // Video export: frames -> FFmpeg with back-pressure; long renders are split into segments rendered by
 // parallel worker processes (one Skia compositor per core pair) and joined losslessly.
-// Output options: codec (h264 | hevc | prores | prores_4444 | vp9 | auto by extension), alpha (transparent video in
-// .mov ProRes 4444 / .webm VP9), and audio-only exports (.wav .mp3 .m4a .aac .flac) that skip video entirely.
+// Output options (src/formats.ts): codec (auto picks by extension), alpha (transparent video where a codec keeps it), and audio-only exports that skip video entirely.
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { extname, join } from "node:path";
 import { audioSources, buildAudio } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
+import { alphaDoc, AUDIO_FORMATS, type Codec, CODEC_NAMES, CODECS, ENCODED_EXTS, FORMATS, GIF, QUALITY, type VideoCodec } from "./formats.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
 import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { hwDecodeWorks, Renderer } from "./render.ts";
-import { alive, refuseSource } from "./project.ts";
-import { commit, createFile, ensureDir, HOST_TAG, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
-
-export type VideoCodec = "h264" | "hevc" | "prores" | "prores_4444" | "vp9";
-export type Codec = VideoCodec | "auto";
-
-/** Video containers: default codec ("auto"), audio args and container args (kept when the file has no audio). */
-export const FORMATS: Record<string, { codec: VideoCodec; audio: string[]; flags?: string[] }> = {
-  ".mp4": { codec: "h264", audio: ["-c:a", "aac", "-b:a", "192k"], flags: ["-movflags", "+faststart"] },
-  ".m4v": { codec: "h264", audio: ["-c:a", "aac", "-b:a", "192k"] },
-  ".mov": { codec: "prores", audio: ["-c:a", "pcm_s16le"] },
-  ".webm": { codec: "vp9", audio: ["-c:a", "libopus", "-b:a", "160k"] },
-  ".mkv": { codec: "h264", audio: ["-c:a", "aac", "-b:a", "192k"] },
-};
-/** Codec -> containers it can go in, and the containers where it keeps an alpha channel. */
-export const CODECS: Record<VideoCodec, { exts: string[]; alpha: string[] }> = {
-  h264: { exts: [".mp4", ".m4v", ".mov", ".mkv"], alpha: [] },
-  hevc: { exts: [".mp4", ".m4v", ".mov", ".mkv"], alpha: [] },
-  prores: { exts: [".mov", ".mkv"], alpha: [] },
-  prores_4444: { exts: [".mov"], alpha: [".mov"] },
-  vp9: { exts: [".webm", ".mkv"], alpha: [".webm"] },
-};
-/** Audio-only exports: no frames are rendered, just the mix for the range. */
-export const AUDIO_FORMATS: Record<string, { codec: string; args: string[] }> = {
-  ".wav": { codec: "pcm_s16le", args: ["-c:a", "pcm_s16le"] },
-  ".mp3": { codec: "mp3", args: ["-c:a", "libmp3lame", "-b:a", "192k"] },
-  ".m4a": { codec: "aac", args: ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"] },
-  ".aac": { codec: "aac", args: ["-c:a", "aac", "-b:a", "192k"] },
-  ".flac": { codec: "flac", args: ["-c:a", "flac"] },
-};
-export const QUALITY: Record<string, { crf: number; preset: string; vp9: number; x265: number; vt: number }> = {
-  draft: { crf: 30, preset: "ultrafast", vp9: 40, x265: 32, vt: 45 },
-  standard: { crf: 20, preset: "veryfast", vp9: 32, x265: 24, vt: 62 },
-  high: { crf: 16, preset: "slow", vp9: 24, x265: 20, vt: 75 },
-};
-const ALL_EXTS = [...Object.keys(FORMATS), ".gif", ...Object.keys(AUDIO_FORMATS)].join(", ");
+import { refuseSource } from "./project.ts";
+import { commit, createFile, liveTemp, partSibling, removeTemp, scratchDir, sweepDeadParts } from "./safe-write.ts";
 
 /** A VideoToolbox encoder is used when this FFmpeg has it and it did not fail its try (renderVideo awaits videoToolbox before it plans the output). */
 const hasVideoToolbox = (enc: string) => process.platform === "darwin" && hasCodec("encoders", enc) && videoToolboxKnown()[enc] !== false;
@@ -62,9 +28,9 @@ function needEncoder(name: string, what: string) {
 const bt709 = (pix: string) => ["-vf", `scale=out_color_matrix=bt709:out_range=tv,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,format=${pix}`];
 
 /** Encoder args for a video codec. `mux` are output-container args that must go on the final file (not on segments). */
-export function videoArgs(codec: VideoCodec, quality: string, hwEncode: boolean, alpha = false, ext = ""): { v: string[]; mux: string[] } {
+function videoArgs(codec: VideoCodec, quality: string, hwEncode: boolean, alpha = false, ext = ""): { v: string[]; mux: string[] } {
   const q = QUALITY[quality]; // api.render refuses an unknown name before any encode
-  const apple = ext === ".mp4" || ext === ".m4v" || ext === ".mov";
+  const apple = ext === ".mp4" || ext === ".mov";
   switch (codec) {
     case "h264":
       if (hwEncode && hasVideoToolbox("h264_videotoolbox"))
@@ -93,7 +59,7 @@ export function videoArgs(codec: VideoCodec, quality: string, hwEncode: boolean,
 
 export const ALPHA_ON_OPAQUE = "alpha is on but settings.background is opaque, so every pixel is opaque; set background to '#00000000' for a transparent export";
 
-export interface OutputPlan { codec: VideoCodec; alpha: boolean; v: string[]; mux: string[]; a: string[]; warnings: string[] }
+interface OutputPlan { codec: VideoCodec; alpha: boolean; v: string[]; mux: string[]; a: string[]; warnings: string[] }
 
 export const isTransparent = (tl: Timeline) => parseColor(tl.settings.background ?? "#000000")[3] === 0;
 
@@ -101,53 +67,38 @@ export const isTransparent = (tl: Timeline) => parseColor(tl.settings.background
 export const flattenIfOpaque = (tl: Timeline, alpha: boolean): Timeline => isTransparent(tl) && !alpha ? { ...tl, settings: { ...tl.settings, background: "#000000" } } : tl;
 
 /** Resolve codec/alpha for a video output and validate the combination (throws EditError with a hint). */
-export function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha?: boolean; quality?: string; hwEncode?: boolean } = {}): OutputPlan {
-  const gif = ext === ".gif";
+function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha?: boolean; quality?: string; hwEncode?: boolean } = {}): OutputPlan {
+  const gif = ext === GIF;
   const req = (o.codec ?? "auto").toLowerCase().replace(/[-\s]/g, "_") as Codec;
   const alias: Record<string, Codec> = { h265: "hevc", x265: "hevc", x264: "h264", avc: "h264", prores4444: "prores_4444", "4444": "prores_4444", vp09: "vp9" };
   const want = (own(alias, req) ?? req) as Codec;
   if (want !== "auto" && !own(CODECS, want))
-    throw new EditError(`unknown codec '${o.codec}'`, "bad_codec", `use one of: auto, ${Object.keys(CODECS).join(", ")}`);
-  if (gif && want !== "auto") throw new EditError(`codec '${want}' does not apply to .gif`, "bad_codec", "omit codec for .gif, or export .mp4/.mov/.webm");
+    throw new EditError(`unknown codec '${o.codec}'`, "bad_codec", `use one of: ${CODEC_NAMES.join(", ")}`);
+  if (gif && want !== "auto") throw new EditError(`codec '${want}' does not apply to ${GIF}`, "bad_codec", `omit codec for ${GIF}, or export ${Object.keys(FORMATS).join("/")}`);
   const transparent = isTransparent(tl);
   const wantAlpha = o.alpha ?? transparent;
   let codec: VideoCodec = gif ? "h264" : want === "auto" ? FORMATS[ext].codec : want;
-  if (want === "auto" && wantAlpha && ext === ".mov") codec = "prores_4444"; // transparent .mov -> ProRes 4444 with alpha
+  // a transparent output on auto takes the codec that keeps alpha in its container when the default does not (.mov: ProRes 4444)
+  if (want === "auto" && wantAlpha && !gif && !CODECS[codec].alpha.includes(ext)) codec = (Object.keys(CODECS) as VideoCodec[]).find((c) => CODECS[c].alpha.includes(ext)) ?? codec;
   if (!gif && !CODECS[codec].exts.includes(ext))
     throw new EditError(`codec '${codec}' can't be written to ${ext}`, "bad_codec",
       `${codec} goes in ${CODECS[codec].exts.join("/")}; for ${ext} use ${Object.entries(CODECS).filter(([, c]) => c.exts.includes(ext)).map(([k]) => k).join(" or ")} (or codec auto)`);
   const canAlpha = !gif && CODECS[codec].alpha.includes(ext);
   if (o.alpha === true && !canAlpha)
     throw new EditError(`${gif ? "gif" : `${codec} in ${ext}`} can't keep an alpha channel`, "bad_codec",
-      "for transparent video export .mov (codec prores_4444) or .webm (codec vp9)");
+      `for transparent video export ${alphaDoc()}`);
   const alpha = wantAlpha && canAlpha;
   const warnings: string[] = [];
   if (transparent && !alpha && o.alpha !== false)
-    warnings.push(`background is transparent but ${gif ? "gif" : `${codec} in ${ext}`} has no alpha: alpha dropped, frames composited on black (export .mov with codec prores_4444, or .webm, to keep transparency)`);
+    warnings.push(`background is transparent but ${gif ? "gif" : `${codec} in ${ext}`} has no alpha: alpha dropped, frames composited on black (export ${alphaDoc()} to keep transparency)`);
   if (alpha && !transparent) warnings.push(ALPHA_ON_OPAQUE);
   const { v, mux } = videoArgs(codec, o.quality ?? "standard", !!o.hwEncode, alpha, ext);
   return { codec, alpha, v, mux: [...mux, ...(FORMATS[gif ? ".mp4" : ext]?.flags ?? [])], a: [...(FORMATS[gif ? ".mp4" : ext]?.audio ?? [])], warnings };
 }
 
 /** vt: the parent's VideoToolbox answers (videoToolboxKnown), so a worker never tries it itself. */
-export interface SegmentJob { tl: Timeline; root: string; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string; vt: Record<string, boolean> }
+export interface SegmentJob { tl: Timeline; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string; vt: Record<string, boolean> }
 
-/** Scratch dir of one render: `<project>/.agentcut/tmp/render-<pid>-<rand>/`. The pid lets cache.ts sweepStale remove it after a crash. */
-const renderTmp = (root: string) => mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `render-${process.pid}-`));
-
-/** Remove the `<name>.part-<pid>-<HOST_TAG>-<12 hex><ext>` files a dead process of this machine left beside `output` (SIGKILL, power loss).
- *  Only the exact names partSibling makes for this output (untagged names and other machines' tags stay), as direct regular-file
- *  children of its directory (links are not files here), whose pid is provably gone; housekeeping never fails the render. */
-function sweepParts(output: string) {
-  const ext = extname(output), dir = dirname(output), esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`^${esc(basename(output, ext))}\\.part-(\\d+)-${HOST_TAG}-[0-9a-f]{12}${esc(ext)}$`);
-  try {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const m = re.exec(d.name);
-      if (d.isFile() && m && !alive(Number(m[1]))) rmSync(join(dir, d.name), { force: true });
-    }
-  } catch { /* no directory yet, or busy: the next render sweeps */ }
-}
 
 /** Render frames [i0, i1) to `out` (video only, or muxed with audio when given). `signal` stops the encoder and ends the loop. */
 export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: number, v: string[], out: string,
@@ -208,12 +159,12 @@ export function defaultWorkers(frames: number, fps: number) {
   return Math.max(1, Math.min(8, Math.floor(cpus / 2), Math.floor(frames / (fps * 3)) || 1));
 }
 
-export interface RenderOpts {
+interface RenderOpts {
   start?: number; end?: number; scale?: number; quality?: string; workers?: number; hwEncode?: boolean;
   fontDirs?: string[]; progress?: (done: number, total: number) => void;
   /** Abort the render: encoders and workers are stopped, the tmp dir and part file are removed, the call rejects with signal.reason. */
   signal?: AbortSignal;
-  /** Video codec; "auto" (default) picks by extension: .mp4/.m4v/.mkv h264, .mov prores (prores_4444 when alpha), .webm vp9. */
+  /** Video codec; "auto" (default) picks by extension (FORMATS[ext].codec; with alpha, the codec that keeps it in that container). */
   codec?: Codec | string;
   /** Keep transparency. Default: on when settings.background is fully transparent and the codec/container supports alpha. */
   alpha?: boolean;
@@ -231,8 +182,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   const warnings: string[] = [];
   if (!audioSources(tl).length) warnings.push("timeline has no audible clips: the export is silence");
   const began = performance.now();
-  sweepParts(output);
-  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root)); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
+  sweepDeadParts(output);
+  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(scratchDir(root, "render")); // part: where ffmpeg writes before it is renamed to `output`, which never holds a partial file
   try {
     const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), "-map", "0:a", ...fmt.args, "-t", (end - start).toFixed(6), part], { signal: o.signal });
@@ -253,8 +204,8 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
 
 /** What a video output draws: its plan, the timeline and the scale. Frame profiles use it too, so they draw what a render draws. */
 export function outputDraw(tl: Timeline, extension: string, o: RenderOpts = {}) {
-  const ext = extension.toLowerCase(), gif = ext === ".gif";
-  if (!gif && !FORMATS[ext]) throw new EditError(`unsupported output format '${ext}'`, "bad_format", `use ${ALL_EXTS}`);
+  const ext = extension.toLowerCase(), gif = ext === GIF;
+  if (!gif && !FORMATS[ext]) throw new EditError(`unsupported output format '${ext}'`, "bad_format", `use ${ENCODED_EXTS.join(", ")}`);
   const plan = planOutput(ext, tl, o);
   return { plan, tl: flattenIfOpaque(tl, plan.alpha), scale: gif ? Math.min(o.scale ?? 1, 0.5) : o.scale ?? 1 };
 }
@@ -265,7 +216,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   refuseSource(root, tl, output);
   const ext = extname(output).toLowerCase();
   if (AUDIO_FORMATS[ext]) return renderAudio(tl, root, output, ext, o);
-  const gif = ext === ".gif";
+  const gif = ext === GIF;
   // VideoToolbox is tried once per process before this render would use it, both tries at once: one that hangs or fails leaves the render (and the
   // later ones of this process) to software, with a warning
   // the encoder asked for is named from the codec, not from the plan: once its try failed the plan already holds the software one, and every later render still says why
@@ -278,7 +229,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   if (!decOk) plan.warnings.push(`VideoToolbox did not finish a test decode within ${VT_PROBE_MS / 1000} s: sources of 2560x1440 or more were decoded in software (this process does not try it again)`);
   const { v, mux, a } = plan;
   plan.warnings.push(...colourWarnings(tl));
-  const probe = new Renderer(structuredClone(rtl), root, scale);
+  const probe = new Renderer(structuredClone(rtl), scale);
   const T = probe.duration, fps = probe.fps, W = probe.W, H = probe.H;
   probe.close();
   const start = o.start ?? 0, end = Math.min(o.end ?? T, T);
@@ -290,15 +241,15 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   // no audible clip (and a gif has no audio): no mix, no audio stream
   const audible = !gif && audioSources(tl).length > 0;
   if (!gif && !audible) plan.warnings.push("timeline has no audible clips: the video has no audio track");
-  sweepParts(output);
-  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(renderTmp(root));
+  sweepDeadParts(output);
+  const part = liveTemp(partSibling(output, root)), tmp = liveTemp(scratchDir(root, "render"));
   try {
     const wav = join(tmp, "mix.wav");
     const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };
     const target = gif ? join(tmp, "tmp.mp4") : part;
     if (workers <= 1) {
       await mix(o.signal);
-      await encodeFrames(new Renderer(structuredClone(rtl), root, scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
+      await encodeFrames(new Renderer(structuredClone(rtl), scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else {
       // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly; .mov keeps the encoder's
       // time base, where Matroska's millisecond timestamps would round each frame and leave a joined .mp4 a few ms short of n / fps
@@ -306,7 +257,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
-        jobs.push({ tl: rtl, root, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`), vt: videoToolboxKnown() });
+        jobs.push({ tl: rtl, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`), vt: videoToolboxKnown() });
       const done = new Array(jobs.length).fill(0);
       const cmd = workerCommand();
       // the first failure (a worker, the audio mix, or the caller's abort) stops every other worker and the mix; all of them have exited

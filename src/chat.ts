@@ -5,18 +5,11 @@ import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_pr
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { EditError } from "./model.ts";
-import { selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
+import { has, selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
 import { ensureDir, writeFile } from "./safe-write.ts";
-import { has } from "./tts.ts";
 
-export type ChatEvent = { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
+export type ChatEvent = { kind: "user"; text: string } | { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
   | { kind: "tool_result"; ok: boolean; text: string } | { kind: "done"; session?: string; error?: string; stopped?: boolean };
-
-/** the CLIs the panel can drive, in the order it offers them */
-export const CHAT_CLIS = ["claude", "pi", "omp", "devin"] as const;
-export type ChatCli = (typeof CHAT_CLIS)[number];
-
-const INSTALL = "install one of these agent CLIs and sign in once: Claude Code (claude), pi, omp or devin; then reload this page";
 
 /** what the panel can drive: the CLIs found on PATH, or a hint to install one */
 export const chatEngine = () => {
@@ -30,20 +23,34 @@ export const mcpCommand = (): { command: string; args: string[] } => selfCommand
 const instructions = (root: string) => `You are the editing assistant inside the AgentCut UI. The open project is ${root}; edit it only with the agentcut MCP tools (read guide first if unsure). A human watches the same timeline and may edit too: take the revision from project_info before writing.`;
 const mcpServers = (root: string) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: { AGENTCUT_PROJECT: root, AGENTCUT_LOCK_PROJECT: "1" } } } });
 
-/** How `cli` runs one message: its argv, working folder, and the config files it reads there (written before each run).
+/** How each CLI the panel can drive runs one message (in the order the panel offers them): its name in the install hint, the JSON it prints (claude's
+ *  stream-json, pi's json mode, which omp shares, or ACP on stdio), and its argv, working folder and the config files it reads there (written before each run).
  *  Each keeps the same rule: the agentcut MCP server is the only tool set it may use to change anything, and the CLI's own config is not touched.
  *  claude: no built-in tools, only this MCP server, its tools allowed without asking. pi: a scratch folder whose .pi/mcp.json names the server (trusted for the run),
  *  tools limited to codemode (a sandboxed script runner that sees only allowed tools) and agentcut's. omp: a scratch folder whose .mcp.json names it, no built-in tools.
  *  devin: ACP on stdio from a scratch folder, given the locked server in session/new, Code mode, only agentcut MCP tools granted. */
-export function chatLaunch(cli: ChatCli, root: string, session?: string): { args: string[]; cwd: string; files: [string, string][]; acp?: boolean } {
-  const scratch = join(root, ".agentcut", "chat", cli), servers = JSON.stringify(mcpServers(root));
-  if (cli === "claude") return { cwd: root, files: [], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
-    "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] };
-  if (cli === "pi") return { cwd: scratch, files: [[join(scratch, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
-    "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", instructions(root), ...(session ? ["--session", session] : [])] };
-  if (cli === "omp") return { cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
-    "--no-context-files", "--no-lsp", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] };
-  return { cwd: scratch, files: [], acp: true, args: ["acp", "--process-model", "in-process"] };
+type Launch = { args: string[]; cwd: string; files: [string, string][] };
+interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; launch: (root: string, scratch: string, servers: string, session?: string) => Launch }
+const CLIS = {
+  claude: { name: "Claude Code (claude)", protocol: "claude", launch: (root, scratch, servers, session) => ({ cwd: root, files: [], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
+    "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] }) },
+  pi: { name: "pi", protocol: "pi", launch: (root, scratch, servers, session) => ({ cwd: scratch, files: [[join(scratch, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
+    "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", instructions(root), ...(session ? ["--session", session] : [])] }) },
+  omp: { name: "omp", protocol: "pi", launch: (root, scratch, servers, session) => ({ cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
+    "--no-context-files", "--no-lsp", "--append-system-prompt", instructions(root), ...(session ? ["--resume", session] : [])] }) },
+  devin: { name: "devin", protocol: "acp", launch: (_root, scratch) => ({ cwd: scratch, files: [], args: ["acp", "--process-model", "in-process"] }) },
+} satisfies Record<string, CliSpec>;
+export type ChatCli = keyof typeof CLIS;
+/** the CLIs the panel can drive, in the order it offers them */
+export const CHAT_CLIS = Object.keys(CLIS) as ChatCli[];
+export const isChatCli = (c: unknown): c is ChatCli => (CHAT_CLIS as readonly unknown[]).includes(c);
+const names = CHAT_CLIS.map((c) => CLIS[c].name);
+const INSTALL = `install one of these agent CLIs and sign in once: ${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}; then reload this page`;
+
+/** How `cli` runs one message: its argv, working folder, the config files it reads there, and the protocol it speaks. */
+export function chatLaunch(cli: ChatCli, root: string, session?: string): Launch & { protocol: CliSpec["protocol"] } {
+  const spec: CliSpec = CLIS[cli];
+  return { ...spec.launch(root, join(root, ".agentcut", "chat", cli), JSON.stringify(mcpServers(root)), session), protocol: spec.protocol };
 }
 
 const toolName = (n: unknown) => String(n).replace(/^mcp__agentcut_{1,2}/, ""); // claude, pi and devin: mcp__agentcut__<tool>; omp: mcp__agentcut_<tool>
@@ -163,10 +170,10 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
     const end = (e: ChatEvent) => { if (e.kind === "done") { if (done) return; done = true; } on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
-    if (L.acp) acpRun(ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
+    if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
     else {
       ch.stdin.end(message); // on stdin: in argv a message that starts with '-' would be read as an option
-      const last = {}, parse = cli === "claude" ? chatEvents : (l: string) => piEvents(l, last);
+      const last = {}, parse = L.protocol === "claude" ? chatEvents : (l: string) => piEvents(l, last);
       createInterface({ input: ch.stdout }).on("line", (l) => { for (const e of parse(l)) end(e); });
     }
     ch.on("close", (code) => {

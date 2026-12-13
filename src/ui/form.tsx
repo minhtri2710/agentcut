@@ -6,12 +6,11 @@ import { ops } from "./api.ts";
 import { fieldValue } from "./edits.ts";
 import { useFieldDraft } from "./field-draft.tsx";
 import { t, type Key } from "./i18n.ts";
+import { FORM } from "./tables.ts";
 import { fail } from "./messages.ts";
 import { trackOf } from "./state.ts";
 import type { Clip } from "./types.ts";
 
-// build-ui.ts substitutes FORM's whole text wherever the name appears: read it once
-const F = FORM;
 
 /** fields the form leaves to the JSON tab: written by ops (group, pending, timed_for, words, tracks), keyframes (their own editor), or only meaningful when adding (preset, src) */
 const SKIP = new Set(["id", "type", "group", "pending", "keyframes", "timed_for", "words", "tracks", "preset", "src"]);
@@ -38,14 +37,14 @@ function TextField({ c, id, label, value, ro, build }: { c: Clip; id: string; la
 
 /** One row: a list for a field with named values, a checkbox for a boolean, else a text box. */
 function Field({ c, k, types, doc, ro, value, wrap }: { c: Clip; k: string; types: string[]; doc: string; ro: boolean; value: unknown; wrap?: (v: unknown) => Record<string, unknown> }) {
-  const list = F.enums[k], id = "f-" + k;
+  const list = FORM.enums[k], id = "f-" + k;
   const onSet = (raw: string) => commit(c, k, types, raw, wrap);
   let input;
   if (list && (value === undefined || value === null || typeof value === "string"))
     input = <Selector id={id} size="sm" label={k} isLabelHidden isDisabled={ro} hasClear value={(value as string | undefined) ?? null} options={list} hasSearch={list.length > 12}
       onChange={(v) => onSet(v ?? "")} width="100%" />;
   else if (types.length === 1 && types[0] === "boolean") {
-    const on = k === "enabled" || (k === "loop" && c.type === "lottie"); // fields that are on unless set false: unchecking writes false, checking drops the field
+    const on = !!FORM.onUnlessFalse[k]?.includes(c.type); // a field that is on unless set false: unchecking writes false, checking drops the field
     input = <CheckboxInput id={id} size="sm" label={k} isLabelHidden isDisabled={ro} value={on ? value !== false : value === true} onChange={(x) => onSet(x ? (on ? "" : "true") : (on ? "false" : ""))} />;
   }
   else if (types.some((x) => x === "number" || x === "string" || x === "boolean"))
@@ -58,14 +57,14 @@ export function ClipForm({ c, ro }: { c: Clip; ro: boolean }) {
   const magnetic = !!trackOf(c.id)?.magnetic;
   return (
     <div id="cform">
-      {(F.types[c.type] || []).map(([sec, keys]) => (
-        <Collapsible key={sec} trigger={<span className="ihead">{t(("sec_" + sec) as Key)}</span>}>
+      {(FORM.types[c.type] || []).map(([sec, keys]) => (
+        <Collapsible key={sec} trigger={<span className="ihead">{t(`sec_${sec}`)}</span>}>
           <div className="fsec">
             {keys.filter((k) => !SKIP.has(k)).map((k) => {
-              const [types, doc] = F.fields[sec][k];
+              const [types, doc] = FORM.fields[sec][k];
               if (sec === "media" && k === "color") { // the colour grade: one row per numeric field, merged into the grade by update_clip
                 const g = (c.color && typeof c.color === "object" ? c.color : {}) as Record<string, unknown>;
-                return F.grade.map(([gk, gdoc]) => (
+                return FORM.grade.map(([gk, gdoc]) => (
                   <Field key={c.id + ".color." + gk} c={c} k={gk} types={gk === "look" ? ["string"] : ["number"]} doc={gdoc} ro={ro} value={g[gk]}
                     wrap={(v) => ({ color: { [gk]: v } })} />
                 ));

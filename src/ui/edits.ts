@@ -1,6 +1,7 @@
 import { near, packKf, pts } from "./keyframes.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Dict, Op, Track } from "./types.ts";
+import type { LibraryKind } from "../library-kinds.ts";
 
 export type DragMode = "move" | "l" | "r";
 
@@ -34,12 +35,16 @@ export function dropEdit(tr: Track, fields: Dict, at: number): Op {
 
 /** A library item (library.ts LIBRARY) put on clip c, or on nothing selected (null): an effect goes on the clip or the whole video, a look becomes a picture's grade base,
  *  a transition leads into the clip, a text or caption preset restyles a clip of that type. null: the item does not go there. */
-export function libEdit(kind: string, name: string, c: Clip | null): Op | null {
+export function libEdit(kind: LibraryKind, name: string, c: Clip | null): Op | null {
   if (kind === "effect") return c ? { op: "add_effect", id: c.id, type: name } : { op: "add_effect", type: name };
   if (!c) return null;
-  if (kind === "look") return c.type === "video" || c.type === "image" ? { op: "update_clip", id: c.id, set: { color: { look: name } } } : null;
-  if (kind === "transition") return { op: "add_transition", to: c.id, type: name };
-  return c.type === (kind === "text" ? "text" : "captions") ? { op: "update_clip", id: c.id, set: { preset: name } } : null;
+  switch (kind) {
+    case "look": return c.type === "video" || c.type === "image" ? { op: "update_clip", id: c.id, set: { color: { look: name } } } : null;
+    case "transition": return { op: "add_transition", to: c.id, type: name };
+    case "text": return c.type === "text" ? { op: "update_clip", id: c.id, set: { preset: name } } : null;
+    case "caption": return c.type === "captions" ? { op: "update_clip", id: c.id, set: { preset: name } } : null;
+    default: return kind satisfies never;
+  }
 }
 
 /** dragging a keyframe tick by `delta` seconds moves every prop's point at time kt: one set_keyframes per prop that has one there */

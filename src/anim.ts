@@ -1,5 +1,5 @@
 // Easing, keyframes and animation presets (enter/exit, transitions, motion).
-import type { Clip } from "./schema.ts";
+import type { Clip, EnterExit, Motion, Transition } from "./schema.ts";
 import { normAnim, parseTime } from "./parse.ts";
 import { own } from "./own.ts";
 import { ease } from "./ease.ts";
@@ -53,7 +53,7 @@ export class Mods {
 
 const DEFAULT_EASE: Record<string, string> = { pop: "back_out", drop: "bounce_out", bounce: "elastic_out", typewriter: "linear", words: "linear" };
 
-export function applyAnim(kind: string, p: number, m: Mods, W: number, H: number) {
+function applyAnim(kind: EnterExit, p: number, m: Mods, W: number, H: number) {
   const q = 1 - p, mn = Math.min(W, H);
   switch (kind) {
     case "fade": m.opacity *= p; break;
@@ -71,16 +71,21 @@ export function applyAnim(kind: string, p: number, m: Mods, W: number, H: number
     case "flip": m.sx *= Math.max(0.001, Math.abs(Math.cos((q * Math.PI) / 2))); m.opacity *= Math.min(1, p * 2); break;
     case "typewriter": m.chars = p; break;
     case "words": m.words = p; break;
-    default:
-      if (kind.startsWith("wipe_")) m.masks.push({ kind: "wipe", dir: kind.slice(5), p });
+    case "wipe_left": case "wipe_right": case "wipe_up": case "wipe_down": m.masks.push({ kind: "wipe", dir: kind.slice(5), p }); break;
+    default: kind satisfies never; // validate refuses other names
   }
 }
 
+/** An enter or exit animation's length when its spec names none, seconds (a transition's is pair.ts TRANSITION_SECONDS). */
+export const ENTER_EXIT_SECONDS = 0.5;
+/** The enter or exit animation of `c`, its length defaulted, or null. */
+export const enterExitOf = (c: Clip, key: "enter" | "exit") => normAnim(c[key], ENTER_EXIT_SECONDS);
+
 export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H: number) {
   for (const key of ["enter", "exit"] as const) {
-    const spec = normAnim(c[key], 0.5);
+    const spec = enterExitOf(c, key);
     if (!spec) continue;
-    const kind = spec.type;
+    const kind = spec.type as EnterExit;
     let d = spec.duration;
     if ((kind === "typewriter" || kind === "words") && !(typeof c[key] === "object" && "duration" in c[key])) d = Math.min(1.5, D * 0.6);
     d = Math.max(1e-3, Math.min(d, D));
@@ -91,32 +96,40 @@ export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H:
 }
 
 /** Modify incoming B and outgoing A at eased progress p. Returns a solid overlay [rgb, alpha] or null. */
-export function transitionMods(kind: string, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
+export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
   const q = 1 - p, mn = Math.min(W, H);
-  if (kind === "crossfade") mB.opacity *= p;
-  else if (kind === "dip_black" || kind === "dip_white") {
-    if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-    return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - Math.abs(2 * p - 1)];
-  } else if (kind === "flash") {
-    if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-    return [[255, 255, 255], Math.max(0, 1 - Math.abs(2 * p - 1) * 1.6)];
-  } else if (kind.startsWith("slide_") || kind.startsWith("push_")) {
-    const d = kind.split("_")[1];
-    const [vx, vy] = ({ left: [W, 0], right: [-W, 0], up: [0, H], down: [0, -H] } as Record<string, number[]>)[d];
-    mB.dx += q * vx; mB.dy += q * vy;
-    if (kind.startsWith("push_") && mA) { mA.dx -= p * vx; mA.dy -= p * vy; }
-  } else if (kind.startsWith("wipe_")) mB.masks.push({ kind: "wipe", dir: kind.slice(5), p });
-  else if (kind === "zoom") { mB.scale *= 1.25 - 0.25 * p; mB.opacity *= p; if (mA) mA.scale *= 1 + 0.15 * p; }
-  else if (kind === "circle") mB.masks.push({ kind: "circle", p });
-  else if (kind === "blur") { mB.blur += q * 0.04 * mn; mB.opacity *= p; if (mA) mA.blur += p * 0.04 * mn; }
-  else if (kind === "spin") { mB.rotation += q * 180; mB.scale *= 0.3 + 0.7 * p; mB.opacity *= Math.min(1, p * 2); if (mA) { mA.rotation -= p * 180; mA.scale *= 1 - 0.7 * p; } }
-  else if (kind === "glitch") {
-    if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-    const amt = 1 - Math.abs(2 * p - 1);
-    mB.fx.push({ type: "glitch", p: amt }); mA?.fx.push({ type: "glitch", p: amt });
-  } else if (kind === "zoom_blur") {
-    mB.opacity *= p; mB.fx.push({ type: "zoom_blur", p: q }); mB.scale *= 1 + 0.2 * q;
-    if (mA) { mA.fx.push({ type: "zoom_blur", p }); mA.scale *= 1 + 0.2 * p; }
+  switch (kind) {
+    case "crossfade": mB.opacity *= p; break;
+    case "dip_black": case "dip_white":
+      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
+      return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - Math.abs(2 * p - 1)];
+    case "flash":
+      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
+      return [[255, 255, 255], Math.max(0, 1 - Math.abs(2 * p - 1) * 1.6)];
+    case "slide_left": case "slide_right": case "slide_up": case "slide_down":
+    case "push_left": case "push_right": case "push_up": case "push_down": {
+      const d = kind.split("_")[1];
+      const [vx, vy] = ({ left: [W, 0], right: [-W, 0], up: [0, H], down: [0, -H] } as Record<string, number[]>)[d];
+      mB.dx += q * vx; mB.dy += q * vy;
+      if (kind.startsWith("push_") && mA) { mA.dx -= p * vx; mA.dy -= p * vy; }
+      break;
+    }
+    case "wipe_left": case "wipe_right": case "wipe_up": case "wipe_down": mB.masks.push({ kind: "wipe", dir: kind.slice(5), p }); break;
+    case "zoom": mB.scale *= 1.25 - 0.25 * p; mB.opacity *= p; if (mA) mA.scale *= 1 + 0.15 * p; break;
+    case "circle": mB.masks.push({ kind: "circle", p }); break;
+    case "blur": mB.blur += q * 0.04 * mn; mB.opacity *= p; if (mA) mA.blur += p * 0.04 * mn; break;
+    case "spin": mB.rotation += q * 180; mB.scale *= 0.3 + 0.7 * p; mB.opacity *= Math.min(1, p * 2); if (mA) { mA.rotation -= p * 180; mA.scale *= 1 - 0.7 * p; } break;
+    case "glitch": {
+      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
+      const amt = 1 - Math.abs(2 * p - 1);
+      mB.fx.push({ type: "glitch", p: amt }); mA?.fx.push({ type: "glitch", p: amt });
+      break;
+    }
+    case "zoom_blur":
+      mB.opacity *= p; mB.fx.push({ type: "zoom_blur", p: q }); mB.scale *= 1 + 0.2 * q;
+      if (mA) { mA.fx.push({ type: "zoom_blur", p }); mA.scale *= 1 + 0.2 * p; }
+      break;
+    default: kind satisfies never; // validate refuses other names
   }
   return null;
 }
@@ -125,7 +138,7 @@ export function motionMods(c: Clip, tl: number, D: number, m: Mods, W: number, H
   let spec: any = c.motion;
   if (!spec) return;
   if (typeof spec === "string") spec = { type: spec };
-  const kind = spec.type, a = Number(spec.amount ?? 1);
+  const kind = spec.type as Motion, a = Number(spec.amount ?? 1);
   const u = D > 0 ? Math.min(1, Math.max(0, tl / D)) : 0;
   const ue = ease("ease_in_out", u);
   switch (kind) {
@@ -147,6 +160,8 @@ export function motionMods(c: Clip, tl: number, D: number, m: Mods, W: number, H
       m.dx += amp * (Math.sin(tl * 37.1) + 0.6 * Math.sin(tl * 71.3 + 1.3));
       m.dy += amp * (Math.sin(tl * 43.7 + 0.7) + 0.6 * Math.sin(tl * 59.9 + 2.1));
       m.rotation += 0.4 * a * Math.sin(tl * 29.3);
+      break;
     }
+    default: kind satisfies never; // validate refuses other names
   }
 }

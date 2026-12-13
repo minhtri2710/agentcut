@@ -1,20 +1,18 @@
 // Regression checks for the review of the colour/audio/vision/ui/verify round: one block per fixed bug.
 // Run: bun tests/review.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, makeTmp, probeValue, removeTmp, sleep, undoLatest } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-review-"));
+const tmp = makeTmp("review");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root (fonts/vision read it at load)
 for (const k of ["AGENTCUT_TTS_PROVIDER", "AGENTCUT_TTS_URL", "AGENTCUT_TTS_KEY"]) delete process.env[k];
 const api = await import("./author-api.ts");
 // most rows here are about review, history files and error codes, not concurrency: a call reads the project's revision (info) and uses it.
 // The rows about revisions, and the bad_version rows that must reach the write itself, pass theirs by hand.
-const undoLatest = async (project: string, steps = 1) => api.undo(project, steps, (await api.info(project)).revision);
 const redoLatest = async (project: string, steps = 1) => api.redo(project, steps, (await api.info(project)).revision);
 const AN = await import("../src/analyze.ts");
 const { gradeChain } = await import("../src/color.ts");
@@ -57,7 +55,7 @@ ff("-f", "lavfi", "-i", "sine=f=300:duration=2", join(m, "reply.wav"));
 const P = join(tmp, "proj");
 api.create(P, { preset: "reels" });
 const tl = async () => (await api.info(P, "json")).timeline as any;
-const clip = async (id: string) => (await tl()).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+const clip = (id: string) => clipOf(P, id);
 
 console.log("tts: script text never reaches argv");
 {
@@ -464,14 +462,14 @@ console.log("ui: concurrent play renders share one job, the cache never sees a p
     check("final path absent while rendering", a.status !== "running" || !existsSync(final));
     const uiDir = join(P, "previews", "ui"), parts = () => existsSync(uiDir) ? readdirSync(uiDir).filter((f) => f.includes(".part")) : [];
     let part: string[] = [];
-    for (let i = 0; i < 3000 && !part.length; i++) { part = parts(); if (!part.length) await new Promise((ok) => setTimeout(ok, 5)); }
+    for (let i = 0; i < 3000 && !part.length; i++) { part = parts(); if (!part.length) await sleep(5); }
     const seen = part.length ? join(uiDir, part[0]) : "";
     if (seen) api.cache.prune(P); // a prune while the render runs must not take its draft
     check("draft is named .part-<pid>- (protected as in flight) and survives a prune", !!seen && part.every((f) => f.includes(`.part-${process.pid}-`)) && existsSync(seen), { part, now: parts() });
     let done: any = null;
-    for (let i = 0; i < 300 && !done; i++) { const s: any = await fetch(`${ui.url}api/jobs/${a.id}`).then((r) => r.json()); if (s.status !== "running") done = s; else await new Promise((ok) => setTimeout(ok, 100)); }
-    const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", final], { encoding: "utf8" });
-    check("finished preview is complete and renamed into place", done?.status === "done" && Math.abs(Number(probe.stdout) - T) < 0.1 && parts().length === 0, { done, d: probe.stdout, left: parts() });
+    for (let i = 0; i < 300 && !done; i++) { const s: any = await fetch(`${ui.url}api/jobs/${a.id}`).then((r) => r.json()); if (s.status !== "running") done = s; else await sleep(100); }
+    const d = probeValue(final, "format=duration");
+    check("finished preview is complete and renamed into place", done?.status === "done" && Math.abs(Number(d) - T) < 0.1 && parts().length === 0, { done, d, left: parts() });
     const again = await post({ play: true, start: 0, end: T });
     check("next request is a cache hit", again.status === "done" && again.url === done.url);
   } finally { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
@@ -503,7 +501,7 @@ console.log("review: the black-frame scan remembers each source frame and reads 
 {
   const { Project } = await import("../src/project.ts");
   const { Renderer } = await import("../src/render.ts");
-  const { allClips, resolve, totalDuration, clipStart, normAnim, TEXTY } = await import("../src/model.ts");
+  const { allClips, resolve, totalDuration, clipStart, transitionOf, TEXTY } = await import("../src/model.ts");
   const A = join(m, "av.mp4"), dark = join(m, "dark.mp4"), edge = join(m, "edge25.mp4"), long = join(m, "long.mp4"), swap = join(m, "swap.mp4");
   ff("-f", "lavfi", "-i", "color=c=0x050505:s=320x240:r=24:d=6", "-pix_fmt", "yuv420p", dark);
   // 25 fps (the timelines run at 24): bright until 2.0 s, then dark
@@ -522,10 +520,10 @@ console.log("review: the black-frame scan remembers each source frame and reads 
   const renderOnly = async (d: string) => {
     const pj = new Project(d), t = pj.absolutized(resolve(pj.load())), T = totalDuration(t), step = 0.2, fps = Number(t.settings.fps);
     for (const c of allClips(t.tracks)) if (TEXTY.has(c.type)) c.type = "gap"; // the scan judges the picture under text: a gap keeps the clip's place and ends its track's run, as a skipped layer does
-    const R = new Renderer(structuredClone(t), pj.root, Math.min(1, 64 / t.settings.width));
+    const R = new Renderer(structuredClone(t), Math.min(1, 64 / t.settings.width));
     const dips: [number, number][] = [], low: number[] = [];
     for (const tr of t.tracks) if (!tr.hidden && (tr.kind ?? "video") !== "audio") tr.clips.forEach((c: any, i: number) => {
-      const s = i > 0 ? normAnim(c.transition, 0.5) : null;
+      const s = i > 0 ? transitionOf(c) : null;
       if (s?.type === "dip_black") dips.push([clipStart(c), clipStart(c) + s.duration]);
     });
     try {
@@ -872,7 +870,7 @@ console.log("templates: placement is kept where it was safe, a preset's own plac
   const MP = join(tmp, "margin-xy");
   api.create(MP, { preset: "reels" });
   await applyLatest(MP, [{ op: "add_clip", track: "text", text: "Label", at: 0, duration: 2, font_size: 60, position: "bottom_left", margin: "5% 20%" }]);
-  const pj = new Project(MP), R = new Renderer(pj.absolutized(resolve(pj.load())), pj.root, 1);
+  const pj = new Project(MP), R = new Renderer(pj.absolutized(resolve(pj.load())), 1);
   const b = await R.layoutBox(R.layers.find((l) => l.type === "text")!, 1);
   R.close();
   check("a margin 'x y' sets the left distance and the bottom distance apart (5% and 20% of 1080 px)", !!b && Math.abs(b[0] - 54) < 2 && Math.abs(1920 - (b[1] + b[3]) - 216) < 2, b);
@@ -907,7 +905,7 @@ console.log("a transition on a free track plays from the clip it starts over, wh
     { op: "update_clip", id: "red", set: { start: 3 } }]);
   const pj = new Project(P), tl = pj.absolutized(resolve(pj.load()));
   const order = tl.tracks.find((t: any) => t.id === "overlay")!.clips.map((c: any) => c.id).join();
-  const R = new Renderer(tl, pj.root, 0.1);
+  const R = new Renderer(tl, 0.1);
   const g = R.layers.find((L) => L.c.id === "grn")!;
   const px = async (t: number) => { const c = await R.frame(t); const d = c.getContext("2d").getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data; return [d[0], d[1], d[2]]; };
   const mid = await px(2.125); // a quarter in: blue dipping to black
@@ -920,7 +918,7 @@ console.log("a transition on a free track plays from the clip it starts over, wh
   api.create(Q, { preset: "square" });
   await applyLatest(Q, [{ op: "add_clip", track: "overlay", type: "color", color: "red", id: "inc", at: 0, duration: 2, transition: { type: "crossfade", duration: 0.5 } },
     { op: "add_clip", track: "overlay", type: "color", color: "blue", id: "top", at: 3, duration: 1 }, { op: "update_clip", id: "inc", set: { start: 3.5 } }], { allowInvalid: true });
-  const pq = new Project(Q), tq = pq.absolutized(resolve(pq.load())), RQ = new Renderer(tq, pq.root, 0.1);
+  const pq = new Project(Q), tq = pq.absolutized(resolve(pq.load())), RQ = new Renderer(tq, 0.1);
   const inc = RQ.layers.find((L) => L.c.id === "inc")!;
   RQ.close();
   check("  an incoming clip below the clip playing where it starts has no partner (the renderer would fade it in under that clip)", inc.prev === null, inc.prev?.c.id);

@@ -1,14 +1,13 @@
 // Output codec / alpha / audio-only export tests: calls renderVideo directly on a tiny synthetic project.
 // Run: bun tests/codecs.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS } from "./video-facts.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, CLI_TS, failures, ff, makeTmp, probeJson, probeValue, removeTmp, sleep, SRC_CLI } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-codecs-"));
+const tmp = makeTmp("codecs");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -19,12 +18,8 @@ const { ffmpegVersion, parseFfmpegVersion } = await import("../src/media.ts");
 const { openProject } = api;
 
 const t0 = performance.now();
-function probe(f: string): { streams: any[]; format: any } {
-  const r = spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", f], { encoding: "utf8" });
-  return JSON.parse(r.stdout);
-}
 /** The colour tags of a file's video stream: range, matrix, transfer, primaries. Every video output carries the BT.709 set. */
-const tagsOf = (f: string) => { const s = probe(f).streams.find((x) => x.codec_type === "video"); return [s?.color_range ?? (s?.codec_name === "prores" ? "tv" : undefined), s?.color_space, s?.color_transfer, s?.color_primaries].join(","); }; // ProRes is limited range by specification; ffprobe may omit the range field.
+const tagsOf = (f: string) => { const s = probeJson(f).streams.find((x) => x.codec_type === "video"); return [s?.color_range ?? (s?.codec_name === "prores" ? "tv" : undefined), s?.color_space, s?.color_transfer, s?.color_primaries].join(","); }; // ProRes is limited range by specification; ffprobe may omit the range field.
 const BT709 = "tv,bt709,bt709,bt709";
 /** The centre pixel of a file's first picture, read with the BT.709 matrix as a tagged player does. */
 function centreAs709(f: string): number[] {
@@ -73,17 +68,17 @@ const out = (f: string) => join(P, "renders", f);
 
 console.log("hevc");
 let r: any = await timed("hevc .mp4", () => renderVideo(tl(), p.root, out("hevc.mp4"), { codec: "hevc", workers: 1 }));
-let v = probe(out("hevc.mp4")).streams.find((s) => s.codec_type === "video");
+let v = probeJson(out("hevc.mp4")).streams.find((s) => s.codec_type === "video");
 check("hevc codec + hvc1 tag", v?.codec_name === "hevc" && v?.codec_tag_string === "hvc1", v && { c: v.codec_name, t: v.codec_tag_string });
 check("result codec/alpha", r.codec === "hevc" && r.alpha === false && r.encoder === "libx265" && r.has_audio === true, r);
 check("hevc export carries the BT.709 tags", tagsOf(out("hevc.mp4")) === BT709, tagsOf(out("hevc.mp4")));
 r = await timed("hevc .mp4, 2 workers", () => renderVideo(tl(), p.root, out("hevc2.mp4"), { codec: "hevc", workers: 2 }));
-v = probe(out("hevc2.mp4")).streams.find((s) => s.codec_type === "video");
-check("hevc concat keeps hvc1 + audio", v?.codec_tag_string === "hvc1" && r.has_audio === true && probe(out("hevc2.mp4")).streams.some((s) => s.codec_type === "audio"), v?.codec_tag_string);
+v = probeJson(out("hevc2.mp4")).streams.find((s) => s.codec_type === "video");
+check("hevc concat keeps hvc1 + audio", v?.codec_tag_string === "hvc1" && r.has_audio === true && probeJson(out("hevc2.mp4")).streams.some((s) => s.codec_type === "audio"), v?.codec_tag_string);
 check("the file joined from two workers and muxed with audio carries the BT.709 tags", tagsOf(out("hevc2.mp4")) === BT709, tagsOf(out("hevc2.mp4")));
 if (process.platform === "darwin") {
   r = await timed("hevc .mov hwEncode", () => renderVideo(tl(), p.root, out("hevc_hw.mov"), { codec: "h265", hwEncode: true, workers: 1 }));
-  v = probe(out("hevc_hw.mov")).streams.find((s) => s.codec_type === "video");
+  v = probeJson(out("hevc_hw.mov")).streams.find((s) => s.codec_type === "video");
   check("hevc_videotoolbox .mov (alias h265)", r.encoder === "hevc_videotoolbox" && v?.codec_name === "hevc" && v?.codec_tag_string === "hvc1", { e: r.encoder, t: v?.codec_tag_string });
   check("the hardware hevc export carries the BT.709 tags", tagsOf(out("hevc_hw.mov")) === BT709, tagsOf(out("hevc_hw.mov")));
   r = await timed("h264 .mp4 hwEncode, draft", () => renderVideo(tl(), p.root, out("h264_hw_draft.mp4"), { quality: "draft", hwEncode: true, workers: 1, end: 0.5 }));
@@ -140,14 +135,14 @@ if (process.platform === "darwin") {
 
 console.log("opaque defaults unchanged");
 r = await timed("auto .mov", () => renderVideo(tl(), p.root, out("auto.mov"), { workers: 1 }));
-v = probe(out("auto.mov")).streams.find((s) => s.codec_type === "video");
+v = probeJson(out("auto.mov")).streams.find((s) => s.codec_type === "video");
 check("auto .mov = prores 422 HQ, no alpha", r.codec === "prores" && r.alpha === false && v?.profile === "HQ" && !/a/.test(v?.pix_fmt.replace("yuv", "")), v && { p: v.profile, f: v.pix_fmt });
 check("the prores export carries the BT.709 tags", tagsOf(out("auto.mov")) === BT709, tagsOf(out("auto.mov")));
 
 console.log("transparent background");
 await applyLatest(P, { op: "set_settings", background: "#00000000" });
 r = await timed("prores_4444 .mov", () => renderVideo(tl(), p.root, out("alpha.mov"), { codec: "prores_4444", workers: 1 }));
-v = probe(out("alpha.mov")).streams.find((s) => s.codec_type === "video");
+v = probeJson(out("alpha.mov")).streams.find((s) => s.codec_type === "video");
 check("prores 4444 with alpha pix_fmt", v?.profile === "4444" && /^yuva/.test(v?.pix_fmt), v && { p: v.profile, f: v.pix_fmt });
 check("result alpha on, no warnings", r.alpha === true && r.codec === "prores_4444" && !r.warnings, r);
 check("the prores 4444 export with alpha carries the BT.709 tags", tagsOf(out("alpha.mov")) === BT709, tagsOf(out("alpha.mov")));
@@ -164,14 +159,14 @@ check("text drawn (some opaque pixel near centre)", maxAlpha(f.subarray((H / 2 -
 
 r = await timed("auto .mov, 3 workers", () => renderVideo(tl(), p.root, out("alpha3.mov"), { workers: 3 }));
 f = rgbaFrame(out("alpha3.mov"), 1.6);
-v = probe(out("alpha3.mov")).streams.find((s) => s.codec_type === "video");
+v = probeJson(out("alpha3.mov")).streams.find((s) => s.codec_type === "video");
 check("auto .mov -> prores_4444 when transparent", r.codec === "prores_4444" && r.alpha === true && r.workers === 3, r);
 check("multi-worker concat keeps alpha", /^yuva/.test(v?.pix_fmt) && px(f, W - 6, H - 6)[3] === 0 && px(f, 30, 30)[3] === 255, { f: v?.pix_fmt, c: px(f, W - 6, H - 6) });
 check("  and the joined file carries the BT.709 tags", tagsOf(out("alpha3.mov")) === BT709, tagsOf(out("alpha3.mov")));
-check("duration 2s with audio", Math.abs(Number(probe(out("alpha3.mov")).format.duration) - 2) < 0.06 && probe(out("alpha3.mov")).streams.some((s) => s.codec_type === "audio"));
+check("duration 2s with audio", Math.abs(Number(probeJson(out("alpha3.mov")).format.duration) - 2) < 0.06 && probeJson(out("alpha3.mov")).streams.some((s) => s.codec_type === "audio"));
 
 r = await timed("vp9 .webm, 2 workers", () => renderVideo(tl(), p.root, out("alpha.webm"), { workers: 2 }));
-v = probe(out("alpha.webm")).streams.find((s) => s.codec_type === "video");
+v = probeJson(out("alpha.webm")).streams.find((s) => s.codec_type === "video");
 f = rgbaFrame(out("alpha.webm"), 1.5, true);
 check("vp9 alpha_mode tag", v?.codec_name === "vp9" && (v?.tags?.alpha_mode ?? v?.tags?.ALPHA_MODE) === "1", v?.tags);
 check("vp9 decoded alpha", r.alpha === true && px(f, W - 6, H - 6)[3] < 8 && px(f, 30, 30)[3] > 245, { c: px(f, W - 6, H - 6), v: px(f, 30, 30) });
@@ -186,6 +181,11 @@ check("mp4 composited on black", px(f, W - 6, H - 6).slice(0, 3).every((c) => c 
 r = await renderVideo(tl(), p.root, out("flat2.mp4"), { workers: 1, alpha: false, end: 0.5 });
 check("alpha:false is silent", r.alpha === false && !r.warnings, r.warnings);
 check("the h264 export carries the BT.709 tags", tagsOf(out("flat.mp4")) === BT709, tagsOf(out("flat.mp4")));
+r = await renderVideo(tl(), p.root, out("flat.m4v"), { workers: 1, alpha: false, end: 0.5 });
+{
+  const b = readFileSync(out("flat.m4v")), s = probeJson(out("flat.m4v")).streams.map((x) => x.codec_name).join();
+  check(".m4v is an M4V-branded MP4 of H.264 and AAC with its index first, as .mp4 is", r.codec === "h264" && b.subarray(8, 12).toString("latin1") === "M4V " && s === "h264,aac" && b.indexOf("moov") < b.indexOf("mdat"), { codec: r.codec, brand: b.subarray(8, 12).toString("latin1"), s });
+}
 
 console.log("colour: the pixels agree with the tags");
 {
@@ -207,6 +207,7 @@ const bad = async (label: string, o: any, file: string, code = "bad_codec") => {
   check(label, e?.code === code && !!e?.hint, e && { code: e.code, msg: e.message, hint: e.hint });
 };
 await bad("hevc in .webm", { codec: "hevc" }, "x.webm");
+await bad("hevc in .m4v (ffmpeg's M4V muxer has no tag for it)", { codec: "hevc" }, "x.m4v");
 await bad("prores_4444 in .mp4", { codec: "prores_4444" }, "x.mp4");
 await bad("alpha:true in .mp4", { alpha: true }, "x.mp4");
 await bad("alpha:true with vp9 .mkv", { codec: "vp9", alpha: true }, "x.mkv");
@@ -326,7 +327,7 @@ console.log("timeline without an audible clip: no audio track");
   api.create(SP, { width: W, height: H, fps: 24 });
   await applyLatest(SP, [{ op: "add_clip", track: "main", src: join(m, "mute.mp4"), at: 0, duration: 2 }]);
   const so = (f: string) => join(SP, "renders", f);
-  const kinds = (f: string) => probe(f).streams.map((s) => s.codec_type).sort().join();
+  const kinds = (f: string) => probeJson(f).streams.map((s) => s.codec_type).sort().join();
   const mute = (r: any) => r.has_audio === false && r.loudness === undefined && r.warnings?.some((w: string) => /no audible clips/.test(w));
   for (const workers of [1, 2]) {
     const rs: any = await timed(`silent .mp4, ${workers} worker(s)`, () => api.render(SP, { out: so(`mute${workers}.mp4`), workers }));
@@ -479,9 +480,13 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("silent hardware-encode path (fast): no audio stream, has_audio false", kinds(so("mute-hw.mp4")) === "video" && hw.has_audio === false, { k: kinds(so("mute-hw.mp4")), hw });
   check("silent .mp4 keeps the faststart layout", (() => { const b = readFileSync(so("mute1.mp4")); return b.indexOf("moov") > 0 && b.indexOf("moov") < b.indexOf("mdat"); })());
   await applyLatest(SP, [{ op: "add_captions", words: [{ text: "one", start: 0, end: 0.5 }, { text: "two", start: 0.5, end: 1 }] }]);
-  for (const [f, workers] of [["mute-sub.mp4", 1], ["mute-sub2.mkv", 2]] as const) {
+  for (const [f, workers] of [["mute-sub.mp4", 1], ["mute-sub2.mkv", 2], ["mute-sub.m4v", 1]] as const) {
     const rs: any = await api.render(SP, { out: so(f), subtitles: true, workers, end: 1, sheet: false });
     check(`silent ${f} with subtitles: subtitle stream, no audio stream, has_audio false`, kinds(so(f)) === "subtitle,video" && rs.has_audio === false && rs.subtitles?.cues > 0, { k: kinds(so(f)), rs });
+  }
+  for (const f of ["mute-sub.mp4", "mute-sub.m4v"]) { // the subtitle mux rewrites the file: it keeps the container's faststart layout
+    const b = readFileSync(so(f));
+    check(`${f} with subtitles keeps its index first (faststart)`, b.indexOf("moov") > 0 && b.indexOf("moov") < b.indexOf("mdat"), { moov: b.indexOf("moov"), mdat: b.indexOf("mdat") });
   }
   await applyLatest(SP, [{ op: "add_clip", track: "music", src: join(m, "tone.wav"), at: 0, duration: 2, volume: 0.01 }]);
   const loud: any = await api.render(SP, { out: so("tone.mp4"), workers: 1 });
@@ -556,16 +561,16 @@ console.log("text box: a glyph taller than the font's ascent is not clipped");
 console.log("audio only");
 for (const [file, codec] of [["mix.mp3", "mp3"], ["mix.wav", "pcm_s16le"], ["mix.m4a", "aac"], ["mix.flac", "flac"], ["mix.aac", "aac"]]) {
   r = await timed(file, () => renderVideo(tl(), p.root, out(file), {}));
-  const pr = probe(out(file));
+  const pr = probeJson(out(file));
   const a = pr.streams.find((s) => s.codec_type === "audio");
   // raw ADTS has no length in its header (ffprobe guesses one from the bitrate): count its 1024-sample frames
-  const d = file.endsWith(".aac") ? +spawnSync("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "a:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", out(file)], { encoding: "utf8" }).stdout * 1024 / Number(a?.sample_rate)
+  const d = file.endsWith(".aac") ? +probeValue(out(file), "stream=nb_read_packets", { stream: "a:0", countPackets: true }) * 1024 / Number(a?.sample_rate)
     : Number(pr.format.duration ?? a?.duration);
   check(`${file}: audio only, ${codec}, 2s`, r.audio_only === true && r.codec === codec && !pr.streams.some((s) => s.codec_type === "video")
     && a?.codec_name === codec && Math.abs(d - 2) < 0.1 && r.size_bytes > 1000, { r, d, c: a?.codec_name });
 }
 r = await renderVideo(tl(), p.root, out("part.mp3"), { start: 0.5, end: 1.5 });
-check("audio range 1s", Math.abs(Number(probe(out("part.mp3")).format.duration) - 1) < 0.1 && r.duration === 1, r);
+check("audio range 1s", Math.abs(Number(probeJson(out("part.mp3")).format.duration) - 1) < 0.1 && r.duration === 1, r);
 
 console.log("alpha in vp8/vp9 webm sources");
 {
@@ -782,10 +787,10 @@ console.log("CJK text: an installed CJK font fills in, and glyphs no font has ar
     check("every Chinese, Japanese and Korean character of the sample draws a glyph with the default font (none looks like a missing glyph)", boxes.length === 0, boxes);
   }
   await applyLatest(D, [{ op: "update_clip", id: "t", set: { text: `Hello ${NONE} there` } }, { op: "add_clip", track: "text", id: "e", text: "👨‍👩‍👧 family 🇻🇳 flag 1️⃣ keycap 👍🏽 tone ❤️ heart", at: 1, duration: 1 }]);
-  const v = spawnSync(process.execPath, ["--no-install", join(import.meta.dir, "../src/cli.ts"), "validate", "-p", D], { encoding: "utf8" }); // a fresh process: Skia is not loaded when it starts
+  const v = spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), "validate", "-p", D], { encoding: "utf8" }); // a fresh process: Skia is not loaded when it starts
   const vj = JSON.parse(v.stdout);
   check("validate in a fresh process warns, naming the character no font has", vj.warnings === 1 && vj.issues[0].level === "warning" && vj.issues[0].message.includes(NONE) && vj.issues[0].path.includes("<t>"), vj);
-  const ij = JSON.parse(spawnSync(process.execPath, ["--no-install", join(import.meta.dir, "../src/cli.ts"), "info", "-p", D], { encoding: "utf8" }).stdout);
+  const ij = JSON.parse(spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), "info", "-p", D], { encoding: "utf8" }).stdout);
   check("info in a fresh process counts the same warnings as validate", ij.warnings === vj.warnings && ij.errors === vj.errors, { info: [ij.errors, ij.warnings], validate: [vj.errors, vj.warnings] });
   check("an emoji sequence, a flag, a keycap, a skin tone and a heart give no warning", !vj.issues.some((i: any) => i.path.includes("<e>")), vj);
 
@@ -960,7 +965,7 @@ console.log("decode and render failures");
     // every picture packet counts, the one the cut falls in included (a loop's stream wraps after its frame). A file with no sound records the picture's end as its length, whatever the bytes hold: half of a 2 s picture
     ff(...pic, "-c:v", "mpeg4", join(m, "avi-pic.avi"));
     writeFileSync(join(m, "avi-cut-pic.avi"), readFileSync(join(m, "avi-pic.avi")).subarray(0, statSync(join(m, "avi-pic.avi")).size >> 1));
-    const cutPic = (await api.probe(join(m, "avi-cut-pic.avi"))), cutPackets = +spawnSync("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", join(m, "avi-cut-pic.avi")], { encoding: "utf8" }).stdout;
+    const cutPic = (await api.probe(join(m, "avi-cut-pic.avi"))), cutPackets = +probeValue(join(m, "avi-cut-pic.avi"), "stream=nb_read_packets", { stream: "v:0", countPackets: true });
     check("an avi cut off mid-write records the picture its packets hold, the cut-off last one included, not a share of the length its header plans", is(cutPic.duration, cutPackets / 25), { ...cutPic, cutPackets });
     // a clip past a cut avi's picture holds its last frame, as validate says: the stream from the clip's start, which decodes the cut-off packet, holds the frame a fresh read there (a preview, a later render segment) shows
     const cutSrc = async (f: string) => { const facts = (await api.probe(join(m, f))); return new FrameSource({ path: join(m, f), kind: "video", srcW: 64, srcH: 64, rate: 25, fit: "fill", box: [64, 64], srcDuration: facts.video_duration ?? facts.duration, facts }); };
@@ -1006,7 +1011,7 @@ console.log("decode and render failures");
       ff(...args, join(m, name));
       const whole = readFileSync(join(m, name)), cut = join(m, `cut-${name}`);
       writeFileSync(cut, whole.subarray(0, Math.floor(whole.length * share)));
-      const packets = +spawnSync("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", cut], { encoding: "utf8" }).stdout;
+      const packets = +probeValue(cut, "stream=nb_read_packets", { stream: "v:0", countPackets: true });
       return { ...(await api.probe(cut)), packets };
     };
     const H264 = [...MKV.slice(0, 4), "-bf", "0"], FAST = ["-movflags", "+faststart"]; // no B-frames: the packets a cut leaves are the first frames, so their count is the picture's length
@@ -1029,7 +1034,7 @@ console.log("decode and render failures");
     const guessed = [(await piped("pipe-mjpeg-pcm.mkv", [...pic, ...sine(3), ...MJ, "-c:a", "pcm_s16le"], "matroska")), (await piped("pipe-vp9-pcm.mkv", [...pic, ...sine(2), ...VP9, "-c:a", "pcm_s16le"], "matroska"))];
     check("an mjpeg and a vp9 mkv with uncompressed sound written to a pipe record the lengths their packets hold, not a guess from the bitrate",
       is(guessed[0].duration, 3) && is(guessed[0].video_duration, 2) && is(guessed[1].duration, 2), guessed.map((i) => [i.duration, i.video_duration]));
-    const rawAac = (await made("raw-20s.aac", [...sine(20), "-c:a", "aac"])), aacPackets = +spawnSync("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "a:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", join(m, "raw-20s.aac")], { encoding: "utf8" }).stdout;
+    const rawAac = (await made("raw-20s.aac", [...sine(20), "-c:a", "aac"])), aacPackets = +probeValue(join(m, "raw-20s.aac"), "stream=nb_read_packets", { stream: "a:0", countPackets: true });
     check("a raw aac stream records the length its packets hold, not a guess from the bitrate", is(rawAac.duration, (aacPackets * 1024) / rawAac.sample_rate), [rawAac.duration, aacPackets]); // an aac packet holds 1024 samples
     { // a default clip of an mkv cut short plays to where its packets end, so one worker renders it whole
       const CM = join(tmp, "cut-mkv"), out = join(CM, "renders", "w1.mp4");
@@ -1157,8 +1162,8 @@ ${passThrough(realBin(tool))}`);
   // A-26 on the compiled path: the binary starts a worker as `cli __segment <job>`; its EditError is one E line on stdout
   {
     const job = join(tmp, "seg-job.json");
-    writeFileSync(job, JSON.stringify({ tl: qtl(), root: qp.root, scale: 1, fontDirs: [], t0: 0, i0: 0, i1: 24, v: ["-c:v", "libx264", "-pix_fmt", "yuv420p"], out: join(tmp, "seg-out.mkv") }));
-    const sg = spawnSync(process.execPath, ["--no-install", "--no-env-file", `--config=${join(import.meta.dir, "../scripts/bunfig.empty.toml")}`, join(import.meta.dir, "../src/cli.ts"), "__segment", job], { encoding: "utf8" });
+    writeFileSync(job, JSON.stringify({ tl: qtl(), scale: 1, fontDirs: [], t0: 0, i0: 0, i1: 24, v: ["-c:v", "libx264", "-pix_fmt", "yuv420p"], out: join(tmp, "seg-out.mkv") }));
+    const sg = spawnSync(process.execPath, ["--no-install", "--no-env-file", `--config=${join(import.meta.dir, "../scripts/bunfig.empty.toml")}`, CLI_TS, "__segment", job], { encoding: "utf8" });
     const eLine = sg.stdout.split("\n").find((l) => l.startsWith("E "));
     check("the __segment entry reports an EditError as an E line with its code", sg.status === 1 && JSON.parse(eLine?.slice(2) ?? "{}").code === "decode_failed", { s: sg.status, o: sg.stdout.slice(0, 200), e: sg.stderr.slice(0, 200) });
   }
@@ -1181,12 +1186,12 @@ ${passThrough(realBin(tool))}`);
   let calls = 0;
   R.Renderer.prototype.frame = async function (this: any, ...args: any[]) {
     if (++calls === 1) throw Object.assign(new Error("tile boom"), { code: "decode_failed" });
-    await new Promise((r) => setTimeout(r, 30));
+    await sleep(30);
     return (orig as any).apply(this, args);
   } as any;
   let sheetErr: any;
   try { await api.sheet(P, { times: [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2, 1.4], tileWidth: 32 }); } catch (e) { sheetErr = e; }
-  await new Promise((r) => setTimeout(r, 400)); // renderers that were not stopped would still be calling frame()
+  await sleep(400); // renderers that were not stopped would still be calling frame()
   R.Renderer.prototype.frame = orig;
   check("a failed tile reports its own error", sheetErr?.code === "decode_failed", sheetErr?.message);
   check("a failed tile stops the other renderers after their current tile", calls <= 4, calls);
@@ -1274,7 +1279,7 @@ ${passThrough(realBin(tool))}`);
   await applyLatest(C, Array.from({ length: 6 }, (_, i) => ({ op: "add_clip", track: "overlay", src: join(m, "v.mp4"), at: i * 0.5, duration: 0.5, scale: 0.9 })));
   const cp = openProject(C);
   await api.frameImage(C, 0); // loads Skia
-  const rend = new R.Renderer(structuredClone(cp.absolutized(openProject(C).load())), cp.root, 1);
+  const rend = new R.Renderer(structuredClone(cp.absolutized(openProject(C).load())), 1);
   let most = 0;
   for (let i = 0; i < 6; i++) { await rend.frame(i * 0.5 + 0.25); most = Math.max(most, (rend as any).layerCanvases.size); }
   await rend.frame(2.9);
@@ -1368,7 +1373,7 @@ console.log("colour: a source with no matrix tag is read as BT.709 when it is HD
   check("an HD RGB source records its pixel format and preserves green with or without a matrix name", rgbInfo.pix_fmt === "rgb24" && green(rgbPx) && green(namedRgbPx), { rgbInfo, rgbPx, namedRgbPx });
   const multi = join(m, "rgb-first-yuv-default.mov");
   ff("-f", "lavfi", "-i", "color=c=0x00ff00:s=1280x720:r=5:d=0.4,format=rgb24", "-f", "lavfi", "-i", "color=c=red:s=1280x720:r=5:d=0.4", "-map", "0:v", "-map", "1:v", "-c:v:0", "png", "-c:v:1", "libx264", "-pix_fmt:v:1", "yuv420p", "-disposition:v:0", "0", "-disposition:v:1", "default", multi);
-  const multiStreams = probe(multi).streams.filter((s) => s.codec_type === "video"), multiInfo = await api.probe(multi), multiPx = await centre(multi);
+  const multiStreams = probeJson(multi).streams.filter((s) => s.codec_type === "video"), multiInfo = await api.probe(multi), multiPx = await centre(multi);
   check("two-stream fixture has RGB first and a different default HD YUV stream", multiStreams.length === 2 && multiStreams[0].pix_fmt === "rgb24" && !multiStreams[0].disposition.default && multiStreams[1].pix_fmt === "yuv420p" && multiStreams[1].disposition.default === 1 && !multiStreams[1].color_space, multiStreams.map((s) => ({ pix_fmt: s.pix_fmt, default: s.disposition.default, color_space: s.color_space })));
   check("FrameSource decodes the first non-cover-art video stream whose metadata probe records, not the default stream", multiInfo.pix_fmt === "rgb24" && multiInfo.width === multiStreams[0].width && multiInfo.height === multiStreams[0].height && multiInfo.color_space === multiStreams[0].color_space && green(multiPx), { multiInfo, multiPx });
   const matrixOf = (pix_fmt: string, color_space = "unknown") => /setparams=colorspace=/.test(new FrameSource({ path: rgbHd, kind: "video", srcW: 1280, srcH: 720, rate: 24, fit: "fill", box: [64, 64], facts: { ...VIDEO_FACTS, pix_fmt, color_space } }).pixelKey);

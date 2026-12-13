@@ -3,7 +3,8 @@
 import { firstCovering } from "./fonts.ts";
 import { type Dict, EditError, parseLen, suggest } from "./model.ts";
 import { own } from "./own.ts";
-import { edgesOf, safeMargin, safeWidth, safeZones } from "./safe.ts";
+import { TRANSITION_SECONDS } from "./pair.ts";
+import { edgesOf, ringPx, safeMargin, safeRight, safeWidth, safeZones } from "./safe-area.ts";
 
 const heavy = (text = "AÁÀẢÃẠ") => firstCovering(["Arial Black", "Helvetica Neue Condensed Black", "Avenir Next Heavy", "Arial Bold", "Helvetica Neue Bold", "DejaVu Sans Bold"], text);
 const bold = (text = "AÁ") => firstCovering(["Arial Bold", "Helvetica Neue Bold", "Segoe UI Bold", "Noto Sans Bold", "DejaVu Sans Bold"], text);
@@ -21,6 +22,8 @@ export const TEXT_PRESETS: Record<string, { doc: string; make: (text: string) =>
   cinematic: { doc: "spaced-out thin caps, slow fade", make: (t) => ({ font: firstCovering(["Helvetica Neue Light", "Avenir Next Ultra Light", "Arial"], t), font_size: 64, color: "#f5f5f5", uppercase: true, letter_spacing: 14, enter: { type: "fade", duration: 1 }, exit: { type: "fade", duration: 1 } }) },
 };
 
+/** The caption preset add_captions uses when none is named. */
+export const CAPTION_DEFAULT = "tiktok";
 export const CAPTION_PRESETS: Record<string, { doc: string; make: (text: string) => Dict }> = {
   tiktok: { doc: "uppercase heavy words, black outline, yellow active word (karaoke)", make: (t) => ({ font: heavy(t.toUpperCase()), uppercase: true, font_size: 84, stroke: { color: "#000000", width: 7 }, style: "karaoke", highlight_color: "#FFD60A", max_words: 3 }) },
   bold_pop: { doc: "one big word at a time, pops", make: (t) => ({ font: heavy(t.toUpperCase()), uppercase: true, font_size: 120, stroke: { color: "#000000", width: 9 }, style: "word", highlight_color: "#FFD60A" }) },
@@ -57,14 +60,14 @@ const arg = (kind: ArgKind, doc: string, required?: "required"): TemplateArg => 
 type Template = { doc: string; args: Record<string, TemplateArg>; build: (a: Dict, ctx: Ctx) => Dict[] };
 /** Placement fields for text set in `preset`: its own position, with a margin that keeps the box inside the safe area of a W x H canvas (never less than the preset's own margin).
  * A preset with no position stays where it is, centred, except on a canvas with UI zones, where a wide centred box would cover the side buttons: it goes to the top.
- * Text anchored on the left also gets the widest `max_width` that ends before the side zones; the box ring (stroke + background padding) is counted, a shadow or glow is not. */
+ * Text anchored on the left also gets the widest `max_width` that ends before the side zones, its box ring (outline, padding, shadow or glow) counted as review measures it. */
 function placed(preset: string, text: string, W: number, H: number): Dict {
   const base = own(TEXT_PRESETS, preset)?.make(text) ?? {}, mn = Math.min(W, H);
   const position: string | undefined = base.position ?? (safeZones(W, H).ui.length ? "top" : undefined);
   if (!position) return {};
   const margin = safeMargin(W, H, edgesOf(position), (parseLen(base.margin, mn, 0.06 * mn) / mn) * 100);
   const left = edgesOf(position).includes("left") ? parseLen(margin.split(" ")[0], mn) : undefined;
-  return { position, margin, ...(left === undefined ? {} : { max_width: safeWidth(W, H, left, 2 * (2 + Number(base.stroke?.width ?? 0) + Number(base.background?.padding ?? 0)) + 2) }) };
+  return { position, margin, ...(left === undefined ? {} : { max_width: safeWidth(W, H, left, ringPx(base, W, H)) }) };
 }
 
 /** `build` reads only the args the template declares: its `a` is typed from them, so another key is a compile error (apply_template refuses it at run time). `size` is the project's width and height: text placed against an edge takes its margin from the safe area. */
@@ -76,7 +79,7 @@ export const TEMPLATES: Record<string, Template> = {
     args: { media: arg("media", "list of paths/clip specs", "required"), title: arg("text", "title on the first picture"), music: arg("audio", "music path; cuts snap to its beats"), seconds: arg("number", "per item (2.5)"),
       transition: arg("transition", "between items (crossfade)"), title_preset: arg("text_preset", "text preset for the title (title_bold)"), every: arg("number", "beats per cut (4)") },
     build: (a, { width, height, first }) => {
-      const ops: Dict[] = [{ op: "add_sequence", track: "main", items: cutIn(a.media, { type: a.transition ?? "crossfade", duration: 0.5 }), defaults: { duration: a.seconds ?? 2.5, motion: "ken_burns", fit: "blur" } }];
+      const ops: Dict[] = [{ op: "add_sequence", track: "main", items: cutIn(a.media, { type: a.transition ?? "crossfade", duration: TRANSITION_SECONDS }), defaults: { duration: a.seconds ?? 2.5, motion: "ken_burns", fit: "blur" } }];
       if (a.title) ops.push({ op: "add_clip", track: "text", text: a.title, attach_to: `main#${first}`, offset: 0.3, match_duration: true, end_offset: 0.2, preset: a.title_preset ?? "title_bold", ...placed(a.title_preset ?? "title_bold", String(a.title), width, height) });
       if (a.music) ops.push({ op: "add_clip", track: "music", src: a.music, attach_to: `main#${first}`, fade_out: 1.5, until_end: true }, { op: "snap_to_beats", track: "main", from: `main#${first}`, beats: a.music, every: a.every ?? 4 });
       return ops;
@@ -118,7 +121,7 @@ export const TEMPLATES: Record<string, Template> = {
       const d = a.seconds ?? 6;
       const ops: Dict[] = [a.background ? { op: "add_clip", track: "main", src: a.background, duration: d, motion: "zoom_slow", color: { look: "moody" }, effects: [{ type: "vignette", intensity: 0.6 }] }
         : { op: "add_clip", track: "main", type: "color", gradient: { colors: ["#0f2027", "#203a43", "#2c5364"], angle: 135 }, duration: d }];
-      ops.push({ op: "add_clip", track: "text", text: `“${a.text}”`, attach_to: `main#${first}`, offset: 0.4, duration: d - 0.6, preset: "quote", max_width: safeZones(width, height).ui.length ? safeWidth(width, height, width * 0.14, 12) : "80%" });
+      ops.push({ op: "add_clip", track: "text", text: `“${a.text}”`, attach_to: `main#${first}`, offset: 0.4, duration: d - 0.6, preset: "quote", max_width: safeZones(width, height).ui.length ? safeWidth(width, height, width - safeRight(width, height), ringPx(TEXT_PRESETS.quote.make(""), width, height)) : "80%" });
       if (a.author) ops.push({ op: "add_clip", track: "text", text: `— ${a.author}`, attach_to: `main#${first}`, offset: 1.6, duration: d - 1.8, font_size: 44, color: "#ffffffcc", y: "72%", enter: "fade" });
       if (a.music) ops.push({ op: "add_clip", track: "music", src: a.music, attach_to: `main#${first}`, duration: d, fade_in: 0.5, fade_out: 1.2 });
       return ops;

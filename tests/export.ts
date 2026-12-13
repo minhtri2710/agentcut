@@ -4,12 +4,11 @@
 // reads both files back with OpenTimelineIO and compares track counts, clip ranges and durations.
 // Optional DTD check: AGENTCUT_FCPXML_DTD=/path/to/FCPXMLv1_10.dtd (uses xmllint).
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { check, failures, ff, removeTmp } from "./harness.ts";
+import { check, failures, ff, makeTmp, removeTmp } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-export-"));
+const tmp = makeTmp("export");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -139,36 +138,36 @@ check("otio: text is approximated (a named Gap), the shape is skipped", ap(ot, t
 check("no two entries of a result are identical", unique(fx) && unique(ot), { fcpxml: fx, otio: { skipped: ot.skipped, approximated: ot.approximated } });
 // each approximation lands in `approximated` and not in `skipped`
 const mut = (f: (t: typeof tl) => void) => { const t = structuredClone(tl); f(t); return { f: exportFcpxml(t), o: exportOtio(t) }; };
-const clipOf = (t: typeof tl, id: string) => t.tracks.flatMap((x) => x.clips).find((c) => c.id === id)!;
-const blur = mut((t) => { Object.assign(clipOf(t, vid1), { fit: "blur", effects: [{ type: "grain" }] }); });
+const clipIn = (t: typeof tl, id: string) => t.tracks.flatMap((x) => x.clips).find((c) => c.id === id)!;
+const blur = mut((t) => { Object.assign(clipIn(t, vid1), { fit: "blur", effects: [{ type: "grain" }] }); });
 const fitsOf = (r: { approximated?: { id: string; type: string; reason: string }[] }) => (r.approximated ?? []).filter((e) => e.id === vid1 && e.type === "fit");
 check("fit blur: one approximated entry per format that names the fit it was exported as, none in skipped",
   fitsOf(blur.f).length === 1 && /fit 'blur' exported as fit 'contain'/.test(fitsOf(blur.f)[0].reason) && fitsOf(blur.o).length === 1 && /fit 'blur' exported as the NLE's default fit/.test(fitsOf(blur.o)[0].reason) &&
   !blur.f.skipped.some((e) => /fit/.test(e.reason)) && !blur.o.skipped.some((e) => /fit/.test(e.reason)) && unique(blur.f) && unique(blur.o), { f: blur.f.approximated, o: blur.o.approximated, fs: blur.f.skipped, os: blur.o.skipped });
 check("a clip with an approximation and a dropped field gets one entry in each list",
   blur.f.skipped.filter((e) => e.id === vid1 && e.type === "fields").length === 1 && blur.o.skipped.filter((e) => e.id === vid1 && e.type === "fields").length === 1);
-const stretch = mut((t) => { Object.assign(clipOf(t, vid1), { fit: "fill" }); });
+const stretch = mut((t) => { Object.assign(clipIn(t, vid1), { fit: "fill" }); });
 check("fit fill (stretch) in FCPXML is exported as fit 'cover'", /fit 'fill' exported as fit 'cover'/.test(fitsOf(stretch.f)[0]?.reason ?? "") && !stretch.f.skipped.some((e) => /fit/.test(e.reason)));
-const ramp = mut((t) => { Object.assign(clipOf(t, vid1), { keyframes: { speed: [{ t: 0, v: 1 }, { t: 1, v: 2 }] } }); });
+const ramp = mut((t) => { Object.assign(clipIn(t, vid1), { keyframes: { speed: [{ t: 0, v: 1 }, { t: 1, v: 2 }] } }); });
 check("speed ramp: approximated as constant speed in both formats", ap(ramp.f, vid1, "speed_ramp") && ap(ramp.o, vid1, "speed_ramp") && !ramp.f.skipped.some((e) => e.type === "speed_ramp") && !ramp.o.skipped.some((e) => e.type === "speed_ramp"));
 const kfOf = (r: { skipped: { id: string; reason: string }[] }) => r.skipped.filter((e) => e.id === vid1 && /keyframes/.test(e.reason));
-const mixed = mut((t) => { Object.assign(clipOf(t, vid1), { keyframes: { speed: [{ t: 0, v: 1 }, { t: 1, v: 2 }], opacity: [{ t: 0, v: 1 }, { t: 1, v: 0 }] } }); });
+const mixed = mut((t) => { Object.assign(clipIn(t, vid1), { keyframes: { speed: [{ t: 0, v: 1 }, { t: 1, v: 2 }], opacity: [{ t: 0, v: 1 }, { t: 1, v: 0 }] } }); });
 check("a speed-only ramp is listed only in approximated; with another keyframed property 'keyframes' stays in skipped too",
   !kfOf(ramp.f).length && !kfOf(ramp.o).length && ap(ramp.f, vid1, "speed_ramp") && kfOf(mixed.f).length === 1 && kfOf(mixed.o).length === 1 && ap(mixed.f, vid1, "speed_ramp"), { ramp: ramp.f.skipped, mixed: mixed.f.skipped });
-const audioOnly = mut((t) => { t.tracks[0].clips.push({ ...structuredClone(clipOf(t, mus1)), id: "aud1", start: 8, duration: 1 }); });
+const audioOnly = mut((t) => { t.tracks[0].clips.push({ ...structuredClone(clipIn(t, mus1)), id: "aud1", start: 8, duration: 1 }); });
 check("an audio-only clip on the primary storyline is approximated as a gap", ap(audioOnly.f, "aud1", "audio") && ap(audioOnly.o, "aud1", "audio") && !audioOnly.f.skipped.some((e) => e.id === "aud1"), { f: audioOnly.f, o: audioOnly.o.approximated });
-const squeezed = mut((t) => { clipOf(t, vid2).start = 70 / 30; });
+const squeezed = mut((t) => { clipIn(t, vid2).start = 70 / 30; });
 check("a transition shortened to fit its clips is approximated", ap(squeezed.f, vid2, "transition") && (squeezed.f.approximated ?? []).some((e) => /shortened/.test(e.reason)) && !squeezed.f.skipped.some((e) => /shortened/.test(e.reason)), squeezed.f.approximated);
 // the lists of the two formats name the same things; they differ only where a format carries more
 const fieldsOf = (r: { skipped: { id: string; type: string; reason: string }[] }, id: string) => r.skipped.filter((e) => e.id === id && e.type === "fields").map((e) => e.reason);
 check("a title's fill colour is exported, so it is not listed as a dropped colour grade (either format)", !fieldsOf(fx, txt1).length && !fieldsOf(ot, txt1).length, { f: fx.skipped, o: ot.skipped });
-const titled = mut((t) => { Object.assign(clipOf(t, txt1), { enter: "fade", exit: "fade", shadow: true, effects: [{ type: "grain" }] }); });
+const titled = mut((t) => { Object.assign(clipIn(t, txt1), { enter: "fade", exit: "fade", shadow: true, effects: [{ type: "grain" }] }); });
 check("a title with an animation, a shadow and an effect gets the same 'not exported' entry in both formats",
   fieldsOf(titled.f, txt1).length === 1 && /enter animation, exit animation/.test(fieldsOf(titled.f, txt1)[0]) && JSON.stringify(fieldsOf(titled.f, txt1)) === JSON.stringify(fieldsOf(titled.o, txt1)), { f: titled.f.skipped, o: titled.o.skipped });
 const volOf = (r: { approximated?: { id: string; type: string; reason: string }[] }, id: string) => (r.approximated ?? []).filter((e) => e.id === id && e.type === "volume");
 check("the same volume: OTIO lists it as kept only in metadata, FCPXML writes it and lists nothing", volOf(ot, mus1).length === 1 && /0\.5\b.*metadata/.test(volOf(ot, mus1)[0].reason) && !volOf(fx, mus1).length && /<adjust-volume amount="-6.02dB"/.test(xml), { o: ot.approximated, f: fx.approximated });
 check("a clip at full volume has no volume entry", !volOf(ot, vid1).length && !volOf(fx, vid1).length);
-const longer = (d: number, extra: object = {}) => mut((t) => { Object.assign(clipOf(t, mus1), { duration: d, ...extra }); });
+const longer = (d: number, extra: object = {}) => mut((t) => { Object.assign(clipIn(t, mus1), { duration: d, ...extra }); });
 const srcOf = (r: { approximated?: { id: string; type: string; reason: string }[] }) => (r.approximated ?? []).filter((e) => e.id === mus1 && e.type === "source_length");
 const over = longer(14), edge = longer(12.04), edge2 = longer(12.06), looped = longer(14, { loop: true });
 check("a clip longer than its source is approximated in both formats, with its need and the source length",

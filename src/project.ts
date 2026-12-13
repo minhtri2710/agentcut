@@ -5,16 +5,23 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as presolve, sep } from "node:path";
 import { FONT_FILE, fontCheck, registerFontDir } from "./fonts.ts";
 import {
-  clipDur, clipStart, clone, EditError, type Issue, newTimeline, normAnim, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline,
-  totalDuration, type Track, validate,
+  clipDur, clipStart, clone, EditError, type Issue, newTimeline, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline, transitionOf,
+  type Clip, type ClipRef, REF_FIELDS, refOf, totalDuration, type Track, validate,
 } from "./model.ts";
+import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, whileHeld, writeFile } from "./safe-write.ts";
+import { alive } from "./reaper.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, sleepSync, whileHeld, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
+/** How the summary shows each clip reference field (CLIP_REFS). */
+const REF_SUMMARY: Record<ClipRef, (id: string, c: Clip) => string> = {
+  attach_to: (id, c) => `attached→${id}${c.offset ? `+${c.offset}` : ""}`,
+  match_duration: (id, c) => { const eo = round6(parseTime(c.end_offset ?? 0)); return `length→${id}${eo ? `${eo > 0 ? "-" : "+"}${Math.abs(eo)}` : ""}`; },
+  end_at: (id) => `end_at=${id}`,
+};
 const LOCK_WAIT_MS = 10_000;
-const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 /** The one version gate: every timeline read from disk (project.json, history snapshots) and every one written goes through it.
  *  `source` names where the timeline came from (op input is checked by replace_timeline itself). */
@@ -69,7 +76,7 @@ export function requireRevision(v: unknown): asserts v is number {
 }
 
 /** Who made a history change. Self-declared text, not a security boundary: it only has to be one short plain line, since it reaches JSON and the page. */
-export const AUTHOR_MAX = 64;
+const AUTHOR_MAX = 64;
 const AUTHOR_TEXT = /^(?! )[\p{L}\p{M}\p{N} ._:@/+-]+(?<! )$/u;
 /** the page's own word for itself (it is stored as is); an entry written before the field existed reads as UNKNOWN_AUTHOR */
 export const UI_AUTHOR = "you";
@@ -124,8 +131,6 @@ export function refuseSource(root: string, tl: Pick<Timeline, "assets" | "tracks
   if (what) throw new EditError(`${out} is ${what}; writing there would replace it`, "output_is_source", "choose another output path, for example renders/<name>.mp4");
 }
 
-/** only ESRCH proves a pid dead; anything else (EPERM, or an impossible pid process.kill rejects with another code) counts as alive: fail closed */
-export const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
 const readOr = (f: string) => { try { return readFileSync(f, "utf8"); } catch (e: any) { if (e.code === "ENOENT") return null; throw e; } };
 /** Lock and claim files hold "<pid> <id> <host>": id is 16 hex chars, unique per acquisition; the host goes last because a
  *  hostname may contain spaces. Anything else is not something AgentCut wrote and is never reclaimed. */
@@ -184,7 +189,7 @@ export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T
         : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
       throw pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : last;
     }
-    Atomics.wait(SLEEP, 0, 0, 5);
+    sleepSync(5);
   }
   try { return fn(); }
   finally { release(file, token, Math.min(waitMs, IN_USE_WAIT_MS)); }
@@ -555,7 +560,7 @@ export function summarize(tl: Timeline): string {
       if (c.type === "shape") desc += ` ${c.shape ?? "rect"}`;
       if (c.type === "compound") { const ts = (c.tracks || []) as Track[]; desc += ` ${ts.reduce((n, t) => n + (t.clips?.length ?? 0), 0)} nested clips on ${ts.map((t) => t.id).join(",") || "-"}${c.in ? ` in=${c.in}` : ""}`; }
       const x: string[] = [];
-      for (const k of ["enter", "exit", "transition", "motion"]) { const v = k === "motion" ? c[k] : normAnim(c[k], 0.5); if (v) x.push(`${k}=${typeof v === "object" ? v.type : v}`); }
+      for (const k of ["enter", "exit", "transition", "motion"] as const) { const v = k === "motion" ? c[k] : k === "transition" ? transitionOf(c) : enterExitOf(c, k); if (v) x.push(`${k}=${typeof v === "object" ? v.type : v}`); }
       if (c.keyframes) x.push(`kf=${Object.keys(c.keyframes).join(",")}`);
       if (c.filters?.length) x.push(`filters=${c.filters.map((f: any) => (typeof f === "string" ? f : f.type)).join(",")}`);
       if (c.effects?.length) x.push(`fx=${c.effects.map((f: any) => (typeof f === "string" ? f : f.type)).join(",")}`);
@@ -564,12 +569,10 @@ export function summarize(tl: Timeline): string {
       if ((c.speed ?? 1) !== 1) x.push(`speed=${c.speed}`);
       if ((c.volume ?? 1) !== 1) x.push(`vol=${c.volume}`);
       for (const k of ["reverse", "freeze", "loop", "until_end"]) if (c[k]) x.push(k);
-      if (c.end_at) x.push(`end_at=${c.end_at}`);
       if (c.pending) x.push(`pending=${Object.keys(c.pending).join(",")}`);
       if (c.remove_background) x.push("remove_background");
       if (c.stem) x.push(`stem=${c.stem}`);
-      if (c.attach_to) x.push(`attached→${c.attach_to}${c.offset ? `+${c.offset}` : ""}`);
-      if (typeof c.match_duration === "string") { const eo = round6(parseTime(c.end_offset ?? 0)); x.push(`length→${c.match_duration}${eo ? `${eo > 0 ? "-" : "+"}${Math.abs(eo)}` : ""}`); }
+      for (const k of REF_FIELDS) { const id = refOf(c, k); if (id) x.push(REF_SUMMARY[k](id, c)); }
       if (c.enabled === false) x.push("DISABLED");
       L.push(`      ${s.toFixed(2).padStart(7)}–${(s + d).toFixed(2).padStart(7)}  ${String(c.id ?? "?").padEnd(8)} ${desc}${x.length ? `  [${x.join(" ")}]` : ""}`);
     }

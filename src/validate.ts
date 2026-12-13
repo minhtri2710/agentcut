@@ -3,7 +3,8 @@ import { parseKfs, speedIntegral } from "./anim.ts";
 import { audioFxIssues } from "./audiofx.ts";
 import { COLOR_SPACES, colourIssue, GRADE_FIELDS, gradeIssues, LOOKS, NO_MATRIX } from "./color.ts";
 import { ease } from "./ease.ts";
-import { clipDur, clipStart, lengthTarget, PAIR, playedCut, playsFrom, sameCut } from "./layout.ts";
+import { type ClipRef, clipDur, clipStart, lengthTarget, PAIR, playedCut, refOf, REF_FIELDS, sameCut } from "./layout.ts";
+import { playsFrom } from "./pair.ts";
 import { own } from "./own.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
 import {
@@ -11,8 +12,15 @@ import {
   EASINGS, EFFECTS, effectTable, ENTER_EXIT, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MASKS, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
-  type Timeline, TRACK_FIELDS, TRANSITIONS,
+  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, VISUAL_TYPES,
 } from "./schema.ts";
+
+/** per clip-reference field: [message for a missing target, its hint, message for the clip itself, its hint] */
+const REF_TEXT: Record<ClipRef, [string, string, string, string]> = {
+  attach_to: ["attached to missing clip", "attach to an existing clip id, or remove attach_to", "a clip cannot attach to itself", "attach to another clip, or remove attach_to"],
+  match_duration: ["follows missing clip", "name an existing clip id, or remove match_duration", "a clip cannot follow its own duration", "name another clip"],
+  end_at: ["ends at missing clip", "name an existing clip id, or remove end_at", "a clip cannot end where it starts", "name another clip"],
+};
 
 const SEEK_BEFORE_FORMATS = new Set(["mov", "matroska", "flv", "avi", "gif"]);
 export const seeksBefore = (format: string) => format.split(",").some((f) => SEEK_BEFORE_FORMATS.has(f));
@@ -28,8 +36,10 @@ const loopRefusal = (c: Clip, aid: string, a: Dict): { message: string; hint: st
 };
 export const canLoop = (assets: Dict, ...clips: Clip[]) => clips.every((c) => !c.reverse && !(own(assets, c.asset) && loopRefusal(c, c.asset, assets[c.asset])));
 
+/** the probe facts every video asset carries (key_gap too, when its format does not seek before) */
+export const PROBE_FACTS = ["container_start", "video_start", "format", "reorder", "color_space", "color_primaries", "color_transfer"] as const;
 export function missingFacts(a: Dict): string[] {
-  const miss = ["container_start", "video_start", "format", "reorder", "color_space", "color_primaries", "color_transfer"].filter((k) => a[k] === undefined || a[k] === null);
+  const miss: string[] = PROBE_FACTS.filter((k) => a[k] === undefined || a[k] === null);
   if (typeof a.format === "string" && !seeksBefore(a.format) && (a.key_gap === undefined || a.key_gap === null)) miss.push("key_gap");
   return miss;
 }
@@ -108,7 +118,7 @@ function checkName(v: unknown, opts: readonly string[], path: string, issues: Is
   }
 }
 
-export interface ValidateOpts { exists?: (p: string) => boolean; fontCheck?: (font: string | undefined, text: string) => { error?: string; hint?: string; fallback?: string; uncovered?: string } }
+interface ValidateOpts { exists?: (p: string) => boolean; fontCheck?: (font: string | undefined, text: string) => { error?: string; hint?: string; fallback?: string; uncovered?: string } }
 
 export function validate(tl: Timeline, o: ValidateOpts = {}): Issue[] {
   const issues: Issue[] = [];
@@ -240,7 +250,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
       try {
         dur = clipDur(c); start = clipStart(c);
         if (dur <= 0) issues.push({ level: "error", path: `${p}.duration`, message: "duration must be > 0" });
-        else if (c.type !== "audio" && c.type !== "gap" && dur < 1 / Number(tl.settings.fps) - 1e-6) issues.push({ level: "warning", path: `${p}.duration`, message: `shorter than one frame (1/fps s): it may appear on no frame` });
+        else if (VISUAL_TYPES.has(c.type) && dur < 1 / Number(tl.settings.fps) - 1e-6) issues.push({ level: "warning", path: `${p}.duration`, message: `shorter than one frame (1/fps s): it may appear on no frame` });
         if (start < 0) issues.push({ level: "error", path: `${p}.start`, message: "start must be >= 0" });
       } catch (e: any) { issues.push({ level: "error", path: p, message: e.message, hint: e.hint }); return; }
       const vis = c.enabled === false ? null : visibleSpan(start, start + dur, flow.w0, flow.w1);
@@ -342,7 +352,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           if (parsed && ra && c.type === "video" && typeof ra.duration === "number" && ra.duration > 0 && !c.loop && !c.freeze) pastEnd(issues, p, c.asset, sourceLen(ra, c.type), parseTime(c.in ?? 0) + speedIntegral(kfs as any[], dur), "the last frame is held", canLoop(assets, c));
         }
       }
-      if (o.fontCheck && (c.type === "text" || c.type === "captions")) {
+      if (o.fontCheck && TEXTY.has(c.type)) {
         const r = o.fontCheck(c.font, fontSample(c)!);
         if (r.error) issues.push({ level: "error", path: `${p}.font`, message: r.error, hint: r.hint });
         else {
@@ -352,11 +362,15 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
             hint: "remove or replace them, or pass a font file (.ttf/.otf) that has them as `font`" });
         }
       }
+      for (const k of REF_FIELDS) { // every field that names a clip names another clip that exists
+        const id = refOf(c, k), t = id === undefined ? undefined : byId(id), [missing, missingHint, self, selfHint] = REF_TEXT[k];
+        if (id === undefined || (k === "attach_to" && !id)) continue; // an empty attach_to attaches to nothing, as everywhere
+        if (!t) issues.push({ level: "error", path: `${p}.${k}`, message: `${missing} '${id}'`, hint: missingHint });
+        else if (t === c) issues.push({ level: "error", path: `${p}.${k}`, message: self, hint: selfHint });
+      }
       if (c.attach_to) {
         const t = byId(c.attach_to), at = `${p}.attach_to`;
-        if (!t) issues.push({ level: "error", path: at, message: `attached to missing clip '${c.attach_to}'`, hint: "attach to an existing clip id, or remove attach_to" });
-        else if (t === c) issues.push({ level: "error", path: at, message: "a clip cannot attach to itself", hint: "attach to another clip, or remove attach_to" });
-        else for (let x: Clip | undefined = t, seen = new Set<Clip>(); x && !seen.has(x); x = x.attach_to ? byId(x.attach_to) : undefined) {
+        if (t && t !== c) for (let x: Clip | undefined = t, seen = new Set<Clip>(); x && !seen.has(x); x = x.attach_to ? byId(x.attach_to) : undefined) {
           seen.add(x);
           if (x.attach_to === c.id) { issues.push({ level: "error", path: at, message: `attached to '${t.id}', which is attached back to it`, hint: "break the cycle: remove attach_to from one of the clips" }); break; }
         }
@@ -369,11 +383,9 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         }
       }
       if (c.end_at !== undefined) {
-        const t = byId(c.end_at), bad = (message: string, hint: string) => issues.push({ level: "error", path: `${p}.end_at`, message, hint });
+        const bad = (message: string, hint: string) => issues.push({ level: "error", path: `${p}.end_at`, message, hint });
         if (tr.magnetic) bad("a clip on a magnetic track ends where the next one starts, so end_at cannot end it", "remove end_at, or put the clip on a track that is not magnetic");
         if (c.until_end || lengthTarget(c) !== undefined) bad("end_at and until_end or match_duration both set the length", "keep one");
-        if (!t) bad(`ends at missing clip '${c.end_at}'`, "name an existing clip id, or remove end_at");
-        else if (t === c) bad("a clip cannot end where it starts", "name another clip");
       }
       if (tr.magnetic && lengthTarget(c) !== undefined) {
         let x = byId(lengthTarget(c)!);
@@ -384,8 +396,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         const at = `${p}.match_duration`;
         if (c.until_end) issues.push({ level: "error", path: at, message: "until_end and match_duration both set the length", hint: "keep one" });
         const t = byId(c.match_duration), bad = (message: string, hint: string) => issues.push({ level: "error", path: at, message, hint });
-        if (!t) bad(`follows missing clip '${c.match_duration}'`, "name an existing clip id, or remove match_duration");
-        else if (t === c) bad("a clip cannot follow its own duration", "name another clip");
+        if (!t || t === c) { /* a missing or self target is reported with the other clip references */ }
         else if (t.until_end) bad(`'${t.id}' has until_end, so its length follows the timeline end`, "follow a clip with its own duration");
         else for (let x: Clip | undefined = t, seen = new Set<Clip>(); x && lengthTarget(x) !== undefined && !seen.has(x); x = byId(lengthTarget(x)!)) {
           seen.add(x);

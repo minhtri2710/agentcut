@@ -1,14 +1,13 @@
 // Audio processing (denoise, eq, compressor, pan, pitch, normalize; clip + track bus), enhance_voice, subtitle export/embed.
 // Measures rendered audio with FFmpeg. Run: bun tests/audio.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-audio-"));
+const tmp = makeTmp("audio-suite");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -16,7 +15,8 @@ const api = await import("./author-api.ts");
 const { buildAudio, kfExpr, measureCache } = await import("../src/audio.ts");
 const { hasCodec } = await import("../src/media.ts");
 const { run } = await import("../src/proc.ts");
-const { noiseFloor, denoiseFilters, eqFilters, compressorFilter } = await import("../src/audiofx.ts");
+const { denoiseFilters, eqFilters, compressorFilter } = await import("../src/audiofx.ts");
+const { noiseFloor } = await import("../src/audio.ts");
 const { EditError } = await import("../src/model.ts");
 
 const t0 = performance.now();
@@ -69,7 +69,7 @@ const mix = (tag: string, loud: number | null = null) => {
   return buildAudio(tl, w);
 };
 const tracks = async () => (await api.info(P, "json")).timeline.tracks;
-const clip = async (id: string) => (await tracks()).flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+const clip = (id: string) => clipOf(P, id);
 
 await apply([{ op: "add_clip", track: "voice", src: join(m, "talk.wav"), at: 0, duration: 4 }]); // aud1
 const base = await mix("base");
@@ -445,7 +445,7 @@ console.log("a clip with an in-point > 0 sounds from its own start: the mix keep
   // a 1 kHz burst at the start of every source second; at 2 with in 0.25 the bursts land at 2.75, 3.75, ...
   ff("-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t,1),0.02),0.9*sin(2*PI*1000*t),0)':s=48000:d=10", "-ac", "2", "-c:a", "pcm_s16le", join(m, "bursts.wav"));
   ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=10", "-i", join(m, "bursts.wav"), "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", join(m, "pic-bursts.mov"));
-  const len = (f: string) => Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { encoding: "utf8" }).stdout);
+  const len = (f: string) => Number(probeValue(f, "format=duration"));
   const after = async (name: string, ops: any[]) => {
     const Q = join(tmp, `in-${name}`);
     api.create(Q, { width: 320, height: 240, fps: 24 });
@@ -512,15 +512,14 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
       process.env.PATH = bin + delimiter + realPath;
       try {
         const done = start(ac.signal).then((r) => { res = r; }, (e) => { err = e; });
-        for (let i = 0; i < 200 && !pid; i++) { await new Promise((r) => setTimeout(r, 25)); if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, "utf8")) || 0; }
-        try { process.kill(pid, 0); aliveBefore = true; } catch { /* not running */ }
+        for (let i = 0; i < 200 && !pid; i++) { await sleep(25); if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, "utf8")) || 0; }
+        aliveBefore = pid > 0 && isAlive(pid);
         const t0 = Date.now();
         ac.abort();
         await done;
         took = Date.now() - t0;
       } finally { process.env.PATH = realPath; }
-      let aliveAfter = true;
-      try { process.kill(pid, 0); } catch { aliveAfter = false; }
+      const aliveAfter = pid > 0 && isAlive(pid);
       const outcome = ends ? !err && !!ends(res) : err?.name === "AbortError";
       check(`abort during ${name}: the call ${ends ? "ends done with the step skipped" : "rejects with the abort"} within 5 s and the child it started is gone`, pid > 0 && aliveBefore && outcome && took >= 0 && took < 5000 && !aliveAfter, { pid, aliveBefore, aliveAfter, took, err: err?.message, res });
     };
@@ -546,7 +545,7 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     await abortRun("the render subtitle mux", "-c:s", (signal) => api.render(S, { out: join(tmp, "abort-render-sub.mp4"), workers: 1, sheet: false, subtitles: true, signal }));
     // the video was committed before the mux: it stays, without a subtitle stream, and the mux's own part file and sidecar are gone
     const subOut = join(tmp, "abort-render-sub.mp4");
-    const kinds = existsSync(subOut) ? spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", subOut], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean) : [];
+    const kinds = existsSync(subOut) ? probeValue(subOut, "stream=codec_type").split(/\r?\n/).filter(Boolean) : [];
     const beside = readdirSync(tmp).filter((f) => f.startsWith("abort-render-sub"));
     check("  and the output stays without a subtitle stream, with no part file or sidecar beside it", kinds.includes("video") && !kinds.includes("subtitle") && beside.join() === "abort-render-sub.mp4", { kinds, beside });
     // the output is written before the render's loudness measurement and contact sheet: an abort there stops the measurement's child, skips it with a mark, and the render is done
@@ -623,8 +622,7 @@ const line = Buffer.alloc(65536, "y\\n"), more = () => process.stdout.write(line
         new Promise((r) => setTimeout(() => r(false), 5000)),
       ]);
       if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, "utf8")) || 0;
-      let alive = pid > 0;
-      if (alive) try { process.kill(pid, 0); } catch { alive = false; }
+      const alive = pid > 0 && isAlive(pid);
       if (alive) process.kill(pid, "SIGKILL"); // a child that outlived the bound is the failure; do not leave it running
       check("output past the cap: a child that ignores SIGTERM is killed and the call settles with status null within 5 s", pid > 0 && settled === true && res?.status === null && !alive && took < 5000, { pid, settled, status: res?.status, alive, took });
     }
@@ -694,13 +692,13 @@ check("no captions in ids -> empty", await rejects(() => api.exportCaptions(P, {
 }
 const out = join(tmp, "sub.mp4");
 const r: any = await api.render(P, { out, subtitles: true, start: 1, workers: 1, sheet: false });
-const streams = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", out], { encoding: "utf8" }).stdout).streams;
+const streams = probeJson(out).streams;
 check("mp4 has a mov_text subtitle stream", streams.some((s: any) => s.codec_name === "mov_text"), streams.map((s: any) => s.codec_name));
 const dumped = spawnSync("ffmpeg", ["-v", "error", "-i", out, "-map", "0:s", "-f", "srt", "-"], { encoding: "utf8" }).stdout;
 check("embedded cues shifted to the rendered range (start=1), in the source case", r.subtitles?.cues === 2 && dumped.includes("00:00:00,000 --> 00:00:01,000") && dumped.includes("00:00:01,000 --> 00:00:02,400") && dumped.includes("Hello world."), dumped);
 const mkv = join(tmp, "sub.mkv");
 await api.render(P, { out: mkv, subtitles: true, end: 2, workers: 1, sheet: false });
-check("mkv gets an srt stream", spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", mkv], { encoding: "utf8" }).stdout.includes("subrip"));
+check("mkv gets an srt stream", probeValue(mkv, "stream=codec_name").includes("subrip"));
 check("subtitles on .gif rejected before rendering", await rejects(() => api.render(P, { out: join(tmp, "x.gif"), subtitles: true }), "bad_format"));
 
 console.log("frame-evaluated volume expressions follow their curve to within a frame of a few ms");
@@ -799,7 +797,7 @@ console.log("inherited names are no eq or compressor presets");
   const v = join(tmp, "late-src.mp4"), late = join(tmp, "late.mp4"), L = join(tmp, "late-proj");
   ff("-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=3", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", v);
   ff("-i", v, "-itsoffset", "0.5", "-i", v, "-map", "0:v", "-map", "1:a", "-c", "copy", late);
-  const a0 = Number(spawnSync("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time", "-of", "csv=p=0", late], { encoding: "utf8" }).stdout);
+  const a0 = Number(probeValue(late, "stream=start_time", { stream: "a:0" }));
   api.create(L, { preset: "square" });
   await applyLatest(L, [{ op: "add_clip", track: "main", src: late, duration: 2 }]);
   const r: any = await api.render(L, { out: join(L, "renders", "late.wav") });

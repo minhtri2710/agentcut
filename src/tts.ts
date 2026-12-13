@@ -1,27 +1,17 @@
 // Text-to-speech providers besides the OS voice: piper (local neural TTS) and OpenAI-compatible HTTP /v1/audio/speech.
 // Selected by voice prefix ("piper", "piper:/m.onnx", "openai:nova", "system:Linh") or AGENTCUT_TTS_PROVIDER.
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { basename, delimiter, extname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { EditError, ORT_ENV } from "./model.ts";
-import { run } from "./proc.ts";
+import { has, run } from "./proc.ts";
 import { createFile } from "./safe-write.ts";
 
-export const PROVIDERS = ["system", "piper", "openai"] as const;
+const PROVIDERS = ["system", "piper", "openai"] as const;
 export type Provider = (typeof PROVIDERS)[number];
 type Env = Record<string, string | undefined>;
 const NORMAL_WPM = 175; // `rate` is words/min like macOS say; other engines get a speed factor relative to this
-export const OPENAI_VOICES = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
+const OPENAI_VOICES = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
 
-/** Is `f` an executable file? A lookup only: it is never started. */
-export function isExecutable(f: string): boolean {
-  try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; }
-}
-
-/** Is `bin` an executable file on PATH? A lookup only: the binary is never started. On Windows, the names a spawn without a shell resolves: bin as given when it has an extension, else bin.com and bin.exe. */
-export function has(bin: string): boolean {
-  const exts = process.platform === "win32" ? (extname(bin) ? ["", ".com", ".exe"] : [".com", ".exe"]) : [""];
-  return (process.env.PATH || "").split(delimiter).some((dir) => dir && exts.some((e) => isExecutable(join(dir, bin + e))));
-}
 
 export function pickProvider(voice?: string, env: Env = process.env): { provider: Provider; voice?: string } {
   const m = /^(system|piper|openai)(?::(.*))?$/s.exec(voice ?? "");

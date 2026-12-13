@@ -1,13 +1,23 @@
-/** the keyframe enums of src/model.ts, substituted by scripts/build-ui.ts when the page is bundled */
-declare const ENUM: { animatable: string[]; easings: string[] };
 /** the inspector form's tables from src/model.ts (scripts/build-ui.ts FORM): section -> field -> [json types, doc]; clip type -> [section, keys][]; field -> values; grade [key, doc][] */
-declare const FORM: {
-  fields: Record<string, Record<string, [string[], string]>>;
-  types: Record<string, [string, string[]][]>;
+declare const __FORM__: {
+  fields: Record<import("../field-sections.ts").FieldSection, Record<string, [string[], string]>>;
+  types: Record<string, [import("../field-sections.ts").FieldSection, string[]][]>;
   enums: Record<string, string[]>;
+  /** the keyframe props (ANIMATABLE) and easings (EASINGS) */
+  animatable: string[];
+  easings: string[];
+  /** the boolean clip fields that are on unless set false, with the clip types each is on for (ON_UNLESS_FALSE) */
+  onUnlessFalse: Record<string, string[]>;
+  /** [lowest, highest] of the numbers the page sets with a slider */
+  ranges: { speed: [number, number]; volume: [number, number] };
+  /** the grade's numbers: [lowest, highest, neutral] (color.ts GRADE_RANGES) */
+  gradeRanges: Record<string, [number, number, number]>;
   grade: [string, string][];
 };
+/** the export dialog's lists from src/formats.ts (scripts/build-ui.ts OUT): render extensions, the ones with a subtitle track, .mp4 codecs, qualities,
+ *  and the MP4 family the page plays and offers to download */
+declare const __OUT__: { formats: string[]; subtitled: string[]; mp4Codecs: string[]; qualities: string[]; playable: string[] };
 /** the library's items (src/library.ts LIBRARY): kind -> names, each previewed at /api/library/<kind>/<name> */
-declare const LIB: Record<string, string[]>;
+declare const __LIB__: Record<import("../library-kinds.ts").LibraryKind, string[]>;
 /** the templates (src/presets.ts TEMPLATES): name -> doc and args, each arg with its kind (media, audio, visual, text, lines, items, number, color, text_preset, transition) */
-declare const TPL: Record<string, { doc: string; args: Record<string, { kind: string; doc: string; required?: true }> }>;
+declare const __TPL__: Record<string, { doc: string; args: Record<string, { kind: string; doc: string; required?: true }> }>;

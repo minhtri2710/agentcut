@@ -7,7 +7,7 @@ import { readdirSync, readSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 
 /** The children `list` names that have not exited: "+<pid>" (" g": the child leads its own process group) adds one, "-<pid>" drops it. */
-export function listed(text: string): Map<number, boolean> {
+function listed(text: string): Map<number, boolean> {
   const live = new Map<number, boolean>();
   for (const line of text.split("\n")) {
     const m = /^([+-])(\d+)( g)?$/.exec(line);
@@ -42,7 +42,9 @@ const LIST_FD = 3;
 /** The list file of a parent and its reaper. */
 export const listName = (parent: number, reaper: number, token: string) => `${parent}-${reaper}-${token}.list`;
 
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
+/** Is process `pid` running? Only ESRCH proves a pid dead; anything else (EPERM, or an impossible pid process.kill rejects with another code) counts as
+ *  alive: fail closed, so a sweep keeps what it cannot judge. */
+export const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
 /** Delete the lists in `dir` whose parent and reaper have both exited. A list either of them still has is kept (a reused pid keeps a file, never
  *  deletes a live one). */
 export function sweepLists(dir: string) {

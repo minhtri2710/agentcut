@@ -3,24 +3,21 @@
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
-import { CONTAINED_FLAGS, SINGLETON_ALLOW, containmentProblem, profileText, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
+import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, removeTmp, settled, sleep, SRC_CLI, until } from "./harness.ts";
 
-const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
-  const { AGENTCUT_AUTHOR: _inherited, ...inherited } = process.env; // a variable of the runner never decides who an edit is by; the test declares its own name
-  const ch = spawn(CLI[0], [...CLI.slice(1), ...args.map(String)], { env: { ...inherited, AGENTCUT_AUTHOR: "ui-test" } });
+  const ch = spawn(SRC_CLI[0], [...SRC_CLI.slice(1), ...args.map(String)], { env: cliEnv("ui-test") });
   let out = "";
   ch.stdout.on("data", (c) => (out += c));
   ch.on("close", () => { try { ok(JSON.parse(out)); } catch { ok({ ok: false, raw: out }); } });
 });
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-ui-"));
+const tmp = makeTmp("ui");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 mkdirSync(join(tmp, "cache", "models", "u2netp"), { recursive: true }); writeFileSync(join(tmp, "cache", "models", "u2netp", "u2netp.onnx"), ""); // the default matte model is cached
@@ -220,14 +217,13 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   const held = new Promise<void>((ok) => (open = ok)), at = new Promise<void>((ok) => (reached = ok));
   Renderer.prototype.frame = async function (this: any, ...a: any[]) { if (++drawn === 1) { reached(); await held; } return (draw as any).apply(this, a); } as any;
   (globalThis as any).AbortController = class extends AC { constructor() { super(); made++; } abort(reason?: unknown) { aborts++; super.abort(reason); } };
-  const until = async (ok: () => boolean) => { for (let i = 0; i < 200 && !ok(); i++) await Bun.sleep(25); return ok(); };
   try {
     const first = raw("/api/frame?t=0.5&scale=0.25", { port: abortUi.port });
     await at;
     const gone = [0.6, 0.7, 0.8].map((t) => { const rq = request({ agent: false, host: "127.0.0.1", port: abortUi.port, path: "/api/frame?t=" + t + "&scale=0.25" }); rq.on("error", () => {}); rq.end(); return rq; });
-    const arrived = await until(() => made === 4); // each request makes its AbortController as the handler starts
+    const arrived = await until(() => made === 4, 5000); // each request makes its AbortController as the handler starts
     gone.forEach((rq) => rq.destroy());
-    const closed = await until(() => aborts === 3);
+    const closed = await until(() => aborts === 3, 5000);
     open();
     const a = await first, last = await raw("/api/frame?t=0.9&scale=0.25", { port: abortUi.port }); // queued after the cancelled ones: they are settled when it answers
     check("requests a client cancelled during a frame are aborted on the server and not drawn after it",
@@ -416,7 +412,7 @@ const sse = await fetch(base + "/api/events", { signal: ctl.signal });
 })();
 // SSE events arrive after the HTTP answer that caused them: wait for one, bounded to 5 s
 const waitEvent = async (match: (e: any) => boolean) => {
-  for (let i = 0; i < 100; i++) { if (events.some(match)) return true; await Bun.sleep(50); }
+  for (let i = 0; i < 100; i++) { if (events.some(match)) return true; await sleep(50); }
   return false;
 };
 const waitRev = (rev: number) => waitEvent((e) => e.event === "state" && e.data.revision === rev);
@@ -590,7 +586,7 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
 console.log("render");
 const job = (await jget("/api/render", { method: "POST", body: { play: true, start: 0, end: 1 } })).j;
 let done: any = null;
-for (let i = 0; i < 300 && !done; i++) { const s = (await jget(`/api/jobs/${job.id}`)).j; if (s.status !== "running") done = s; else await Bun.sleep(100); }
+for (let i = 0; i < 300 && !done; i++) { const s = (await jget(`/api/jobs/${job.id}`)).j; if (s.status !== "running") done = s; else await sleep(100); }
 check("play render finishes", done?.status === "done" && typeof done.url === "string", done);
 const vid2 = done?.url ? await raw(done.url) : null;
 check("rendered preview served from previews/", vid2?.status === 200 && vid2.type === "video/mp4" && vid2.body.length > 1000);
@@ -605,14 +601,14 @@ check("SSE reported the job", await waitJob(job.id));
   const quick = () => jget("/api/render", { method: "POST", body: { play: true, quick: true, start: 0, end: 1 } }).then((r) => r.j);
   const initial = await quick();
   let preview = initial;
-  for (let i = 0; i < 300 && preview.status === "running"; i++) { await Bun.sleep(50); preview = (await jget(`/api/jobs/${initial.id}`)).j; }
+  for (let i = 0; i < 300 && preview.status === "running"; i++) { await sleep(50); preview = (await jget(`/api/jobs/${initial.id}`)).j; }
   const cached = await quick();
   check("quick Play uses a smaller video for the same range and caches it separately",
     preview.status === "done" && preview.url !== done.url && preview.result.frames === done.result.frames
       && preview.result.width < done.result.width && cached.status === "done" && cached.url === preview.url, { preview, cached });
   const next = await play(0, 1 + 1 / fps);
   let ended = next;
-  for (let i = 0; i < 300 && ended.status === "running"; i++) { await Bun.sleep(50); ended = (await jget(`/api/jobs/${next.id}`)).j; }
+  for (let i = 0; i < 300 && ended.status === "running"; i++) { await sleep(50); ended = (await jget(`/api/jobs/${next.id}`)).j; }
   check("play ranges in different frame slots render exactly their normalized range", ended.status === "done" && ended.url !== done.url && ended.result.frames === fps + 1 && Math.abs(ended.result.range[1] - (1 + 1 / fps)) < 1e-6, ended);
   const empty = await play(0, 0.001), invalid = await play(-1, 1);
   check("play refuses empty normalized ranges and invalid starts before making jobs", empty.error?.code === "empty" && invalid.error?.code === "bad_value", { empty, invalid });
@@ -635,9 +631,19 @@ check("SSE reported the job", await waitJob(job.id));
   const bad = await jget("/api/render", { method: "POST", body: { format: ".txt" } }), path = await jget("/api/render", { method: "POST", body: { format: "../x.mp4" } });
   check("an export format outside the list is bad_value, before any job", bad.status === 422 && bad.j.error?.code === "bad_value" && path.j.error?.code === "bad_value", [bad.j, path.j]);
   let ex = (await jget("/api/render", { method: "POST", body: { format: ".webm", quality: "draft", start: 0, end: 0.5 } })).j;
-  for (let i = 0; i < 600 && ex.status === "running"; i++) { await Bun.sleep(100); ex = (await jget(`/api/jobs/${ex.id}`)).j; }
+  for (let i = 0; i < 600 && ex.status === "running"; i++) { await sleep(100); ex = (await jget(`/api/jobs/${ex.id}`)).j; }
   check("an export writes the chosen format into renders/ and its result carries the QA of the written file", ex.status === "done" && /^\/files\/renders\/[^/]+\.webm$/.test(ex.url) && ex.result.qa?.ok === true
     && (await raw(ex.url)).type === "video/webm", { status: ex.status, url: ex.url, qa: ex.result?.qa, error: ex.error });
+  // an .m4v export is of the MP4 family: served as video/mp4 whole and by range, and the file ffmpeg wrote is an M4V-branded MP4 holding H.264 with its index first
+  let m4v = (await jget("/api/render", { method: "POST", body: { format: ".m4v", quality: "draft", start: 0, end: 0.5 } })).j;
+  for (let i = 0; i < 600 && m4v.status === "running"; i++) { await sleep(100); m4v = (await jget(`/api/jobs/${m4v.id}`)).j; }
+  const whole = m4v.url ? await raw(m4v.url) : null, part = m4v.url ? await raw(m4v.url, { headers: { range: "bytes=0-99" } }) : null;
+  const m4vProbe = m4v.result?.output ? JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name:format=format_name", "-of", "json", m4v.result.output], { encoding: "utf8" }).stdout) : null;
+  check("an .m4v export is served as video/mp4, whole and by range, and is an M4V-branded MP4 of H.264 with its index first",
+    m4v.status === "done" && /^\/files\/renders\/[^/]+\.m4v$/.test(m4v.url) && whole?.status === 200 && whole.type === "video/mp4" && part?.status === 206 && part.type === "video/mp4" && part.body.length === 100
+    && whole.body.subarray(8, 12).toString("latin1") === "M4V " && whole.body.indexOf("moov") < whole.body.indexOf("mdat")
+    && m4vProbe?.streams.map((s: any) => s.codec_name).join() === "h264" && /mp4/.test(m4vProbe.format.format_name),
+    { status: m4v.status, url: m4v.url, error: m4v.error, type: whole?.type, range: [part?.status, part?.type], brand: whole?.body.subarray(8, 12).toString("latin1"), probe: m4vProbe });
 }
 
 // ---------------------------------------------------------------- not_prepared: hint + prepare job
@@ -660,7 +666,7 @@ const pj = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 const pj2 = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 check("prepare starts a job; a second request joins it", pj.ok && pj.kind === "prepare" && pj2.id === pj.id, [pj, pj2]);
 let pdone: any = null;
-for (let i = 0; i < 300 && !pdone; i++) { const s = (await jget(`/api/jobs/${pj.id}`)).j; if (s.status !== "running") pdone = s; else await Bun.sleep(100); }
+for (let i = 0; i < 300 && !pdone; i++) { const s = (await jget(`/api/jobs/${pj.id}`)).j; if (s.status !== "running") pdone = s; else await sleep(100); }
 check("prepare job finishes done with the result", pdone?.status === "done" && pdone.result?.ready === true, pdone);
 check("SSE reported the prepare job", await waitJob(pj.id));
 const after = await raw("/api/frame?t=0.5&scale=0.25");
@@ -671,7 +677,7 @@ const pf = join(dir, "project.json"), pfAway = join(dir, "project.json.away");
 renameSync(pf, pfAway);
 const fj = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 let fdone: any = null;
-for (let i = 0; i < 100 && !fdone; i++) { const s = (await jget(`/api/jobs/${fj.id}`)).j; if (s.status !== "running") fdone = s; else await Bun.sleep(50); }
+for (let i = 0; i < 100 && !fdone; i++) { const s = (await jget(`/api/jobs/${fj.id}`)).j; if (s.status !== "running") fdone = s; else await sleep(50); }
 const fj2 = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 renameSync(pfAway, pf);
 check("prepare that throws at once: the job fails with no_project", fj.kind === "prepare" && fdone?.status === "failed" && fdone.error?.code === "no_project", { fj, fdone });
@@ -697,7 +703,7 @@ process.exit(1);
   const prep = async (o: { text?: string; origin?: string }) => {
     const r = await jget("/api/prepare", { method: "POST", port: uc.port, ...o });
     if (r.status !== 200) return r;
-    for (let i = 0; i < 300; i++) { const s = (await jget(`/api/jobs/${r.j.id}`, { port: uc.port })).j; if (s.status !== "running") return { status: 200, j: s }; await Bun.sleep(50); }
+    for (let i = 0; i < 300; i++) { const s = (await jget(`/api/jobs/${r.j.id}`, { port: uc.port })).j; if (s.status !== "running") return { status: 200, j: s }; await sleep(50); }
     return r;
   };
   const runs = () => { try { return readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
@@ -736,10 +742,10 @@ else { fs.writeFileSync(${JSON.stringify(started)}, ""); process.on("SIGTERM", (
   process.env.PATH = `${bin}${delimiter}${was}`;
   try {
     const held = (await jget("/api/render", { method: "POST", port: uj.port, body: { play: true, start: 0, end: 1 } })).j; // the oldest job, and running throughout
-    for (let i = 0; i < 200 && !existsSync(started); i++) await Bun.sleep(50);
+    for (let i = 0; i < 200 && !existsSync(started); i++) await sleep(50);
     const prepared = async () => { // nothing is pending, so a prepare settles at once
       const id = (await jget("/api/prepare", { method: "POST", port: uj.port, body: {} })).j.id;
-      for (let k = 0; k < 200 && (await get(id)).j.status === "running"; k++) await Bun.sleep(20);
+      for (let k = 0; k < 200 && (await get(id)).j.status === "running"; k++) await sleep(20);
       return id;
     };
     const ids: string[] = [];
@@ -787,7 +793,7 @@ console.log("cancel");
     res.on("data", (c) => { buf += c; let i; while ((i = buf.indexOf("\n\n")) >= 0) { const m = /^event: (\w+)\ndata: (.*)$/s.exec(buf.slice(0, i)); buf = buf.slice(i + 2); if (m) events.push({ event: m[1], data: JSON.parse(m[2]) }); } });
   });
   sse.end();
-  const poll = async (cond: () => unknown) => { for (let i = 0; i < 600 && !cond(); i++) await Bun.sleep(50); return !!cond(); };
+  const poll = async (cond: () => unknown) => { for (let i = 0; i < 600 && !cond(); i++) await sleep(50); return !!cond(); };
   const j = (await jget("/api/render", { method: "POST", port: uk.port, body: {} })).j;
   const working = await poll(() => left().some((f) => f.includes(".part-")));
   const xo = await jget(`/api/jobs/${j.id}/cancel`, { method: "POST", port: uk.port, body: {}, origin: "http://evil.example" });
@@ -856,7 +862,7 @@ else {
       const old = await play();
       const startedPid = () => (existsSync(started) ? Number(readFileSync(started, "utf8")) : 0), held = await poll(() => startedPid() > 0);
       const cancelling = jget(`/api/jobs/${old.id}/cancel`, { method: "POST", port: up.port, body: {} }); // answers once the old job has stopped
-      const pid = startedPid(), stopping = await poll(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
+      const pid = startedPid(), stopping = await poll(() => !isAlive(pid));
       const again = await play(), stillRunning = await status(old.id);
       const joined = await play();
       await cancelling;
@@ -878,7 +884,7 @@ else {
     const uf = await startUi(dirF, { port: 0 });
     const f = (await jget("/api/render", { method: "POST", port: uf.port, body: {} })).j;
     const state = async () => (await jget(`/api/jobs/${f.id}`, { port: uf.port })).j.status;
-    for (let i = 0; i < 200 && (await state()) === "running"; i++) await Bun.sleep(50);
+    for (let i = 0; i < 200 && (await state()) === "running"; i++) await sleep(50);
     const failed = (await state()) === "failed";
     const fc = await jget(`/api/jobs/${f.id}/cancel`, { method: "POST", port: uf.port, body: {} });
     check("UI cancel of a job that already failed: HTTP 200, ok false, status failed", failed && fc.status === 200 && fc.j.ok === false && fc.j.status === "failed", { failed, fc });
@@ -901,7 +907,6 @@ else {
   api.create(dirA, { preset: "square" });
   const before = readFileSync(join(dirA, "project.json"), "utf8");
   const ua = await startUi(dirA, { port: 0 });
-  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const was = { PATH: process.env.PATH, AGENTCUT_PIPER_MODEL: process.env.AGENTCUT_PIPER_MODEL };
   process.env.PATH = `${binA}${delimiter}${was.PATH}`;
   process.env.AGENTCUT_PIPER_MODEL = join(media, "p.jpg");
@@ -910,14 +915,14 @@ else {
     const rq = request({ agent: false, host: "127.0.0.1", port: ua.port, path: "/api/ops", method: "POST", headers: { host: `127.0.0.1:${ua.port}`, "content-type": "application/json" } });
     rq.on("error", () => { /* the socket is destroyed below */ });
     rq.end(JSON.stringify({ ops: [{ op: "add_voiceover", text: "Hello there.", voice: "piper" }], revision: 0 })); // dirA is a new project
-    for (let i = 0; i < 200 && !pid; i++) { await Bun.sleep(25); try { pid = Number(readFileSync(pidFile, "utf8")) || 0; } catch { /* not started yet */ } }
-    aliveBefore = pid > 0 && alive(pid);
+    for (let i = 0; i < 200 && !pid; i++) { await sleep(25); try { pid = Number(readFileSync(pidFile, "utf8")) || 0; } catch { /* not started yet */ } }
+    aliveBefore = pid > 0 && isAlive(pid);
     rq.destroy();
-    for (let i = 0; i < 200 && !stopped; i++) { stopped = !alive(pid); if (!stopped) await Bun.sleep(25); }
+    for (let i = 0; i < 200 && !stopped; i++) { stopped = !isAlive(pid); if (!stopped) await sleep(25); }
   } finally {
     for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
-  if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); // a child that outlived the bound is the failure; do not leave it running
+  if (pid > 0 && isAlive(pid)) process.kill(pid, "SIGKILL"); // a child that outlived the bound is the failure; do not leave it running
   check("a UI apply stops its analysis when the request goes away, within 5 s", pid > 0 && aliveBefore && stopped, { pid, aliveBefore, stopped });
   check("the aborted apply saved nothing and the server keeps serving", readFileSync(join(dirA, "project.json"), "utf8") === before && (await raw("/api/state", { port: ua.port })).status === 200);
   // the same apply with the client connected is not aborted: the stand-in piper now writes its output and exits
@@ -1041,7 +1046,7 @@ hold.close();
     return n;
   };
   await raw("/api/state"); // warm-up: lazily opened descriptors are in the baseline
-  const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await new Promise((ok) => setTimeout(ok, 100)); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
+  const settle = async () => { let n = fds(); for (let same = 0; same < 4;) { await sleep(100); const m = fds(); same = m === n ? same + 1 : 0; n = m; } return n; }; // until the count holds still
   const abort = () => new Promise<void>((ok, fail) => {
     const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/files/renders/big.bin", headers: { host: `127.0.0.1:${ui.port}`, range: "bytes=0-" } }, (res) => {
       res.once("data", () => { rq.destroy(); ok(); });
@@ -1122,7 +1127,7 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
     const PATH = process.env.PATH;
     process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
-      const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
+      const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await sleep(50); } return false; };
       const first = await jget("/api/chat", { method: "POST", body: { message: "- hi there" } });
       const got = (k: string) => waitEvent((e) => e.event === "chat" && e.data.kind === k);
       check("POST /api/chat runs the agent: the message, its text, tool call, tool result and end reach every page as chat events", first.j.ok && await got("user") && await got("text") && await got("tool") && await got("tool_result") && await got("done")
@@ -1176,7 +1181,7 @@ process.exit(0);
       { type: "message_end", message: { role: "toolResult", isError: false, content: [{ type: "text", text: "rev 3" }] } }, { type: "agent_end" }]));
     process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
-      const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await Bun.sleep(50); } return false; };
+      const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
       const eng = await jget("/api/chat"), bad = await jget("/api/chat", { method: "POST", body: { message: "hi", cli: "bash" } });
       check("the panel lists the agent CLIs found on PATH; an unknown CLI is bad_request", eng.j.clis.includes("pi") && eng.j.clis.includes("claude") && bad.status === 400 && bad.j.error.code === "bad_request", [eng.j, bad.j]);
@@ -1406,7 +1411,7 @@ console.log("page modules");
   check("dropEdit: a clip dropped on a free lane starts at the drop time (never below 0); on a magnetic lane it goes before the first clip whose middle is later",
     JSON.stringify(dropEdit(loose, a1, 2.34567)) === '{"op":"add_clip","track":"free","asset":"a1","at":2.346}' && dropEdit(loose, a1, -1).at === 0
     && dropEdit(mag, a1, 0.9).index === 0 && dropEdit(mag, a1, 1.1).index === 1 && dropEdit(mag, a1, 9).index === 2);
-  const lib = (kind: string, name: string, c: Record<string, unknown> | null) => JSON.stringify(libEdit(kind, name, c as any));
+  const lib = (kind: import("../src/library-kinds.ts").LibraryKind, name: string, c: Record<string, unknown> | null) => JSON.stringify(libEdit(kind, name, c as any));
   check("libEdit: an effect goes on the clip or the whole video; a look only on a picture; a transition into any clip; a preset only on its own clip type",
     lib("effect", "vhs", null) === '{"op":"add_effect","type":"vhs"}' && lib("effect", "vhs", clip("c")) === '{"op":"add_effect","id":"c","type":"vhs"}'
     && lib("look", "warm", clip("v", { type: "video" })) === '{"op":"update_clip","id":"v","set":{"color":{"look":"warm"}}}' && lib("look", "warm", clip("c")) === "null" && lib("look", "warm", null) === "null"
@@ -1469,25 +1474,13 @@ console.log("browser gate");
 // ---------------------------------------------------------------- every Chrome launch of the suite is contained (none of these rows starts Chrome)
 console.log("chrome containment");
 {
-  // (the rows that need this host's sandbox-exec and installed Chrome are in ui-browser.ts, next to the launch)
-  const home = "/home/pinned", text = profileText(home), lines = (t: string, kind: string) => t.split("\n").filter((l) => l.startsWith(`(${kind} `));
-  check("the profile allows only loopback and Chrome's own profile-lock socket beyond the default", JSON.stringify(lines(text, "allow")) === JSON.stringify([
-    "(allow default)", '(allow network-bind (local ip "localhost:*"))', '(allow network-inbound (local ip "localhost:*"))', '(allow network-outbound (remote ip "localhost:*"))', SINGLETON_ALLOW]), text);
-  const denies = [
-    String.raw`(deny process-exec (regex #"[Gg]oogle[Uu]pdater") (regex #"[Kk]eystone") (regex #"[Kk]sadmin") (regex #"launchctl"))`,
-    String.raw`(deny mach-lookup (global-name-regex #"^com\.google\.([Gg]oogle[Uu]pdater|[Kk]eystone)"))`,
-    "(deny lsopen)",
-    `(deny file-write* (subpath "${home}/Library/Google") (subpath "${home}/Library/Application Support/Google/GoogleUpdater") (subpath "${home}/Library/LaunchAgents") (subpath "/Library/Google") (subpath "/Library/LaunchAgents") (subpath "/Library/LaunchDaemons"))`,
-    "(deny network*)"];
-  check("the profile denies exec of the update helpers, their mach names, lsopen, writes to the update directories, and the network, in that order", JSON.stringify(lines(text, "deny")) === JSON.stringify(denies), lines(text, "deny"));
-  const noSandbox = "--no-" + "sandbox"; // written apart so this file does not name the flag the row looks for
-  check("Chrome's own sandbox is switched off only in tests/chrome.ts, next to the profile: the flag list is pinned and no other test file names the flag",
-    JSON.stringify(CONTAINED_FLAGS) === JSON.stringify(["--disable-background-networking", "--disable-component-update", noSandbox])
-    && readdirSync(resolve(import.meta.dir)).filter((f) => f.endsWith(".ts") && f !== "chrome.ts" && readFileSync(resolve(import.meta.dir, f), "utf8").includes(noSandbox)).length === 0, CONTAINED_FLAGS);
+  // (the profile and the launch are checked on this host's sandbox-exec and installed Chrome in ui-browser.ts, next to the launch)
   check("without sandbox-exec, or off macOS, there is no containment (the suite fails; there is no uncontained path)",
     containmentProblem("linux") === "no Chrome containment on linux" && /is missing/.test(containmentProblem("darwin", join(tmp, "no-sandbox-exec")) ?? "") && containmentProblem("darwin", process.execPath) === null);
-  const own = readdirSync(resolve(import.meta.dir)).filter((f) => f.endsWith(".ts") && f !== "chrome.ts");
-  const direct = own.filter((f) => spawnsChromeDirectly(readFileSync(resolve(import.meta.dir, f), "utf8")));
+  const noSandbox = "--no-" + "sandbox"; // written apart so this file does not name the flag the row looks for
+  const own = readdirSync(resolve(import.meta.dir)).filter((f) => f.endsWith(".ts") && f !== "chrome.ts").map((f) => [f, readFileSync(resolve(import.meta.dir, f), "utf8")] as const);
+  const flagged = own.filter(([, s]) => s.includes(noSandbox)).map(([f]) => f), direct = own.filter(([, s]) => spawnsChromeDirectly(s)).map(([f]) => f);
+  check("Chrome's own sandbox is switched off only in tests/chrome.ts, next to the profile: no other test file names the flag", flagged.length === 0, flagged);
   check("no test file but tests/chrome.ts starts Chrome (the detector flags a direct spawn, and none of the files has one)",
     spawnsChromeDirectly("const c = spawn(" + "CHROME, []);") && direct.length === 0, direct);
 }
@@ -1545,7 +1538,7 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   }).then((r) => r.json());
   u.server.closeAllConnections?.();
   await new Promise((ok) => u.server.close(ok));
-  await new Promise((ok) => setTimeout(ok, 400));
+  await sleep(400);
   const filesLeft = existsSync(join(slowDir, "renders")) ? readdirSync(join(slowDir, "renders")) : [];
   check("closing the UI server aborts a running background render and leaves no finished output", started.ok && started.status === "running" && filesLeft.length === 0, { started, filesLeft });
 }

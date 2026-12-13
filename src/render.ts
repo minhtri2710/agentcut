@@ -8,22 +8,22 @@ import { ease } from "./ease.ts";
 import { applyEffects, applyMask, shapePath } from "./effects.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, HW_DECODE_MIN, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
-import { playsFrom } from "./pair.ts";
+import { pairOps, playsFrom, transitionSpan } from "./pair.ts";
 import { run } from "./proc.ts";
-import { edgesOf, safeZones } from "./safe.ts";
+import { edgesOf, ringPx, safeCentredWidth, safeZones } from "./safe-area.ts";
 import {
-  type Clip, css, type Dict, EditError, isOpaqueClip, normAnim, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
-  TEXTY, type Track, type VideoFacts, VISUAL_TYPES,
+  type Blend, type Clip, css, type Dict, type Mask, type Shape, EditError, isOn, isOpaqueClip, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
+  type Track, type Transition, transitionOf, type VideoFacts, drawn,
 } from "./model.ts";
-import { captionPages, captionWords, type CWord, maxWidthPx, pageSpans, renderText, splitWords, textMargin, TextStyle, widestWord } from "./text.ts";
+import { captionPages, captionWords, type CWord, pageSpans, splitWords } from "./captions.ts";
+import { maxWidthPx, renderText, TextStyle, widestWord } from "./text.ts";
 
 setCanvas(Skia);
 
-const BLEND: Record<string, GlobalCompositeOperation> = {
+const BLEND: Record<Blend, SKRSContext2D["globalCompositeOperation"]> = {
   normal: "source-over", multiply: "multiply", screen: "screen", add: "lighter", overlay: "overlay", darken: "darken",
   lighten: "lighten", color_dodge: "color-dodge", soft_light: "soft-light", difference: "difference",
-} as any;
-type GlobalCompositeOperation = string;
+};
 
 const even = (v: number) => Math.max(2, 2 * Math.round(v / 2));
 
@@ -75,7 +75,7 @@ export class Layer {
     }
     if (this.type === "captions") {
       this.words = captionWords(c);
-      this.pages = captionPages(this.words, Number(c.max_words ?? 3));
+      this.pages = captionPages(this.words, c.max_words);
       this.spans = pageSpans(this.words, this.pages);
     }
     if (this.type === "compound") this.box = [r.W, r.H];
@@ -101,11 +101,11 @@ export class Layer {
       const fit = c.fit === "blur" ? "contain" : c.fit ?? "cover";
       const mt = c._matte; // remove_background: the cached alpha matte replaces the source pixels (ops-vision attachPrepared)
       this.src = new FrameSource({
-        path: mt ? mt.path : r.path(a.path), kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps: a.fps,
+        path: mt ? mt.path : a.path, kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps: a.fps,
         srcIn: parseTime(c.in ?? 0), segLen: this.dur * speed,
         rate: this.ramp ? (a.fps || r.fps) : r.fps / speed,
         fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan,
-        loop: !!c.loop, srcDuration: sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
+        loop: isOn(c, "loop"), srcDuration: sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
         ...(mt ? { facts: MATTE_FACTS } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts }),
       });
     }
@@ -118,8 +118,7 @@ export class Layer {
       if (this.r.closed) throw new Error("renderer closed: no nested renderer starts after close()");
       const r = this.r, { effects, ...st } = r.tl.settings;
       const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null },
-        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.root, r.k, r.skipText);
-      ch.path = (p) => r.path(p);
+        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText);
       this.child = ch;
     }
     return this.child;
@@ -136,10 +135,7 @@ export class Layer {
   }
 
   /** Project px a text box adds around its wrapped text (outline, padding, shadow or glow, pill) as review measures it, at reviewScale. */
-  ring(highlightBg?: string): number {
-    const { W0, H0 } = this.r, k = reviewScale(W0);
-    return (2 * textMargin(new TextStyle(this.c, k, Math.min(W0, H0)), highlightBg) + 2) / k;
-  }
+  ring(highlightBg?: string): number { return ringPx(this.c, this.r.W0, this.r.H0, highlightBg); }
 
   /** Wrap width in canvas px for `text` (the clip's text, or caption page `key`). The default and the safe width are worked out once in project px so every
    *  render scale wraps the same words: with no max_width, a horizontally centred box stays inside the title area and, unless anchored to the top or bottom
@@ -148,10 +144,8 @@ export class Layer {
     if (!this.wrap) {
       const c = this.c, { W0, H0 } = this.r, edges = edgesOf(c.position), def = maxWidthPx(c, W0, 1, d);
       let safe = def;
-      if (c.max_width === undefined && c.x === undefined && !edges.some((e) => e === "left" || e === "right")) {
-        const z = safeZones(W0, H0), side = c.y === undefined && !edges.some((e) => e === "top" || e === "bottom") ? z.ui.filter(([, , , uw]) => uw < W0).map(([, ux]) => ux) : [];
-        safe = 2 * (Math.min(z.title[0] + z.title[2], ...side) - W0 / 2) - this.ring(highlightBg);
-      }
+      if (c.max_width === undefined && c.x === undefined && !edges.some((e) => e === "left" || e === "right"))
+        safe = safeCentredWidth(W0, H0, this.ring(highlightBg), c.y === undefined && !edges.some((e) => e === "top" || e === "bottom"));
       this.wrap = [def, safe];
     }
     const [def, safe] = this.wrap, k = this.r.k;
@@ -188,14 +182,14 @@ export class Layer {
         return this.blurFill(buf, s.w, s.h);
       }
       case "lottie": {
-        this.lottie ??= LottieAnimation.loadFromFile(r.path(this.asset!.path));
+        this.lottie ??= LottieAnimation.loadFromFile(this.asset!.path);
         const an = this.lottie;
         const bw = Math.round(this.box[0] * this.q), bh = Math.round(this.box[1] * this.q);
         const cv = (this.canvasBuf ??= createCanvas(bw, bh));
         const ctx = cv.getContext("2d");
         ctx.clearRect(0, 0, bw, bh);
         let t = parseTime(c.in ?? 0) + tl * Number(c.speed ?? 1);
-        if (c.loop !== false && an.duration > 0) t %= an.duration; else t = Math.min(t, an.duration - 1e-3);
+        if (isOn(c, "loop") && an.duration > 0) t %= an.duration; else t = Math.min(t, an.duration - 1e-3);
         an.seekTime(t);
         const s = Math.min(bw / an.width, bh / an.height);
         an.render(ctx as any, { x: (bw - an.width * s) / 2, y: (bh - an.height * s) / 2, width: an.width * s, height: an.height * s });
@@ -284,7 +278,7 @@ export class Layer {
     const sw = c.stroke ? Number(c.stroke.width ?? 0) * k : 0;
     const cv = createCanvas(Math.ceil(w + 2 * sw), Math.ceil(h + 2 * sw));
     const ctx = cv.getContext("2d");
-    const shape = c.shape ?? "rect";
+    const shape: Shape = c.shape ?? "rect";
     if (shape === "arrow") {
       ctx.beginPath();
       const y0 = sw + h * 0.3, y1 = sw + h * 0.7, hx = sw + w * 0.6;
@@ -347,12 +341,11 @@ function gradient(ctx: SKRSContext2D, g: Dict, w: number, h: number) {
 
 // ------------------------------------------------------------------ compositor
 /** The size a Renderer draws at (even sides). One function, so a layout worked out before drawing is the one drawn. */
-export const frameSize = (st: Timeline["settings"], scale: number) => ({ W: even(st.width * scale), H: even(st.height * scale) });
+const frameSize = (st: Timeline["settings"], scale: number) => ({ W: even(st.width * scale), H: even(st.height * scale) });
 /** A sheet or strip tile: `tileW` wide, never wider than the timeline. */
 const tileScale = (tl: Timeline, tileW: number) => Math.min(1, tileW / tl.settings.width);
 export const tileSize = (tl: Timeline, tileW: number) => frameSize(tl.settings, tileScale(tl, tileW));
 /** The scale review lays text out at for its safe-area check: the smallest scale whose boxes must stay safe. */
-export const reviewScale = (W: number) => Math.min(1, 540 / W);
 
 /** Whether hwaccel decode works, tried (videoToolbox) only when a drawn clip would use it: a video clip, on a visible track or in a compound, whose
  *  source is 2560x1440 or larger. Footage that is only imported, or only heard, tries nothing. Awaited before a render plans its workers and before
@@ -370,7 +363,7 @@ export class Renderer {
   private layerCanvases = new Map<Layer, Canvas>();
   /** skipText: text and captions clips get no layer (the black-frame scan judges the picture under them). Layout is still resolved on the whole timeline.
    *  A skipped clip ends its track's run like a gap, so the clip after it has no transition partner: the scan shows that clip alone, with no blend. */
-  constructor(public tl: Timeline, public root: string, scale = 1, public readonly skipText = false) {
+  constructor(public tl: Timeline, scale = 1, public readonly skipText = false) {
     resolve(tl);
     const st = tl.settings;
     this.W0 = st.width; this.H0 = st.height;
@@ -384,18 +377,16 @@ export class Renderer {
     this.duration = totalDuration(tl);
     this.canvas = createCanvas(this.W, this.H);
     this.ctx = this.canvas.getContext("2d");
-    const drawn = (c: Clip) => c.enabled !== false && c.type !== "gap" && VISUAL_TYPES.has(c.type) && !(skipText && TEXTY.has(c.type));
-    const at = { start: (c: Clip) => parseTime(c.start ?? 0), end: (c: Clip) => parseTime(c.start ?? 0) + parseTime(c.duration ?? 0), drawn };
+    const at = { ...pairOps<Clip>((c) => parseTime(c.start ?? 0), (c) => parseTime(c.duration ?? 0)), drawn: (c: Clip) => drawn(c, skipText) };
     for (const tr of tl.tracks) {
       if (tr.hidden || (tr.kind ?? "video") === "audio") continue;
       const of = new Map<Clip, Layer>();
-      for (const c of tr.clips) if (drawn(c)) { const L = new Layer(this, tr, c); of.set(c, L); this.layers.push(L); }
+      for (const c of tr.clips) if (at.drawn(c)) { const L = new Layer(this, tr, c); of.set(c, L); this.layers.push(L); }
       // a transition plays from the clip pair.ts names: on a free track by time, not by the list's (draw) order
       tr.clips.forEach((c, i) => { const L = of.get(c), P = L && c.transition ? of.get(playsFrom(tr, i, at)!) : undefined; if (L && P) { L.prev = P; P.next.push(L); } }); // a layer blends only from a layer
     }
   }
 
-  path(p: string) { return p; }
 
   /** layers visible at time t */
   live(t: number) { return this.layers.filter((L) => L.start - 1e-9 <= t && t < L.end - 1e-9); }
@@ -431,11 +422,11 @@ export class Renderer {
     return [cx, cy];
   }
 
-  private trans(L: Layer): [string, number, string] | null {
-    const spec = normAnim(L.c.transition, 0.5);
+  private trans(L: Layer): [Transition, number, string] | null {
+    const spec = transitionOf(L.c);
     if (!spec || !L.prev) return null;
-    const d = Math.min(spec.duration, L.dur, L.prev.dur);
-    return d > 0 ? [spec.type, d, spec.ease || "ease_in_out"] : null;
+    const d = transitionSpan(spec.duration, L.dur, L.prev.dur);
+    return d > 0 ? [spec.type as Transition, d, spec.ease || "ease_in_out"] : null;
   }
 
   async frame(t: number, guides = false): Promise<Canvas> {
@@ -491,7 +482,7 @@ export class Renderer {
       const mutable = !fr.static && (!!fr.buf || L.type === "video"); // per-frame canvases may be modified in place
       if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
       if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
-      const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable
+      const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
       this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
       if (overlay) this.overlay(overlay);
     }
@@ -547,7 +538,7 @@ export class Renderer {
     if (Math.abs(sx) < 1e-4 || Math.abs(sy) < 1e-4) return;
     ctx.save();
     ctx.globalAlpha = Math.min(1, Math.max(0, opacity));
-    ctx.globalCompositeOperation = (BLEND[blend] ?? "source-over") as any;
+    ctx.globalCompositeOperation = BLEND[blend as Blend]; // validate refuses other names
     if (masks.length) { // transition masks in canvas space over the layer's bounding box
       const a = (rot * Math.PI) / 180, ca = Math.abs(Math.cos(a)), sa = Math.abs(Math.sin(a));
       const bw = lw * Math.abs(sx) * ca + lh * Math.abs(sy) * sa, bh = lw * Math.abs(sx) * sa + lh * Math.abs(sy) * ca;
@@ -593,10 +584,10 @@ export class Renderer {
       ctx.filter = "none";
       ctx.lineWidth = Number(c.border.width ?? 4) * this.k * q;
       ctx.strokeStyle = css(c.border.color ?? "white");
-      const mk = typeof c.mask === "string" ? { shape: c.mask } : c.mask;
-      if (mk && !["linear", "mirror"].includes(mk.shape) && !mk.invert) {
+      const mk = typeof c.mask === "string" ? { shape: c.mask } : c.mask, mshape: Mask = mk?.shape ?? "rect";
+      if (mk && mshape !== "linear" && mshape !== "mirror" && !mk.invert) {
         const mw = Number(mk.width ?? 1) * lw, mh = Number(mk.height ?? 1) * lh;
-        shapePath(ctx, mk.shape ?? "rect", -lw / 2 + Number(mk.x ?? 0.5) * lw - mw / 2, -lh / 2 + Number(mk.y ?? 0.5) * lh - mh / 2, mw, mh, Number(mk.radius ?? 0) * this.k * q);
+        shapePath(ctx, mshape, -lw / 2 + Number(mk.x ?? 0.5) * lw - mw / 2, -lh / 2 + Number(mk.y ?? 0.5) * lh - mh / 2, mw, mh, Number(mk.radius ?? 0) * this.k * q);
       } else { ctx.beginPath(); ctx.roundRect(-lw / 2, -lh / 2, lw, lh, radius); }
       ctx.stroke();
     }
@@ -639,15 +630,10 @@ export function refuseJpegSize(what: string, tileW: number, size: (tileW: number
 export const encodeStill = (cv: Canvas, fmt: string) =>
   fmt === "png" ? cv.encodeSync("png") : fmt === "webp" ? cv.encodeSync("webp", 90) : fmt === "webp_lossless" ? cv.encodeSync("webp", 100) : cv.encodeSync("jpeg", 88);
 
-export async function renderFrame(tl: Timeline, root: string, t: number, scale = 1, guides = false, fmt = "jpeg"): Promise<Buffer> {
-  const r = new Renderer(tl, root, scale);
-  try { const cv = await r.frame(t, guides); return encodeStill(cv, fmt); } finally { await r.close(); }
-}
-
-/** One encoded frame at t with the size it was drawn at. */
-export async function stillFrame(tl: Timeline, root: string, t: number, scale: number, fmt: string) {
-  const r = new Renderer(tl, root, scale);
-  try { return { data: encodeStill(await r.frame(t), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
+/** One encoded frame at t (with 9:16 safe-area guides if asked) and the size it was drawn at. */
+export async function renderFrame(tl: Timeline, t: number, scale: number, fmt: string, guides = false) {
+  const r = new Renderer(tl, scale);
+  try { return { data: encodeStill(await r.frame(t, guides), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
 }
 
 function labelTile(ctx: SKRSContext2D, t: number) {
@@ -658,12 +644,12 @@ function labelTile(ctx: SKRSContext2D, t: number) {
 }
 
 /** One time-labelled tile per time (same order as `times`). */
-export async function renderTiles(tl: Timeline, root: string, times: number[], tileW = 360, guides = false): Promise<Canvas[]> {
+export async function renderTiles(tl: Timeline, times: number[], tileW = 360, guides = false): Promise<Canvas[]> {
   // tiles are far apart (every one is a seek), so a few renderers work on interleaved tiles concurrently:
   // FFmpeg decodes overlap while Skia composites
   const order = times.map((_, i) => i).sort((a, b) => times[a] - times[b]);
   const R = Math.max(1, Math.min(4, Math.ceil(order.length / 2)));
-  const rs = Array.from({ length: R }, () => new Renderer(structuredClone(tl), root, tileScale(tl, tileW)));
+  const rs = Array.from({ length: R }, () => new Renderer(structuredClone(tl), tileScale(tl, tileW)));
   const tiles: Canvas[] = new Array(times.length);
   try {
     let failed = false; // the first failure stops the other renderers at their next tile; all have stopped before they are closed
@@ -687,12 +673,12 @@ export async function renderTiles(tl: Timeline, root: string, times: number[], t
   return tiles;
 }
 
-export async function contactSheet(tl: Timeline, root: string, times: number[], cols = 4, tileW = 360, guides = false, fmt = "jpeg"): Promise<Buffer> {
+export async function contactSheet(tl: Timeline, times: number[], cols = 4, tileW = 360, guides = false, fmt = "jpeg"): Promise<Buffer> {
   const gap = 4, n = times.length;
   cols = Math.max(1, Math.min(cols, n));
   const rows = Math.ceil(n / cols);
   if (fmt === "jpeg") refuseJpegSize("the sheet", tileW, (w) => { const t = tileSize(tl, w); return [cols * t.W + (cols - 1) * gap, rows * t.H + (rows - 1) * gap]; }, { width: ["fewer cols", "fewer frames", "a .png output"], height: ["more cols", "fewer frames", "a .png output"] });
-  const tiles = await renderTiles(tl, root, [...times].sort((a, b) => a - b), tileW, guides);
+  const tiles = await renderTiles(tl, [...times].sort((a, b) => a - b), tileW, guides);
   return assembleSheet(tiles, cols, fmt);
 }
 

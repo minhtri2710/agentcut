@@ -2,14 +2,13 @@
 // or a soft subtitle stream muxed into a rendered video (mov_text in MP4/MOV, SubRip in MKV, WebVTT in WebM).
 import { extname } from "node:path";
 import { inp } from "./ffinput.ts";
+import { extsOf, FORMATS, SUB_FORMATS, type SubFormat, SUBTITLED } from "./formats.ts";
 import { captionPages, captionWords, pageSpans } from "./captions.ts";
 import { run } from "./proc.ts";
 import { EditError, isRetimed, parseTime, type Timeline, type Track, visibleSpan } from "./model.ts";
 import { commit, createFile, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
 
 export interface Cue { start: number; end: number; text: string; clip: string }
-export const SUB_FORMATS: Record<string, "srt" | "vtt"> = { ".srt": "srt", ".vtt": "vtt" };
-const EMBED: Record<string, string> = { ".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text", ".mkv": "srt", ".webm": "webvtt" };
 
 /** Cues in timeline seconds, sorted. Hidden/muted-by-visibility tracks and disabled clips are skipped; compounds map to parent time. */
 export function captionCues(tl: Timeline, ids?: string[]): Cue[] {
@@ -27,7 +26,7 @@ export function captionCues(tl: Timeline, ids?: string[]): Cue[] {
           continue;
         }
         if (c.type !== "captions" || (ids && !ids.includes(c.id))) continue;
-        const words = captionWords(c), pages = captionPages(words, Number(c.max_words ?? 3));
+        const words = captionWords(c), pages = captionPages(words, c.max_words);
         pageSpans(words, pages).forEach(([ps, pe], i) => {
           const v = visibleSpan(Math.max(s + ps, s), Math.min(s + pe, e), w0, w1);
           if (!v) return;
@@ -50,10 +49,10 @@ function stamp(sec: number, sep: string) {
 
 // WebVTT cue text is markup: & < > must be entities (this also removes any `-->`). SubRip has no escapes and its players read <tags>;
 // only the cue arrow, which a strict parser reads as a timing line, is broken by an invisible word joiner (it still shows as -->).
-const escapeCue = (text: string, fmt: "srt" | "vtt") =>
+const escapeCue = (text: string, fmt: SubFormat) =>
   fmt === "vtt" ? text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") : text.replace(/-->/g, "--\u2060>");
 
-export function formatCues(cues: Cue[], fmt: "srt" | "vtt"): string {
+export function formatCues(cues: Cue[], fmt: SubFormat): string {
   const sep = fmt === "srt" ? "," : ".";
   const body = cues.map((q, i) => `${fmt === "srt" ? `${i + 1}\n` : ""}${stamp(q.start, sep)} --> ${stamp(q.end, sep)}\n${escapeCue(q.text, fmt).replace(/\n{2,}/g, "\n")}\n`).join("\n");
   return fmt === "vtt" ? `WEBVTT\n\n${body}` : body;
@@ -65,8 +64,8 @@ export const cuesInRange = (cues: Cue[], t0: number, t1: number): Cue[] =>
 
 /** Remux `video` in place with a soft subtitle track (streams are copied, not re-encoded). */
 export function embedCodec(video: string): string {
-  const ext = extname(video).toLowerCase(), codec = EMBED[ext];
-  if (!codec) throw new EditError(`cannot embed subtitles in ${ext || "this output"}`, "bad_format", `subtitles=true works with ${Object.keys(EMBED).join(" ")}; for other outputs use export_captions (.srt/.vtt)`);
+  const ext = extname(video).toLowerCase(), codec = Object.hasOwn(FORMATS, ext) ? FORMATS[ext].subs : undefined;
+  if (!codec) throw new EditError(`cannot embed subtitles in ${ext || "this output"}`, "bad_format", `subtitles=true works with ${SUBTITLED.join(" ")}; for other outputs use export_captions (${extsOf(SUB_FORMATS, "/")})`);
   return codec;
 }
 
@@ -80,7 +79,7 @@ export async function embedSubtitles(video: string, cues: Cue[], base?: string, 
   createFile(sub, vtt ? formatCues(cues, "vtt") : formatCues(cues.map((q) => ({ ...q, text: q.text.replace(/<|\{|\\(?=[Nn])/g, "$&\u2060") })), "srt"));
   try {
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(video), "-f", vtt ? "webvtt" : "srt", ...inp(sub), "-map", "0", "-map", "1", "-c", "copy", ...(vtt ? [] : ["-c:s", codec]),
-      ...(ext === ".mp4" ? ["-movflags", "+faststart"] : []), tmp], { signal });
+      ...(FORMATS[ext]?.flags ?? []), tmp], { signal }); // the container's own flags (faststart for the MP4 family), as the encode wrote it
     if (r.status !== 0) throw new EditError(`subtitle mux failed: ${r.stderr.slice(-600)}`, "encode_failed");
     commit(tmp, video);
   } finally {

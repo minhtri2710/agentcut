@@ -5,6 +5,13 @@ import { FPS_END } from "./media.ts";
 import { VIDEO_MAP } from "./ffinput.ts";
 import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
 
+/** The helper's protocol, shared with vision.ts: its commands (a job's `cmd`), the stderr progress line, and the error texts vision.ts turns into hints. */
+export const HELPER_CMDS = ["subject", "track", "matte", "separate"] as const;
+export type HelperCmd = (typeof HELPER_CMDS)[number];
+export const HELPER_PROGRESS = "AGENTCUT_PROGRESS";
+export const HELPER_BAD_SHA = "model file does not match its pinned sha256: ";
+export const HELPER_NO_JOB_OBJECT = "could not put the helper in a kill-on-close job object";
+
 export const VISION_PY = String.raw`
 import json, os, signal, stat, subprocess, sys, tempfile, threading
 
@@ -23,7 +30,7 @@ if os.name == "nt":
                     ("prio", _w.DWORD * 2), ("io", ctypes.c_uint64 * 6), ("mem", ctypes.c_size_t * 4)]
     _job, _lim = _k.CreateJobObjectW(None, None), _Limits(LimitFlags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if not (_job and _k.SetInformationJobObject(_job, 9, ctypes.byref(_lim), ctypes.sizeof(_lim)) and _k.AssignProcessToJobObject(_job, _k.GetCurrentProcess())):
-        raise SystemExit("could not put the helper in a kill-on-close job object (error %d): its ffmpeg children would outlive a hard kill" % ctypes.get_last_error())
+        raise SystemExit("${HELPER_NO_JOB_OBJECT} (error %d): its ffmpeg children would outlive a hard kill" % ctypes.get_last_error())
 
 _kids, _lock = [], threading.Lock()
 def _spawn(args, **kw):  # every child goes through here so a stop can kill it; while a stop runs this blocks until the process exits
@@ -82,7 +89,7 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
         if len(b) < n: break
         yield np.frombuffer(b, np.uint8).reshape(h, w, -1)
         i += 1
-        sys.stderr.write("AGENTCUT_PROGRESS %d\n" % i); sys.stderr.flush()  # frames done, read by vision.ts
+        sys.stderr.write("${HELPER_PROGRESS} %d\n" % i); sys.stderr.flush()  # frames done, read by vision.ts
     p.stdout.close(); p.wait(); errf.seek(0); err = errf.read().decode("utf8", "replace")
     if p.returncode != 0: raise SystemExit("ffmpeg exited %s: %s" % (p.returncode, err.strip()[:400]))  # a decoder that died silently still means a short result
 
@@ -92,7 +99,7 @@ def _verify(path, sha):  # every model is hashed right before it is loaded; a jo
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
-    if h.hexdigest() != sha: raise SystemExit("model file does not match its pinned sha256: " + path)
+    if h.hexdigest() != sha: raise SystemExit("${HELPER_BAD_SHA}" + path)
 
 def subject(j):
     import cv2, numpy as np
@@ -228,7 +235,7 @@ def separate(j):
         m = np.concatenate([m, np.repeat(m.mean(-1, keepdims=True), S.shape[-1] - B, -1)], -1)
         y = np.fft.irfft(S * m, n=N, axis=-1) * w
         for i in range(n): voice[:, (b0 + i) * HOP:(b0 + i) * HOP + N] += y[:, i]
-        sys.stderr.write("AGENTCUT_PROGRESS %d\n" % (k + 1)); sys.stderr.flush()
+        sys.stderr.write("${HELPER_PROGRESS} %d\n" % (k + 1)); sys.stderr.flush()
     voice = voice[:, N:N + L] / 1.5  # the Hann^2 overlap at a quarter hop sums to 1.5
     for arr, out in ((voice, j["out"]), (x - voice, j["out_music"])):
         e = _spawn(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0", "-c:a", "flac", "-sample_fmt", "s32",
@@ -238,6 +245,6 @@ def separate(j):
     return {"samples": L, "sample_rate": SR}
 
 job = json.loads(sys.argv[1])
-res = {"subject": subject, "track": track, "matte": matte, "separate": separate}[job["cmd"]](job)
+res = {${HELPER_CMDS.map((c) => `"${c}": ${c}`).join(", ")}}[job["cmd"]](job)
 sys.stdout.write(json.dumps(res))
 `;

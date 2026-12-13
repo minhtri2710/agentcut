@@ -1,7 +1,8 @@
 // Pro trimming/audio ops: detach_audio, attach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip.
 // Content stays locked to the source: growing a clip's head moves its in-point back and shifts its keyframes.
-import { canLoop, type Clip, clipDur, clipEnd, clipStart, computedDuration, type Dict, EditError, findClip, hasSourceTime, lengthTarget, linkedAudio, newId, ownDuration, parseTime, resolve, round6, soleAudio, sourceLen, type Timeline, type Track } from "./model.ts";
+import { canLoop, retarget, type Clip, clipDur, clipEnd, clipStart, computedDuration, type Dict, EditError, findClip, hasSourceTime, lengthTarget, linkedAudio, newId, ownDuration, parseTime, resolve, round6, soleAudio, sourceLen, type Timeline, type Track } from "./model.ts";
 import { AUDIO_FX_KEYS } from "./audiofx.ts";
+import { wordTimes } from "./captions.ts";
 import type { OpHelpers } from "./ops.ts";
 
 const MIN = 0.04, EPS = 1e-6;
@@ -28,8 +29,8 @@ function room(tl: Timeline, c: Clip, side: Side): number {
   const before = cin(c) / spd(c), after = (srcLen(tl, c) - cin(c) - clipDur(c) * spd(c)) / spd(c);
   return (side === "head") !== !!c.reverse ? before : after; // reversed clips play the source backwards
 }
-/** a caption word with the s/e aliases (captionWords) resolved to start/end */
-export const normWord = (w: any) => ({ ...w, start: parseTime(w.start ?? w.s ?? 0), end: parseTime(w.end ?? w.e ?? 0) }); // same parse as captionWords
+/** a caption word with its times read as captionWords reads them (captions.ts wordTimes) and written as start/end; the rest of the word is kept as saved (start/end win over s/e when read) */
+export const normWord = (w: any) => ({ ...w, ...wordTimes(w) });
 /** Move a clip's content e seconds in clip-local time: keyframes (not a speed ramp), effect windows and caption words; what ends before the clip's head is dropped. */
 export function shiftKfs(c: Clip, e: number, srtHint = "give the clip 'words' (seconds relative to the clip start) instead of srt, or edit the srt times") {
   if (!e) return;
@@ -212,11 +213,7 @@ export function registerEditOps(h: OpHelpers) {
       else if (v.keyframes) { delete v.keyframes.volume; if (!Object.keys(v.keyframes).length) delete v.keyframes; }
       if (aud.muted) v.muted = true; else delete v.muted;
       if (aud.note) v.note = v.note ? `${v.note}\n${aud.note}` : aud.note;
-      for (const x of allClips(tl)) { // aud lines up with v exactly, so what followed aud keeps its place and length
-        if (x.attach_to === aud.id) x.attach_to = v.id;
-        if (x.match_duration === aud.id) x.match_duration = v.id;
-        if (x.end_at === aud.id) x.end_at = v.id;
-      }
+      for (const x of allClips(tl)) retarget(x, (id) => (id === aud.id ? v.id : undefined)); // aud lines up with v exactly, so what followed aud keeps its place and length
       atr.clips = atr.clips.filter((x) => x !== aud);
       resolve(tl);
       return { id: v.id, removed: aud.id, ...(aud.name && aud.name !== `audio of ${v.id}` ? { dropped_name: aud.name } : {}) };

@@ -13,6 +13,7 @@ import { ico, Num, numOf } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
 import { errText } from "./text.ts";
 import { changed, st } from "./state.ts";
+import { LIB, TPL } from "./tables.ts";
 import type { ApiError, Dict } from "./types.ts";
 
 const fileName = (p?: string) => (p || "").split(/[\\/]/).pop() || "";

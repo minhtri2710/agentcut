@@ -1,16 +1,14 @@
 // Self-check tools: review (editorial lint), audio (waveform image + findings), motion (frame strips), via CLI and MCP.
 // Run: bun tests/verify.ts          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, ff, removeTmp } from "./harness.ts";
+import { check, cliEnv, failures, ff, isAlive, makeTmp, MCP_TS, removeTmp, sleep, SRC_CLI } from "./harness.ts";
 
-const CLI = [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-verify-"));
-const env = { ...(process.env as Record<string, string>), AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache"), AGENTCUT_AUTHOR: "verify" };
+const tmp = makeTmp("verify");
+const env = cliEnv("verify", { AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") }), CLI = SRC_CLI;
 function cli(...args: (string | number)[]): any {
   const r = spawnSync(CLI[0], [...CLI.slice(1), ...args.map(String)], { encoding: "utf8", env });
   const out = JSON.parse(r.stdout);
@@ -157,7 +155,7 @@ check("range strip: evenly spaced times", JSON.stringify(mr.strips[0].times) ===
 
 console.log("mcp");
 const client = new Client({ name: "verify-test", version: "1" });
-const transport = new StdioClientTransport({ command: CLI[0], args: [resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_PROJECT: P } });
+const transport = new StdioClientTransport({ command: CLI[0], args: [MCP_TS], env: { ...env, AGENTCUT_PROJECT: P } });
 await client.connect(transport);
 const call = async (name: string, args: Record<string, unknown> = {}) => {
   const r: any = await client.callTool({ name, arguments: args });
@@ -172,7 +170,7 @@ check("review over MCP", mv.json.ok && typeof mv.json.clean === "boolean" && Arr
 const serverPid = transport.pid;
 await client.close();
 // the server holds files in the project open until it has exited, and Windows cannot remove them before
-while (serverPid && (() => { try { process.kill(serverPid, 0); return true; } catch { return false; } })()) await new Promise((r) => setTimeout(r, 20));
+while (serverPid && isAlive(serverPid)) await sleep(20);
 
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - verify checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
 if (!process.argv.includes("--keep")) await removeTmp(tmp); else console.log("kept", tmp);

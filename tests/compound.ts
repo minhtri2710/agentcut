@@ -1,13 +1,12 @@
 // Compound clips: make_compound / expand_compound must not change what renders (frames + audio mix).
 // Run: bun tests/compound.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, probeJson, removeTmp } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-compound-"));
+const tmp = makeTmp("compound");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -78,7 +77,7 @@ await applyLatest(P, [{ op: "update_clip", id: "cmp1", set: { effects: null, opa
 console.log("render");
 const out = join(tmp, "draft.mp4");
 const rr: any = await api.render(P, { out, draft: true, workers: 2, sheet: false });
-const pr = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", out], { encoding: "utf8" }).stdout);
+const pr = probeJson(out);
 check("draft has audio + video", pr.streams.some((s: any) => s.codec_type === "audio") && pr.streams.some((s: any) => s.codec_type === "video"), pr.streams.map((s: any) => s.codec_type));
 check(`draft duration ${Number(pr.format.duration).toFixed(2)} ≈ ${dur0}`, Math.abs(Number(pr.format.duration) - dur0) < 0.1, rr);
 

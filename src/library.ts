@@ -6,14 +6,14 @@ import * as api from "./api.ts";
 import { capPreviews } from "./cache.ts";
 import { LOOKS } from "./color.ts";
 import { type Dict, EditError, EFFECTS, TRANSITIONS } from "./model.ts";
-import { own } from "./own.ts";
+import { isLibraryKind, type LibraryKind } from "./library-kinds.ts";
 import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
-import { run } from "./proc.ts";
+import { makeLimiter, run } from "./proc.ts";
 import type { Project } from "./project.ts";
-import { ensureDir, removeTemp, writeFile } from "./safe-write.ts";
+import { ensureDir, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
-export const LIBRARY: Record<string, string[]> = {
+export const LIBRARY: Record<LibraryKind, string[]> = {
   look: Object.keys(LOOKS), effect: Object.keys(EFFECTS), transition: [...TRANSITIONS], text: Object.keys(TEXT_PRESETS), caption: Object.keys(CAPTION_PRESETS),
 };
 
@@ -42,31 +42,27 @@ function refPictures(): Promise<{ a: string; b: string }> {
 }
 
 /** Cap concurrent library preview builds so opening a tab with 20+ items does not spike CPU/ffmpeg spawns. */
-let activeBuilds = 0;
-const waitBuilds: (() => void)[] = [];
-async function limitBuild<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeBuilds >= 3) await new Promise<void>((ok) => waitBuilds.push(ok));
-  activeBuilds++;
-  try { return await fn(); }
-  finally { activeBuilds--; waitBuilds.shift()?.(); }
-}
+const limitBuild = makeLimiter(3);
 
 /** the ops that show `name` and the time to look at: a test picture (two for a transition), or a gradient under text, two seconds each */
-function scene(kind: string, name: string, a: string, b: string): { ops: Dict[]; t: number } {
+function scene(kind: LibraryKind, name: string, a: string, b: string): { ops: Dict[]; t: number } {
   const pic = (src: string, more: Dict = {}) => ({ op: "add_clip", track: "main", src, duration: 2, ...more });
-  if (kind === "look") return { ops: [pic(a, { color: { look: name } })], t: 1 };
-  if (kind === "effect") return { ops: [pic(a), name === "flash" ? { op: "add_effect", type: name, at: 0.8, duration: 0.4 } : { op: "add_effect", type: name }], t: 1 };
-  if (kind === "transition") return { ops: [pic(a), pic(b, { transition: { type: name, duration: 1 } })], t: 1.5 };
   const calm = { op: "add_clip", track: "main", type: "color", gradient: { colors: ["#0f2027", "#2c5364"], angle: 135 }, duration: 2 }; // text reads on it as on footage
-  if (kind === "text") return { ops: [calm, { op: "add_clip", track: "text", text: "Title", at: 0, duration: 2, preset: name }], t: 1.5 };
-  return { ops: [calm, { op: "add_captions", preset: name, words: ["One", "two", "three", "four"].map((text, i) => ({ text, start: i * 0.5, end: i * 0.5 + 0.45 })) }], t: 1.2 };
+  switch (kind) {
+    case "look": return { ops: [pic(a, { color: { look: name } })], t: 1 };
+    case "effect": return { ops: [pic(a), name === "flash" ? { op: "add_effect", type: name, at: 0.8, duration: 0.4 } : { op: "add_effect", type: name }], t: 1 };
+    case "transition": return { ops: [pic(a), pic(b, { transition: { type: name, duration: 1 } })], t: 1.5 };
+    case "text": return { ops: [calm, { op: "add_clip", track: "text", text: "Title", at: 0, duration: 2, preset: name }], t: 1.5 };
+    case "caption": return { ops: [calm, { op: "add_captions", preset: name, words: ["One", "two", "three", "four"].map((text, i) => ({ text, start: i * 0.5, end: i * 0.5 + 0.45 })) }], t: 1.2 };
+    default: return kind satisfies never;
+  }
 }
 
 /** One JPEG of a library item, 320x180 (a 960x540 timeline at a quarter: presets are sized for HD canvases), made in a scratch project under `root`/.agentcut/tmp (a render- dir: cache prune sweeps one a dead process left). */
-export async function libraryPreview(root: string, kind: string, name: string): Promise<Buffer> {
+async function libraryPreview(root: string, kind: LibraryKind, name: string): Promise<Buffer> {
   return limitBuild(async () => {
     const refs = kind === "text" || kind === "caption" ? { a: "", b: "" } : await refPictures();
-    const dir = mkdtempSync(join(ensureDir(root, join(root, ".agentcut", "tmp")), `render-${process.pid}-`));
+    const dir = scratchDir(root, "render");
     try {
       const p = join(dir, "p"), s = scene(kind, name, refs.a, refs.b);
       api.create(p, { width: 960, height: 540, fps: 30 });
@@ -79,8 +75,7 @@ export async function libraryPreview(root: string, kind: string, name: string): 
 const making = new Map<string, Promise<string>>();
 /** The file of a library item's still in previews/ui/library, made once per AgentCut version (the renderer it shows); concurrent requests share one making. */
 export function libraryStill(p: Project, kind: string, name: string): Promise<string> {
-  const list = own(LIBRARY, kind);
-  if (!list?.includes(name)) throw new EditError(`no library item ${kind}/${name}`, "not_found", "kinds: " + Object.keys(LIBRARY).join(", "));
+  if (!isLibraryKind(kind) || !LIBRARY[kind].includes(name)) throw new EditError(`no library item ${kind}/${name}`, "not_found", "kinds: " + Object.keys(LIBRARY).join(", "));
   const file = join(p.root, "previews", "ui", "library", `${kind}-${name}-${VERSION}.jpg`);
   if (existsSync(file)) return Promise.resolve(file);
   if (!making.has(file)) making.set(file, libraryPreview(p.root, kind, name).then((jpg) => {

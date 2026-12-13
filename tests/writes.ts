@@ -5,18 +5,16 @@
 // Run: bun tests/writes.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fakeBin } from "./fake-bin.ts";
 import { EditError } from "../src/model.ts";
-import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, settled, undoLatest } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-writes-"));
+const tmp = makeTmp("writes");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root (fonts/vision read it at load)
 const api = await import("./author-api.ts");
 // this suite's rows are about failed writes and the history files, not concurrency: a call reads the project's revision (info) and uses it
-const undoLatest = async (project: string, steps = 1) => api.undo(project, steps, (await api.info(project)).revision);
 const redoLatest = async (project: string, steps = 1) => api.redo(project, steps, (await api.info(project)).revision);
 const FB = await import("../src/feedback.ts");
 const S = await import("../src/safe-write.ts");
@@ -636,8 +634,8 @@ console.log("subtitle mux part file carries the host tag (the render sweep can r
 console.log("a folder that cannot be written is the named error not_writable, with a hint naming the folder");
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const run = (args: string[], cwd: string) => {
-    const r = spawnSync(process.execPath, ["--no-install", join(import.meta.dir, "../src/cli.ts"), ...args], { cwd, encoding: "utf8", env: { ...process.env, AGENTCUT_AUTHOR: "writes-test" } });
-    return { status: r.status, ...JSON.parse(r.stdout) };
+    const r = runCli(args, { cwd, author: "writes-test" });
+    return { status: r.status, ...r.json };
   };
   const readOnly = <T,>(dir: string, f: () => T): T => { chmodSync(dir, 0o555); try { return f(); } finally { chmodSync(dir, 0o700); } }; // always writable again: the suite removes it
   const refused = (what: string, r: any, dir: string) => check(`${what}: not_writable, exit 1, the hint names the folder`, r.status === 1 && r.error?.code === "not_writable" && r.error.hint.includes(basename(dir)), r);

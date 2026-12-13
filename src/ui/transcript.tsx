@@ -9,12 +9,13 @@ import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
 import { changed, findClip, S, st, V } from "./state.ts";
 import type { ApiError, Clip } from "./types.ts";
+import { playsForward } from "../playback.ts";
 import { seek } from "./viewer.tsx";
 
 /** the clip the transcript is of: the selected video/audio clip whose source plays forward at one speed (what remove_range cuts) */
 function txClip(): Clip | null {
   const c = st.S && st.sel && !V().nested ? findClip(st.sel) : null;
-  return c && (c.type === "video" || c.type === "audio") && c.asset && !c.reverse && !c.freeze && !c.loop && !(c.keyframes && c.keyframes.speed) ? c : null;
+  return c && (c.type === "video" || c.type === "audio") && c.asset && playsForward(c) ? c : null;
 }
 const keyOf = (c: Clip) => c.asset + "|" + (S().timeline.assets[c.asset] || {}).path;
 

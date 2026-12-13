@@ -5,7 +5,9 @@ import { Slider } from "@astryxdesign/core/Slider";
 import { Switch } from "@astryxdesign/core/Switch";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { Diamond } from "lucide-react";
+import { denoiseStrength } from "../audiofx.ts";
 import { LOOKS } from "../color.ts";
+import { VISUAL_TYPES } from "../clip-types.ts";
 import { blendsFrom } from "../pair.ts";
 import { PAIR } from "./view.ts";
 import { api, ops } from "./api.ts";
@@ -16,6 +18,7 @@ import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { own } from "../own.ts";
 import { S, st, trackOf, V } from "./state.ts";
+import { FORM } from "./tables.ts";
 import { dur, start } from "./time.ts";
 import type { Clip, Dict } from "./types.ts";
 
@@ -92,9 +95,8 @@ function NumEdit({ field, step, label, disabled }: { field: ReturnType<typeof us
     }} />{field.feedback}</>;
 }
 
-/** noise reduction as a switch: on with any strength, the clip's own or its track's; off over a track that sets it is an explicit false */
-/** audiofx.ts denoiseStrength > 0 (that module runs ffmpeg, so the page cannot import it) */
-const denoiseOn = (v: unknown) => v === true || (typeof v === "number" && v > 0);
+/** noise reduction as a switch: on with any strength (audiofx.ts denoiseStrength), the clip's own or its track's; off over a track that sets it is an explicit false */
+const denoiseOn = (v: unknown) => denoiseStrength(v) > 0;
 
 function Denoise({ c, label, ro }: { c: Clip; label: string; ro: boolean }) {
   const inherited = denoiseOn(trackOf(c.id)?.denoise), v = c.denoise === undefined ? inherited : denoiseOn(c.denoise);
@@ -102,12 +104,12 @@ function Denoise({ c, label, ro }: { c: Clip; label: string; ro: boolean }) {
     onChange={(x) => set(c, { denoise: x ? (inherited ? null : true) : inherited ? false : null })} /></div><span /></div>;
 }
 
-function Toggle({ c, k, label, ro, on = false }: { c: Clip; k: string; label: string; ro: boolean; on?: boolean }) {
-  const v = on ? c[k] !== false : c[k] === true;
+function Toggle({ c, k, label, ro }: { c: Clip; k: string; label: string; ro: boolean }) {
+  const on = !!FORM.onUnlessFalse[k]?.includes(c.type), v = on ? c[k] !== false : c[k] === true;
   return <div className="prop"><label>{label}</label><div className="pval one"><Switch label={label} isLabelHidden size="sm" value={v} isDisabled={ro} onChange={(x) => set(c, { [k]: on ? (x ? null : false) : x || null })} /></div><span /></div>;
 }
 
-/** a transition plays into a clip from the clip pair.ts names, on a track the renderer draws (model.ts PAIR, with the page's clip times);
+/** a transition plays into a clip from the clip pair.ts names, on a track the renderer draws (view.ts PAIR: pair.ts with the page's clip times);
  *  a transition already there can always be cleared */
 const pairsWithPrevious = (c: Clip) => {
   const tr = trackOf(c.id), i = tr ? tr.clips.indexOf(c) : -1;
@@ -129,7 +131,7 @@ function TransitionPick({ c, ro }: { c: Clip; ro: boolean }) {
   );
 }
 
-const visual = (c: Clip) => c.type !== "audio" && c.type !== "gap";
+const visual = (c: Clip) => VISUAL_TYPES.has(c.type);
 const sounds = (c: Clip) => c.type === "video" || c.type === "audio" || c.type === "compound";
 const named = (x: unknown) => (typeof x === "string" ? x : x && typeof x === "object" ? (x as Dict).type : undefined);
 
@@ -147,18 +149,18 @@ export const PROP_TABS = [
 
 export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
   const W = S().timeline.settings.width, H = S().timeline.settings.height, g = (c.color && typeof c.color === "object" ? c.color : {}) as Dict;
-  const grade = (k: string, label: string, min: number, max: number, def: number) => (
+  const grade = (k: string, label: string) => { const [min, max, def] = FORM.gradeRanges[k]; return (
     <div className="prop" key={k}><label>{label}</label>
       <div className="pval"><GradeSlider c={c} k={k} min={min} max={max} base={own(LOOKS, g.look)?.[k] ?? def} value={typeof g[k] === "number" ? g[k] : own(LOOKS, g.look)?.[k] ?? def} ro={ro} label={label} /></div><span />
     </div>
-  );
+  ); };
   if (tab === "basic") return (
     <>
       {c.type === "text" && (
         <Group title="grpText">
           <TextBox c={c} ro={ro} />
           <Prop c={c} k="font_size" label={t("pSize")} min={8} max={400} step={1} def={72} ro={ro} />
-          <Choice c={c} k="align" label={t("pAlign")} list={["left", "center", "right"]} ro={ro} />
+          <Choice c={c} k="align" label={t("pAlign")} list={FORM.enums.align} ro={ro} />
         </Group>
       )}
       {visual(c) && (
@@ -177,18 +179,18 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
           <Choice c={c} k="position" label={t("pPosition")} list={FORM.enums.position} ro={ro} />
         </Group>
       )}
-      <Group title="grpClip"><Toggle c={c} k="enabled" label={t("pEnabled")} ro={ro} on /></Group>
+      <Group title="grpClip"><Toggle c={c} k="enabled" label={t("pEnabled")} ro={ro} /></Group>
     </>
   );
   if (tab === "audio" && c.type === "compound") return ( // a compound mixes its clips at one static gain (no fades, effects or volume keys)
     <Group title="tabAudio">
-      <Prop c={c} k="volume" label={t("pVolume")} min={0} max={400} step={1} def={100} ro={ro} read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
+      <Prop c={c} k="volume" label={t("pVolume")} min={FORM.ranges.volume[0] * 100} max={FORM.ranges.volume[1] * 100} step={1} def={100} ro={ro} read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
       <Toggle c={c} k="muted" label={t("pMute")} ro={ro} />
     </Group>
   );
   if (tab === "audio") return (
     <Group title="tabAudio">
-      <Prop c={c} k="volume" label={t("pVolume")} min={0} max={400} step={1} def={100} ro={ro} anim="volume" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
+      <Prop c={c} k="volume" label={t("pVolume")} min={FORM.ranges.volume[0] * 100} max={FORM.ranges.volume[1] * 100} step={1} def={100} ro={ro} anim="volume" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
       <Prop c={c} k="fade_in" label={t("pFadeIn")} min={0} max={10} step={0.1} def={0} ro={ro} unit="s" />
       <Prop c={c} k="fade_out" label={t("pFadeOut")} min={0} max={10} step={0.1} def={0} ro={ro} unit="s" />
       <Prop c={c} k="pan" label={t("pPan")} min={-1} max={1} step={0.05} def={0} ro={ro} />
@@ -201,9 +203,9 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
   );
   if (tab === "speed") return (
     <Group title="tabSpeed">
-      <Prop c={c} k="speed" label={t("pSpeed")} min={0.1} max={8} step={0.05} def={1} ro={ro || !!(c.keyframes || {}).speed} unit="×" />
+      <Prop c={c} k="speed" label={t("pSpeed")} min={FORM.ranges.speed[0]} max={FORM.ranges.speed[1]} step={0.05} def={1} ro={ro || !!(c.keyframes || {}).speed} unit="×" />
       {c.type === "video" && <Toggle c={c} k="reverse" label={t("pReverse")} ro={ro} />}
-      {(c.type === "video" || c.type === "lottie") && <Toggle c={c} k="loop" label={t("pLoop")} ro={ro} on={c.type === "lottie"} />}
+      {(c.type === "video" || c.type === "lottie") && <Toggle c={c} k="loop" label={t("pLoop")} ro={ro} />}
       {(c.keyframes || {}).speed && <div className="mut">{t("speedRamp")}</div>}
     </Group>
   );
@@ -223,12 +225,12 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
         </div>
       </Group>
       <Group title="grpAdjust">
-        {grade("exposure", t("cExposure"), -3, 3, 0)}
-        {grade("contrast", t("cContrast"), 0, 3, 1)}
-        {grade("saturation", t("cSaturation"), 0, 3, 1)}
-        {grade("vibrance", t("cVibrance"), -2, 2, 0)}
-        {grade("temperature", t("cTemperature"), -1, 1, 0)}
-        {grade("tint", t("cTint"), -1, 1, 0)}
+        {grade("exposure", t("cExposure"))}
+        {grade("contrast", t("cContrast"))}
+        {grade("saturation", t("cSaturation"))}
+        {grade("vibrance", t("cVibrance"))}
+        {grade("temperature", t("cTemperature"))}
+        {grade("tint", t("cTint"))}
       </Group>
     </>
   );

@@ -6,14 +6,14 @@ import { seedVideoToolbox } from "./media.ts";
 import { EditError } from "./model.ts";
 import { Renderer } from "./render.ts";
 
-export async function runSegment(jobFile: string) {
+async function runSegment(jobFile: string) {
   // the parent stops a worker with SIGTERM: end the frame loop so the encoder is stopped and awaited before this process exits
   const stop = new AbortController();
   process.on("SIGTERM", () => stop.abort(new EditError("render worker stopped", "aborted")));
   const job: SegmentJob = JSON.parse(readFileSync(jobFile, "utf8"));
   for (const d of job.fontDirs) registerFontDir(d);
   seedVideoToolbox(job.vt);
-  const r = new Renderer(job.tl, job.root, job.scale);
+  const r = new Renderer(job.tl, job.scale);
   let last = 0;
   await encodeFrames(r, job.t0, job.i0, job.i1, job.v, job.out, undefined, (d) => {
     const now = performance.now();

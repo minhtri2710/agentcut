@@ -1,7 +1,12 @@
 // Core agent guide (regenerated into AGENTS.md by `bun run docs`) + on-demand topic references (`guide(topic)` / `agentcut guide <topic>`).
-// Zero external imports: tests/launchers.ts runs `bun run docs` in a tree without node_modules.
+// Zero external imports (the src modules it reads import no package): tests/launchers.ts runs `bun run docs` in a tree without node_modules.
 
-export const GUIDE_TOPICS: Record<string, string> = {
+import { LOOKS, looksDoc } from "./color.ts";
+import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
+import { AUDIO_FORMATS, extsOf, INTERCHANGE_FORMATS, INTERCHANGE_NAMES, STILL_FORMATS, SUB_FORMATS, subtitlesDoc, videoFormatsDoc } from "./formats.ts";
+import { presetsDoc } from "./schema.ts";
+
+const GUIDE_TOPICS: Record<string, string> = {
   "pro-edit": `
 ## Pro editing (Final Cut style)
 {"op":"detach_audio","id":"vid2"}                  video audio -> its own clip on the 'dialogue' track, connected (stays in sync)
@@ -43,13 +48,13 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - Captions record 'timed_for' (starts relative to the captions clip): moving captions together with their clips is fine; validate warns if captions moved alone or the clips playing the asset changed. Transcript captions require a non-magnetic track.
 - "transcribe_range":[start,end] (media seconds) transcribes only that stretch. Silences (>= 0.4 s below -35 dB, or 6 dB over steady hiss/room tone, never a steady tone/hum) are stripped before whisper (skipped_leading reports leading seconds stripped; 0.25 s gap between speech pieces). A music lead-in is not silence: pass the speech range explicitly.
 - Outside the timeline: transcribe (CLI: agentcut transcribe F [--language L] [--model M] [--start S --end S]). Whisper sound notes ([Music], (laughs), ♪) and bracketed speech are stripped.
-- Subtitles export: export_captions (CLI: agentcut captions -o subs.srt | subs.vtt) writes cues in timeline time; render subtitles=true (CLI --subtitles) muxes a soft subtitle track (.mp4/.mov mov_text, .mkv srt, .webm webvtt).
+- Subtitles export: export_captions (CLI: agentcut captions -o subs${extsOf(SUB_FORMATS, " | subs")}) writes cues in timeline time; render subtitles=true (CLI --subtitles) muxes a soft subtitle track (${subtitlesDoc()}).
 `.trim(),
 
   color: `
 ## Colour Management, HDR & Grading
 - Grading (decode-time, video/image, after filters): {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2,"vibrance":0.4,"lift":[0,0,0.05],"gain":[0.05,0,-0.03],"curves":{"master":[[0,0.03],[0.5,0.55],[1,1]]},"hsl":{"blues":{"saturation":-0.3}}}}}
-- Looks: cinematic | warm | cool | vintage | bw | vivid | fade | teal_orange | moody | pastel, plus film stocks kodak_gold | portra | velvia | cinestill | bleach_bypass | kodachrome.
+- Looks: ${looksDoc(" | ")}.
 - Scopes: scopes t (CLI: agentcut scopes 2.5) = waveform + vectorscope + histogram + stats (luma avg ~0.4-0.6, p90 < 0.95 = no clipping; cast u/v ~0 = neutral).
 - Output tagging: video outputs (not .gif) are tagged BT.709, limited range, made with that matrix.
 - Source matrix rule (YUV pixel formats only; RGB/palette/GIF bypass matrix tagging; import_media records pix_fmt): read with asset's color_space tag (bt709, smpte170m, bt470bg, bt2020nc...), or "unknown" -> bt2020nc when primaries convert from BT.2020, else BT.709 for HD (short side >= 720 or long side >= 1280) and BT.601 below. Video decoding selects the first non-cover-art video stream.
@@ -78,7 +83,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
   - Every history-writing call requires the last-read revision (CLI --revision N; MCP revision; init/create_project return 0; dry runs, read-only calls and prepare do not). Stale revision -> code "conflict" naming who changed what (details.changes); nothing changes. undo needs no revision only while project.json is damaged.
   - Undo and redo stacks each keep at most 100 entries; when a write drops older entries, the result reports history_dropped and history_hint.
   - Every history entry records an author (1-64 plain chars; "you" and "unknown" are reserved). CLI requires --author NAME or $AGENTCUT_AUTHOR (dry-run and prepare included); MCP uses its declared client name (fallback "mcp"); UI uses "you". history/undo/redo list {label, author, movedBy?}.
-- Hand-off to a human editor: export_timeline (CLI: agentcut export -o edit.fcpxml | edit.otio; MCP format=fcpxml|otio). Exports cuts, in-points, crossfades, constant speed, titles, connected clips, and volume (FCPXML only; OTIO keeps volume as metadata). Report result.skipped and result.approximated to the human.
+- Hand-off to a human editor: export_timeline (CLI: agentcut export -o edit${extsOf(INTERCHANGE_FORMATS, " | edit")}; MCP format=${INTERCHANGE_NAMES.join("|")}). Exports cuts, in-points, crossfades, constant speed, titles, connected clips, and volume (FCPXML only; OTIO keeps volume as metadata). Report result.skipped and result.approximated to the human.
 `.trim(),
 
   vocabulary: `
@@ -87,7 +92,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - enter/exit: fade, pop, bounce, flip, slide_*, zoom_in, zoom_out, wipe_*, blur, drop, spin, typewriter (text), words (text)
 - motion: ken_burns, ken_burns_out, zoom_slow, pan_left/right/up/down, pulse, float, sway, shake
 - effects (clip or whole video, optional start/duration window; flash: at + duration): glitch, rgb_split, flash, grain, zoom_blur, vignette, vhs, letterbox, strobe, blur, bw, invert, hue, brightness, contrast, saturate
-- color (video/image): look (cinematic|warm|cool|vintage|bw|vivid|fade|teal_orange|moody|pastel|kodak_gold|portra|velvia|cinestill|bleach_bypass|kodachrome), exposure, contrast, saturation, vibrance, temperature/tint (-1..1), lift/gamma/gain [r,g,b] -1..1, curves {master|r|g|b: [[x,y],..]}, hsl {reds|yellows|greens|cyans|blues|magentas|all: {hue, saturation, lightness}}
+- color (video/image): look (${Object.keys(LOOKS).join("|")}), exposure, contrast, saturation, vibrance, temperature/tint (-1..1), lift/gamma/gain [r,g,b] -1..1, curves {master|r|g|b: [[x,y],..]}, hsl {reds|yellows|greens|cyans|blues|magentas|all: {hue, saturation, lightness}}
 - filters (decode-time, video/image, before color): eq, lut (.cube), chromakey, stabilize, denoise, sharpen, vignette, blur, grayscale, hflip, vflip
 - masks: rect, circle, ellipse, heart, star, linear, mirror (+ feather, invert, x, y, width, height, angle)
 - layout: position+margin ('8%', or 'x y') or x/y (centre); fit cover|contain|fill|none|blur; size [w,h]; focus [fx,fy] (0..1 after crop); radius; border; shadow; blend; opacity
@@ -118,7 +123,7 @@ For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topi
 \`pro-edit\` (J/L-cuts, slip/roll/slide, compounds) · \`audio\` (EQ/compressor/denoise/stems/TTS/beats) · \`captions\` (transcribe/SRT/VTT) · \`color\` (looks/HDR/BT.709/scopes) · \`vision\` (auto_reframe/remove_background/track_to/prepare/cache) · \`ui\` (human co-editing/revision/author/handoff) · \`vocabulary\` (all preset/effect/mask names) · \`all\`.
 
 ## Mental model
-- Canvas: settings.width x height @ fps. Presets: reels/tiktok/shorts 1080x1920, youtube 1920x1080, square, portrait 1080x1350, 4k.
+- Canvas: settings.width x height @ fps. Presets: ${presetsDoc()}.
 - Tracks are layers: tracks[0] is BOTTOM; later tracks draw ON TOP. Audio tracks are not drawn. A track with locked: true refuses clip changes (code locked); leave it alone unless asked (\`update_track set={locked:false}\`).
 - Default tracks: main (magnetic) · overlay · text · voice (audio, role=voice) · music (audio, ducks -20 dB under voice).
 - Magnetic track (primary storyline): clips play back-to-back in list order, start is computed; a transition overlaps the previous clip. Reorder with move_clip index; gap clips = pauses.
@@ -143,8 +148,8 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
    - \`scopes\` t (luma avg ~0.4-0.6, p90 < 0.95, cast u/v ~0) for exposure/colour.
    - \`review\` (editorial lint: safe area, reading speed, shot length, off-beat cuts, black frames, \`text_over_face\` from cached subject analysis), \`audio_check\` (waveforms + mix + clipping/silences/ducking), \`motion_strip\` (10 frames/transition).
 5. \`render\` with \`draft=true\` first, then final. Check \`has_audio\`, \`contact_sheet\`, \`loudness\` (~ -14 LUFS), \`qa\` (size/fps/duration/audio match + \`frozen_picture\`), and \`warnings\`.
-   - Formats by extension: \`.mp4\` (h264|hevc), \`.mov\` (ProRes; transparent bg \`"#00000000"\` -> ProRes 4444 alpha), \`.webm\` (VP9, alpha ok), \`.mkv\`, \`.gif\`, audio-only \`.wav/.mp3/.m4a/.flac\`, or still frame \`.png/.webp\` at \`start\`.
-   - Human hand-off: \`export_timeline\` (\`.fcpxml\` or \`.otio\`); pass \`skipped\` and \`approximated\` to the editor.
+   - Formats by extension: ${videoFormatsDoc()}, \`.gif\`, audio-only \`${Object.keys(AUDIO_FORMATS).join("/")}\`, or still frame \`${STILL_FORMATS.join("/")}\` at \`start\`.
+   - Human hand-off: \`export_timeline\` (${extsOf(INTERCHANGE_FORMATS, " or ")}); pass \`skipped\` and \`approximated\` to the editor.
 6. Fix with \`update_clip\` / \`trim_clip\` / \`undo\`. Moved/replaced media: \`relink_asset\` (same kind only; returns \`changed\` + \`recheck\`). Looping is refused on non-seek-before formats (remux \`.ts/.m2ts/.mpg\` to mp4/mkv) and cannot be combined with \`reverse\`.
 
 ## Ops cheat-sheet
@@ -177,5 +182,5 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 
 ## Errors & Feedback
 - Errors: \`{"ok":false,"error":{"code","message","hint","path","issues?"}}\` — hints usually give the exact fix. Unknown fields/args and out-of-range numbers are refused, never silently ignored or clamped.
-- Help improve AgentCut: when anything is slow, confusing, missing or broken, call \`report_feedback\` (CLI: \`agentcut feedback add kind=... title=...\`; kinds: bug, missing_feature, friction, performance, docs, idea, praise). Local store: \`~/.agentcut/feedback\`.
+- Help improve AgentCut: when anything is slow, confusing, missing or broken, call \`report_feedback\` (CLI: \`agentcut feedback add kind=... title=...\`; kinds: ${FEEDBACK_KINDS.join(", ")}). Local store: \`~/.agentcut/feedback\`.
 `;

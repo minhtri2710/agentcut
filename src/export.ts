@@ -11,17 +11,17 @@ import { audioSources, voiceSpans } from "./audio.ts";
 import { AUDIO_FX_KEYS } from "./audiofx.ts";
 import { basename, extname } from "node:path";
 import { pathToFileURL } from "node:url";
+import { INTERCHANGE_FORMATS, type InterchangeFormat, interchangeDoc } from "./formats.ts";
 import { own } from "./own.ts";
-import { allClips, clipDur, clipStart, type Clip, type Dict, EditError, type Issue, normAnim, parseColor, parseTime, pastEnd, sourceLen, type Timeline, type Track } from "./model.ts";
+import { allClips, clipDur, clipStart, type Clip, type Dict, EditError, type Issue, isSpeech, parseColor, parseTime, pastEnd, type Role, sourceLen, type Timeline, type Track, transitionOf } from "./model.ts";
 import { refuseSource } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
 
-export interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
-export type InterchangeFormat = "fcpxml" | "otio";
+interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
 
 // ------------------------------------------------------------------ time
 interface Rate { fps: number; num: number; den: number; ntsc: boolean } // frameDuration = num/den seconds
-export function rateOf(fps: unknown): Rate {
+function rateOf(fps: unknown): Rate {
   const f = Number(fps) > 0 ? Number(fps) : 30;
   const r = Math.round(f);
   if (Math.abs(r - f) > 1e-3 && Math.abs(f - (r * 1000) / 1001) < 5e-3) return { fps: (r * 1000) / 1001, num: 1001, den: r * 1000, ntsc: true };
@@ -170,7 +170,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
         p.c = { id: c.id, type: "gap", duration: 0, name: c.type === "gap" ? c.name : `${c.name ?? c.id} (${c.type})` };
       }
       let tr: Trans | null = null;
-      const spec = i > 0 && ov[i] > 0 ? normAnim(c.transition, 0.5) : null;
+      const spec = i > 0 && ov[i] > 0 ? transitionOf(c) : null;
       if (ov[i] > 0 && spine.entries.length) {
         const name = spec?.type ?? "crossfade";
         tr = { cut: cutStart[i], left: Math.floor(ov[i] / 2), right: ov[i] - Math.floor(ov[i] / 2), name, id: c.id };
@@ -215,7 +215,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
       if (e <= s) continue;
       const p = place(c, tr, s, e);
       if (!p) continue;
-      if (c.transition && normAnim(c.transition, 0.5)) skipped.push({ id: c.id, type: "transition", reason: "transitions are only exported on the primary (magnetic) storyline" });
+      if (transitionOf(c)) skipped.push({ id: c.id, type: "transition", reason: "transitions are only exported on the primary (magnetic) storyline" });
       placed.push(p);
       exported.add(c.id);
     }
@@ -254,7 +254,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   const used = tracks.filter((tr) => audioSources({ ...tl, tracks: [tr] }).length);
   // the mix ducks only under voice/dialogue clips, and never a voice or dialogue track
   const voiced = voiceSpans(tl).length > 0;
-  for (const tr of used) if (tr.duck && voiced && tr.role !== "voice" && tr.role !== "dialogue") skipped.push({ id: tr.id, type: "duck", reason: "auto-ducking is not exported (set volume keyframes in the NLE)" });
+  for (const tr of used) if (tr.duck && voiced && !isSpeech(tr.role)) skipped.push({ id: tr.id, type: "duck", reason: "auto-ducking is not exported (set volume keyframes in the NLE)" });
   for (const tr of used) {
     const fx = AUDIO_FX_KEYS.filter((k) => tr[k] !== undefined && tr[k] !== null && tr[k] !== false);
     if (fx.length) skipped.push({ id: tr.id, type: "audio_fx", reason: `track audio processing not exported: ${fx.join(", ")}` });
@@ -294,7 +294,8 @@ function splitFont(font: unknown): [string | undefined, string | undefined] {
   return [w.join(" "), face.length ? face.join(" ") : undefined];
 }
 const col = (v: unknown, d: [number, number, number, number]) => parseColor(v, d).map((x) => +(x / 255).toFixed(4)).join(" ");
-const ROLE: Record<string, string> = { voice: "dialogue", dialogue: "dialogue", music: "music", sfx: "effects" };
+/** FCPXML audio role of each track role that has one */
+const ROLE: Partial<Record<Role, string>> = { voice: "dialogue", dialogue: "dialogue", music: "music", sfx: "effects" };
 
 // ------------------------------------------------------------------ FCPXML 1.10
 export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
@@ -519,11 +520,11 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
 // ------------------------------------------------------------------ file output
 /** Write `tl` (resolved + absolutized) as FCPXML or OTIO to `out`; `base` is the project folder when `out` is inside it. */
 export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string) {
-  const f = String(format).toLowerCase();
+  const f = String(format).toLowerCase() as InterchangeFormat;
+  if (!own(INTERCHANGE_FORMATS, f)) throw new EditError(`unknown interchange format '${format}'`, "bad_format", `use ${interchangeDoc(" or ")}`);
   let body: string, skipped: Skipped[], approximated: Skipped[], clips: number;
   if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl));
-  else if (f === "otio") ({ json: body, skipped, approximated, clips } = exportOtio(tl));
-  else throw new EditError(`unknown interchange format '${format}'`, "bad_format", "use fcpxml (Final Cut Pro) or otio (DaVinci Resolve / Premiere / Avid)");
+  else ({ json: body, skipped, approximated, clips } = exportOtio(tl));
   if (base) refuseSource(base, tl, out);
   writeFile(out, body, base);
   return {

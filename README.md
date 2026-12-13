@@ -261,7 +261,7 @@ Các tối ưu chính:
 - Ảnh tĩnh và freeze frame: decode và upload lên canvas một lần.
 - Các layer video/ảnh decode song song; contact sheet dùng nhiều renderer cùng lúc; preview là JPEG; kiểm tra font được memo.
 
-Công cụ đo: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>`, `bun scripts/bench-ops.ts`.
+Công cụ đo: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>`.
 
 ## Kiến trúc
 
@@ -269,13 +269,13 @@ Một project là một thư mục: `project.json` (timeline) + `media/`, `rende
 
 ```
 src/
-  model.ts       schema, parse, validate (path + hint), resolve magnetic / attach_to / until_end / match_duration
+  model.ts       gom parse.ts, schema.ts (bảng field), layout.ts (resolve magnetic / attach_to / until_end / match_duration), validate.ts (path + hint)
   ops.ts         op chỉnh sửa (batch nguyên tử) · ops-edit.ts: tách tiếng, J/L-cut, slip/roll/slide
                  ops-compound.ts: compound clip · ops-audio.ts: enhance_voice · ops-vision.ts: reframe, xoá phông, track_to
   presets.ts     mẫu chữ, phụ đề, template · captions.ts: word timing, SRT/VTT · subtitles.ts: xuất .srt/.vtt, track phụ đề mềm
   project.ts     thư mục project, lưu atomic, revision, undo/redo, tóm tắt timeline · safe-write.ts: mọi lệnh ghi file
   render.ts      compositor Skia · effects.ts: hiệu ứng + mask · text.ts: layout chữ · anim.ts: easing/keyframe/transition
-  color.ts       grade màu -> filter FFmpeg · safe.ts: vùng an toàn cho chữ
+  color.ts       grade màu -> filter FFmpeg · safe-area.ts: vùng an toàn cho chữ
   media.ts       ffprobe + đọc frame từ FFmpeg (seek, speed, reverse, freeze, fit, filter, quản lý màu) · ffinput.ts
   encode.ts      encoder + render song song (segment-worker.ts) · audio.ts: mixer + loudness · audiofx.ts: denoise/EQ/compressor/pan/pitch
   analyze.ts     beat (FFT + DP), scene, silence, loudness, TTS hệ thống, whisper · tts.ts: piper + HTTP OpenAI

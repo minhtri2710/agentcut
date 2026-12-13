@@ -1,6 +1,7 @@
 // CapCut-style effects on Skia canvases + layer masks. All deterministic (seeded by time) so renders are reproducible.
 import { type Canvas, createCanvas, type SKRSContext2D } from "@napi-rs/canvas";
-import { type Dict, parseTime } from "./model.ts";
+import { type Dict, type Effect, type Mask, parseTime, type Shape } from "./model.ts";
+import { own } from "./own.ts";
 
 const pool = new Map<string, Canvas[]>();
 let poolBytes = 0;
@@ -82,7 +83,8 @@ function scanlines(): Canvas {
   return scanTile;
 }
 
-const CSS_FX: Record<string, (f: Dict) => string> = {
+/** The effects drawn as a canvas filter; applyEffects draws the rest itself (its switch covers every other Effect). */
+const CSS_FX = {
   blur: (f) => `blur(${Number(f.radius ?? 8) * (f._k ?? 1)}px)`,
   bw: () => "grayscale(1)",
   invert: () => "invert(1)",
@@ -90,7 +92,7 @@ const CSS_FX: Record<string, (f: Dict) => string> = {
   brightness: (f) => `brightness(${Number(f.amount ?? 1.2)})`,
   contrast: (f) => `contrast(${Number(f.amount ?? 1.2)})`,
   saturate: (f) => `saturate(${Number(f.amount ?? 1.4)})`,
-};
+} satisfies Partial<Record<Effect, (f: Dict) => string>>;
 
 function rgbSplit(src: Canvas, amount: number, slot: number): Canvas {
   const w = src.width, h = src.height;
@@ -127,7 +129,8 @@ export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: numbe
     if (typeof f === "string") f = { type: f };
     const lt = active(f, t);
     if (lt === null) continue;
-    if (CSS_FX[f.type]) cssParts.push(CSS_FX[f.type]({ ...f, _k: k }));
+    const css = own(CSS_FX, f.type);
+    if (css) cssParts.push(css({ ...f, _k: k }));
     else post.push({ ...f, _lt: lt });
   }
   if (cssParts.length) {
@@ -139,8 +142,8 @@ export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: numbe
     cur = out;
   }
   for (const f of post) {
-    const I = Number(f.intensity ?? f.p ?? 1);
-    switch (f.type) {
+    const I = Number(f.intensity ?? f.p ?? 1), kind = f.type as Exclude<Effect, keyof typeof CSS_FX>; // validate refuses other names
+    switch (kind) {
       case "rgb_split": cur = rgbSplit(cur, Number(f.amount ?? 12) * k * (f.p ?? 1), slot); slot += 2; break;
       case "glitch": {
         const step = Math.floor(t * fps / 2);
@@ -222,13 +225,16 @@ export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: numbe
         if (Math.sin(2 * Math.PI * fr * t) < 0) opacity = 0;
         break;
       }
+      default: kind satisfies never;
     }
   }
   return { canvas: cur, opacity };
 }
 
 // ------------------------------------------------------------------ masks (layer space)
-function shapePath(ctx: SKRSContext2D, shape: string, x: number, y: number, w: number, h: number, radius = 0) {
+/** The shapes with a closed path of their own: every Mask but the bands (linear, mirror), every Shape but arrow and line (render.ts draws those). */
+export type PathShape = Exclude<Shape | Mask, "arrow" | "line" | "linear" | "mirror">;
+function shapePath(ctx: SKRSContext2D, shape: PathShape, x: number, y: number, w: number, h: number, radius = 0) {
   ctx.beginPath();
   const cx = x + w / 2, cy = y + h / 2;
   switch (shape) {
@@ -248,7 +254,8 @@ function shapePath(ctx: SKRSContext2D, shape: string, x: number, y: number, w: n
       ctx.closePath(); break;
     }
     case "triangle": ctx.moveTo(cx, y); ctx.lineTo(x + w, y + h); ctx.lineTo(x, y + h); ctx.closePath(); break;
-    default: ctx.roundRect(x, y, w, h, radius);
+    case "rect": ctx.roundRect(x, y, w, h, radius); break;
+    default: shape satisfies never;
   }
 }
 export { shapePath };
@@ -266,23 +273,24 @@ function maskAlpha(w: number, h: number, m: Dict, k: number): Canvas {
   const feather = Number(m.feather ?? 0) * k;
   const mw = Number(m.width ?? 1) * w, mh = Number(m.height ?? 1) * h;
   const mx = Number(m.x ?? 0.5) * w - mw / 2, my = Number(m.y ?? 0.5) * h - mh / 2;
-  if (m.shape === "linear" || m.shape === "mirror") {
+  const shape: Mask = m.shape ?? "rect";
+  if (shape === "linear" || shape === "mirror") {
     // band: linear keeps one side of a line through (x,y) at `angle`; mirror keeps a band of `height`
     const ang = (Number(m.angle ?? 0) * Math.PI) / 180;
     c.translate(Number(m.x ?? 0.5) * w, Number(m.y ?? 0.5) * h); c.rotate(ang);
     const big = Math.hypot(w, h);
     const f = Math.max(1, feather);
-    const g = m.shape === "linear" ? c.createLinearGradient(0, -f / 2, 0, f / 2) : c.createLinearGradient(0, -mh / 2 - f / 2, 0, mh / 2 + f / 2);
-    if (m.shape === "linear") { g.addColorStop(0, "#000"); g.addColorStop(1, "rgba(0,0,0,0)"); }
+    const g = shape === "linear" ? c.createLinearGradient(0, -f / 2, 0, f / 2) : c.createLinearGradient(0, -mh / 2 - f / 2, 0, mh / 2 + f / 2);
+    if (shape === "linear") { g.addColorStop(0, "#000"); g.addColorStop(1, "rgba(0,0,0,0)"); }
     else { const e = f / (mh + f); g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(e, "#000"); g.addColorStop(1 - e, "#000"); g.addColorStop(1, "rgba(0,0,0,0)"); }
     c.fillStyle = g;
-    if (m.shape === "linear") c.fillRect(-big, -big, big * 2, big + f / 2);
+    if (shape === "linear") c.fillRect(-big, -big, big * 2, big + f / 2);
     else c.fillRect(-big, -mh / 2 - f / 2, big * 2, mh + f);
     c.setTransform(1, 0, 0, 1, 0, 0);
   } else {
     if (feather > 0) c.filter = `blur(${feather / 2}px)`;
     c.fillStyle = "#000";
-    shapePath(c, m.shape ?? "rect", mx, my, mw, mh, Number(m.radius ?? 0) * k);
+    shapePath(c, shape, mx, my, mw, mh, Number(m.radius ?? 0) * k);
     c.fill();
     c.filter = "none";
   }

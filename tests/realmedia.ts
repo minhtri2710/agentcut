@@ -2,10 +2,9 @@
 // music-like bed: enhance_voice, pitch on speech, soft subtitles in mp4/mov/mkv/webm, add_voiceover -> captions -> render.
 // Skips (exit 0) when `say` or the Linh voice is unavailable (Linux CI). Run: bun tests/realmedia.ts [--keep]
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, probeJson, probeValue, removeTmp } from "./harness.ts";
 
 const voices = spawnSync("say", ["-v", "?"], { encoding: "utf8" });
 if (voices.error || !/^Linh\b/m.test(voices.stdout ?? "")) {
@@ -13,7 +12,7 @@ if (voices.error || !/^Linh\b/m.test(voices.stdout ?? "")) {
   process.exit(0);
 }
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-realmedia-"));
+const tmp = makeTmp("realmedia");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
@@ -55,7 +54,6 @@ function clickRatio(x: Float32Array): number {
   const s = d.slice().sort();
   return s[s.length - 1] / s[Math.floor(s.length * 0.999)];
 }
-const probeJson = (f: string) => JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", f], { encoding: "utf8" }).stdout);
 
 const m = join(tmp, "media");
 mkdirSync(m);
@@ -209,7 +207,7 @@ console.log("TTS: add_voiceover (Linh) -> captions -> render");
     const tailed = join(tmp, "tts-tail.wav"), spanEnd = segs[segs.length - 1][1];
     ff("-i", out, "-stream_loop", "-1", "-t", "35", "-i", music, "-filter_complex",
       "[0:a]aresample=48000,aformat=channel_layouts=stereo[a];[1:a]aresample=48000,aformat=channel_layouts=stereo[b];[a][b]concat=n=2:v=0:a=1", "-ar", "48000", tailed);
-    const dt = +spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", tailed], { encoding: "utf8" }).stdout;
+    const dt = +probeValue(tailed, "format=duration");
     check(`the mix has more than 30 s of music-only tail after the speech span end ${spanEnd.toFixed(2)} s (file ${dt.toFixed(1)} s)`, dt - spanEnd > 30, { dt, spanEnd });
     const cut = await AN.transcribe(tailed, "vi", undefined, [0, spanEnd + 0.3]), s2 = scriptShare(cut.words);
     check(`range [0, ${(spanEnd + 0.3).toFixed(2)}]: no word starts after the speech span end`, cut.words.length > 0 && cut.words.every((w: any) => w.start <= spanEnd), cut.words.filter((w: any) => w.start > spanEnd));

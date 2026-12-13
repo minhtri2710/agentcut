@@ -7,17 +7,15 @@
 // Run: bun tests/vision.ts [--keep]          (needs ffmpeg on PATH)
 import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { applyLatest, check, failures, ff, removeTmp, settled } from "./harness.ts";
+import { applyLatest, check, CLI_TS, cliEnv, clipOf, failures, ff, isAlive, makeTmp, probeValue, removeTmp, settled, sleep, undoLatest } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-vision-"));
+const tmp = makeTmp("vision");
 process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
 // this suite's rows are about vision requests and prepare, not concurrency: a write reads the project's revision (info) and applies at it
-const undoLatest = async (project: string) => api.undo(project, 1, (await api.info(project)).revision);
 const V = await import("../src/vision.ts");
 const M = await import("../src/model.ts");
 const A = await import("../src/anim.ts");
@@ -131,20 +129,19 @@ async function prepFails(proj: string, ops: any[], code: string, name: string, w
   catch (e: any) { check(name, e.code === code && !!e.hint && words.every((w) => `${e.message} ${e.hint}`.includes(w)), { code: e.code, message: e.message, hint: e.hint }); }
   await undoLatest(proj);
 }
-const clip = async (proj: string, id: string) => (await api.info(proj, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
 
 await apply(P, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 4 }]);
 const t1 = performance.now(), a1: any = await applyLatest(P, [{ op: "auto_reframe", id: "vid1" }]);
-check("apply only records the request (no helper run, pending + hint)", a1.results[0].pending === true && a1.prepare_needed && nCalls() === 0 && (await clip(P, "vid1")).pending?.auto_reframe && !(await clip(P, "vid1")).keyframes, a1);
+check("apply only records the request (no helper run, pending + hint)", a1.results[0].pending === true && a1.prepare_needed && nCalls() === 0 && (await clipOf(P, "vid1")).pending?.auto_reframe && !(await clipOf(P, "vid1")).keyframes, a1);
 check("apply stays fast", performance.now() - t1 < 1000, performance.now() - t1);
 const nf: any = await api.frame(P, 0.05, { scale: 0.25 }).catch((e) => e);
 check("preview before prepare -> not_prepared with prepare hint", nf.code === "not_prepared" && /prepare/.test(nf.hint) && nf.details?.pending?.[0] === "auto_reframe vid1", nf);
 check("prepare status lists the missing analysis", (api.prepareStatus(P) as any).missing[0]?.kind === "subject", api.prepareStatus(P));
 const prog: number[] = [], pr1: any = await api.prepare(P, { progress: (d, n) => prog.push(d / n) });
 const r1 = pr1.applied[0];
-check("prepare computes, applies and clears pending (progress reaches 1)", pr1.computed.length === 1 && pr1.computed[0].cached === false && !(await clip(P, "vid1")).pending && prog.at(-1) === 1, { pr1, prog });
-const fx = (await clip(P, "vid1")).keyframes?.focus_x;
-check("writes focus_x keyframes (9:16 pans horizontally only)", Array.isArray(fx) && fx.length >= 2 && !(await clip(P, "vid1")).keyframes.focus_y, (await clip(P, "vid1")));
+check("prepare computes, applies and clears pending (progress reaches 1)", pr1.computed.length === 1 && pr1.computed[0].cached === false && !(await clipOf(P, "vid1")).pending && prog.at(-1) === 1, { pr1, prog });
+const fx = (await clipOf(P, "vid1")).keyframes?.focus_x;
+check("writes focus_x keyframes (9:16 pans horizontally only)", Array.isArray(fx) && fx.length >= 2 && !(await clipOf(P, "vid1")).keyframes.focus_y, (await clipOf(P, "vid1")));
 // 640x360 into 1080x1920: the cover picture is 3413 px wide, seen through a 1080 px view. The view can centre a point from 540 to 2873 px: focus 0.1582..0.8418
 const lo = 540 / 3413, hi = 1 - lo;
 check("focus stays in the reachable range and moves right", fx && fx.every((k: any) => k[1] >= lo - 1e-3 && k[1] <= hi + 1e-3) && fx.at(-1)[1] > fx[0][1] + 0.5, fx);
@@ -184,7 +181,7 @@ check("other params -> new analysis", nCalls("subject") === 2);
   check("a project that does not exist -> no_project, helper not run", noProj.code === "no_project" && nCalls("subject") === c0 + 3, noProj.code);
 
   // CLI (a child, fake uv): -p, the nearest project.json and no project at all
-  const cli = join(import.meta.dir, "../src/cli.ts"), S3 = join(tmp, "reel-subject-cli"), sub = join(S3, "sub"), outside = join(tmp, "outside-any-project");
+  const cli = CLI_TS, S3 = join(tmp, "reel-subject-cli"), sub = join(S3, "sub"), outside = join(tmp, "outside-any-project");
   api.create(S3, { preset: "reels" });
   mkdirSync(sub);
   mkdirSync(outside);
@@ -234,7 +231,7 @@ check("render follows: end shows the right (blue) side", isColor(px(f1.image, 13
 
 const ri = (await applyPrep(P, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "auto_reframe", id: "img1" }]))[1];
 // subject at 0.8 of the 3413 px picture, inside the reachable range [0.1582, 0.8418]: focus = 0.8
-check("image: one sample -> static focus, no keyframes", ri.samples === 1 && near((await clip(P, "img1")).focus[0], 0.8, 2e-3) && !(await clip(P, "img1")).keyframes, { ri, c: (await clip(P, "img1")) });
+check("image: one sample -> static focus, no keyframes", ri.samples === 1 && near((await clipOf(P, "img1")).focus[0], 0.8, 2e-3) && !(await clipOf(P, "img1")).keyframes, { ri, c: (await clipOf(P, "img1")) });
 await apply(P, [{ op: "remove_clip", id: "img1" }]);
 await prepFails(P, [{ op: "add_clip", track: "main", src: join(m, "empty.mp4"), duration: 1 }, { op: "auto_reframe", id: "vid2" }], "vision_failed", "no decoded frames -> vision_failed at prepare");
 await fails(P, [{ op: "update_clip", id: "vid1", set: { fit: "contain" } }, { op: "auto_reframe", id: "vid1" }], "unsupported", "fit contain -> unsupported");
@@ -292,7 +289,7 @@ ff("-f", "lavfi", "-i", numbered, "-c:v", "mpeg4", "-bf", "2", "-q:v", "2", nsAv
 console.log("track_to");
 await apply(Y, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [40, 40], fill: "white", at: 1, duration: 2 }]);
 const tr = (await applyPrep(Y, [{ op: "track_to", id: "shp1", target: "vid1", box: [400, 400, 200, 200], at: 1.5, fps: 10 }]))[0];
-const sh = (await clip(Y, "shp1"));
+const sh = (await clipOf(Y, "shp1"));
 await fails(Y, [{ op: "update_clip", id: "vid1", set: { filters: [{ type: "hflip" }] } }, { op: "track_to", id: "shp1", target: "vid1", box: [400, 400, 200, 200], at: 1.5 }], "unsupported", "track_to on a target with an hflip filter -> unsupported");
 check("attached to the target at the same start", sh.attach_to === "vid1" && near(sh.offset, 1) && tr.lost === 1, { sh, tr });
 // fake track: centre x 0.25 -> 0.75 of the source over the follower's 2 s; 1920 px canvas shows the whole frame
@@ -314,9 +311,9 @@ const both: any = await applyLatest(P, [{ op: "update_clip", id: "vid1", set: { 
 check("track_to on a pending reframe waits for it", both.results[3].waiting_for === "auto_reframe vid1", both.results[3]);
 process.env.FAKE_JOB_LOG = join(tmp, "track-jobs.jsonl");
 const pb: any = await api.prepare(P).finally(() => { delete process.env.FAKE_JOB_LOG; });
-check("prepare resolves the chain (reframe, then track)", pb.applied.map((x: any) => x.op).join() === "auto_reframe,track_to" && !(await clip(P, "shp1")).pending, pb);
+check("prepare resolves the chain (reframe, then track)", pb.applied.map((x: any) => x.op).join() === "auto_reframe,track_to" && !(await clipOf(P, "shp1")).pending, pb);
 {
-  const v = (await clip(P, "vid1")), s = (await clip(P, "shp1"));
+  const v = (await clipOf(P, "vid1")), s = (await clipOf(P, "shp1"));
   // the view's offset in the 3413 px cover picture for a focus f: clamp(f * 3413 - 540, 0, 2333); the follower's x is the tracked point (u * 3413) minus that offset
   const full = Math.round(640 * (1920 / 360)), off = (T: number) => Math.min(full - 1080, Math.max(0, A.kfValue(v.keyframes.focus_x, T) * full - 1080 / 2));
   for (const T of [1, 3]) {
@@ -340,7 +337,7 @@ await apply(B, [
 const before = await api.frame(B, 1, { scale: 0.5, out: join(tmp, "rb-before.png") });
 check("without matte the overlay covers the background", isColor(px(before.image, 40, 180), [255, 0, 0]));
 const rb = (await apply(B, [{ op: "remove_background", id: "vid2" }]))[0];
-check("remove_background only sets the field (pending, no helper run)", rb.pending === true && (await clip(B, "vid2")).remove_background === true && nCalls("matte") === 0, rb);
+check("remove_background only sets the field (pending, no helper run)", rb.pending === true && (await clipOf(B, "vid2")).remove_background === true && nCalls("matte") === 0, rb);
 const nr: any = await api.render(B, { out: join(tmp, "bg0.mp4"), quality: "draft" }).catch((e) => e);
 check("render before prepare -> not_prepared", nr.code === "not_prepared" && nr.details?.mattes?.[0] === "vid2" && !existsSync(join(tmp, "bg0.mp4")), nr);
 const nrs: any = await api.render(B, { out: join(tmp, "bg0.png") }).catch((e) => e);
@@ -378,7 +375,7 @@ check("prepare rebuilds a deleted matte", nCalls("matte") === mc + 1 && readdirS
 }
 await fails(B, [{ op: "remove_background", id: "vid2", model: "bogus" }], "bad_value", "unknown model -> bad_value");
 const off = (await apply(B, [{ op: "remove_background", id: "vid2", off: true }]))[0];
-check("off=true removes the field", off.remove_background === false && (await clip(B, "vid2")).remove_background === undefined);
+check("off=true removes the field", off.remove_background === false && (await clipOf(B, "vid2")).remove_background === undefined);
 { // `_matte` has one owner: a hand-set one on a clip without remove_background is not drawn, at any nesting depth
   const mfile = join(B, ".agentcut", "cache", readdirSync(join(B, ".agentcut", "cache")).find((f) => f.startsWith("matte-"))!);
   await apply(B, [{ op: "update_clip", id: "vid2", set: { _matte: { path: mfile, w: 640, h: 360 } } }]);
@@ -405,7 +402,7 @@ const AO = join(tmp, "audio-only");
 api.create(AO, { preset: "reels" });
 await apply(AO, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2 }, { op: "add_clip", track: "music", src: join(m, "tone.wav"), duration: 2 }]);
 await apply(AO, [{ op: "auto_reframe", id: "vid1" }]);
-check("audio-only: pending reframe recorded", !!(await clip(AO, "vid1")).pending?.auto_reframe);
+check("audio-only: pending reframe recorded", !!(await clipOf(AO, "vid1")).pending?.auto_reframe);
 const wavP: any = await api.render(AO, { out: join(tmp, "pend.wav") }).catch((e: any) => e);
 check("audio-only: render -o .wav with a pending reframe succeeds", wavP.audio_only === true && existsSync(join(tmp, "pend.wav")) && wavP.size_bytes > 0, wavP);
 const vidP: any = await api.render(AO, { out: join(tmp, "pend.mp4"), quality: "draft" }).catch((e: any) => e);
@@ -423,7 +420,7 @@ api.create(EP, { preset: "reels" });
 await apply(EP, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 4 },
   { op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [40, 40], fill: "white", at: 0, duration: 4 }]);
 await apply(EP, [{ op: "auto_reframe", id: "vid1" }, { op: "track_to", id: "shp1", target: "vid1", box: [400, 400, 200, 200], at: 1 }]);
-check("export-pending: both clips carry pending requests", !!(await clip(EP, "vid1")).pending?.auto_reframe && !!(await clip(EP, "shp1")).pending?.track_to, [(await clip(EP, "vid1")).pending, (await clip(EP, "shp1")).pending]);
+check("export-pending: both clips carry pending requests", !!(await clipOf(EP, "vid1")).pending?.auto_reframe && !!(await clipOf(EP, "shp1")).pending?.track_to, [(await clipOf(EP, "vid1")).pending, (await clipOf(EP, "shp1")).pending]);
 for (const ext of ["fcpxml", "otio"]) {
   const e: any = await api.exportTimeline(EP, { out: join(tmp, `pending.${ext}`) }).catch((x: any) => x);
   const mine = (id: string) => (e.skipped ?? []).filter((s: any) => s.id === id && s.type === "pending");
@@ -444,7 +441,7 @@ console.log("separate_audio");
   const peak = async (out: string) => { const r: any = await api.render(S, { out: join(tmp, out) }); return { r, max: Math.max(...pcmAbs(r.output)) }; };
   const pcmAbs = (f: string) => { const b = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-f", "f32le", "-"]).stdout; return [...new Float32Array(b.buffer, b.byteOffset, b.length / 4)].map(Math.abs); };
   const sp = (await apply(S, [{ op: "separate_audio", id: "aud1", stem: "voice" }]))[0];
-  check("separate_audio sets the field and records nothing else (pending, no helper run)", sp.pending === true && (await clip(S, "aud1")).stem === "voice" && nCalls("separate") === 0, sp);
+  check("separate_audio sets the field and records nothing else (pending, no helper run)", sp.pending === true && (await clipOf(S, "aud1")).stem === "voice" && nCalls("separate") === 0, sp);
   const np: any = await api.render(S, { out: join(tmp, "stem0.wav") }).catch((e) => e);
   check("audio-only render before prepare -> not_prepared naming the stems, no file", np.code === "not_prepared" && np.details?.stems?.[0] === "aud1" && !existsSync(join(tmp, "stem0.wav")), np);
   await apply(S, [{ op: "update_track", id: "music", set: { muted: true } }]);
@@ -476,15 +473,15 @@ console.log("separate_audio");
   await fails(S, [{ op: "separate_audio", id: "vid1", stem: "voice" }], "no_audio", "separate_audio on a video with no sound -> no_audio");
   await fails(S, [{ op: "update_clip", id: "aud1", set: { stem: "vocals" } }], "validation_failed", "update_clip stem: an unknown stem is a validation error");
   const off = (await apply(S, [{ op: "separate_audio", id: "aud1", off: true }]))[0];
-  check("off=true removes the field", off.stem === false && (await clip(S, "aud1")).stem === undefined, off);
+  check("off=true removes the field", off.stem === false && (await clipOf(S, "aud1")).stem === undefined, off);
   // a video's stem moves with its sound: detach_audio carries it to the audio clip, separate_audio on the video then sets the audio clip, attach_audio brings it back
   await apply(S, [{ op: "add_clip", track: "main", src: join(m, "av.mp4"), duration: 2 }, { op: "update_clip", id: "vid2", set: { stem: "voice" } }, { op: "detach_audio", id: "vid2" }]);
   const det = (await api.info(S, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "audio" && c.attach_to === "vid2");
-  check("detach_audio moves stem to the audio clip", det?.stem === "voice" && (await clip(S, "vid2")).stem === undefined, det);
+  check("detach_audio moves stem to the audio clip", det?.stem === "voice" && (await clipOf(S, "vid2")).stem === undefined, det);
   const via = (await apply(S, [{ op: "separate_audio", id: "vid2", stem: "music" }]))[0];
-  check("separate_audio on a video with detached audio sets its audio clip", via.ids?.[0] === det.id && (await clip(S, det.id)).stem === "music" && (await clip(S, "vid2")).stem === undefined, via);
+  check("separate_audio on a video with detached audio sets its audio clip", via.ids?.[0] === det.id && (await clipOf(S, det.id)).stem === "music" && (await clipOf(S, "vid2")).stem === undefined, via);
   await apply(S, [{ op: "attach_audio", id: "vid2" }]);
-  check("attach_audio brings stem back to the video", (await clip(S, "vid2")).stem === "music");
+  check("attach_audio brings stem back to the video", (await clipOf(S, "vid2")).stem === "music");
   const ex: any = await api.exportTimeline(S, { out: join(tmp, "stems.fcpxml") });
   check("interchange export reports the stem as skipped", JSON.stringify(ex.skipped).includes("voice/music separation"), ex.skipped);
 }
@@ -628,7 +625,7 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
     // without AGENTCUT_CACHE the root is ~/.cache/agentcut/helper-runs; the walk continues to "/", and only the home dir itself may be
     // group-writable (not world-writable). A child process: the runtime reads HOME at start, and this suite must never touch the real home.
     if (posix) {
-      const home = fresh("home"), cli = join(import.meta.dir, "../src/cli.ts");
+      const home = fresh("home"), cli = CLI_TS;
       const inHome = (h = home, seed = false) => {
         if (seed) seedFaceIn(join(h, ".cache", "agentcut"));
         const e: Record<string, string | undefined> = { ...process.env, HOME: h, AGENTCUT_UV: rec };
@@ -699,8 +696,8 @@ process.stdout.write(JSON.stringify({ first, mode, loose }));
     process.env.FAKE_UV_HANG = "1";
     await apply(H, [{ op: "auto_reframe", id: "vid1", fps: 2 }]);
     const n0 = runs().length, ac = new AbortController(), pr = api.prepare(H, { signal: ac.signal }).then(() => "done", (e: any) => e.name ?? e.code);
-    for (let i = 0; i < 100 && runs().length === n0; i++) await new Promise((r) => setTimeout(r, 50));
-    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 100 && runs().length === n0; i++) await sleep(50);
+    await sleep(300);
     ac.abort();
     const outcome = await pr;
     delete process.env.FAKE_UV_HANG;
@@ -873,7 +870,7 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
     rmSync(join(G, ".agentcut", "cache"), { recursive: true }); rmSync(modelFile(MODEL));
     const cliFetchLog = join(tmp, "gate-cli-fetch.log"), cliFetchStub = join(tmp, "gate-cli-fetch-stub.ts");
     writeFileSync(cliFetchStub, `import { appendFileSync } from "node:fs";\nglobalThis.fetch = (async (u: unknown) => { appendFileSync(${JSON.stringify(cliFetchLog)}, String(u) + "\\n"); return new Response("no", { status: 404 }); }) as typeof fetch;\n`);
-    const cli = (...a: string[]) => spawnSync(process.execPath, ["--no-install", "--preload", cliFetchStub, join(import.meta.dir, "../src/cli.ts"), "prepare", "-p", G, "--quiet", ...a], { encoding: "utf8", env: { ...process.env, AGENTCUT_AUTHOR: "vision-test" } });
+    const cli = (...a: string[]) => spawnSync(process.execPath, ["--no-install", "--preload", cliFetchStub, CLI_TS, "prepare", "-p", G, "--quiet", ...a], { encoding: "utf8", env: cliEnv("vision-test") });
     const c1 = cli(), c1j = JSON.parse(c1.stdout || "{}");
     check("CLI prepare without --allow-download: model_not_cached, non-zero exit", c1.status !== 0 && c1j.error?.code === "model_not_cached", { status: c1.status, out: c1.stdout.slice(0, 300) });
     const c2 = cli("--allow-download"), c2j = JSON.parse(c2.stdout || "{}");
@@ -890,7 +887,7 @@ globalThis.fetch = (async () => new Response(new ReadableStream({ async start(c)
 `);
     const progCli = (...a: string[]) => {
       rmSync(modelFile(MODEL), { force: true }); rmSync(join(G, ".agentcut", "cache"), { recursive: true, force: true });
-      return spawnSync(process.execPath, ["--no-install", "--preload", progStub, join(import.meta.dir, "../src/cli.ts"), "prepare", "-p", G, ...a], { encoding: "utf8", env: { ...process.env, AGENTCUT_AUTHOR: "vision-test" } });
+      return spawnSync(process.execPath, ["--no-install", "--preload", progStub, CLI_TS, "prepare", "-p", G, ...a], { encoding: "utf8", env: cliEnv("vision-test") });
     };
     const lines = (t: string) => t.split("\n").filter(Boolean).map((l) => JSON.parse(l));
     const p1 = progCli("--allow-download"), dls = lines(p1.stderr).filter((l) => l.download);
@@ -1079,20 +1076,18 @@ else setTimeout(() => {}, 30000);`);
       const unused = join(run, "unused.onnx");
       writeFileSync(unused, "small model fixture");
       const matteJob = JSON.stringify({ cmd: "matte", kind: "video", model: "u2netp", w: 2, h: 2, fps: 1, container_start: 0, path: "x", out: late, model_file: unused, model_sha256: (await import("node:crypto")).createHash("sha256").update("small model fixture").digest("hex") });
-      const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
       const kids = () => (existsSync(pids) ? readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number) : []);
-      const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
       for (const how of ["stdin closed", "SIGTERM"] as const) {
         rmSync(pids, { force: true }); rmSync(late, { force: true });
         const h = spawn("python3", ["-I", "-S", "-B", "-c", boot, stubs, script, matteJob], { cwd: run, stdio: ["pipe", "ignore", "ignore"], env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, HOME: join(run, "home") } });
         const exited = new Promise<number | null>((res) => h.on("exit", (c) => res(c)));
         try {
-          for (let i = 0; i < 200 && kids().length < 2; i++) await pause(50);
+          for (let i = 0; i < 200 && kids().length < 2; i++) await sleep(50);
           const started = kids().length;
           if (how === "SIGTERM") h.kill("SIGTERM"); else h.stdin!.end();
-          const code = await Promise.race([exited, pause(10_000).then(() => "timeout" as const)]);
-          for (let i = 0; i < 60 && kids().some(isAlive); i++) await pause(50);
-          await pause(1500); // longer than the fake encoder's delay
+          const code = await Promise.race([exited, sleep(10_000).then(() => "timeout" as const)]);
+          for (let i = 0; i < 60 && kids().some(isAlive); i++) await sleep(50);
+          await sleep(1500); // longer than the fake encoder's delay
           check(`helper: ${how} during a decode and an encode: both ffmpeg children are gone and no output is written afterwards`,
             started === 2 && code !== "timeout" && !kids().some(isAlive) && !existsSync(late), { started, code, alive: kids().filter(isAlive), late: existsSync(late) });
         } finally { for (const pid of kids()) if (isAlive(pid)) process.kill(pid, "SIGKILL"); if (h.exitCode === null) h.kill("SIGKILL"); }
@@ -1234,7 +1229,7 @@ console.log("the face model: descriptor, job, gate, download");
     const fetchLog = join(tmp, "cli-fetch.log"), fetchStub = join(tmp, "cli-fetch-stub.ts");
     writeFileSync(fetchStub, `import { appendFileSync } from "node:fs";\nglobalThis.fetch = (async (u: unknown) => { appendFileSync(${JSON.stringify(fetchLog)}, String(u) + "\\n"); return new Response("no", { status: 404 }); }) as typeof fetch;\n`);
     const fetched1 = () => (existsSync(fetchLog) ? readFileSync(fetchLog, "utf8").split("\n").filter(Boolean) : []);
-    const cli = (cache: string, ...a: string[]) => spawnSync(process.execPath, ["--no-install", "--preload", fetchStub, join(import.meta.dir, "../src/cli.ts"), "subject", rb, "--fps", "8.5", ...a], { encoding: "utf8", env: { ...process.env, AGENTCUT_CACHE: cache } });
+    const cli = (cache: string, ...a: string[]) => spawnSync(process.execPath, ["--no-install", "--preload", fetchStub, CLI_TS, "subject", rb, "--fps", "8.5", ...a], { encoding: "utf8", env: { ...process.env, AGENTCUT_CACHE: cache } });
     const c1 = cli(G), c1j = JSON.parse(c1.stdout || "{}");
     check("CLI subject without --allow-download and without the model: model_not_cached, non-zero exit, uv not started, nothing fetched", c1.status !== 0 && c1j.error?.code === "model_not_cached" && nCalls() === calls0 && fetched1().length === 0, { status: c1.status, out: c1.stdout.slice(0, 300), fetched: fetched1() });
     const c1a = cli(G, "--allow-download"), c1aj = JSON.parse(c1a.stdout || "{}");
@@ -1336,7 +1331,7 @@ console.log("the face model: descriptor, job, gate, download");
       const listing = (cache: string) => (existsSync(join(cache, "models")) ? readdirSync(join(cache, "models"), { recursive: true }).map(String) : []);
       let during: string[] = [];
       void (async () => { // the body is streamed: once the first bytes are in, they sit in a temp file beside the target; then the caller aborts
-        for (let i = 0; i < 250 && !during.some((f) => f.includes(".part-")); i++) { await new Promise((r) => setTimeout(r, 20)); during = listing(H); }
+        for (let i = 0; i < 250 && !during.some((f) => f.includes(".part-")); i++) { await sleep(20); during = listing(H); }
         ac.abort(reason);
       })();
       const t0 = Date.now(), ab = await inCache(H, () => caught(() => V.downloadModel(desc("test_model_hold", "/hold"), ac.signal))), took = Date.now() - t0;
@@ -1359,7 +1354,7 @@ console.log("the face model: descriptor, job, gate, download");
         const mixed = await inCache(fresh("download-mixed"), () => caught(() => V.downloadModel(desc("test_model_mixed", "/mixed"))));
         check("downloadModel: tries that fail differently are each named, in order", mixed?.code === "model_download_failed" && /HTTP 502, then HTTP 503, then HTTP 502, on 3 tries/.test(mixed.message), { message: mixed?.message });
         const op = await inCache(fresh("download-open"), () => caught(() => V.downloadModel(desc("test_model_open", "/open502"))));
-        for (let i = 0; i < 40 && open502 > 0; i++) await new Promise((r) => setTimeout(r, 50)); // the last close event may come a moment after the rejection
+        for (let i = 0; i < 40 && open502 > 0; i++) await sleep(50); // the last close event may come a moment after the rejection
         const closed = open502 === 0;
         check("downloadModel: an error status whose body never ends: each try closes it before the next request, and none is open after the download failed",
           op?.code === "model_download_failed" && hits.get("/open502") === 3 && JSON.stringify(openAtRequest) === "[0,0,0]" && closed, { message: op?.message, openAtRequest, open502 });
@@ -1597,15 +1592,15 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
   // the YuNet branch: the helper loads the face model from <cache>/models/<name>/<name>.onnx (the layout the downloader writes and src/vision.ts documents),
   // and the picture holds no face, so every sample falls back to saliency
   ["real: face detector loaded from the models dir; no face in the picture -> saliency, followed left -> right", async () => {
-    const res = (await applyPrep(real.R, [{ op: "auto_reframe", id: "vid1" }], realDownload))[0], kx = (await clip(real.R, "vid1")).keyframes.focus_x;
+    const res = (await applyPrep(real.R, [{ op: "auto_reframe", id: "vid1" }], realDownload))[0], kx = (await clipOf(real.R, "vid1")).keyframes.focus_x;
     return [res.samples === 18 && res.face_samples === 0 && res.subject === "saliency" && kx[0][1] < 0.2 && kx.at(-1)[1] > 0.7 && existsSync(V.modelFile(V.FACE_MODEL.name)), { res, kx }];
   }],
   ["real: CSRT follows the box (within 25 px)", async () => {
-    const tk = (await applyPrep(real.Q, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0 }]))[0], end = (await clip(real.Q, "shp1")).keyframes.x.at(-1);
+    const tk = (await applyPrep(real.Q, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0 }]))[0], end = (await clipOf(real.Q, "shp1")).keyframes.x.at(-1);
     return [tk.lost === 0 && near(end[1], (40 + end[0] * 130 + 40) * 3, 25), { tk, end }];
   }],
   ["real: KCF follows the box (within 40 px)", async () => {
-    const tk = (await applyPrep(real.K, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0, tracker: "kcf" }]))[0], end = (await clip(real.K, "shp1")).keyframes.x.at(-1);
+    const tk = (await applyPrep(real.K, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0, tracker: "kcf" }]))[0], end = (await clipOf(real.K, "shp1")).keyframes.x.at(-1);
     return [near(end[1], (40 + end[0] * 130 + 40) * 3, 40), { tk, end }];
   }],
   // with AGENTCUT_TEST_VISION_MODELS the rows run on the models it gives and download nothing: a model outside TEST_MODELS is model_not_cached,
@@ -1628,7 +1623,7 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
   ["real: image matte is a PNG with an alpha channel and is cached", async () => {
     await apply(real.I, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "remove_background", id: "img1" }]);
     const mt: any = await api.prepare(real.I, { allowDownload: realDownload }), file: string = mt.computed[0].file;
-    const pix = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", file], { encoding: "utf8" }).stdout.trim();
+    const pix = probeValue(file, "stream=pix_fmt", { stream: "v:0" });
     const again = await V.compute(V.matteJob(join(m, "still.png"), { kind: "image", srcW: 640, srcH: 360, root: real.I }));
     return [file.endsWith(".png") && pix === "rgba" && again.cached === true, { file, pix }];
   }],
@@ -1656,7 +1651,7 @@ const matteOf = async (f: string, model: string, root: string) => {
 };
 /** mean absolute change of the alpha (0..1) between consecutive frames of a matte .mov */
 const flicker = (mov: string) => {
-  const p = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", mov], { encoding: "utf8" }).stdout.trim().split(",").map(Number);
+  const p = probeValue(mov, "stream=width,height", { stream: "v:0" }).split(",").map(Number);
   const b = spawnSync("ffmpeg", ["-v", "error", "-i", mov, "-vf", "alphaextract,format=gray", "-f", "rawvideo", "-"], { maxBuffer: 1 << 30 }).stdout, n = p[0] * p[1], frames = b.length / n;
   let sum = 0;
   for (let k = 1; k < frames; k++) for (let i = 0; i < n; i++) sum += Math.abs(b[k * n + i] - b[(k - 1) * n + i]);
@@ -1774,7 +1769,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   const R = join(tmp, "pending-keep");
   api.create(R, { preset: "reels" });
   await apply(R, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 4 }, { op: "auto_reframe", id: "vid1" }]);
-  check("pending-keep: the request is recorded", !!(await clip(R, "vid1")).pending?.auto_reframe);
+  check("pending-keep: the request is recorded", !!(await clipOf(R, "vid1")).pending?.auto_reframe);
   const an = await api.analyze.subject(join(m, "rb.mp4"), 6, false, R);
   const cdir = join(R, ".agentcut", "cache"), subjFiles = () => readdirSync(cdir).filter((f) => f.startsWith("subject-"));
   check("pending-keep: the analysis exists in the project cache", an.cached === false && subjFiles().length === 1, subjFiles());
@@ -1783,7 +1778,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   api.cache.prune(R);
   check("prune keeps the computed analysis of a pending request", subjFiles().length === 1, subjFiles());
   const pr: any = await api.prepare(R);
-  check("prepare then applies the pending request from that analysis without running the helper", pr.computed.length === 0 && !(await clip(R, "vid1")).pending, pr);
+  check("prepare then applies the pending request from that analysis without running the helper", pr.computed.length === 0 && !(await clipOf(R, "vid1")).pending, pr);
 }
 
 // review: text over a face, read from the cached subject analysis only (the fake detector puts a 0.2 x 0.3 face at the source centre)

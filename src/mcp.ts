@@ -2,15 +2,18 @@
 // AgentCut MCP server (stdio). Tools mirror the CLI; preview tools return real images so the agent can SEE.
 // Claude Code: claude mcp add agentcut -- agentcut-mcp
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve as presolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve as presolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as api from "./api.ts";
 import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
-import { FEEDBACK_GUIDE, KINDS, recordCall, SEVERITIES } from "./feedback.ts";
+import { FEEDBACK_GUIDE, recordCall, SEVERITIES } from "./feedback.ts";
+import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
+import { AUDIO_FORMATS, CODEC_NAMES, extsOf, GIF, IMAGE_MIME, INTERCHANGE_FORMATS, INTERCHANGE_NAMES, QUALITIES, STILL_FORMATS, SUB_FORMATS, SUB_NAMES, subtitlesDoc, videoFormatsDoc } from "./formats.ts";
 import { JOBS_KEPT, JobRunner, type ManagedJob } from "./jobs.ts";
-import { EditError } from "./model.ts";
+import type { DownloadProgress } from "./prepare.ts";
+import { EditError, presetsDoc } from "./model.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
 import { declaredAuthor } from "./project.ts";
@@ -58,12 +61,10 @@ function canonicalPath(p: string): string {
 }
 // the signal is the call's own (see registerTool in buildServer); `extra` is typed optional only because the SDK calls a tool without an inputSchema with one argument
 const wrap = <A>(f: (a: A, signal: AbortSignal) => any) => async (a: A, extra?: { signal: AbortSignal }) => { try { return ok(await f(a, extra!.signal)); } catch (e) { return fail(e); } };
-const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
-const image = (path: string): Content => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: own(MIME, path.split(".").pop()!.toLowerCase()) ?? "image/png" });
+const image = (path: string): Content => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: own(IMAGE_MIME, extname(path).toLowerCase()) ?? "image/png" });
 /** view_image serves picture files only, within MAX_VIEW_IMAGE_BYTES, and inside lockedRoot when locked. */
 function viewable(path: string, lockedRoot: string | null) {
-  const ext = path.split(".").pop()!.toLowerCase();
-  if (!own(MIME, ext)) throw new EditError(`not an image file: ${path}`, "bad_request", `view_image shows ${Object.keys(MIME).join(", ")} files`);
+  if (!own(IMAGE_MIME, extname(path).toLowerCase())) throw new EditError(`not an image file: ${path}`, "bad_request", `view_image shows ${Object.keys(IMAGE_MIME).join(", ")} files`);
   if (lockedRoot) checkInside(lockedRoot, path, "view_image path");
   const st = statSync(path, { throwIfNoEntry: false });
   if (!st?.isFile()) throw new EditError(`no image file at ${path}`, "not_found", "pass the path of a file that exists, e.g. a render's contact_sheet");
@@ -152,8 +153,8 @@ export function buildServer() {
   s.registerTool("timeline_schema", { description: "The timeline JSON format (fields per clip type, units, enums)." }, wrap(() => api.schema()));
 
   s.registerTool("create_project", {
-    description: "Create a project folder and make it current; it starts at revision 0, which the result returns (your first apply_ops passes it). preset: reels|tiktok|shorts (1080x1920), youtube (1920x1080), square, portrait, 4k, 720p.",
-    inputSchema: { path: z.string(), preset: z.string().default("reels"), width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().default(30), name: z.string().optional() },
+    description: `Create a project folder and make it current; it starts at revision 0, which the result returns (your first apply_ops passes it). preset: ${presetsDoc()}.`,
+    inputSchema: { path: z.string(), preset: z.string().default("reels"), width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().optional(), name: z.string().optional() },
   }, wrap((a) => { requireUnlocked("create_project"); const r = api.create(a.path, { preset: a.preset, width: a.width, height: a.height, fps: a.fps, name: a.name }); state.project = r.project; return r; }));
   s.registerTool("open_project", { description: "Select an existing project folder and return its summary.", inputSchema: { path: z.string() } },
     wrap(async (a) => { requireUnlocked("open_project"); const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
@@ -178,19 +179,19 @@ export function buildServer() {
   }, async (a, { signal }) => { try { const r = await api.scopes(proj(a.project), a.t, { signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("contact_sheet", {
     description: "Grid of timestamped frames across the timeline (no full render). Default 12 evenly spaced; or times=[...] / every=1.",
-    inputSchema: { project: P, times: z.array(TIME).max(64).optional(), every: z.number().gt(0).optional(), count: z.number().int().min(1).max(64).default(12), cols: z.number().int().default(4), guides: z.boolean().default(false) },
+    inputSchema: { project: P, times: z.array(TIME).max(64).optional(), every: z.number().gt(0).optional(), count: z.number().int().min(1).max(64).optional(), cols: z.number().int().optional(), guides: z.boolean().default(false) },
   }, async (a) => { try { const r = await api.sheet(proj(a.project), { times: a.times, every: a.every, count: a.count, cols: a.cols, guides: a.guides, tileWidth: 300 }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("audio_check", {
     description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice. source=<file> inspects a media file instead.",
-    inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().default(1) },
+    inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().optional() },
   }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: confine(a.source, "audio_check source"), spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("motion_strip", {
     description: "Judge transitions/animations: rows of `frames` consecutive timestamped frames. Default one row per transition (with pad s either side); start/end inspect any range instead (e.g. a text's enter animation).",
-    inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().default(10), pad: z.number().default(0.15) },
+    inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().optional(), pad: z.number().optional() },
   }, async (a) => { try { const r = await api.motion(proj(a.project), { start: a.start, end: a.end, frames: a.frames, pad: a.pad }); return { content: [...r.images.map(image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("review", {
     description: "Editorial lint before rendering: findings with times for text outside the safe area / under 9:16 app UI, text too short to read (chars/s), shots too short/long, cuts off the beat (beats='music' analyses music tracks, or a list of seconds; default: markers named 'beat*'), black frames, text or captions covering a face (text_over_face; read from a cached subject analysis: analyze_subject or auto_reframe; checked.faces lists the clips it could not check), plus validation warnings (e.g. clips past their media). Fix, then run again.",
-    inputSchema: { project: P, beats: z.union([z.literal("music"), z.array(z.number())]).optional(), min_shot: z.number().default(0.4), max_shot: z.number().optional(), cps: z.number().default(15), black_frames: z.boolean().default(true) },
+    inputSchema: { project: P, beats: z.union([z.literal("music"), z.array(z.number())]).optional(), min_shot: z.number().optional(), max_shot: z.number().optional(), cps: z.number().optional(), black_frames: z.boolean().optional() },
   }, wrap((a, signal) => api.review(proj(a.project), { beats: a.beats, minShot: a.min_shot, maxShot: a.max_shot, cps: a.cps, black: a.black_frames, signal })));
 
   const noJob = (id: string) => ({ content: [text({ ok: false, error: new EditError(`no job ${id}`, "not_found", `jobs live in the server process: they are lost when it restarts, and only the newest ${JOBS_KEPT} finished ones are kept; a finished render's output file stays where it was written; re-run prepare (cached, idempotent) or render`).toJSON() })], isError: true });
@@ -212,7 +213,7 @@ export function buildServer() {
     return jobReply(m);
   };
   /** background job (render, prepare): progress 0..1, polled with render_status; `ctl` aborts it (cancel_job, shutdown) */
-  const startJob = (kind: string, project: string, run: (progress: (d: number, n: number, download?: { model: string; bytes: number; total_bytes: number }) => void, signal: AbortSignal) => Promise<unknown>) =>
+  const startJob = (kind: string, project: string, run: (progress: (d: number, n: number, download?: DownloadProgress) => void, signal: AbortSignal) => Promise<unknown>) =>
     runner.start({
       kind, extra: { project }, run,
       onError: (j) => {
@@ -220,8 +221,8 @@ export function buildServer() {
       },
     }).record.id;
   s.registerTool("render", {
-    description: "Export by extension: .mp4 (H.264, codec=hevc for H.265), .mov (ProRes; codec=prores_4444 keeps alpha with a transparent background), .webm (VP9, alpha ok), .mkv, .gif, or audio only (.wav/.mp3/.m4a/.flac), or one still frame at start as .png/.webp (alpha kept with a transparent background; webp lossless at quality=high; no end, sheet or loudness). draft=true: half size + hardware encode (fast check). start/end render a section. Waits up to wait_seconds, else returns job_id for render_status. Result includes has_audio, contact_sheet (a file in previews/), loudness and qa (the written file against what was asked: missing_audio, size/fps/duration mismatch, frozen_picture while a video clip plays) - check them. A timeline with no audible clip gets no audio track: has_audio false, a warning, no loudness. For a Final Cut / Resolve project file use export_timeline. Keep wait_seconds below your client's request timeout: cancelling the call while it waits stops the render; once job_id is returned the render runs on, and cancel_job stops it.",
-    inputSchema: { project: P, output: z.string().optional(), start: z.number().default(0), end: z.number().optional(), draft: z.boolean().default(false), quality: z.enum(["draft", "standard", "high"]).default("standard"), scale: SCALE.default(1), fast: z.boolean().optional().describe("hardware encode (default: on for draft, off otherwise)"), codec: z.enum(["auto", "h264", "hevc", "prores", "prores_4444", "vp9"]).default("auto"), alpha: z.boolean().optional().describe("keep transparency (default: on when background is transparent and the codec supports it)"), subtitles: z.boolean().default(false).describe("also embed the captions clips as a soft subtitle track (.mp4/.mov mov_text, .mkv srt, .webm webvtt)"), wait_seconds: z.number().default(55) },
+    description: `Export by extension: ${videoFormatsDoc()}, ${GIF}, or audio only (${Object.keys(AUDIO_FORMATS).join("/")}), or one still frame at start as ${STILL_FORMATS.join("/")} (alpha kept with a transparent background; webp lossless at quality=high; no end, sheet or loudness). draft=true: half size + hardware encode (fast check). start/end render a section. Waits up to wait_seconds, else returns job_id for render_status. Result includes has_audio, contact_sheet (a file in previews/), loudness and qa (the written file against what was asked: missing_audio, size/fps/duration mismatch, frozen_picture while a video clip plays) - check them. A timeline with no audible clip gets no audio track: has_audio false, a warning, no loudness. For a Final Cut / Resolve project file use export_timeline. Keep wait_seconds below your client's request timeout: cancelling the call while it waits stops the render; once job_id is returned the render runs on, and cancel_job stops it.`,
+    inputSchema: { project: P, output: z.string().optional(), start: z.number().optional(), end: z.number().optional(), draft: z.boolean().default(false), quality: z.enum(QUALITIES).optional(), scale: SCALE.optional(), fast: z.boolean().optional().describe("hardware encode (default: on for draft, off otherwise)"), codec: z.enum(CODEC_NAMES).optional(), alpha: z.boolean().optional().describe("keep transparency (default: on when background is transparent and the codec supports it)"), subtitles: z.boolean().default(false).describe(`also embed the captions clips as a soft subtitle track (${subtitlesDoc()})`), wait_seconds: z.number().default(55) },
   }, async (a, { signal }) => {
     let project: string, output: string | undefined;
     try { project = proj(a.project); output = confine(a.output, "render output"); } catch (e) { return fail(e); }
@@ -243,11 +244,11 @@ export function buildServer() {
   }, wrap((a) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than }) : api.cache.info(proj(a.project)))));
   s.registerTool("export_timeline", {
     description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
-    inputSchema: { project: P, format: z.enum(["fcpxml", "otio"]).optional().describe("default: from the output extension (.fcpxml, .otio); fcpxml when there is no output"), output: z.string().optional() },
+    inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional() },
   }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") })));
   s.registerTool("export_captions", {
-    description: "Write the captions clips as a subtitle file (.srt or .vtt) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.",
-    inputSchema: { project: P, output: z.string().optional().describe(".srt or .vtt path"), format: z.enum(["srt", "vtt"]).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
+    description: `Write the captions clips as a subtitle file (${extsOf(SUB_FORMATS, " or ")}) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.`,
+    inputSchema: { project: P, output: z.string().optional().describe(`${extsOf(SUB_FORMATS, " or ")} path`), format: z.enum(SUB_NAMES).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
   }, wrap((a) => api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids })));
   s.registerTool("render_status", { description: "Status/result of a background job: render or prepare (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
@@ -264,21 +265,21 @@ export function buildServer() {
 
   s.registerTool("probe_media", { description: "Duration, size, fps, audio, alpha of a media file (video/image/audio/Lottie).", inputSchema: { path: z.string() } }, wrap((a) => api.probe(a.path)));
   s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
-    wrap(async (a, signal) => { const r: any = await api.analyze.beats(a.path, signal); if (r.beats.length > a.max_beats) { r.beats = r.beats.slice(0, a.max_beats); r.truncated = true; } return r; }));
-  s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().default(0.3) } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
-  s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().default(-35), min_silence: z.number().default(0.4) } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));
+    wrap(async (a, signal) => api.cutBeats(await api.analyze.beats(a.path, signal), a.max_beats)));
+  s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().optional() } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
+  s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().optional(), min_silence: z.number().optional() } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));
   s.registerTool("measure_loudness", { description: "EBU R128 integrated loudness (LUFS), range and true peak.", inputSchema: { path: z.string() } }, wrap((a, signal) => api.analyze.loudness(a.path, signal)));
-  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().default(6), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project)));
+  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().optional(), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project)));
   s.registerTool("transcribe", { description: "Word-level transcript (needs whisper.cpp + AGENTCUT_WHISPER_MODEL, or openai-whisper). model: a ggml model file (whisper.cpp) or a model name (openai-whisper), instead of AGENTCUT_WHISPER_MODEL. start/end (seconds of the media; start defaults to 0, end to the media end) transcribe only that stretch: pass the speech only, since whisper may invent text over a long music-only stretch; word times stay in media seconds, within start/end. Silences are left out before whisper (skipped_leading = seconds left out at the start); a music lead-in is not silence and still needs start.",
     inputSchema: { path: z.string(), language: z.string().optional(), model: z.string().optional(), start: TIME.optional(), end: TIME.optional() } }, wrap((a, signal) => api.analyze.transcribe(a.path, a.language, a.model, a.start, a.end, signal)));
   s.registerTool("tts", { description: "Text-to-speech into an audio file (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>'; see list_voices). rate: words/min. The output may not replace the project's own files. Returns path, duration and each sentence's [start, end]. To put speech on the timeline use op add_voiceover.",
     inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, confine(a.output, "tts output"), a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal)));
-  s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().default("") } }, wrap((a) => api.fonts(a.query)));
+  s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().optional() } }, wrap((a) => api.fonts(a.query)));
   s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a) => api.voices(a.lang)));
   s.registerTool("report_feedback", {
     description: `Tell the AgentCut maintainers what to improve. ${FEEDBACK_GUIDE} Returns the note id (merged=true if someone reported it before).`,
     inputSchema: {
-      kind: z.enum(KINDS).describe("bug | missing_feature | friction | performance | docs | idea | praise"),
+      kind: z.enum(FEEDBACK_KINDS),
       title: z.string().describe("one line, e.g. 'no op to detach audio from a video clip'"),
       details: z.string().optional().describe("what you tried, what happened, what you expected"),
       area: z.string().optional().describe("op/tool/feature involved, e.g. add_captions, render, fonts"),

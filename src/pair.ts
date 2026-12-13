@@ -1,11 +1,22 @@
-// Which clip a transition plays from. A leaf module: model.ts, render.ts, inspect.ts, ops.ts and the page share it.
+// Which clip a transition plays from. A leaf module (it reads only clip-types.ts): layout.ts, render.ts, inspect.ts, ops.ts and the page share it.
 // On a magnetic track the clips play in list order, so the clip before in the list. On any other track the list order is the draw order (later on top)
 // and says nothing about time: the clip a transition plays from is the one being drawn where the incoming clip starts.
 
-export interface PairTrack<C> { magnetic?: boolean; clips: C[] }
-export interface PairOps<C> { start: (c: C) => number; end: (c: C) => number; drawn: (c: C) => boolean }
+import { drawn } from "./clip-types.ts";
+
+interface PairTrack<C> { magnetic?: boolean; clips: C[] }
+interface PairOps<C> { start: (c: C) => number; end: (c: C) => number; drawn: (c: C) => boolean }
+/** PairOps from a clip's start and length: a transition pairs only with clips the renderer draws (clip-types.ts drawn). */
+export const pairOps = <C extends { type: string; enabled?: boolean }>(start: (c: C) => number, dur: (c: C) => number): PairOps<C> =>
+  ({ start, end: (c) => start(c) + dur(c), drawn: (c) => drawn(c) });
 
 const EPS = 1e-6;
+
+/** A transition's length when its spec names none, seconds. */
+export const TRANSITION_SECONDS = 0.5;
+/** The seconds a transition of spec length `len` plays into a clip of length `dur` from one of length `fromDur`: never longer than either clip. Render, the magnetic
+ *  layout, motion strips and review use it, so what they measure is what plays. */
+export const transitionSpan = (len: number, dur: number, fromDur: number) => Math.min(len, dur, fromDur);
 
 /** The clip the transition into clips[i] plays from, or null when none does. Magnetic: the clip before in the list, whatever it is (a gap too: the
  *  storyline overlaps the two, and the renderer blends only drawn layers).

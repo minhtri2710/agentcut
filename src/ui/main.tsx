@@ -7,7 +7,8 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2 } from "lucide-react";
 import { hist } from "./history.ts";
-import { getLang, setLang, t, type Lang } from "./i18n.ts";
+import { getLang, setLang, t, type Key, type Lang } from "./i18n.ts";
+import type { LibraryKind } from "../library-kinds.ts";
 import { Frame, ico, LangSwitch } from "./kit.tsx";
 import { Side } from "./inspector.tsx";
 import { onJobEvent, startPrepare, startRender, startSheet } from "./jobs.ts";
@@ -79,13 +80,13 @@ function Consent() {
 
 /** The left panel: CapCut's tool strip (an icon over its name) and the tool's panel. The library's kinds are tools of their own, as in CapCut
  *  (Text, Effects, Transitions, Filters, Captions); `lib` is the library kind the panel shows. */
+const LIB_TABS: Record<LibraryKind, { label: Key; icon: typeof Type }> = {
+  text: { label: "railText", icon: Type }, effect: { label: "railEffects", icon: Sparkles }, transition: { label: "railTransitions", icon: ArrowLeftRight },
+  look: { label: "railFilters", icon: SwatchBook }, caption: { label: "railCaptions", icon: Captions },
+};
 const TABS = [
   { id: "media", label: () => t("media"), icon: Images, body: Media },
-  { id: "lib-text", label: () => t("railText"), icon: Type, body: () => <Library only={["text"]} /> },
-  { id: "lib-effect", label: () => t("railEffects"), icon: Sparkles, body: () => <Library only={["effect"]} /> },
-  { id: "lib-transition", label: () => t("railTransitions"), icon: ArrowLeftRight, body: () => <Library only={["transition"]} /> },
-  { id: "lib-look", label: () => t("railFilters"), icon: SwatchBook, body: () => <Library only={["look"]} /> },
-  { id: "lib-caption", label: () => t("railCaptions"), icon: Captions, body: () => <Library only={["caption"]} /> },
+  ...(Object.entries(LIB_TABS) as [LibraryKind, (typeof LIB_TABS)[LibraryKind]][]).map(([kind, x]) => ({ id: "lib-" + kind, label: () => t(x.label), icon: x.icon, body: () => <Library only={[kind]} /> })),
   { id: "templates", label: () => t("railTemplates"), icon: LayoutTemplate, body: () => <Library only={[]} templates /> },
   { id: "transcript", label: () => t("transcript"), icon: AudioLines, body: Transcript },
   { id: "chat", label: () => t("railAgent"), icon: Bot, body: Chat },

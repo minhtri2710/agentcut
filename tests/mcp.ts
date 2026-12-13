@@ -2,15 +2,14 @@
 // Run: bun tests/mcp.ts
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, join, resolve, sep } from "node:path";
+import { delimiter, join, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, removeTmp } from "./harness.ts";
+import { check, failures, isAlive, makeTmp, MCP_TS, removeTmp, SRC_CLI, until } from "./harness.ts";
 
-const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, resolve(import.meta.dir, "../src/mcp.ts")];
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-mcp-"));
+const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, MCP_TS];
+const tmp = makeTmp("mcp");
 const env = { ...(process.env as Record<string, string>), AGENTCUT_HOME: join(tmp, "home"), AGENTCUT_CACHE: join(tmp, "cache") }; // isolated feedback store + cache
 spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4", "-pix_fmt", "yuv420p", join(tmp, "a.mp4")]);
 spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "gradients=size=800x800", "-frames:v", "1", join(tmp, "p.png")]);
@@ -132,7 +131,7 @@ else {
   writeFake(uv2, `(await import("node:fs")).writeFileSync(${JSON.stringify(uv2Ran)}, ""); process.exit(1);\n`);
   const fetched = () => { try { return readFileSync(fetchLog, "utf8").split("\n").filter(Boolean); } catch { return []; } };
   const c2 = new Client({ name: "agentcut-test-2", version: "1" });
-  await c2.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", stub, resolve(import.meta.dir, "../src/mcp.ts")], env: { ...env, AGENTCUT_UV: uv2 } }));
+  await c2.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", stub, MCP_TS], env: { ...env, AGENTCUT_UV: uv2 } }));
   const call2 = callOn(c2);
   const D = join(tmp, "dl");
   await call2("create_project", { path: D, preset: "reels" });
@@ -307,12 +306,9 @@ if (args.join(" ").includes(${JSON.stringify(key)})) await hold(${JSON.stringify
 ${passThrough(real)}`);
   const stallEnv = { ...env, PATH: bin + delimiter + process.env.PATH, AGENTCUT_WHISPER_MODEL: join(tmp, "fake.bin") }; // an engine and a model, so a transcription reaches its extraction (the engine is never started)
   fakeBin(bin, "whisper-cli", "process.exit(0);");
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const until = async (cond: () => unknown, ms: number) => { const t = performance.now(); for (;;) { const ok = !!cond(); if (ok || performance.now() - t >= ms) return ok; await sleep(25); } };
   const waitPid = async () => { await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 0, 10_000); return existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) || 0 : 0; };
   // the stand-in sleeps 60 s, so a child gone within 5 s shows the server stopped it
-  const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !alive(pid), 5000)); if (pid > 0 && alive(pid)) process.kill(pid, "SIGKILL"); return ok; };
+  const stopped = async (pid: number) => { const ok = pid > 0 && (await until(() => !isAlive(pid), 5000)); if (pid > 0 && isAlive(pid)) process.kill(pid, "SIGKILL"); return ok; };
   // transcribe, analyze_silence, tts and apply_ops add_captions transcribe= reach ffmpeg first: tts through a stand-in speech engine that writes talk.wav
   const [speaker, outFlag] = process.platform === "darwin" ? ["say", "-o"] : process.platform === "win32" ? ["powershell", ""] : ["espeak-ng", "-w"];
   fakeBin(bin, speaker, `${ARGS}const out = process.env.AGENTCUT_SAPI_OUT || after(${JSON.stringify(outFlag)});
@@ -456,7 +452,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
     delete e.AGENTCUT_PROJECT;
     if (project !== undefined) e.AGENTCUT_PROJECT = project;
-    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) {
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [...SRC_CLI, "mcp"]]] as const) {
       const r = spawnSync(launch[0], launch.slice(1), { input: "", encoding: "utf8", timeout: 20_000, env: e });
       check(`AGENTCUT_LOCK_PROJECT=1 with AGENTCUT_PROJECT ${project === undefined ? "unset" : "empty"}: ${how} refuses to start, exit 2, the reason on stderr and stdout (the protocol stream) empty`, r.status === 2 && /AGENTCUT_PROJECT/.test(r.stderr) && r.stdout === "", { status: r.status, signal: r.signal, err: r.stderr.slice(-300), out: r.stdout.slice(0, 200) });
     }
@@ -467,7 +463,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     spawnSync("mkfifo", [fifo]);
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };
     delete e.AGENTCUT_PROJECT;
-    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "mcp"]]] as const) for (const reads of [true, false]) {
+    for (const [how, launch] of [["mcp server", cmd], ["agentcut mcp", [...SRC_CLI, "mcp"]]] as const) for (const reads of [true, false]) {
       const rfd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK), wfd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
       for (;;) try { writeSync(wfd, Buffer.alloc(4096, 120)); } catch { break; }
       const ch = spawn(launch[0], launch.slice(1), { stdio: ["pipe", "pipe", wfd], env: e });

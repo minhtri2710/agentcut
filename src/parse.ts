@@ -1,4 +1,4 @@
-// Leaf module for EditError, time parsing, and animation specs (shared by model.ts and anim.ts without a cycle).
+// Leaf module for EditError, number and time parsing, and animation specs (shared by model.ts and anim.ts without a cycle; the page reads it through audiofx.ts and color.ts).
 import { timeValue } from "./time-parse.ts";
 
 export type Dict = Record<string, any>;
@@ -13,6 +13,8 @@ export class EditError extends Error {
     return d;
   }
 }
+
+export const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
 export function parseTime(v: unknown, field = "time"): number {
   const n = timeValue(v);

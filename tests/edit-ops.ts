@@ -1,20 +1,20 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, failures, ff, removeTmp } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, makeTmp, probeValue, removeTmp } from "./harness.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-editops-"));
+const tmp = makeTmp("editops");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the api
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const api = await import("./author-api.ts");
 // most rows here are about ops, not concurrency: a write reads the project's revision (info) and applies at it. The rows about revisions, conflicts and the history
 // (authors, undo, redo, the replace_timeline block, the empty batch) pass theirs by hand.
 const { applyOps } = await import("../src/ops.ts");
-const { PAIR, playsFrom } = await import("../src/model.ts");
+const { PAIR } = await import("../src/model.ts");
+const { playsFrom } = await import("../src/pair.ts");
 const { newTimeline, validate, resolve, canLoop, parseColor, totalDuration } = await import("../src/model.ts");
 
 const t0 = performance.now();
@@ -56,7 +56,7 @@ async function fails(o: any, code: string, name: string) {
   catch (e: any) { check(name, e.code === code && !!e.hint, { code: e.code, message: e.message, hint: e.hint }); }
 }
 const tl = async () => (await api.info(P, "json")).timeline;
-const clip = async (id: string) => (await tl()).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+const clip = (id: string) => clipOf(P, id);
 
 await apply([
   { op: "add_clip", track: "main", src: join(m, "a.mp4"), in: 1, duration: 3 },   // vid1 0..3
@@ -1327,6 +1327,14 @@ console.log("track lock");
   check("  update_track (volume, or locked false) and remove_track pass; after unlocking the clip can be edited",
     await codeOf([{ op: "update_track", id: "overlay", set: { volume: 0.5 } }]) === "ok" && await codeOf([{ op: "update_track", id: "overlay", set: { locked: false } }, { op: "update_clip", id: "ov", set: { opacity: 0.5 } }]) === "ok"
     && await codeOf([{ op: "remove_track", id: "overlay" }]) === "ok");
+  { // add_track saves every track field it accepts, locked included, and the new track then refuses clips
+    const fields = { name: "L", magnetic: false, role: "titles", duck: -6, volume: 0.5, muted: true, hidden: true, locked: true, pan: -0.5 };
+    const [t3] = await applyOps(null as any, await mk(), [{ op: "add_track", id: "lk", kind: "video", above: "overlay", ...fields }]);
+    const lk: any = t3.tracks.find((tr: any) => tr.id === "lk");
+    check("  add_track saves every track field it is given, locked included", Object.entries(fields).every(([k, v]) => lk[k] === v) && lk.clips.length === 0, lk);
+    const onNew = await codeOf([{ op: "add_track", id: "lk", kind: "video", locked: true }, { op: "add_clip", track: "lk", asset: "v", at: 0, duration: 1 }]);
+    check("  a track added locked refuses clips (locked)", onNew === "locked", onNew);
+  }
   { // replace_timeline that keeps the track but drops its lock cannot change its clips in the same call
     const t0 = await mk(), alt: any = structuredClone(t0), ov = alt.tracks.find((tr: any) => tr.id === "overlay");
     delete ov.locked; ov.clips[0].opacity = 0.5;
@@ -2058,7 +2066,7 @@ console.log("empty batch, source-length wording, sub-frame clips, odd canvas dra
     check(`a clip of exactly one frame made by add_clip at ${fps} fps does not warn`, !v.issues.some((i: any) => /shorter than one frame/.test(i.message)), v.issues);
   }
 
-  const dims = (f: string) => { const r = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", f], { encoding: "utf8" }); return r.stdout.trim(); };
+  const dims = (f: string) => probeValue(f, "stream=width,height", { stream: "v:0" });
   for (const [name, W, H, full, draft] of [["odd", 1081, 1921, "1082,1922", "540,960"], ["even", 1080, 1920, "1080,1920", "540,960"]] as const) {
     const D = join(tmp, `${name}-canvas`);
     api.create(D, { width: W, height: H, fps: 30 });
@@ -2297,7 +2305,7 @@ console.log("a video whose sound outlasts its picture");
   }
 }
 
-console.log("update_clip speed keeps the source a clip plays; ripple_delete is remove_clip");
+console.log("update_clip speed keeps the source a clip plays; remove_clip closes the gap it leaves");
 {
   const at = (t: any, id: string) => (t.tracks ?? []).flatMap((tr: any) => tr.clips).find((c: any) => c.id === id);
   const base = async (ops: any[] = []) => {
@@ -2368,11 +2376,11 @@ console.log("update_clip speed keeps the source a clip plays; ripple_delete is r
   const [p2, p3] = ["aud2", "aud3"].map((id) => at(pieces3, id));
   check("a picture that keeps its length at a new speed: a detached piece whose own length scales scales its keyframes and fades; the piece that ends with the picture keeps its own",
     near(p2?.offset, 1) && near(p2?.duration, 2) && JSON.stringify(p2?.keyframes) === JSON.stringify({ volume: [[0, 1], [1.5, 0.5]] }) && p2?.fade_out === 1 && p3?.fade_out === 1, { p2, p3 });
-  const del = async (name: string) => applyOps(null as any, await base([{ op: "add_clip", track: "o1", asset: "av", id: "a", at: 0, duration: 1 }, { op: "add_clip", track: "o1", asset: "av", id: "b", at: 2, duration: 1 }]),
-    [{ op: name, id: "cut" }, { op: name, id: "a", ripple: true }]).catch((e) => [e, e]);
-  const [rt, rr] = await del("remove_clip"), [dt, dr] = await del("ripple_delete");
-  check("ripple_delete runs remove_clip: the same timeline and results, on a magnetic track and with ripple=true on another",
-    JSON.stringify(dt) === JSON.stringify(rt) && JSON.stringify(dr) === JSON.stringify(rr) && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1), dr);
+  const [rt, rr] = await applyOps(null as any, await base([{ op: "add_clip", track: "o1", asset: "av", id: "a", at: 0, duration: 1 }, { op: "add_clip", track: "o1", asset: "av", id: "b", at: 2, duration: 1 }]),
+    [{ op: "remove_clip", id: "cut" }, { op: "remove_clip", id: "a", ripple: true }]);
+  check("remove_clip closes the gap on a magnetic track, and with ripple=true on another: the clips after move back by the removed length",
+    !at(rt, "cut") && !at(rt, "a") && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1)
+    && JSON.stringify(rr.map((r: any) => [r.op, r.removed])) === JSON.stringify([["remove_clip", "cut"], ["remove_clip", "a"]]), rr);
 }
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);

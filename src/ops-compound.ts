@@ -1,7 +1,7 @@
 // Compound clips (Final Cut "compound clip" / CapCut "group"): make_compound, expand_compound.
 import {
-  allClips, type Clip, clipDur, clipEnd, clipStart, EditError, fieldsFor, findClip, hasSourceTime, isRetimed, iterClips, newId, normAnim, parseTime, resolve, round6,
-  type Timeline, type Track, unfollow,
+  allClips, type Clip, clipDur, clipEnd, clipStart, EditError, fieldsFor, findClip, hasSourceTime, isRetimed, iterClips, newId, parseTime, resolve, round6,
+  type Timeline, type Track, transitionOf, unfollow,
   reposition,
 } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
@@ -22,7 +22,7 @@ const gap = (d: number): Clip => ({ id: "", type: "gap", duration: round6(Math.m
 
 /** Pin a magnetic clip's transition to its resolved overlap td, so a neighbour with another duration cannot move it. */
 function pin(c: Clip | undefined, td: number) {
-  const spec = c?.transition ? normAnim(c.transition, 0.5) : null;
+  const spec = transitionOf(c);
   if (!c || !spec) return;
   if (td < EPS) delete c.transition;
   else if (Math.abs(spec.duration - td) > EPS) c.transition = { ...spec, duration: round6(td) };
@@ -42,7 +42,7 @@ function trim(n: Clip, head: number, tail: number, compound: string) {
 }
 
 export function registerCompoundOps(h: OpHelpers) {
-  const fillGaps = (tl: Timeline, gaps: Clip[]) => gaps.map((g) => (g.id = newId(tl, "gap")));
+  const fillGaps = (tl: Timeline, gaps: Clip[]) => gaps.map((g) => (g.id = newId(tl, h.PREFIX.gap)));
 
   /** the clips (and gaps) expand_compound stamped with `group.id === from`, on the group's home track first (the first id picks the compound's track) */
   const stampedIds = (tl: Timeline, from: string): { ids: string[]; name?: string; parent?: Clip } => {
@@ -84,7 +84,7 @@ export function registerCompoundOps(h: OpHelpers) {
       const home = findClip(tl, ids[0])[0];
       if (a.id && (tl.tracks.some((t) => t.id === a.id) || [...allClips(tl.tracks)].some((c) => c.id === a.id))) throw new EditError(`id '${a.id}' already exists`, "exists");
       const s0 = Math.min(...picked.map(clipStart)), e0 = Math.max(...picked.map(clipEnd));
-      const cmp: Clip = { id: a.id || newId(tl, "cmp"), type: "compound", ...(a.name ? { name: a.name } : {}), duration: round6(e0 - s0), tracks: [] };
+      const cmp: Clip = { id: a.id || newId(tl, h.PREFIX.compound), type: "compound", ...(a.name ? { name: a.name } : {}), duration: round6(e0 - s0), tracks: [] };
       if (regroup?.parent) cmp.group = structuredClone(regroup.parent);
       const gaps: Clip[] = [], lost: string[] = [], unlinked: string[] = [];
       for (const tr of tl.tracks) {
@@ -115,7 +115,7 @@ export function registerCompoundOps(h: OpHelpers) {
             throw new EditError(`the selection spans ${s0.toFixed(2)}–${e0.toFixed(2)}s but its clips on magnetic track '${tr.id}' span ${sIn.toFixed(2)}–${eOut.toFixed(2)}s`,
               "out_of_span", `on a storyline the compound replaces those clips exactly: only add clips inside ${sIn.toFixed(2)}–${eOut.toFixed(2)}s, or list a clip on a non-magnetic track first`);
           rep = cmp;
-          if (first.transition && prevEnd - sIn > EPS) { cmp.transition = { ...normAnim(first.transition, 0.5)!, duration: round6(prevEnd - sIn) }; lost.splice(lost.indexOf(first.id), 1); }
+          if (first.transition && prevEnd - sIn > EPS) { cmp.transition = { ...transitionOf(first)!, duration: round6(prevEnd - sIn) }; lost.splice(lost.indexOf(first.id), 1); }
         } else gaps.push((rep = gap(eOut - prevEnd)));
         tr.clips.splice(i0, idx.length, rep);
       }

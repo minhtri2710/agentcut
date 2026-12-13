@@ -1,27 +1,25 @@
 // End-to-end smoke test: generates synthetic media, exercises every op + template + export format through the CLI.
 // Run: bun tests/smoke.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
-import { check, failures, ff, removeTmp } from "./harness.ts";
+import { check, cliEnv, failures, ff, makeTmp, removeTmp, runCli, sleep, SRC_CLI } from "./harness.ts";
 
-const CLI = process.env.AGENTCUT_BIN ? [process.env.AGENTCUT_BIN] : [process.execPath, resolve(import.meta.dir, "../src/cli.ts")];
+const CLI = process.env.AGENTCUT_BIN ? [process.env.AGENTCUT_BIN] : SRC_CLI;
 const t0 = performance.now();
 
 function cli(args: (string | number)[], o: { ok?: boolean; cwd?: string; env?: Record<string, string>; anon?: boolean } = {}): any {
-  const { AGENTCUT_AUTHOR: _inherited, ...inherited } = process.env; // a variable of the runner never decides who an edit is by; the test declares its own name unless anon
-  const r = spawnSync(CLI[0], [...CLI.slice(1), ...args.map(String)], { encoding: "utf8", cwd: o.cwd, env: { ...inherited, ...(o.anon ? {} : { AGENTCUT_AUTHOR: "smoke" }), AGENTCUT_DEBUG: "1", ...o.env } });
-  let out: any;
-  try { out = JSON.parse(r.stdout); } catch { throw new Error(`non-JSON output for ${args.join(" ")}: ${r.stdout.slice(0, 300)} ${r.stderr.slice(-800)}`); }
+  const r = runCli(args, { cmd: CLI, cwd: o.cwd, author: o.anon ? undefined : "smoke", env: { AGENTCUT_DEBUG: "1", ...o.env } }), out = r.json;
+  if (out === undefined) throw new Error(`non-JSON output for ${args.join(" ")}: ${r.stdout.slice(0, 300)} ${r.stderr.slice(-800)}`);
   if ((o.ok ?? true) && !out.ok) throw new Error(`${args.join(" ")} failed: ${JSON.stringify(out).slice(0, 900)}`);
   return out;
 }
 // most rows are about edits, not concurrency: a write reads the project's revision (info, in the same folder) and passes it. The rows about revisions pass theirs by hand.
 const cliLatest = (args: (string | number)[], o: Parameters<typeof cli>[1] = {}) => cli([...args, "--revision", cli(["info"], { cwd: o.cwd }).revision], o);
 
-const tmp = mkdtempSync(join(tmpdir(), "agentcut-smoke-"));
+const tmp = makeTmp("smoke");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store (inherited by every CLI call)
 process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
 const m = join(tmp, "media");
@@ -366,9 +364,8 @@ cli(["render", "-o", "renders/master.mov", "--end", "1", "--no-sheet", "--quiet"
 cli(["render", "-o", "renders/fast.mp4", "--end", "2", "--fast", "--no-sheet", "--quiet"], C);
 for (const f of ["full.mp4", "part.webm", "clip.gif", "master.mov", "fast.mp4"]) check(`export ${f}`, statSync(join(P, "renders", f)).size > 1000);
 { // progress lines go to stderr: a client that closes its stderr reader (it reads only the JSON) still gets the result, and the CLI exits 0
-  const { AGENTCUT_AUTHOR: _inherited, ...env } = process.env;
   const r = await new Promise<{ code: number | null; out: string }>((done) => {
-    const ch = spawn(CLI[0], [...CLI.slice(1), "render", "-o", "renders/progress.mp4", "--end", "2", "--draft", "--no-sheet", "--workers", "1"], { cwd: P, env: { ...env, AGENTCUT_AUTHOR: "smoke" }, stdio: ["ignore", "pipe", "pipe"] });
+    const ch = spawn(CLI[0], [...CLI.slice(1), "render", "-o", "renders/progress.mp4", "--end", "2", "--draft", "--no-sheet", "--workers", "1"], { cwd: P, env: cliEnv("smoke"), stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     ch.stdout!.on("data", (d) => { out += d; });
     ch.stderr!.destroy();
@@ -444,15 +441,15 @@ check("a failed validate is not an error event: no error row for validate and no
   } finally { process.env.AGENTCUT_HOME = real; }
 }
 {
-  // repeated misses in an empty store: an unsupported format gets advice a format can take; a guessed name keeps the alias advice
+  // repeated misses in an empty store: an unsupported format gets advice a format can take; a guessed name gets the rename advice
   const FB = await import("../src/feedback.ts");
   const real = process.env.AGENTCUT_HOME;
   process.env.AGENTCUT_HOME = join(tmp, "home-formats");
   try {
     for (let i = 0; i < 2; i++) { cli(["export", "-o", "x.mp4"], { ok: false, cwd: P }); cliLatest(["op", "updat_clip", "id=vid1"], { ok: false, cwd: P }); }
     const rec = FB.summary().recommendations.map((r) => r.text);
-    check("feedback: a repeated format miss is not told to add an alias; a repeated name miss is",
-      rec.some((t) => /interchange format '\.mp4'/.test(t) && /supported/.test(t) && !/alias/.test(t)) && rec.some((t) => /'updat_clip'/.test(t) && /alias/.test(t)), rec);
+    check("feedback: a repeated format miss is not told to rename; a repeated name miss is",
+      rec.some((t) => /interchange format '\.mp4'/.test(t) && /supported/.test(t) && !/rename/.test(t)) && rec.some((t) => /'updat_clip'/.test(t) && /rename/.test(t)), rec);
   } finally { process.env.AGENTCUT_HOME = real; }
 }
 check("bad feedback kind rejected", cli(["feedback", "add", "kind=rant", "title=x"], { ok: false }).error.code === "bad_kind");
@@ -478,7 +475,7 @@ for (let i = 0; i < Number(n); i++) {
     const dir = join(tmp, "race");
     const kids = ["a", "b"].map((tag) => spawn(process.execPath, ["--no-install", worker, mode, tag, String(n), dir], { env: process.env, stdio: ["ignore", "ignore", "inherit"] }));
     const done = kids.map((k) => new Promise<number | null>((res) => k.on("exit", res)));
-    for (let i = 0; i < 400 && !(existsSync(join(dir, "ready-a")) && existsSync(join(dir, "ready-b"))); i++) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 400 && !(existsSync(join(dir, "ready-a")) && existsSync(join(dir, "ready-b"))); i++) await sleep(50);
     writeFileSync(join(dir, "go"), "");
     return Promise.all(done);
   };
@@ -531,8 +528,8 @@ for (let i = 0; i < Number(n); i++) {
   let sumOut = "", sumErr = "";
   sum.stdout!.on("data", (d) => (sumOut += d)); sum.stderr!.on("data", (d) => (sumErr += d));
   const sumDone = new Promise<number | null>((res) => sum.on("exit", res));
-  for (let i = 0; i < 400 && !existsSync(sumReady); i++) await new Promise((r) => setTimeout(r, 25));
-  await new Promise((r) => setTimeout(r, 500));
+  for (let i = 0; i < 400 && !existsSync(sumReady); i++) await sleep(25);
+  await sleep(500);
   const early = sumOut, lines = readFileSync(evDrop, "utf8").split("\n").filter(Boolean).length;
   rmSync(lockFile);
   const sumCode = await sumDone;
@@ -567,7 +564,7 @@ if (mode === "count-sleeps") { let n = 0; Atomics.wait = (...r) => { n++; return
     const seeded = countLines(evDrop), checked = join(tmp, "seam-checked"), go = join(tmp, "seam-go");
     rmSync(checked, { force: true }); rmSync(go, { force: true });
     const late = recordWith(`stall-stat|${checked}|${go}`), lateDone = outcome(late);
-    for (let i = 0; i < 400 && !existsSync(checked); i++) await new Promise((r) => setTimeout(r, 25));
+    for (let i = 0; i < 400 && !existsSync(checked); i++) await sleep(25);
     const first = record();
     writeFileSync(go, "");
     const second = await lateDone;

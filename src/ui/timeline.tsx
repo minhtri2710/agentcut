@@ -15,7 +15,9 @@ import { $, changed, findClip, LABEL, LANE, MAIN_LANE, openPath, refreshView, S,
 import { dur, num, start } from "./time.ts";
 import type { Clip, Track } from "./types.ts";
 import { clipOrder, edgeZone, laneRows, PAIR, resolveRef, tickStep } from "./view.ts";
-import { playsFrom } from "../pair.ts";
+import { playsFrom, TRANSITION_SECONDS } from "../pair.ts";
+import { isLibraryKind } from "../library-kinds.ts";
+import { playsForward } from "../playback.ts";
 import { seek } from "./viewer.tsx";
 
 /** a clip's colour by type: the theme's hue palette (background, border), so the lanes read like the rest of the page */
@@ -100,6 +102,7 @@ function laneDrop(e: DragEvent, lane: HTMLElement, tr: Track) {
   const at = (e.clientX - lane.querySelector(".lclips")!.getBoundingClientRect().left) / st.pps;
   if (id) return ops([dropEdit(tr, { asset: id }, at)], "add " + id + " to " + tr.id);
   const [kind, name] = lib!.split("/"), on = (e.target as HTMLElement).closest<HTMLElement>(".clip");
+  if (!isLibraryKind(kind)) return;
   if (!on && kind === "text") return ops([dropEdit(tr, { text: t("libTitle"), duration: 3, preset: name }, at)], "add " + name + " title to " + tr.id);
   applyLib(kind, name, on ? findClip(on.dataset.id!) : null);
 }
@@ -136,7 +139,7 @@ const TILE = 68; // px: one thumbnail of the strip (16:9 at the clip's height)
  *  A clip whose source does not run forward at one speed (freeze, reverse, loop, speed ramp) shows its in-point frame. */
 function thumbs(c: Clip, id: string, kind: string, width: number, k: number, pps: number) {
   const url = (t: number) => "/api/thumb/" + encodeURIComponent(id) + "?t=" + t.toFixed(2) + "&placeholder", in0 = num(c.in || 0);
-  const single = kind === "image" || c.freeze || c.reverse || c.loop || (c.keyframes && c.keyframes.speed);
+  const single = kind === "image" || !playsForward(c);
   const sp = Number(c.speed || 1) || 1, n = Math.min(24, Math.max(1, Math.ceil(width / TILE)));
   return (
     <span className="clip-thumbs" aria-hidden="true">
@@ -169,7 +172,7 @@ function ClipBox({ tr, c, i }: { tr: Track; c: Clip; i: number }) {
       {c.type === "audio" && a && <Wave c={c} path={a.path || ""} width={width} />}
       <span className="clabel">{c.id + " · " + String(label).slice(0, 60)}</span>
       {c.effects && c.effects.length ? <span className="fx" title={c.effects.map((e: { type?: string }) => e.type).join(", ")}>fx</span> : null}
-      {trn && <div className="tr" style={{ width: v.k * (typeof trn === "object" ? num(trn.duration || 0.5) : 0.5) * pps + "px" }} title={t("transition", trn.type || trn)} />}
+      {trn && <div className="tr" style={{ width: v.k * (typeof trn === "object" ? num(trn.duration || TRANSITION_SECONDS) : TRANSITION_SECONDS) * pps + "px" }} title={t("transition", trn.type || trn)} />}
       {/* the trim handles show the trim zones edgeZone hit-tests (8 px, at most a quarter of the clip each) */}
       {!v.nested && <div className="h l" data-edge="l" style={{ width: Math.min(8, width / 4) + "px" }} />}
       {!v.nested && <div className="h r" data-edge="r" style={{ width: Math.min(8, width / 4) + "px" }} />}

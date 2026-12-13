@@ -16,6 +16,17 @@ import { listName, sweepLists } from "./reaper.ts";
 import { notice } from "./notice.ts";
 
 // a module path inside the compiled binary; test the path, not the URL: the raw URL did not match in the Windows binary (run 46953605843)
+/** Is `f` an executable file? A lookup only: it is never started. */
+export function isExecutable(f: string): boolean {
+  try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; }
+}
+
+/** Is `bin` an executable file on PATH? A lookup only: the binary is never started. On Windows, the names a spawn without a shell resolves: bin as given when it has an extension, else bin.com and bin.exe. */
+export function has(bin: string): boolean {
+  const exts = process.platform === "win32" ? (extname(bin) ? ["", ".com", ".exe"] : [".com", ".exe"]) : [""];
+  return (process.env.PATH || "").split(delimiter).some((dir) => dir && exts.some((e) => isExecutable(join(dir, bin + e))));
+}
+
 export const compiled = (path: string) => path.includes("$bunfs") || path.includes("~BUN");
 
 /** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
@@ -224,17 +235,29 @@ export function terminate(ch: ChildProcess, graceMs = 1500) {
   if (g) whenEmpty(ch, () => clearTimeout(t)); else ch.once("close", () => clearTimeout(t));
 }
 
+/** An async semaphore: at most `max` of the functions it is given run at once, the rest wait in order (bounds bursts of tool processes). */
+export function makeLimiter(max: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((ok) => queue.push(ok));
+    active++;
+    try { return await fn(); }
+    finally { active--; queue.shift()?.(); }
+  };
+}
+
 /** Stop `ch` with `terminate` when `signal` aborts. */
-export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal, graceMs = 1500) {
+export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal) {
   if (!signal) return;
-  const stop = () => terminate(ch, graceMs);
+  const stop = () => terminate(ch);
   if (signal.aborted) return stop();
   signal.addEventListener("abort", stop, { once: true });
   ch.once("close", () => signal.removeEventListener("abort", stop));
 }
 
 interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv }
-export interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
+interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
 /** spawnSync without blocking the event loop; `input` is written to stdin, and `env` (default: the process's) is the child's environment. Output past `maxBuffer` bytes on either stream (spawnSync's default, 1 MiB) stops the child (SIGKILL after the grace period, as an abort does) and gives
  *  status null with the output kept so far, as does a spawn that fails to start (the message goes to stderr); a child spawnChild refuses to start
  *  (reaper_lost, unsafe_runtime_dir) rejects with that EditError. An abort stops the child and rejects with signal.reason.

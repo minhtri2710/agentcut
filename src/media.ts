@@ -382,7 +382,7 @@ async function tryVideoToolbox(use: string): Promise<boolean> {
   } catch { return false; } // the bound ran out (the child is stopped and reaped), or no child could start
 }
 
-export interface SourceOpts {
+interface SourceOpts {
   path: string; kind: string; srcW: number; srcH: number; srcFps?: number | null;
   srcIn?: number; segLen?: number; // source seconds used by the clip (for reverse)
   rate: number; // output frames per SOURCE second

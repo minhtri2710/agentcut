@@ -14,13 +14,13 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   running them, when a model there is missing or differs, and runs them with downloads off, a Python download by uv included: the host then needs a Python 3.12 or 3.13
   (`uv python install 3.12`). Unset, it prints no skipped line: the real rows then download the models they need.
 - Build: `bun run build` -> `dist/` (Node >= 22 bundles); `bun run build -- --compile` -> `bin/agentcut` (single binary; on Windows `bin/agentcut.exe` with `bin/icudtl.dat` beside it, the ICU data Skia's text layout reads, which the binary cannot carry: ship both). `bun run ui` writes src/ui/page.gen.ts (the page as one string the server serves); `bun run ui --check` exits 1 when that file differs from a fresh build (launchers runs it; the committed file is the build of the pinned Bun).
-- Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>`, `bun scripts/bench-ops.ts`.
+- Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>` (both build their renderer in scripts/profile-renderer.ts).
 - Deciding what to improve: start from `agentcut feedback summary --md` (ranked backlog from agent notes + auto-logged
-  errors, guessed names, rejected batches, latency, render speed). Guessed names usually mean "add an alias" or "rename";
+  errors, guessed names, rejected batches, latency, render speed). Guessed names usually mean "rename" or a clearer hint and docs (no aliases: one name per op and field);
   mark notes done with `agentcut feedback resolve <id>`. Tests use an isolated AGENTCUT_HOME - keep it that way.
 - `api.ts` is shared by `cli.ts` and `mcp.ts`: add features there once.
-- New op: `op(...)` in `ops.ts` (doc + args are surfaced to agents automatically); add clip fields to the tables in
-  `schema.ts` / `model.ts` (validation + schema come from them); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
+- New op: `op(...)` in `ops.ts` (doc + args are surfaced to agents automatically); add clip fields to the field tables in
+  `schema.ts` (validation + schema come from them; `model.ts` only re-exports parse/schema/layout/validate); mention it in `docs.ts` GUIDE and regenerate AGENTS.md (`bun run docs`). Pro ops live in `ops-edit.ts` / `ops-compound.ts`;
   ops that copy/split clips must keep detached audio (`linkedAudio`) and nested compound ids (`renameNested`) consistent.
 - Contracts: CLI prints exactly one JSON object; errors are `EditError(message, code, hint)`; batches stay atomic and
   never save a timeline with new validation errors; renders are deterministic (effects are seeded by time).
