@@ -1,9 +1,55 @@
-// What every suite shares: the check reporter and its failure count, the ffmpeg fixture runner, and applyLatest.
-// A suite still owns its tmp dir, its summary line and its exit (`process.exit(failures() ? 1 : 0)`).
+// What every suite shares: the check reporter and its failure count, the ffmpeg fixture runner and ffprobe readers, the source CLI and MCP entry
+// points and the CLI's environment, the suite's tmp dir, applyLatest / undoLatest / clipOf, sleep / until, and whether a process is alive.
+// A suite still owns its summary line and its exit (`process.exit(failures() ? 1 : 0)`).
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type * as Api from "./author-api.ts";
+
+/** the entry files of this tree's CLI and MCP server */
+export const CLI_TS = resolve(import.meta.dir, "../src/cli.ts"), MCP_TS = resolve(import.meta.dir, "../src/mcp.ts");
+/** the source CLI: argv of `agentcut` run from this tree */
+export const SRC_CLI = [process.execPath, "--no-install", CLI_TS];
+
+/** a fresh dir `agentcut-<name>-XXXXXX` in the OS tmp dir: the suite's own (it removes it with removeTmp) */
+export const makeTmp = (name: string) => mkdtempSync(join(tmpdir(), `agentcut-${name}-`));
+
+/** Is process `pid` running, as the tests judge it: signal 0 reaches it, or is refused (EPERM: it exists, under another user); only ESRCH says it is
+ *  gone. The test's own oracle, written apart from src/reaper.ts alive so a change there cannot change what the tests expect. */
+export const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== "ESRCH"; } };
+
+/** The environment of a CLI child: this process's, where a variable of the runner never decides who an edit is by: AGENTCUT_AUTHOR is the suite's
+ *  `author` (none when undefined, for the rows about a missing author). `extra` comes last, so a row can name another author. */
+export function cliEnv(author: string | undefined, extra: Record<string, string> = {}): Record<string, string> {
+  const { AGENTCUT_AUTHOR: _inherited, ...env } = process.env as Record<string, string>;
+  return { ...env, ...(author === undefined ? {} : { AGENTCUT_AUTHOR: author }), ...extra };
+}
+
+/** runs `cmd` (default: the source CLI) once with cliEnv(author, env): its exit status, output, and the JSON object it printed (undefined if none) */
+export function runCli(args: (string | number)[], o: { author: string | undefined; cwd?: string; env?: Record<string, string>; cmd?: string[] }) {
+  const cmd = o.cmd ?? SRC_CLI, r = spawnSync(cmd[0], [...cmd.slice(1), ...args.map(String)], { cwd: o.cwd, encoding: "utf8", env: cliEnv(o.author, o.env) });
+  let json: any;
+  try { json = JSON.parse(r.stdout); } catch { json = undefined; }
+  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", json };
+}
+
+/** ffprobe's streams and format of a file, as JSON */
+export const probeJson = (f: string): { streams: any[]; format: any } =>
+  JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", f], { encoding: "utf8" }).stdout);
+/** ffprobe's `entries` (e.g. "format=duration", "stream=width,height") of a file as its csv text, trimmed: one line per stream, values joined by commas.
+ *  stream: only that stream (-select_streams, e.g. "v:0"); countPackets: count them first, so stream=nb_read_packets is filled */
+export const probeValue = (f: string, entries: string, o: { stream?: string; countPackets?: boolean } = {}): string =>
+  spawnSync("ffprobe", ["-v", "error", ...(o.countPackets ? ["-count_packets"] : []), ...(o.stream ? ["-select_streams", o.stream] : []), "-show_entries", entries, "-of", "csv=p=0", f],
+    { encoding: "utf8", maxBuffer: 1 << 26 }).stdout.trim();
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** polls `cond` every `every` ms until it holds or `ms` have passed. The answer is the last check, not a new one: a check can take long (a process
+ *  table on Windows) and the state can change after it */
+export async function until(cond: () => unknown, ms: number, every = 25): Promise<boolean> {
+  const t = performance.now();
+  for (;;) { const ok = !!(await cond()); if (ok || performance.now() - t >= ms) return ok; await sleep(every); }
+}
 
 let count = 0;
 /** checks that failed so far */
@@ -26,7 +72,7 @@ export function ff(...args: string[]) {
 export async function settled<T>(f: () => T): Promise<T> {
   for (let i = 0; ; i++) {
     try { return f(); }
-    catch (e: any) { if (i >= 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) throw e; await new Promise((r) => setTimeout(r, 50)); }
+    catch (e: any) { if (i >= 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) throw e; await sleep(50); }
   }
 }
 
@@ -47,4 +93,16 @@ export async function removeTmp(dir: string) {
 export async function applyLatest(project: string, ops: Parameters<typeof Api.apply>[1], o: { label?: string; allowInvalid?: boolean; dryRun?: boolean; author?: string; signal?: AbortSignal } = {}) {
   const api = await import("./author-api.ts");
   return api.apply(project, ops, { ...o, revision: (await api.info(project, "json")).revision });
+}
+
+/** the clip `id` of the project's saved timeline (undefined when none has it) */
+export async function clipOf(project: string, id: string): Promise<any> {
+  const api = await import("./author-api.ts");
+  return (await api.info(project, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === id);
+}
+
+/** undo `steps` at the project's current revision (as applyLatest) */
+export async function undoLatest(project: string, steps = 1) {
+  const api = await import("./author-api.ts");
+  return api.undo(project, steps, (await api.info(project, "json")).revision);
 }

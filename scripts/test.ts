@@ -1,5 +1,5 @@
-// `bun run test`: every suite one at a time, in order; a failing suite does not hide the later ones. Exit 1 if any failed, and name them at the end.
-// Suite files may be given as arguments (paths) instead of the default list. Each suite's own output is passed through unchanged.
+// `bun run test`: every suite of this OS (SUITES) one at a time, in order; a failing suite does not hide the later ones. Exit 1 if any failed, and name them at the end.
+// Suite files may be given as arguments (paths) instead; a suite given by path runs on any OS. Each suite's own output is passed through unchanged.
 // `--timeout S` or `--timeout=S`: a suite's deadline in seconds.
 import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
@@ -7,8 +7,14 @@ import { fileURLToPath } from "node:url";
 import { descendants, procTable } from "./proc-table.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SUITES = ["ffmpeg-version", "smoke", "mcp", "edit-ops", "compound", "codecs", "frames", "export", "ui", "audio", "color-tts", "verify", "writes", "vision", "review", "jobs", "ui-browser", "realmedia", "launchers"]
-  .map((n) => `tests/${n}.ts`);
+/** every suite, in run order. platforms: the only OSes it runs on by default (absent: every OS) */
+const SUITES: { name: string; platforms?: NodeJS.Platform[] }[] = [
+  { name: "ffmpeg-version" }, { name: "smoke" }, { name: "mcp" }, { name: "edit-ops" }, { name: "compound" }, { name: "codecs" }, { name: "frames" }, { name: "export" },
+  { name: "ui" }, { name: "audio" }, { name: "color-tts" }, { name: "verify" }, { name: "writes" }, { name: "vision" }, { name: "review" }, { name: "jobs" },
+  { name: "ui-browser", platforms: ["darwin"] }, // real Chrome inside macOS sandbox-exec (tests/chrome.ts); without it the suite fails
+  { name: "realmedia", platforms: ["darwin"] }, // macOS `say` with the Vietnamese voice Linh
+  { name: "launchers" }, { name: "runner" },
+];
 // a suite still running after this many seconds has hung: it fails and its process tree is killed (no retry). CLAUDE.md says how it was set.
 let timeoutS = 1200;
 const args: string[] = [];
@@ -19,7 +25,9 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 // a timer holds at most 2^31-1 ms: a longer deadline would fire at once
 if (!(timeoutS > 0 && timeoutS * 1000 <= 2 ** 31 - 1)) { console.error("--timeout takes a number of seconds above 0 and at most 2147483.647"); process.exit(2); }
-const suites = args.length ? args : SUITES;
+const here = SUITES.filter((s) => !s.platforms || s.platforms.includes(process.platform));
+if (!args.length && here.length < SUITES.length) console.log(`not run on ${process.platform}: ${SUITES.filter((s) => !here.includes(s)).map((s) => s.name).join(", ")}`);
+const suites = args.length ? args : here.map((s) => `tests/${s.name}.ts`);
 
 /** SIGKILL suite `ch` and every process under it, all listed before the first kill (a killed parent's children would be re-parented).
  *  On Windows a process that started before the one it names as parent is not its child: Windows keeps an exited parent's pid as ParentProcessId, and

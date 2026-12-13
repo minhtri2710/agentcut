@@ -293,20 +293,11 @@ src/
 
 ## Phát triển và kiểm thử
 
-```bash
-bun install
-bun run typecheck          # tsc cho src/ và src/ui (trang web)
-bun run test               # tất cả suite, lần lượt; suite lỗi không che các suite sau
-bun --no-install tests/smoke.ts   # một suite: tự tạo media, chạy qua mọi op, template và định dạng xuất
-bun run build              # dist/ cho Node ≥ 22 · bun run build -- --compile -> bin/agentcut
-bun run ui                 # build lại src/ui/page.gen.ts (bun run ui --check: báo lỗi nếu file đã commit bị cũ)
-bun run docs               # sinh lại AGENTS.md từ src/docs.ts
-```
-
-Các suite của `bun run test`: ffmpeg-version, smoke, mcp, edit-ops, compound, codecs, frames, export, ui, audio, color-tts, verify, writes, vision, review, jobs, ui-browser, realmedia, launchers.
+Lệnh cài đặt, kiểm tra (`bun run check`, `bun run test`), build và biến môi trường của các hàng test tuỳ chọn: xem [CLAUDE.md](CLAUDE.md).
+Các suite của `bun run test` và hệ điều hành mỗi suite chạy: `SUITES` trong `scripts/test.ts` (mặc định chỉ chạy các suite của hệ điều hành hiện tại).
 
 - Cần `TMPDIR` riêng cho từng user (ví dụ `TMPDIR=$HOME/.tmp-agentcut bun run test`), vì helper vision từ chối cache trong thư mục tạm dùng chung.
-- `ui-browser` cần macOS và `/usr/bin/sandbox-exec`; `realmedia` cần `say` của macOS. Trên Linux/Windows hai suite này lỗi.
+- `ui-browser` cần macOS và `/usr/bin/sandbox-exec`; `realmedia` cần `say` của macOS. Trên Linux/Windows `bun run test` bỏ qua hai suite này.
 - Test dùng `AGENTCUT_HOME` riêng, không đụng dữ liệu feedback thật.
 
 ```bash
