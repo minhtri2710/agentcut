@@ -1,9 +1,9 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join, resolve, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -419,6 +419,38 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
+  if (process.platform !== "win32") { // the path the lock checks is the path read or written: a link inside the project that leads out, then "..", or a dangling link
+    const OUT = join(tmp, "locked-outside");
+    mkdirSync(join(OUT, "deep"), { recursive: true });
+    writeFileSync(join(OUT, "secret.png"), readFileSync(join(tmp, "p.png")));
+    const sentinels = ["escape.fcpxml", "escape.srt", "escape.mp4", "escape.wav"];
+    for (const f of sentinels) writeFileSync(join(OUT, f), "keep");
+    symlinkSync(join(OUT, "deep"), join(LP, "door"));
+    symlinkSync(join(OUT, "dangling.fcpxml"), join(LP, "dangle.fcpxml"));
+    const via = (f: string) => [LP, "door", "..", f].join(sep); // not join(): it would drop "door/.." before the server sees it
+    const denied = [
+      await callL("view_image", { path: via("secret.png") }),
+      await callL("export_timeline", { output: via("escape.fcpxml") }),
+      await callL("export_captions", { output: via("escape.srt") }),
+      await callL("render", { output: via("escape.mp4"), wait_seconds: 60 }),
+      await callL("tts", { text: "x", output: via("escape.wav") }),
+      await callL("audio_check", { source: via("escape.wav") }),
+      await callL("export_timeline", { output: join(LP, "dangle.fcpxml") }),
+    ];
+    const unchanged = sentinels.every((f) => readFileSync(join(OUT, f), "utf8") === "keep" && !existsSync(join(LP, f)))
+      && !existsSync(join(LP, "secret.png")) && !existsSync(join(OUT, "dangling.fcpxml")) && readdirSync(OUT).sort().join() === ["deep", "secret.png", ...sentinels].sort().join();
+    check("locked MCP refuses a path that leaves the project through a link and '..', or ends at a dangling link: no image, nothing written on either side",
+      denied.every((d) => d.json?.ok === false && ["forbidden", "unsafe_path"].includes(d.json.error?.code) && d.images.length === 0) && unchanged,
+      { codes: denied.map((d) => d.json?.error?.code ?? d.json?.ok), images: denied.map((d) => d.images.length), outside: readdirSync(OUT) });
+    symlinkSync(LP, join(tmp, "locked-alias"));
+    const okExport = await callL("export_timeline", { output: join(LP, "exports", "new.fcpxml") });
+    const okAlias = await callL("export_timeline", { output: join(tmp, "locked-alias", "alias.fcpxml") });
+    writeFileSync(join(LP, "inside.png"), readFileSync(join(tmp, "p.png")));
+    const okView = await callL("view_image", { path: join(LP, "inside.png") });
+    check("locked MCP still writes a new output file in a new folder of the project, through a link to the project root, and shows an image inside it",
+      okExport.json.ok === true && existsSync(join(LP, "exports", "new.fcpxml")) && okAlias.json.ok === true && existsSync(join(LP, "alias.fcpxml")) && okView.images.length === 1,
+      { okExport: okExport.json, okAlias: okAlias.json, okView: okView.json ?? okView.images.length });
+  }
   await cLocked.close();
   for (const project of [undefined, ""]) { // a lock with no project to lock to fails closed: the server does not start
     const e: Record<string, string> = { ...env, AGENTCUT_LOCK_PROJECT: "1" };

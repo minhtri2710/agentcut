@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // AgentCut MCP server (stdio). Tools mirror the CLI; preview tools return real images so the agent can SEE.
 // Claude Code: claude mcp add agentcut -- agentcut-mcp
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve as presolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -42,13 +42,15 @@ function fail(e: any) {
   const error = e instanceof EditError ? e.toJSON() : { code: "internal", message: `${e?.name}: ${e?.message}`, hint: "this is an AgentCut bug: it was logged; please also call report_feedback(kind='bug') with what you were doing", ...(process.env.AGENTCUT_DEBUG ? { trace: e?.stack } : {}) };
   return { content: [text({ ok: false, error })], isError: true };
 }
-/** Resolve deepest existing ancestor via realpathSync so containment checks work for both existing and not-yet-created paths. */
+/** Resolve deepest existing ancestor via realpathSync so containment checks work for both existing and not-yet-created paths.
+ *  A link that exists but does not resolve (dangling) is refused: what it would lead to is not known. */
 function canonicalPath(p: string): string {
   const abs = presolve(p), rest: string[] = [];
   for (let d = abs; ; d = dirname(d)) {
     try { return join(realpathSync.native(d), ...rest); }
     catch (e: any) {
       if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw new EditError(`cannot inspect ${d}: ${e.code ?? e.message}`, "unsafe_path");
+      if (lstatSync(d, { throwIfNoEntry: false })) throw new EditError(`${d} is a link that leads nowhere`, "unsafe_path", "pass a path without dangling links");
       if (dirname(d) === d) return abs;
       rest.unshift(basename(d));
     }
@@ -69,6 +71,8 @@ function viewable(path: string, lockedRoot: string | null) {
   return path;
 }
 function checkInside(lockedRoot: string, target: string, what: string) {
+  // the tools use the path as given, where the OS follows a link before a later ".."; canonicalPath drops ".." first, so it would check another path
+  if (target.split(/[\\/]/).includes("..")) throw new EditError(`${what} '${target}' contains '..'`, "forbidden", "this MCP session is locked to the open project: pass the path without '..' segments");
   const c = canonicalPath(target);
   if (c !== lockedRoot && !c.startsWith(lockedRoot + sep))
     throw new EditError(`${what} '${target}' is outside the locked project ${lockedRoot}`, "forbidden", "this MCP session is locked to the open project: use a path inside the project folder");
