@@ -237,16 +237,8 @@ Dữ liệu chỉ lưu trên máy, tại `~/.agentcut/feedback`. Có thể đổ
 
 ## Hiệu năng
 
-Đo trên Apple Silicon 10 core, video 1080×1920, 12s, 4 track, có transition, hiệu ứng, mask, chữ:
-
-| | Bản Python (cũ) | Bản TypeScript |
-|---|---|---|
-| Lệnh edit (`apply`, `info`, `undo`) | ~400 ms | **~33 ms** |
-| Ghép frame, 1 luồng | ~20 fps | **~63 fps** |
-| Render cả video (song song) | 13.7 s | **5.8 s** (2× realtime) |
-
-Video template 7s (chữ có đổ bóng, 5 transition): ghép frame 39 → **116 fps**, render 6.4 s → **2.7 s**.
-Preview qua MCP: một frame **~75 ms** (trước ~400 ms), contact sheet 12 ô **~0.6 s** (trước 1.4 s), ảnh nhẹ hơn ~6 lần (JPEG).
+Đo trên Apple Silicon 10 core, video 1080×1920, 12s, 4 track, có transition, hiệu ứng, mask, chữ: lệnh edit (`apply`, `info`, `undo`) ~33 ms, ghép frame 1 luồng ~63 fps, render cả video (song song) 5.8 s (2× realtime).
+Video template 7s (chữ có đổ bóng, 5 transition): ghép frame 116 fps, render 2.7 s. Preview qua MCP: một frame ~75 ms, contact sheet 12 ô ~0.6 s (JPEG).
 
 Các tối ưu chính:
 - Skia chỉ được nạp khi cần vẽ (lệnh edit không bao giờ nạp).

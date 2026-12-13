@@ -28,6 +28,12 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   avoid Skia `imageSmoothingQuality` medium/high and `overlay`/`soft-light` full-frame blends (3-10x slower);
   cache static layers; reuse canvases (`scratch()`); keep FFmpeg doing decode/scale/filters.
 - Cross-platform: node: APIs only (no Bun-only APIs in src/), pathlib-style joins, no shell strings.
+- Decisions (durable; change only with the user):
+  - UI stack: React 19 + Astryx; `agentcut ui` stays a local browser page, no desktop packaging.
+  - UI chat runs a local agent CLI over the agentcut MCP server: no API keys.
+  - No AGPL code is copied (agentcut is MIT); ideas from VidLab / OpenChatCut only.
+  - Out of scope: cloud generation (image/video/music), social publishing, stock search.
+  - Open investigations: [backlog.md](backlog.md).
 - Commits: Conventional Commits. Subject `type(scope): summary`: at most 72 characters, imperative, no trailing period. Types: feat, fix, refactor,
   perf, test, docs, build, ci, chore. Scope names the area touched, e.g. cli, ui, api, ops, audio, vision, tests, docs. Then a blank line and a body
   that says why; the body is required for feat, fix, refactor and perf. What changed in detail goes in the body, never in the subject. Never
