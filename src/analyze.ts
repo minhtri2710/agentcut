@@ -210,6 +210,8 @@ export async function loudness(path: string, signal?: AbortSignal) {
 interface QaIssue { type: string; message: string; t?: number; end?: number; ids?: string[] }
 /** Seconds a picture must hold still to count as frozen. */
 const FREEZE_MIN = 1;
+/** Seconds the end of a sound may differ from the picture's in a written file: encoder delay and the container's rounding. */
+const AUDIO_SLACK = 0.15;
 
 /** QA of a written video render against what was asked: the streams (picture, size, frame rate, length, sound) and pictures that hold still while a
  *  video clip plays (`moving`: timeline spans of the video clips that play footage; times are the output's plus `offset`, the range start).
@@ -222,6 +224,18 @@ export async function outputQa(path: string, want: { duration: number; width: nu
   const len = Number(info.video_duration ?? info.duration ?? 0);
   if (Math.abs(len - want.duration) > Math.max(2 / want.fps, 0.05)) issues.push({ type: "duration_mismatch", message: `the picture lasts ${len.toFixed(3)} s, the render asked for ${want.duration.toFixed(3)} s` });
   if (info.has_audio !== want.has_audio) issues.push({ type: want.has_audio ? "missing_audio" : "unexpected_audio", message: want.has_audio ? "the timeline has audible clips but the file has no sound" : "the file has sound but the timeline has no audible clip" });
+  if (want.has_audio && info.has_audio) {
+    // the sound ends where the picture does (a mix is as long as the timeline): its end on the file clock, from the headers (no decode), against the length asked. Not for a container that records no
+    // stream length (matroska/webm: then there is nothing reliable to read). AUDIO_SLACK is the encoder delay and the container's rounding (aac 21 ms, mp3 50 ms, ms-scale timebases); a sound that stops seconds early is a
+    // mix that lost its tail, which is not trailing silence (that is padded: the stream is as long as the picture)
+    const pr = await run("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time,duration", "-of", "json", ...inp(path)], { signal });
+    const st = pr.status === 0 ? JSON.parse(pr.stdout || "{}").streams?.[0] : null, d = Number(st?.duration), s0 = Number(st?.start_time) || 0, c0 = Number(info.container_start) || 0;
+    if (d > 0) {
+      const end = s0 - c0 + d;
+      if (end < want.duration - Math.max(AUDIO_SLACK, 2 / want.fps)) issues.push({ type: "audio_short", message: `the sound ends at ${end.toFixed(3)} s but the picture lasts ${want.duration.toFixed(3)} s: the mix lost its last ${(want.duration - end).toFixed(2)} s` });
+      else if (end > want.duration + Math.max(AUDIO_SLACK, 2 / want.fps) && len < end - AUDIO_SLACK) issues.push({ type: "audio_long", message: `the sound lasts ${end.toFixed(3)} s but the picture ${want.duration.toFixed(3)} s` });
+    }
+  }
   const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), ...VIDEO_MAP, "-an", "-sn", "-vf", `scale=160:-2,freezedetect=n=-60dB:d=${FREEZE_MIN}`, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
   if (r.status !== 0) issues.push({ type: "decode_failed", message: `the file's picture does not decode to its end: ${r.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 300)}` });
   const starts = [...r.stderr.matchAll(/freeze_start: ([\d.]+)/g)].map((m) => +m[1] + offset), ends = [...r.stderr.matchAll(/freeze_end: ([\d.]+)/g)].map((m) => +m[1] + offset);
@@ -462,19 +476,19 @@ const JOIN_GAP = 0.25;
 const LEAD_PAD = 0.1;
 
 /** Each bracket that opens a sound note, and its closer. */
-const CLOSER: Record<string, string> = { "[": "]", "(": ")", "（": "）", "【": "】" };
+const CLOSER: Record<string, string> = { "[": "]", "(": ")", "（": "）", "【": "】", "*": "*" };
 
-/** The engine's words without its sound notes, and their text. A span from a word whose first bracket ([, (, （ or 【) comes before any letter or digit to the
- *  first word ending in the matching closer and non-letters is a note ([BLANK_AUDIO], (upbeat music), （笑）) and goes whole, with the punctuation on it; with no
+/** The engine's words without its sound notes, and their text. A span from a word whose first bracket ([, (, （, 【 or *) comes before any letter or digit to the
+ *  first word ending in the matching closer and non-letters is a note ([BLANK_AUDIO], (upbeat music), （笑）, *crying*) and goes whole, with the punctuation on it; with no
  *  closer before the next such opener nothing goes, except that a word opening the other kind and closing this one is inside it ([Music, (upbeat)]). A word
  *  with speech after its own closer ((laughs)Hello, （笑）そうですね（笑）) opens no span: a note glued to speech in one word stays, at either end or inside
  *  (a CJK run has no spaces); a further whole note is not speech, so notes glued together ([Music][Applause]) go. An inner note split over two words still leaves the outer opener. Music notes (♩♪♫♬) and two or more < or > opening a word
  *  with no letter or digit (caption speaker marks: >>, >>,) are taken out, and a word left with no letter or digit goes. Times are untouched. */
 function spoken(words: { text: string; start: number; end: number }[]) {
   // whole notes after k are not speech: [Music][Applause] is notes only
-  const speechFrom = (t: string, k: number) => k >= 0 && /[\p{L}\p{N}]/u.test(t.slice(k).replace(/\[[^[\]()（）【】]*\]|\([^[\]()（）【】]*\)|（[^[\]()（）【】]*）|【[^[\]()（）【】]*】/gu, ""));
+  const speechFrom = (t: string, k: number) => k >= 0 && /[\p{L}\p{N}]/u.test(t.slice(k).replace(/\[[^[\]()（）【】]*\]|\([^[\]()（）【】]*\)|（[^[\]()（）【】]*）|【[^[\]()（）【】]*】|\*[^*[\]()（）【】]*\*/gu, ""));
   const closes = (t: string, open: string) => { const k = t.lastIndexOf(CLOSER[open]); return k >= 0 && !speechFrom(t, k); };
-  const opener = (t: string) => { const m = /^[^\p{L}\p{N}]*?([[(（【])/u.exec(t); return m && !speechFrom(t, t.indexOf(CLOSER[m[1]], m[0].length)) ? m[1] : undefined; };
+  const opener = (t: string) => { const m = /^[^\p{L}\p{N}]*?([[(（【*])/u.exec(t); return m && !speechFrom(t, t.indexOf(CLOSER[m[1]], m[0].length)) ? m[1] : undefined; };
   const kept: typeof words = [];
   for (let i = 0; i < words.length; i++) {
     const open = opener(words[i].text);
@@ -632,14 +646,32 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   const tmp = r.kind === "tts" ? mkdtempSync(join(tmpdir(), "agentcut-vo-")) : undefined;
   try {
     const value = r.kind === "transcribe" ? await transcribe(r.path, r.language, undefined, r.range, signal)
-      : r.kind === "tts" ? await tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal)
+      : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : await cachedBeats(r.path, signal);
     p.analyses.set(key, { value, tmp });
+    if (r.kind === "tts" && p.deferSpeech) p.speechEstimated = true;
   } catch (e) {
     if (!(e instanceof EditError) || signal?.aborted) { if (tmp) await removeTemp(tmp); throw e; }
     p.analyses.set(key, { error: e, tmp });
   }
+}
+
+/** What tts would give, without any engine: silence of the length the words take at `rate` (175 words/min by default), per sentence, after the
+ *  same checks of the text, rate and voice. For a dry run (Project.deferSpeech): the engine runs, and a provider is paid, only for a batch that saves. */
+async function estimateSpeech(text: string | undefined, outPath: string, voice?: string, rate?: number | null, signal?: AbortSignal) {
+  if (typeof text !== "string" || !text.trim()) throw new EditError("tts needs the text to speak", "missing_input", "pass the text to speak, e.g. \"Hello\"");
+  if (rate != null && !(typeof rate === "number" && Number.isFinite(rate) && rate > 0)) throw new EditError(`rate must be a number of words per minute above 0, got ${typeof rate === "string" ? JSON.stringify(rate) : String(rate)}`, "bad_value", "e.g. 175 (a number, not a string); leave it out for the voice's default");
+  (await needFfmpeg());
+  const { provider } = pickProvider(voice), wpm = rate ?? 175, sentences: { text: string; start: number; end: number }[] = [];
+  for (const s of splitSentences(text)) {
+    const start = sentences.length ? sentences[sentences.length - 1].end : 0;
+    sentences.push({ text: s, start, end: +(start + Math.max(0.5, (s.trim().split(/\s+/).length * 60) / wpm)).toFixed(6) });
+  }
+  const duration = sentences[sentences.length - 1].end;
+  const c = await run("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", String(duration), outPath], { signal });
+  if (c.status !== 0) throw new EditError(`tts estimate failed: ${c.stderr.slice(0, 300)}`, "tts_failed");
+  return { path: outPath, duration: (await probe(outPath)).duration, voice: voice ?? null, provider, sentences };
 }
 
 /** Forget the memo and delete the temp folders it holds. */

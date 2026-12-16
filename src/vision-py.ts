@@ -4,6 +4,10 @@
 import { FPS_END } from "./media.ts";
 import { VIDEO_MAP } from "./ffinput.ts";
 import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
+import { usesLut } from "./color.ts";
+
+/** The name of a PQ or HLG conversion's LUT in the helper's run dir (its cwd, and its ffmpeg's): vision.ts writes it there for a job that carries such a key. */
+export const HELPER_LUT = "convert.cube";
 
 /** The helper's protocol, shared with vision.ts: its commands (a job's `cmd`), the stderr progress line, and the error texts vision.ts turns into hints. */
 export const HELPER_CMDS = ["subject", "track", "matte", "separate"] as const;
@@ -63,9 +67,10 @@ if stat.S_ISFIFO(_m) or stat.S_ISSOCK(_m): threading.Thread(target=_stop_on_eof,
 
 _MATRICES = ${JSON.stringify(COLOR_SPACES)}  # the project's COLOR_SPACES
 
-_CONVERT = ${JSON.stringify(Object.fromEntries(CONVERSIONS.map((k) => [k, conversionChain(k).join(",")])))}  # the project's conversion to BT.709 for each key (conversionChain in model.ts): the filters FrameSource runs
+_CONVERT = ${JSON.stringify(Object.fromEntries(CONVERSIONS.map((k) => [k, conversionChain(k, usesLut(k) ? HELPER_LUT : undefined).join(",")])))}  # the project's conversion to BT.709 for each key (conversionChain in color.ts): the filters FrameSource runs, a PQ or HLG LUT read from the run dir
 
-def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, container_start=None, seek=None):  # matrix: the picture is tagged with it before the conversion, as FrameSource reads it; only a name in the list above. convert: a key of _CONVERT, run right after
+def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, container_start=None, seek=None, group=None):  # group: an image's stream group (a HEIC/AVIF tile grid or alpha pair), read through a filter graph as FrameSource reads it
+    if group is not None and (type(group) is not int or group < 0): raise SystemExit("group is not a stream group index: %r" % (group,))  # matrix: the picture is tagged with it before the conversion, as FrameSource reads it; only a name in the list above. convert: a key of _CONVERT, run right after
     if matrix is not None and matrix not in _MATRICES: raise SystemExit("matrix is not a name this helper reads with: %r" % (matrix,))
     if convert is not None and convert not in _CONVERT: raise SystemExit("convert is not a conversion this helper has: %r" % (convert,))
     if fps and container_start is None: raise SystemExit("a read at a frame rate needs the file's container_start")
@@ -78,7 +83,8 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
     clock = "settb=1/1000000,setpts=PTS-%.6f/TB,fps=%.6f:start_time=0:${FPS_END}," % (container_start + (start or 0), float(fps)) if fps else ""
     cut = "trim=end=%.6f," % ((int(dur * fps + 0.5) - 0.25) / fps) if fps and dur is not None else ""
     vf = clock + cut + ("setparams=colorspace=%s," % matrix if matrix else "") + (_CONVERT[convert] + "," if convert else "") + "scale=%d:%d:flags=bicubic" % (w, h)
-    args += ["-protocol_whitelist", "file,pipe", "-i", path] + ${JSON.stringify(VIDEO_MAP)} + ["-an", "-sn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", fmt, "-"]
+    pick = ["-filter_complex", "[0:g:%d]%s[o]" % (group, vf), "-map", "[o]"] if group is not None else ${JSON.stringify(VIDEO_MAP)} + ["-vf", vf]
+    args += ["-protocol_whitelist", "file,pipe", "-i", path] + pick + ["-an", "-sn", "-f", "rawvideo", "-pix_fmt", fmt, "-"]
     errf = tempfile.TemporaryFile()  # a file, not a pipe: ffmpeg never blocks on a full stderr pipe while we read stdout
     p = _spawn(args, stdout=subprocess.PIPE, stderr=errf)
     n = w * h * (3 if fmt in ("bgr24", "rgb24") else 4)
@@ -110,7 +116,7 @@ def subject(j):
     sal = cv2.saliency.StaticSaliencyFineGrained_create()  # spectral residual aliases on flat footage
     c01 = lambda v: min(1.0, max(0.0, v))  # a face box may reach past the frame edge
     out = []
-    for i, f in enumerate(frames(j["path"], j.get("start"), j.get("duration"), j.get("fps"), w, h, container_start=j.get("container_start"), seek=j.get("seek"))):
+    for i, f in enumerate(frames(j["path"], j.get("start"), j.get("duration"), j.get("fps"), w, h, container_start=j.get("container_start"), seek=j.get("seek"), group=j.get("group"))):
         t = (j.get("start") or 0) + i / j["fps"] if j.get("fps") else 0
         _, fs = det.detect(f)  # None, or one row per face: x, y, w, h, ten landmark values, score
         fs = [r for r in (fs if fs is not None else []) if float(r[14]) >= face_min]
@@ -188,7 +194,7 @@ def matte(j):
     def rgba(f):
         return np.dstack([f, mask(f)])
     if j["kind"] == "image":
-        f = next(frames(j["path"], None, None, None, w, h, "rgb24", j.get("matrix"), j.get("convert")))
+        f = next(frames(j["path"], None, None, None, w, h, "rgb24", j.get("matrix"), j.get("convert"), group=j.get("group")))
         Image.fromarray(rgba(f), "RGBA").save(j["out"], format="PNG")  # audio stays on the original asset
         return {"out": j["out"], "frames": 1}
     # MATTE_FACTS in media.ts assumes this writer: an intra-only prores_ks mov that starts at 0

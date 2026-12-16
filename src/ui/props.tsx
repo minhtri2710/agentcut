@@ -17,7 +17,8 @@ import { t, type Key } from "./i18n.ts";
 import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { own } from "../own.ts";
-import { S, st, trackOf, V } from "./state.ts";
+import { Placement } from "./placement.tsx";
+import { S, st, trackOf, useChannel, V } from "./state.ts";
 import { FORM } from "./tables.ts";
 import { dur, start } from "./time.ts";
 import type { Clip, Dict } from "./types.ts";
@@ -36,6 +37,7 @@ const localT = (c: Clip) => { const v = V(); return +Math.max(0, Math.min(dur(c)
 /** the keyframe diamond of an animatable prop: hollow with no keys, cyan with keys, gold with a key at the playhead; a click adds or removes that key
  *  (a new key takes the curve's value there, else the clip's own value: kfBase, as the More tab's "+ key" does) */
 function KeyDiamond({ c, prop, ro }: { c: Clip; prop: string; ro: boolean }) {
+  useChannel("t"); // gold when a key sits at the playhead
   const list = pts((c.keyframes || {})[prop]), lt = localT(c), here = list.findIndex((q) => near(q[0], lt));
   const toggle = async () => {
     let first = list.length ? kfAt(list, lt) : kfBase(c, prop, S().timeline.settings);
@@ -163,6 +165,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
           <Choice c={c} k="align" label={t("pAlign")} list={FORM.enums.align} ro={ro} />
         </Group>
       )}
+      {(c.type === "text" || c.type === "captions") && <Group title="grpPlace"><Placement c={c} ro={ro} /></Group>}
       {visual(c) && (
         <Group title="grpTransform">
           <Prop c={c} k="scale" label={t("pScale")} min={5} max={500} step={1} def={100} ro={ro} anim="scale" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(4)} unit="%" />

@@ -1,8 +1,8 @@
-// Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale),
-// evicts on timeline or asset stat change, caps active Renderers at 2, and closes idle ones after 30 s.
-import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
-import { frameTime } from "./layout.ts";
+// Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale, light or exact),
+// evicts on a timeline change or a changed file (file-stamp.ts), caps active Renderers at 2, and closes idle ones after 30 s.
+import { fileStamps, timelineStamps } from "./file-stamp.ts";
+import { frameTime, resolve, totalDuration } from "./layout.ts";
+import { clone } from "./schema.ts";
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
@@ -12,6 +12,8 @@ interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
+  /** a drag's picture, not the exact one: drawn by an interactive Renderer, which is cached apart from the exact one */
+  light: boolean;
   /** the frame's time, checked against the timeline only once that is known valid (an invalid timeline is reported as such, not as a bad time) */
   t: number | string;
   guides: boolean;
@@ -24,6 +26,8 @@ interface FrameReuseOpts {
 interface FrameCacheEntry {
   fp: string;
   validFp: string;
+  /** the duration of the timeline validFp names */
+  T: number;
   r: Renderer;
   queue: Promise<unknown>;
   timer?: ReturnType<typeof setTimeout>;
@@ -34,24 +38,6 @@ interface FrameCacheEntry {
 const frameCache = new Map<string, FrameCacheEntry>();
 const closingFrames = new Map<FrameCacheEntry, Promise<void>>();
 const FRAME_CACHE_IDLE_MS = 30_000;
-
-function frameAssetStats(value: unknown): string {
-  const paths = new Set<string>();
-  const walk = (x: unknown) => {
-    if (typeof x === "string") { if (isAbsolute(x)) paths.add(x); }
-    else if (Array.isArray(x)) x.forEach(walk);
-    else if (x && typeof x === "object") Object.values(x).forEach(walk);
-  };
-  walk(value);
-  return [...paths].sort().map((path) => {
-    try {
-      const st = statSync(path, { throwIfNoEntry: false });
-      return `${path}|${st ? `${st.mtimeMs}|${st.size}` : "missing"}`;
-    } catch (e) {
-      return `${path}|error:${(e as NodeJS.ErrnoException).code ?? "?"}`;
-    }
-  }).join("\n");
-}
 
 function closeFrameEntry(entry: FrameCacheEntry): Promise<void> {
   let closing = closingFrames.get(entry);
@@ -83,35 +69,34 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
   o.signal?.throwIfAborted();
-  const { p, tl, scale, guides, format, drawable, renderMod } = o;
-  const rawAssetStats = frameAssetStats(p.absolutized(tl));
-  const validFp = `${JSON.stringify(tl)}\n${rawAssetStats}`;
-  const key = `${p.root}|${scale}`;
+  const { p, tl, scale, light, guides, format, drawable, renderMod } = o;
+  const validFp = `${JSON.stringify(tl)}\n${timelineStamps(p, tl)}`;
+  const key = `${p.root}|${scale}|${light ? "light" : "exact"}`;
   const candidate = frameCache.get(key);
-  if (!candidate || candidate.validFp !== validFp) {
-    p.requireValid(tl);
-    if (candidate) candidate.validFp = validFp;
-  }
-  const tt = frameTime(tl, o.t, "t");
+  const known = candidate?.validFp === validFp ? candidate.T : undefined;
+  if (known === undefined) p.requireValid(tl);
+  const T = known ?? totalDuration(resolve(clone(tl)));
+  if (candidate) { candidate.validFp = validFp; candidate.T = T; }
+  const tt = frameTime(tl, o.t, "t", T);
   const { Renderer, encodeStill } = await renderMod();
   o.signal?.throwIfAborted();
   const dt = drawable(p, tl);
-  const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
+  const fp = `${JSON.stringify(dt)}\n${fileStamps(dt)}`;
   let entry = frameCache.get(key);
   if (entry && entry.fp !== fp) {
     retireFrameEntry(key, entry);
     entry = undefined;
   }
   if (!entry) {
-    const r = new Renderer(dt, scale);
-    entry = { fp, validFp, r, queue: Promise.resolve(), root: p.root, failed: false };
+    const r = new Renderer(dt, scale, false, light);
+    entry = { fp, validFp, T, r, queue: Promise.resolve(), root: p.root, failed: false };
     if (frameCache.size >= 2) {
       const oldest = frameCache.keys().next().value!;
       retireFrameEntry(oldest, frameCache.get(oldest)!);
     }
     frameCache.set(key, entry);
   } else {
-    entry.validFp = validFp;
+    entry.validFp = validFp; entry.T = T;
     frameCacheTouch(key, entry);
   }
   if (entry.timer) clearTimeout(entry.timer);

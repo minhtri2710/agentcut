@@ -5,10 +5,18 @@ import { extname } from "node:path";
 import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { run, spawnChild } from "./proc.ts";
+import { fileStamp } from "./file-stamp.ts";
+import { holdFile, releaseFile } from "./holds.ts";
+import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
+import { lutFile } from "./hdr-lut.ts";
+import { usesLut } from "./color.ts";
 import { COLOR_SPACES, conversionChain, conversionFor, EditError, FILTER_SPECS, filterParam, matrixFor, missingFacts, NO_LENGTH_HINT, NO_MATRIX, seeksBefore, type VideoFacts } from "./model.ts";
 
 export const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".avif"]);
 export const AUDIO_EXT = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aiff", ".aif"]);
+export const VIDEO_EXT = new Set([".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".gif"]);
+/** the files a folder import or a drop takes as media by their name (a Lottie .json is taken only when named on its own) */
+export const MEDIA_EXT = new Set([...IMAGE_EXT, ...AUDIO_EXT, ...VIDEO_EXT]);
 
 export const MIN_FFMPEG_VERSION = "5.1";
 const FFMPEG_INSTALL = "install FFmpeg >= " + MIN_FFMPEG_VERSION + ": macOS `brew install ffmpeg` · Windows `winget install Gyan.FFmpeg` · Linux: upgrade your distribution package or get a newer build from https://ffmpeg.org/download.html; put ffmpeg and ffprobe on PATH";
@@ -175,6 +183,31 @@ function cutShort(path: string, size: number, format: string): boolean {
     return false;
   } finally { closeSync(fd); }
 }
+/** Whether this ffprobe has -show_stream_groups (FFmpeg 7.0 and later; MIN_FFMPEG_VERSION is older), asked once per process. Without it a HEIC or AVIF is read as FFmpeg 6 reads it, by its first picture stream. */
+let groupsShown: Promise<boolean> | undefined;
+const probeShowsGroups = () => (groupsShown ??= run("ffprobe", ["-hide_banner", "-h"]).then((r) => r.status === 0 && /-show_stream_groups\b/.test(r.stdout)));
+
+/** The picture of an image file as FFmpeg composes it, which the first picture stream alone is not:
+ *  - a HEIC or AVIF is often a grid of 512 px tiles (a "Tile Grid" stream group, the picture's size in its component), with transparency a colour and alpha pair ("Alpha" group,
+ *    which holds the grid groups or the two streams). The picture read is the alpha group that holds the default grid, else the default grid, else an alpha group of plain streams; its
+ *    display matrix turns it. Other groups (a gain map, a mov's track references) are not the picture.
+ *  - any other image (a JPEG with an EXIF orientation) is turned by its first frame's display matrix, which the stream does not show.
+ *  group: the stream group to decode (FrameSource, the thumbnail and the vision helper read it through a filter graph), absent for a plain stream. w/h: the size shown, turned. */
+function stillPicture(groups: any[], v: any, frame: any): { w: number; h: number; alpha: boolean; group?: number } {
+  const rot = (side: any[] | undefined) => { let r = 0; for (const sd of side ?? []) if (sd.rotation !== undefined) r = Math.round(+sd.rotation); return r; };
+  const turned = (w: number, h: number, r: number) => (Math.abs(r) % 180 === 90 ? [h, w] : [w, h]);
+  const grids = groups.filter((g) => g.type === "Tile Grid"), pairs = groups.filter((g) => g.type?.startsWith("Alpha"));
+  const grid = grids.find((g) => g.disposition?.default) ?? grids[0];
+  const pair = grid ? pairs.find((g) => (g.stream_groups ?? []).some((x: any) => x.index === grid.index)) : pairs.find((g) => g.streams?.length);
+  if (grid || pair) {
+    const c = grid?.components?.[0], s = pair?.streams?.[0] ?? v;
+    const [w, h] = turned(+(c?.width ?? s.width), +(c?.height ?? s.height), rot(grid ? grid.side_data_list : s.side_data_list));
+    if (w > 0 && h > 0) return { w, h, alpha: !!pair, group: (pair ?? grid).index };
+  }
+  const [w, h] = turned(+(frame?.width || v.width), +(frame?.height || v.height), rot(frame?.side_data_list) || rot(v.side_data_list) || +(v.tags?.rotate ?? 0));
+  return { w, h, alpha: false };
+}
+
 export async function probe(path: string): Promise<any> {
   if (!existsSync(path)) throw new EditError(`file not found: ${path}`, "not_found");
   const st = statSync(path), mtime = st.mtimeMs, size = st.size;
@@ -189,7 +222,9 @@ export async function probe(path: string): Promise<any> {
     info = { path, kind: "lottie", width: Math.round(j.w), height: Math.round(j.h), fps: +j.fr, duration: Math.max(0, +((j.op - j.ip) / j.fr).toFixed(3)), has_audio: false, alpha: true };
   } else {
     await needFfmpeg();
-    const r = await run("ffprobe", ["-v", "+level+warning", "-show_streams", "-show_format", "-of", "json", ...inp(path)], { maxBuffer: 32 << 20 });
+    // an image file: its picture stream, its stream groups and its first frame (stillPicture), in the same run
+    const image = IMAGE_EXT.has(ext) ? ["-select_streams", "V:0", "-show_frames", "-read_intervals", "%+#1", ...((await probeShowsGroups()) ? ["-show_stream_groups"] : [])] : [];
+    const r = await run("ffprobe", ["-v", "+level+warning", "-show_streams", "-show_format", ...image, "-of", "json", ...inp(path)], { maxBuffer: 32 << 20 });
     if (r.status !== 0) {
       // what -v error prints: each error line, untagged, with the lines that continue it
       const errors: string[] = []; let inError = false;
@@ -232,9 +267,12 @@ export async function probe(path: string): Promise<any> {
       const nb = +(v.nb_frames || 0);
       // a file with no recorded length (cut short, written to a pipe or live) has nothing to tell one frame from many: its packets tell
       const still = IMAGE_EXT.has(ext) || (["png", "mjpeg", "webp", "bmp", "tiff"].includes(v.codec_name) && nb <= 1 && (dur || (await measured())) < 0.1) || (ext === ".gif" && nb <= 1);
+      let alpha = /^(rgba|yuva|argb|bgra|ya|pal8|gbrap)/.test(v.pix_fmt || "") || ext === ".gif" || (VPX_DECODER.has(v.codec_name) && hasAlphaTag(v.tags));
+      const pic = IMAGE_EXT.has(ext) ? stillPicture(j.stream_groups ?? [], v, j.frames?.[0]) : null;
+      if (pic) { [w, h] = [pic.w, pic.h]; alpha ||= pic.alpha; }
       Object.assign(info, {
         kind: still ? "image" : "video", width: w, height: h, codec: v.codec_name,
-        fps: still || !(fps > 0) ? null : +fps.toFixed(3), alpha: /^(rgba|yuva|argb|bgra|ya|pal8|gbrap)/.test(v.pix_fmt || "") || ext === ".gif" || (VPX_DECODER.has(v.codec_name) && hasAlphaTag(v.tags)),
+        fps: still || !(fps > 0) ? null : +fps.toFixed(3), alpha, ...(pic?.group !== undefined ? { stream_group: pic.group } : {}),
       });
       if (!still && !(dur > 0)) dur = (await measured());
       if (!still) info.duration = sec(dur);
@@ -266,7 +304,7 @@ export async function probe(path: string): Promise<any> {
 }
 
 /** A file path as a filter option value: escaped for the option level (\ ' : whitespace), then for the graph level (\ ' [ ] , ; whitespace). */
-const filterPath = (p: string) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/[\\':\s]/g, "\\$&").replace(/[\\'[\],;\s]/g, "\\$&");
+export const filterPath = (p: string) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/[\\':\s]/g, "\\$&").replace(/[\\'[\],;\s]/g, "\\$&");
 
 /** Clip filters -> FFmpeg filters. Every parameter goes through filterParam (finite, in range, or 0xRRGGBB); only a LUT path is text, escaped by filterPath. */
 export function filterChain(filters: any[] | undefined): string[] {
@@ -357,6 +395,11 @@ const LOOP_REACH = new Map<string, Promise<boolean>>(); // FrameSource.checkLoop
 export const HWACCEL = process.env.AGENTCUT_HWACCEL !== "0" && process.platform === "darwin";
 /** The smallest source (in pixels) decoded with hwaccel: VideoToolbox saves ~2.6x CPU on 4K/HEVC but costs more than it saves on small sources. */
 export const HW_DECODE_MIN = 2560 * 1440;
+/** HEVC starts slower in software (a seek decodes a whole GOP of it): VideoToolbox answers an exact seek of 1080p HEVC in ~0.4x the time and draws the same pixels (measured),
+ *  but costs more than it saves on a 1080p H.264 stream, so HEVC is hardware-decoded from this size on and every other codec from HW_DECODE_MIN. */
+export const HW_DECODE_MIN_HEVC = 1920 * 1080;
+/** Whether a source of this codec and picture size is decoded with hwaccel (when it is available at all). */
+export const hwDecodes = (codec: string | undefined, w: number, h: number): boolean => w * h >= (codec === "hevc" ? HW_DECODE_MIN_HEVC : HW_DECODE_MIN);
 
 /** The seconds a VideoToolbox try may take (see videoToolbox). */
 export const VT_PROBE_MS = 5000;
@@ -390,8 +433,19 @@ interface SourceOpts {
   pan?: boolean; // animated focus: emit the whole cover-scaled frame (view = visible size), the caller crops per frame
   loop?: boolean; srcDuration?: number; /* the picture's length (the asset's video_duration, else its duration) */ reverse?: boolean; freeze?: boolean;
   codec?: string; alpha?: boolean; // the asset's probe info: decides the decoder
+  streamGroup?: number; // an image's stream_group (probe): the HEIC/AVIF tile grid or alpha pair its picture is composed from
   facts?: VideoFacts; // the asset's probe info: where the file's streams start, and how far a seek may miss; required for a video
+  /** the caller's intent is an interactive picture (a quick Play, a drag), not the exact one: an eligible source is converted and graded after it is made smaller (colourAfterResize) */
+  interactive?: boolean;
 }
+
+/** Whether an interactive read may convert and grade after the resize instead of before it: the HDR conversion and the grade are per-pixel colour maps, so on a
+ *  picture made smaller they give nearly the same pixels (measured on gradients and skin tones: within 8 of 255; at hard edges p99 12, below the draft encoder's
+ *  own loss) for a fraction of the cost at 4K. Only a video with a conversion or a grade, no clip filters (a LUT, blur or vignette is not per-pixel or depends on
+ *  the size), no alpha (a decoder forced for it, or an alpha matte) and a resize that shrinks it. The scaler resizes straight into the conversion's RGB, or keeps
+ *  an unconverted picture YUV 4:4:4, so the chroma is not halved before the colour maps. */
+const colourAfterResize = (o: SourceOpts, convert: string | undefined, grade: string[], from: number, to: number) =>
+  !!o.interactive && o.kind === "video" && (!!convert || grade.length > 0) && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS && to < from;
 
 /** The facts of a background-removal matte: AgentCut writes it as intra-only ProRes in a mov file that starts at 0 (vision-py.ts), so nothing is held back or starts late. */
 export const MATTE_FACTS: VideoFacts = { container_start: 0, video_start: 0, format: "mov,mp4,m4a,3gp,3g2,mj2", reorder: 0, color_space: "smpte170m", color_primaries: "unknown", color_transfer: "unknown" }; // the writer converts with the BT.601 matrix and writes no tag: named here, so the picture is read as it was written, at any size, and as it is (SDR RGB, nothing to convert)
@@ -463,6 +517,8 @@ export class FrameSource {
   private passEnd = Infinity; // a loop clip: the last slot of the pass the running stream reads (Infinity: it is the un-sought looping stream, which wraps by itself)
   private dry = false; // a loop clip: the running stream ended before its pass did, so the slots up to the pass's end hold `hold`
   private hold: Buffer | null = null;
+  private proxy: string | null; // the ready proxy this interactive read decodes in place of the source (proxy.ts), or null
+  private held: string | null = null; // a background-removal matte this source reads (every seek opens it again): held from cache cleanup until close (holds.ts)
   constructor(private o: SourceOpts) {
     if (!Number.isFinite(o.rate) || o.rate <= 0) throw new EditError(`frame rate must be a number > 0, got ${JSON.stringify(o.rate)}`, "bad_media", "check the asset's fps in project.json");
     // a pass of a loop ends at the picture's length: without it there is no slot where a pass ends (a freeze reads no pass)
@@ -478,33 +534,54 @@ export class FrameSource {
     const [cl, cr, ct, cb] = ["left", "right", "top", "bottom"].map((k) => Number(crop[k] ?? 0));
     const cw = Math.max(2, Math.round(o.srcW * (1 - cl - cr))), ch = Math.max(2, Math.round(o.srcH * (1 - ct - cb)));
     // the picture is tagged with the matrix it is read with first (the asset's own name, else bt2020nc for an untagged one converted from BT.2020, else bt709 for an untagged HD one), so every conversion after it (a filter's own `format=rgba` included) uses that matrix;
-    // PQ, HLG and BT.2020 primaries are then converted to BT.709 (conversionChain), before crop, the clip's filters and the grade
+    // PQ, HLG and BT.2020 primaries are then converted to BT.709 (conversionChain; PQ and HLG through their LUT in the user cache), before crop, the clip's filters and the grade
     const convert = o.kind === "video" ? conversionFor(o.facts!.color_primaries, o.facts!.color_transfer) : undefined, matrix = o.kind === "video" ? matrixFor(o.facts!.color_space, o.srcW, o.srcH, convert, o.facts!.pix_fmt) : undefined;
-    const vf: string[] = [...(matrix ? [`setparams=colorspace=${matrix}`] : []), ...(convert ? conversionChain(convert) : [])];
-    if (cl || cr || ct || cb) vf.push(`crop=${cw}:${ch}:${Math.round(o.srcW * cl)}:${Math.round(o.srcH * ct)}`);
-    vf.push(...filterChain(o.filters), ...gradeChain(o.color));
+    const conversion = convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : [];
+    const vf: string[] = matrix ? [`setparams=colorspace=${matrix}`] : [];
+    const grade = gradeChain(o.color);
     const fb = fitBox(cw, ch, Math.max(1, Math.round(o.box[0])), Math.max(1, Math.round(o.box[1])), o.fit);
+    // an interactive read of a large SDR source whose picture is no larger than the proxy gives reads the proxy when it is ready (proxy.ts); the geometry stays the source's,
+    // only the crop is taken in the proxy's pixels. Not for a picture a size-dependent filter, an alpha or a conversion shapes, which the exact source keeps
+    const [pw, ph] = proxySize(o.srcW, o.srcH);
+    this.proxy = o.interactive && o.kind === "video" && matrix && !convert && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS && o.srcW * o.srcH >= HW_DECODE_MIN
+      && fb.w <= (cw * pw) / o.srcW + 1 && fb.h <= (ch * ph) / o.srcH + 1
+      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)) }) : null;
+    if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
+    const [iw, ih] = this.proxy ? [pw, ph] : [o.srcW, o.srcH], [icw, ich] = this.proxy ? [Math.max(2, Math.round(pw * (1 - cl - cr))), Math.max(2, Math.round(ph * (1 - ct - cb)))] : [cw, ch];
+    const late = colourAfterResize(o, convert, grade, icw * ich, fb.w * fb.h);
+    if (!late) vf.push(...conversion);
+    if (cl || cr || ct || cb) vf.push(`crop=${icw}:${ich}:${Math.round(iw * cl)}:${Math.round(ih * ct)}`);
+    if (!late) vf.push(...filterChain(o.filters), ...grade);
     vf.push(`scale=${fb.w}:${fb.h}:flags=bicubic`);
     if (fb.crop && (fb.w > fb.ow || fb.h > fb.oh) && !o.pan) {
       const [fx, fy] = o.focus ?? [0.5, 0.5];
       vf.push(`crop=${fb.ow}:${fb.oh}:${Math.round(coverOffset(fx, fb.w, fb.ow))}:${Math.round(coverOffset(fy, fb.h, fb.oh))}`);
     }
+    if (late) vf.push(...(convert ? conversion : ["format=yuv444p"]), ...grade);
     vf.push("format=rgba");
     this.vf = vf; this.view = [fb.ow, fb.oh];
     [this.w, this.h] = o.pan ? [fb.w, fb.h] : this.view;
-    if (o.kind === "image" || o.srcW * o.srcH < HW_DECODE_MIN) this.hw = false;
+    if (o.kind === "image" || !hwDecodes(o.codec, o.srcW, o.srcH) || this.proxy) this.hw = false;
     // an alpha vp8/vp9 source needs libvpx, which hwaccel does not replace
     const dec = alphaDecoder(o.codec, o.alpha, o.path);
     if (dec) this.hw = false;
     this.dec = dec;
     if (vtKnown.decode === false) this.hw = false;
     this.hwTry = this.hw;
-    this.input = [...(dec ? ["-c:v", dec] : []), ...inp(o.path), ...VIDEO_MAP];
+    this.input = [...(dec ? ["-c:v", dec] : []), ...inp(this.proxy ?? o.path), ...VIDEO_MAP];
+  }
+
+  /** The filters after the input: a picture composed from a stream group (stillPicture in probe) is read through a filter graph that names it, the only way FFmpeg decodes a group. */
+  private picture(vf: string[]): string[] {
+    const g = this.o.kind === "image" ? this.o.streamGroup : undefined;
+    if (g === undefined) return [...this.input, "-vf", vf.join(",")];
+    if (!Number.isInteger(g) || g < 0) throw new EditError(`stream_group must be a whole number >= 0, got ${JSON.stringify(g)}`, "bad_media", "relink_asset with the file's path probes it again");
+    return [...inp(this.o.path), "-filter_complex", `[0:g:${g}]${vf.join(",")}[o]`, "-map", "[o]"];
   }
 
   /** Everything but the file, the in-point and the frame number that shapes a decoded frame: the filter chain, the forced decoder, hwaccel,
-   *  the output rate, the source's own length and rate (they pick the held last frame), the rule that maps a slot to a source frame (TIE_BIAS, FPS_END), and the FFmpeg that decodes. */
-  get pixelKey(): string { return JSON.stringify([this.vf, this.dec, this.hw, this.o.rate, this.o.srcDuration ?? null, this.o.srcFps ?? null, TIE_BIAS, FPS_END, ffmpegVersion(), VIDEO_MAP]); }
+   *  the output rate, the source's own length and rate (they pick the held last frame), the rule that maps a slot to a source frame (TIE_BIAS, FPS_END), the FFmpeg that decodes, an image's stream group, and the proxy read in the source's place (last: null for none). */
+  get pixelKey(): string { return JSON.stringify([this.vf, this.dec, this.hw, this.o.rate, this.o.srcDuration ?? null, this.o.srcFps ?? null, TIE_BIAS, FPS_END, ffmpegVersion(), VIDEO_MAP, this.o.kind === "image" ? this.o.streamGroup ?? null : null, this.proxy]); }
 
   /** A loop clip with a known picture length: it is read pass by pass (see `passOf`). */
   private get wraps() { return !!this.o.loop && this.o.kind === "video" && !!this.o.srcDuration && this.o.srcDuration > 0; }
@@ -522,10 +599,10 @@ export class FrameSource {
    *  That period runs from the video's first packet to the picture's end: the picture's recorded length (`video_duration`, else the container's `duration`) less `video_start`. It must equal `srcDuration` within
    *  PERIOD_TOLERANCE. In a render `srcDuration` is that same recorded length, so the two lengths cancel and the live test is `video_start` within the tolerance; the length comparison only bites for a `srcDuration`
    *  passed by hand, and a record that leaves the length out says nothing, so it is not trusted. A file with sound is never un-sought: the demuxer's loop period runs to the last packet of any stream, `-an` included
-   *  (FFmpeg 9.1 starts the next pass one AAC frame late on an mp4 whose probed lengths are all equal). Otherwise every pass is its own bounded stream, at `n * srcDuration` apart. */
+   *  (FFmpeg 9.1 starts the next pass one AAC frame late on an mp4 whose probed lengths are all equal). A proxy (proxy.ts) keeps the frames' times, not the file's lengths, so it is never un-sought either. Otherwise every pass is its own bounded stream, at `n * srcDuration` apart. */
   private fillsPass() {
     const f = this.o.facts as VideoFacts & { duration?: number; video_duration?: number | null; has_audio?: boolean };
-    return !f.has_audio && Math.abs((f.video_duration ?? f.duration)! - f.video_start - this.o.srcDuration!) <= PERIOD_TOLERANCE;
+    return !this.proxy && !f.has_audio && Math.abs((f.video_duration ?? f.duration)! - f.video_start - this.o.srcDuration!) <= PERIOD_TOLERANCE;
   }
 
   /** The ffmpeg command whose first frame is slot k of the clip (a reverse clip: its first slot), the same source frame whether the stream starts here or earlier, and with or without an audio track.
@@ -551,7 +628,10 @@ export class FrameSource {
     const slots = reverse // reverse buffers the whole segment, so it always streams from its start and keeps the slots of the clip
       ? [`trim=start=${(-0.25 / r).toFixed(6)}:end=${((Math.round((o.segLen ?? 1) * r) - 0.25) / r).toFixed(6)}`, "reverse"]
       : [`trim=start=${((k - 0.25) / r).toFixed(6)}`];
-    a.push("-noaccurate_seek", "-copyts", ...(sought ? ["-ss", ss.toFixed(6)] : []), ...this.input, "-an", "-sn",
+    // ffmpeg offsets an input -ss by the file's own start; a proxy starts at the picture's first frame (proxy.ts keeps the picture only), not at the source container's
+    // start, so its seek names the source's timestamp itself (seek_timestamp) and lands where the same seek in the source does
+    const seek = !sought ? [] : this.proxy ? ["-seek_timestamp", "1", "-ss", (ss + f.container_start).toFixed(6)] : ["-ss", ss.toFixed(6)];
+    a.push("-noaccurate_seek", "-copyts", ...seek, ...this.input, "-an", "-sn",
       "-vf", ["settb=1/1000000", `setpts=PTS+(${shift.toFixed(6)})/TB`, `fps=${r}${mode === "tail" ? `:${FPS_END}` : ""}${fill}`, ...slots, ...this.vf].join(","));
     if (reverse) a.push("-to", ((o.segLen ?? 1) - 0.25 / r).toFixed(6));
     a.push("-fps_mode", "passthrough");
@@ -599,7 +679,7 @@ export class FrameSource {
   /** One frame: an image, or the clip's first slot (the frame its first slot shows when it plays). endOk: a clean ffmpeg exit with no frame (the in-point is at or past the video's end) answers null instead of an error. */
   private async decodeStill(endOk = false, mode: "still" | "reach" = "still", at?: number): Promise<Buffer | null> {
     const o = this.o;
-    const a = o.kind === "image" ? ["-v", "error", "-nostdin", ...this.input, "-frames:v", "1", "-vf", this.vf.join(","), "-f", "rawvideo", "-pix_fmt", "rgba", "-"] : this.args(0, mode, at);
+    const a = o.kind === "image" ? ["-v", "error", "-nostdin", ...this.picture(this.vf), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"] : this.args(0, mode, at);
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
     const r = await this.exec(a);
@@ -661,9 +741,9 @@ export class FrameSource {
   private async checkLoopLength(): Promise<void> {
     const o = this.o, D = o.srcDuration, at = D ? D - 0.5 - 1 / o.rate : 0;
     if (!o.loop || !D || at <= 0) return;
-    // the answer is the file's: a preview or a render segment builds a new FrameSource per read, so it is kept per file, size, mtime and point (a failed read is not kept)
-    let key: string | null = null;
-    try { const st = statSync(o.path); key = `${o.path}|${st.size}|${st.mtimeMs}|${at}`; } catch { /* a path that cannot be stat'ed (a missing file, a URL): no key, the answer is not kept */ }
+    // the answer is the file's: a preview or a render segment builds a new FrameSource per read, so it is kept per file version (file-stamp.ts) and point (a failed read is not kept;
+    // a path that cannot be stat'ed, a missing file or a URL, has no key and its answer is not kept)
+    const st = fileStamp(o.path), key = st ? `${o.path}|${st}|${at}` : null;
     let held = key ? LOOP_REACH.get(key) : undefined;
     if (!held) {
       held = this.decodeStill(true, "reach", at).then((f) => !!f);
@@ -765,6 +845,8 @@ export class FrameSource {
   /** Stops the decoder for good: a read still in flight (a sibling layer's, when another failed) starts no new one, it fails. Resolves once every decoder this source started
    *  has exited (also those a seek or an earlier close stopped): until then one may hold the source open, and Windows refuses to delete an open file. */
   close(): Promise<void> {
+    if (this.proxy && !this.closed) releaseProxy(this.proxy); // once: a second close holds nothing more
+    if (this.held && !this.closed) releaseFile(this.held);
     this.closed = true;
     this.stop();
     return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {});

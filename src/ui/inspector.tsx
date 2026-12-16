@@ -102,6 +102,19 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
   );
 }
 
+/** the JSON box holds an edit of a clip someone has changed since: the box keeps it (sync.ts never overwrites a draft); Apply sends only the fields
+ *  this draft changed, so the other edits stay. Discard takes the latest. */
+function InspDrift({ c }: { c: Clip }) {
+  const box = document.getElementById("insp") as HTMLTextAreaElement | null;
+  if (!box || box.value === st.inspBase || st.inspBase === JSON.stringify(c, null, 2)) return null;
+  return (
+    <div id="inspdrift" className="field-feedback" role="status">
+      <div>{t("inspDrift", c.id)}</div>
+      <button type="button" onClick={() => select(c.id)}>{t("fieldUseRemote")}</button>
+    </div>
+  );
+}
+
 export function Side() {
   const v = st.S ? V() : null, nested = !!v && v.nested, c = st.S && st.sel ? findClip(st.sel) : null, cmp = !!c && c.type === "compound";
   const g = st.S ? groupIds() : [];
@@ -123,6 +136,7 @@ export function Side() {
       <div className="isec" style={{ display: c && tab === "more" ? "" : "none" }}>
         <div className="ihead">{ico(Braces)} {t("jsonTab")}</div>
         <textarea id="insp" className="code" spellCheck={false} placeholder={t("clipJson")} readOnly={nested} />
+        {c && <InspDrift c={c} />}
         <div className="row"><Button id="applyc" size="sm" variant="primary" label={t("applyClip")} isDisabled={!c || nested} onClick={applyClip} /></div>
       </div>
       <div className="row wrap" id="cbtns">

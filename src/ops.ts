@@ -1,5 +1,6 @@
 // Edit operations. Every op is {"op": name, ...args}; batches are atomic (applied to a copy).
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
@@ -18,6 +19,7 @@ import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
+import { registerDirectionOps } from "./ops-direction.ts";
 import { registerVisionOps } from "./ops-vision.ts";
 
 const PREFIX: Record<string, string> = CLIP_PREFIX;
@@ -61,13 +63,21 @@ async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asse
     for (let i = 1; lexists(dst) && !copied(dst); i++) dst = join(p.root, "media", `${basename(src, extname(src))}-${i}${extname(src)}`);
     if (!copied(dst)) { copyFile(src, dst, p.root); p.stage(dst); }
     src = dst;
+    if (p.copies) p.copies.set(p.rel(dst), contentHash(dst)); // a batch bound to a review: the bytes it copied, not only what the probe says of them
   }
   info.path = p.rel(src);
   return info;
 }
 
+/** sha256 of a file's bytes, read in 1 MB pieces */
+export function contentHash(path: string): string {
+  const h = createHash("sha256"), buf = Buffer.alloc(1 << 20), fd = openSync(path, "r");
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  return h.digest("hex");
+}
+
 /** The same file: one path, or one device and inode (a linked folder, a hard link, a case-insensitive volume). A file that cannot be read is compared by path alone. */
-function sameFile(x: string, y: string): boolean {
+export function sameFile(x: string, y: string): boolean {
   if (x === y) return true;
   try { const a = statSync(x, { bigint: true }), b = statSync(y, { bigint: true }); return a.ino !== 0n && a.ino === b.ino && a.dev === b.dev; } catch { return false; }
 }
@@ -105,6 +115,7 @@ op("relink_asset", "Point an asset at another file (it moved, or was replaced) a
     for (const [k, x] of Object.entries(tl.assets)) if (k !== a.id && sameFile(presolve(p.abs(x.path)), src)) throw new EditError(`${a.path} is already imported as asset '${k}'`, "exists", `use id '${k}' on the clips, or remove_asset id=${k} first`);
     const old = tl.assets[a.id], info = (await mediaRecord(p, src, !!a.copy));
     if (info.kind !== old.kind) throw new EditError(`asset '${a.id}' is ${old.kind}, the new file is ${info.kind}`, "bad_type", "import_media the new file, then update_clip each clip");
+    const labels = Array.isArray(old.moments) ? old.moments.length : 0; // they name times of the old file
     tl.assets[a.id] = info;
     const changed: Dict = {};
     for (const k of new Set([...Object.keys(old), ...Object.keys(info)])) if (JSON.stringify(old[k]) !== JSON.stringify(info[k])) changed[k] = { old: old[k], new: info[k] };
@@ -116,7 +127,7 @@ op("relink_asset", "Point an asset at another file (it moved, or was replaced) a
     }
     const recheck = [...why].map(([id, r]) => ({ id, reason: r.join("; ") }));
     const { path, ...rest } = info;
-    return { asset: a.id, ...rest, changed, recheck };
+    return { asset: a.id, ...rest, changed, recheck, ...(labels ? { dropped_moments: labels } : {}) };
   });
 
 op("remove_asset", "Remove an asset (force=true also removes clips using it).", { id: "asset id", force: "bool" }, (p, tl, a) => {
@@ -722,6 +733,34 @@ op("clear_markers", "Remove markers (all, or those whose label contains match)."
   return { removed: before - tl.markers.length };
 });
 
+op("annotate_moment", "Label a range of an asset's media (source seconds) so find_moments finds it by these words; the label keeps who made it (the call's author). " +
+  "For what the measures cannot know: an action, a subject, a mood. A label on a range a label already covers replaces it.",
+  { asset: "asset id (required)", start: "source seconds (required)", end: "source seconds (> start; an image: omit)", label: "words, 1-200 characters (required)" },
+  (p, tl, a) => {
+    if (!own(tl.assets, a.asset)) throw new EditError(`asset '${a.asset}' not found`, "not_found", "pass an asset id from the project's assets");
+    const as = tl.assets[a.asset], still = as.kind === "image";
+    const label = typeof a.label === "string" ? a.label.trim() : "";
+    if (!label || label.length > 200) throw new EditError("label must be 1 to 200 characters of text", "bad_value", "e.g. \"dog jumps into the pool\"");
+    if (as.kind === "lottie") throw new EditError(`asset '${a.asset}' is an animation: only video, image and audio media are searched`, "bad_type");
+    const start = still ? 0 : parseTime(a.start, "start"), end = still ? 0 : parseTime(a.end, "end"), len = Number(as.kind === "video" ? (as.video_duration ?? as.duration) : as.duration) || Infinity;
+    if (!still && !(start >= 0 && end > start && start < len)) throw new EditError(`the range ${start}-${end} s is not a range inside the media (0-${len} s)`, "bad_value", "start >= 0, end > start, both in source seconds");
+    const by = p.author ?? "unknown", m = { start: +start.toFixed(3), end: +Math.min(end, len).toFixed(3), label, by };
+    const list = ((as.moments as Dict[] | undefined) ?? []).filter((x) => !(x.start === m.start && x.end === m.end));
+    list.push(m); list.sort((x, y) => x.start - y.start || x.end - y.end);
+    as.moments = list;
+    return { asset: a.asset, moments: list.length, ...m };
+  });
+op("remove_moment", "Remove an asset's moment labels: the one at start (source seconds), or every one whose label contains match.", { asset: "asset id (required)", start: "source seconds", match: "substring" }, (p, tl, a) => {
+  if (!own(tl.assets, a.asset)) throw new EditError(`asset '${a.asset}' not found`, "not_found");
+  const as = tl.assets[a.asset], had = (as.moments as Dict[] | undefined) ?? [];
+  if (a.start === undefined && a.match === undefined) throw new EditError("remove_moment needs start or match", "missing_input", "start: the label's start in source seconds; match: text in the label");
+  const at = a.start === undefined ? undefined : parseTime(a.start, "start");
+  const keep = had.filter((x) => !((at === undefined || Math.abs(x.start - at) < 5e-4) && (a.match === undefined || String(x.label).includes(String(a.match)))));
+  if (keep.length === had.length) throw new EditError("no label of that asset matches", "not_found", "list them with find_moments asset=<id> query=<words>");
+  if (keep.length) as.moments = keep; else delete as.moments;
+  return { asset: a.asset, removed: had.length - keep.length, moments: keep.length };
+});
+
 // ---------------------------------------------------------------- captions / voice / beats / templates
 /** `cap`: the longest the clip may last (seconds from its start), so that the hold after the last word never outlives the sound.
  *  `timed`: the clips the words were timed for, with absolute timeline starts; the clip records them relative to its own start. */
@@ -841,12 +880,14 @@ function wholeNumber(v: unknown, name: string, d: number, lo: number): number {
 }
 
 op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats: list | beats.json | audio path | asset id. from: retime only that clip and the ones after it, counting beat time from its start (music added at that clip's start). Clips with a computed length (match_duration) are kept as they are (kept_computed).",
-  { track: "main", beats: "required", every: "cut every N beats (1)", offset: "first beat index (0)", from: "first clip to retime: id or track#n (the first)" }, (p, tl, a) => {
+  { track: "main", beats: "required", every: "cut every N beats (1)", offset: "first beat index (0)", from: "first clip to retime: id or track#n (the first)", to: "last clip whose start is snapped: id or track#n (the last); the clips after it keep their lengths" }, (p, tl, a) => {
     const tr = findTrack(tl, a.track ?? "main");
     if (!tr.magnetic) throw new EditError("snap_to_beats works on magnetic tracks", "magnetic");
     const k = a.from === undefined ? 0 : tr.clips.findIndex((c) => c.id === resolveRef(tl, String(a.from)));
     if (k < 0) throw new EditError(`clip '${a.from}' is not on track '${tr.id}'`, "bad_value", `from names a clip on '${tr.id}': ${tr.clips.map((x) => x.id).join(", ") || "it is empty"}`);
-    const clips = tr.clips.slice(k);
+    const z = a.to === undefined ? tr.clips.length - 1 : tr.clips.findIndex((c) => c.id === resolveRef(tl, String(a.to)));
+    if (z < k && tr.clips.length) throw new EditError(`clip '${a.to}' is not on track '${tr.id}', at or after '${a.from ?? tr.clips[0]?.id}'`, "bad_value", `to names a clip of '${tr.id}' that is not before from`);
+    const clips = tr.clips.slice(k, z + 1);
     const beats = beatList(p, tl, a.beats);
     const every = wholeNumber(a.every, "every", 1, 1), off = wholeNumber(a.offset, "offset", 0, 0);
     const cuts = beats.filter((_, i) => i >= off && (i - off) % every === 0);
@@ -1006,11 +1047,14 @@ op("replace_timeline", "Replace the whole timeline JSON (validated, undoable). T
 });
 
 // ---------------------------------------------------------------- pro editing ops (separate modules, registered here)
-export interface OpHelpers { op: typeof op; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic }
-const helpers: OpHelpers = { op, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic };
+export interface OpHelpers { op: typeof op; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic; call: (name: string, p: Project, tl: Timeline, a: Dict) => Promise<Dict> }
+/** run another op by name on the timeline being edited (an op built from ops: each keeps its own rules) */
+const call = async (name: string, p: Project, tl: Timeline, a: Dict) => OPS[name].fn(p, tl, a);
+const helpers: OpHelpers = { op, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
 registerEditOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
+registerDirectionOps(helpers);
 registerVisionOps(helpers);
 
 // ---------------------------------------------------------------- runner

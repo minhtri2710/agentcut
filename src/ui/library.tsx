@@ -1,6 +1,7 @@
 import { Item } from "@astryxdesign/core/Item";
-import { LayoutTemplate } from "lucide-react";
+import { Clapperboard, LayoutTemplate } from "lucide-react";
 import { ops } from "./api.ts";
+import { DIRECTIONS } from "../directions.ts";
 import { libEdit } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
@@ -37,6 +38,15 @@ export function Library({ only, templates }: { only: LibraryKind[]; templates?: 
           ))}
         </div>
       ))}
+      {templates && (
+        <div className="dirlist" aria-label={t("dirHead")}>
+          <div className="mut">{t("dirHint")}</div>
+          {Object.keys(DIRECTIONS).map((name) => (
+            <Item key={name} data-direction={name} density="compact" startContent={ico(Clapperboard)} label={t(("dir_" + name) as "dir_tender")} description={t(("dirDoc_" + name) as "dirDoc_tender")} descriptionLines={2}
+              isDisabled={off} onClick={() => { ops([{ op: "apply_direction", name }], "direction " + name); }} />
+          ))}
+        </div>
+      )}
       {templates && (
         <div className="tpllist">
           {Object.entries(TPL).map(([name, tp]) => (

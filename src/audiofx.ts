@@ -112,6 +112,15 @@ export function compressorFilter(c: unknown): string[] {
   return [`acompressor=threshold=${lin(n("threshold"))}:ratio=${n("ratio")}:attack=${n("attack")}:release=${n("release")}:makeup=${lin(n("makeup"))}:knee=${n("knee")}`];
 }
 
+/** How long a compressor's gain remembers the sound before it (s): acompressor's envelope follows exponentially with its attack and release, so a bounded mix
+ *  (audio.ts MixBounds) that starts this long before its range enters it with the whole mix's gain. 3x attack + release: measured sample-exact from 2.3x at the
+ *  slowest the schema allows (attack 2 s, release 9 s; a 10 s preroll was 40 dB off there). 0 for no compressor. */
+export function compressorMemory(c: unknown): number {
+  if (!c) return 0;
+  const p: Comp = typeof c === "string" ? own(COMPRESSORS, c)! : { ...own(COMPRESSORS, (c as any).type ?? "gentle"), ...(c as object) } as Comp;
+  return (3 * (Number(p.attack) + Number(p.release))) / 1000;
+}
+
 /** Balance: the far side is attenuated linearly, centre stays at unity gain. */
 export function panFilter(pan: unknown): string[] {
   const p = Number(pan ?? 0);

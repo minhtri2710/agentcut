@@ -1,4 +1,5 @@
 // High-level API shared by the CLI and the MCP server. Every function returns JSON-able objects.
+import { createHash } from "node:crypto";
 import { basename, extname, isAbsolute, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import * as AFX from "./audiofx.ts";
@@ -13,14 +14,19 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, contentHash, opsDoc as opsDocs, OPS } from "./ops.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
+import * as MOM from "./moments.ts";
+import * as ING from "./ingest.ts";
+import { makeLimiter } from "./proc.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
+import { DIRECTIONS } from "./directions.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
+import { checkScope, diffTimelines, type Scope } from "./changes.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
 
@@ -135,21 +141,98 @@ function issueKey(tl: M.Timeline, ord: Map<M.Clip, number>, i: M.Issue) {
 }
 
 /** `revision` must be written by every call that saves (a dry run may leave it out, and a revision it gives is still checked). */
-type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; signal?: AbortSignal } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
+/** expect: the batch saves only if it gives this very timeline (propose's digest), its media named with propose's stamp and the bytes it copies into media/
+ *  the ones reviewed (copies): an approved proposal is the one reviewed. speech: the review heard estimated speech (Project.deferSpeech), so the batch is checked
+ *  against the digest once more with estimated speech, and only then applied with the real engine, whose lengths the review could not know. */
+type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; signal?: AbortSignal; expect?: Expect; scope?: Scope } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
+export type Expect = { digest: string; stamp: number; copies: Record<string, string>; speech: boolean };
+const digest = (tl: M.Timeline) => createHash("sha256").update(JSON.stringify(tl)).digest("hex");
 
 /** author: who is making the change (required unless dryRun: the history entry records it; see checkAuthor). revision: the revision the caller based the ops on, required unless dryRun
  *  (missing_revision; a stale one is EditError "conflict", which names who changed the project): the batch never lands on a state the caller did not see, since ids are reused.
  *  An op that needs a transcription, speech, a silence scan or beats throws AN.NeedsAnalysis; the analysis runs here (async, stopped by `signal`),
  *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again: one round per analysis the batch asks for, plus the last.
- *  A conflict ends the call and the analysis with it: the resend runs it again. */
+ *  A conflict ends the call and the analysis with it: the resend runs it again. scope: what the batch may change (changes.ts checkScope; a dry run is checked too), else out_of_scope. */
 export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts) {
   o.signal?.throwIfAborted();
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
   if (!o.dryRun) { checkAuthor(o.author); requireRevision(o.revision); } // before any analysis or font work: a call with no identity or no revision does nothing
+  if (o.expect?.speech && !o.dryRun) await rounds(project, list, { ...o, dryRun: true }); // the reviewed batch, as reviewed (no engine); a conflict ends here
+  return (await rounds(project, list, o)).result;
+}
+
+/** A batch to show a person before it applies (the UI chat's review): a dry run on `revision` that also lists what it would change (changes.ts) and
+ *  the expect that binds apply to it: the same ops on the same revision must give the same timeline again, or the apply is a conflict and saves nothing. */
+export async function propose(project: string | undefined, ops: M.Dict[], o: { revision: number | undefined; author: string; allowInvalid?: boolean; signal?: AbortSignal; scope?: Scope }) {
+  checkAuthor(o.author); requireRevision(o.revision);
+  if (!Array.isArray(ops)) throw new M.EditError("ops must be an array of op objects", "bad_request", "each op is {op: name, ...args}");
+  const r = await rounds(project, ops, { dryRun: true, revision: o.revision, author: o.author, allowInvalid: o.allowInvalid, signal: o.signal, scope: o.scope }, true);
+  const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
+  return { ...r.result, before: side(r.before), after: side(r.next), ...diffTimelines(r.before, r.next), expect: { digest: digest(r.next), stamp: r.stamp, copies: r.copies, speech: r.result.speech_estimated === true } satisfies Expect,
+    states: { before: r.before, next: r.next } };
+}
+
+/** A picture of a timeline state that is not saved (a proposal a person compares): the exact renderer at t, JPEG at `scale`. A t at or past its end has no
+ *  picture (another state's frame there would be shown as this one's); that, or a state that cannot be drawn (invalid, or a file a dry run copied and then
+ *  discarded), is the reason instead. */
+export async function stateFrame(project: string | undefined, tl: M.Timeline, t: number, scale: number, signal?: AbortSignal): Promise<{ data: Buffer } | { error: string }> {
+  const p = openProject(project);
+  try {
+    signal?.throwIfAborted();
+    p.requireValid(tl);
+    const T = M.totalDuration(M.resolve(M.clone(tl)));
+    if (!(T > 0)) return { error: "the timeline is empty" };
+    const { renderFrame } = await renderMod();
+    if (!(t >= 0 && t < T)) return { error: `no frame at ${t} s: this version runs 0-${+T.toFixed(3)} s` };
+    return { data: (await renderFrame(drawable(p, tl), t, scale, "jpeg")).data };
+  } catch (e: any) {
+    if (signal?.aborted) throw e;
+    return { error: e?.message ?? String(e) };
+  }
+}
+
+/** A whole stretch of a timeline state that is not saved (a version a person auditions), as a preview .mp4 at out (the UI's quick Play rules: a quarter-size
+ *  picture, the sound mixed unnormalized), with what the person weighs besides watching: its length, whether it has sound, its loudness and the output QA (size, fps,
+ *  length, sound, frozen picture). Nothing of the project is written: the state is drawn from memory and the file goes where out says. */
+export async function stateRender(project: string | undefined, tl: M.Timeline, o: { out: string; start: number; end: number; signal?: AbortSignal; progress?: (d: number, n: number) => void }) {
+  const p = openProject(project);
+  o.signal?.throwIfAborted();
+  p.requireValid(tl);
+  await renderMod();
+  const { renderVideo } = await import("./encode.ts");
+  const res: M.Dict = await renderVideo(drawable(p, tl), p.root, o.out, { start: o.start, end: o.end, scale: 0.25, quality: "draft", workers: 1, preview: true, fontDirs: [join(p.root, "fonts")], progress: o.progress, signal: o.signal });
+  const want = { duration: res.duration as number, width: res.width as number, height: res.height as number, fps: res.fps as number, has_audio: !!res.has_audio };
+  const [qa, loudness] = await Promise.all([
+    AN.outputQa(o.out, want, seenVideo(M.resolve(M.clone(tl))), o.start, o.signal).catch((e: any) => ({ ok: false, issues: [{ type: "qa_skipped", message: String(e?.message ?? e) }] })),
+    want.has_audio ? AN.loudness(o.out, o.signal).catch(() => null) : Promise.resolve(null),
+  ]);
+  return { output: o.out, range: res.range as [number, number], duration: want.duration, has_audio: want.has_audio, loudness, qa };
+}
+
+/** A reviewed batch's media, bound by their bytes (into `into`, path -> sha256): the files of the assets it adds or points elsewhere, and of those its added or
+ *  changed clips use. The person judged those pictures and sounds; a file changed in place keeps its probe (size, codec, length), so only its bytes tell.
+ *  Only proposals and their approval hash (ui.ts review mode), never a plain apply. */
+function bindMedia(p: Project, before: M.Timeline, next: M.Timeline, into: Map<string, string>) {
+  const was = new Map([...M.allClips(before.tracks)].map((c) => [c.id, JSON.stringify(c)])), ids = new Set<string>();
+  for (const c of M.allClips(next.tracks)) if (typeof c.asset === "string" && was.get(c.id) !== JSON.stringify(c)) ids.add(c.asset);
+  for (const [k, a] of Object.entries(next.assets ?? {})) if (JSON.stringify(before.assets?.[k]) !== JSON.stringify(a)) ids.add(k);
+  for (const k of ids) {
+    const a = next.assets?.[k], key = a?.path && p.rel(p.abs(a.path));
+    if (!key || into.has(key) || p.isStaged(p.abs(a.path!))) continue; // copies are hashed as they are made; speech the batch makes is bound by expect.speech
+    try { into.set(key, contentHash(p.abs(a.path!))); } catch (e: any) { into.set(key, `unreadable: ${e?.code ?? e?.message ?? e}`); }
+  }
+}
+
+/** bind: a proposal, whose copies into media/ and media it uses are hashed for the expect (bindMedia) */
+async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts, bind = false) {
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
   const p = openProject(project);
+  if (o.expect) p.stamp = o.expect.stamp;
+  p.deferSpeech = !!o.dryRun;
+  p.author = o.author;
+  if (o.expect || bind) p.copies = new Map();
   try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
 }
 
@@ -157,6 +240,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
 export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
 async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
+  let scopeChecked = !o.scope || !!o.dryRun;
   for (;;) {
     o.signal?.throwIfAborted();
     const tl = p.load();
@@ -169,20 +253,28 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
     try {
       const [next, results] = await applyOps(p, tl, list);
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
+      checkScope(tl, next, o.scope);
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
       if (added.length && !o.allowInvalid)
         throw new M.EditError(`batch rejected: it would add ${added.length} validation error(s); nothing was changed`, "validation_failed",
           added[0].hint ?? "fix the listed fields and resend the whole batch", undefined, { issues: added.slice(0, 15) });
+      if (p.copies) bindMedia(p, tl, next, p.copies);
+      const copies = Object.fromEntries([...(p.copies ?? [])].sort(([a], [b]) => (a < b ? -1 : 1)));
+      if (o.expect && ((digest(next) !== o.expect.digest && (o.dryRun || !o.expect.speech)) || JSON.stringify(copies) !== JSON.stringify(o.expect.copies)))
+        throw new M.EditError("the batch no longer gives the result that was reviewed (a file it reads changed); nothing was changed", "conflict", "propose the batch again so the person reviews what it does now");
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
         const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
         dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
-      return { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...historyDropped(dropped) };
+      const speech = p.speechEstimated ? { speech_estimated: true, speech_note: "a dry run speaks nothing: each voiceover is silence of an estimated length; the real speech is made (and any provider used) only when the batch is saved" } : {};
+      return { before: tl, next, stamp: p.stamp, copies, result: { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...speech, ...historyDropped(dropped) } };
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
+      // a scoped batch that speaks is first checked with estimated speech: a batch out of scope makes no request to a speech provider (no charge)
+      if (e.req.kind === "tts" && !scopeChecked) { scopeChecked = true; await rounds(p.root, list, { ...o, dryRun: true }); }
       await AN.compute(p, e.req, o.signal);
     } finally { p.discardStaged(saved); }
   }
@@ -217,16 +309,18 @@ function inRange(name: string, v: unknown, lo: number, hi = Infinity, o: { whole
 }
 
 /** One rendered frame as encoded bytes (no file written). */
-export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean; signal?: AbortSignal } = {}): Promise<FrameResult> {
+/** `revision`: draw the state of that revision as the history keeps it (a before/after comparison), not project.json; drawn by the same renderer, never cached.
+ *  `light` (with reuse): a drag's picture, drawn by an interactive Renderer (render.ts), not the exact one */
+export async function frameImage(project: string | undefined, t: number | string, o: { scale?: number; guides?: boolean; format?: "png" | "jpeg"; reuse?: boolean; light?: boolean; signal?: AbortSignal; revision?: number } = {}): Promise<FrameResult> {
   o.signal?.throwIfAborted();
   const p = openProject(project);
-  const tl = p.load();
-  if (o.reuse) {
+  const tl = o.revision === undefined ? p.load() : p.stateAt(o.revision);
+  if (o.reuse && o.revision === undefined) {
     let scale: number;
     try { scale = scaleOf(o.scale, 0.5); }
     catch { return frameImage(project, t, { ...o, reuse: false }); }
     return renderCachedFrame({
-      p, tl, scale, t, guides: !!o.guides, format: o.format ?? "jpeg", signal: o.signal, drawable, renderMod,
+      p, tl, scale, light: !!o.light, t, guides: !!o.guides, format: o.format ?? "jpeg", signal: o.signal, drawable, renderMod,
     });
   }
   p.requireValid(tl);
@@ -234,6 +328,24 @@ export async function frameImage(project: string | undefined, t: number | string
   const { renderFrame } = await renderMod();
   return { t: tt, revision: tl.revision, data: (await renderFrame(drawable(p, tl), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
 }
+
+/** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG), and the clips drawn in region
+ *  [x, y, w, h] (0..1 of the frame) with their clip time and source time. A revision that is not the project's now is a conflict: the person saw another state. */
+export async function frameNote(project: string | undefined, revision: number, t: number, region: [number, number, number, number], out: string) {
+  const p = openProject(project), tl = p.load();
+  p.checkRevision(revision, tl.revision);
+  p.requireValid(tl);
+  const tt = M.frameTime(tl, t, "t");
+  const { Renderer, encodeStill } = await renderMod(), r = new Renderer(drawable(p, tl), scaleOf(undefined, 0.5));
+  try {
+    const data = encodeStill(await r.frame(tt), "jpeg"), clips = await r.clipsAt(tt, region);
+    writeOut(p, out, data);
+    return { revision: tl.revision, t: tt, region, image: out, clips };
+  } finally { await r.close(); }
+}
+
+/** load what a render needs before the first one is asked for (the UI's quick Play) */
+export async function warmPlay() { await import("./encode.ts"); }
 
 export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean } = {}) {
   const tt = M.parseTime(t);
@@ -297,6 +409,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
 }
 
 const inspectMod = async () => { await loadCanvas(); return import("./inspect.ts"); };
+const composeMod = async () => { await loadCanvas(); return import("./compose.ts"); };
 
 /** Audio as an image (waveform per track + rendered mix, ruler, clip boundaries, markers, optional spectrogram) + findings. */
 export async function audioCheck(project: string | undefined, o: { source?: string; spectrogram?: boolean; start?: number | string; end?: number | string; width?: number; minSilence?: number; out?: string; signal?: AbortSignal } = {}) {
@@ -350,6 +463,43 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   const { review: rv } = await inspectMod();
   const beats = typeof o.beats === "string" && o.beats !== "music" ? o.beats.split(",").map((x) => M.parseTime(x)) : o.beats as number[] | "music" | undefined;
   return rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues });
+}
+
+/** Where each text and captions clip can sit (compose.ts): clear of the subject (cached subject analyses only; nothing runs), of the protected regions and
+ *  the app UI, readable on the picture, one place per clip. Writes nothing to the timeline: ops is the batch to apply (apply_ops, one undo step) at revision.
+ *  preview: a before | after picture (safe-area guides) at the middle of each clip it moves, in previews/ or under out (a folder). */
+export async function suggestLayout(project: string | undefined, o: { ids?: string[]; protect?: { region: [number, number, number, number]; start?: number; end?: number }[]; preview?: boolean; out?: string; signal?: AbortSignal } = {}) {
+  if (o.ids !== undefined && (!Array.isArray(o.ids) || !o.ids.every((x) => typeof x === "string"))) throw new M.EditError("ids must be a list of clip ids", "bad_value");
+  if (o.protect !== undefined && !Array.isArray(o.protect)) throw new M.EditError("protect must be a list of {region: [x, y, w, h], start?, end?}", "bad_value");
+  const p = openProject(project);
+  const tl = p.load();
+  await loadForText(tl);
+  p.requireValid(tl);
+  const { suggestLayout: plan, beforeAfter } = await composeMod();
+  const res = await plan(drawable(p, M.resolve(M.clone(tl))), p.root, { ids: o.ids, protect: o.protect, signal: o.signal });
+  const previews: { id: string; t: number; image: string }[] = [];
+  if (o.preview && res.ops.length) {
+    const next = (await rounds(p.root, res.ops, { dryRun: true, revision: tl.revision, signal: o.signal })).next;
+    const dir = o.out ? given(o.out) : join(p.root, "previews");
+    for (const c of res.clips.filter((x) => x.status === "move")) {
+      o.signal?.throwIfAborted();
+      const t = +((c.t + c.end) / 2).toFixed(3), out = join(dir, `layout-${c.id}-${t.toFixed(2)}s.jpg`);
+      writeOut(p, out, await beforeAfter(drawable(p, tl), drawable(p, next), t, Math.min(0.5, 540 / tl.settings.width)));
+      previews.push({ id: c.id, t, image: out });
+    }
+  }
+  const moving = res.clips.filter((c) => c.status === "move").length, nofit = res.clips.filter((c) => c.status === "no_fit").length;
+  return { revision: tl.revision, ...res, ...(previews.length && { previews }),
+    next: res.ops.length ? `apply_ops ops (one undo step) with revision ${tl.revision}; ${moving} clip(s) move${nofit ? `, ${nofit} have no better place (see reason/hint)` : ""}`
+      : nofit ? "nothing moves: see each no_fit clip's reason and hint" : "nothing to change" };
+}
+
+/** A portable copy: a new project folder with the current timeline and every file it needs under relative paths (portable.ts). */
+export async function packageProject(project: string | undefined, o: { out: string; revision?: number; includeUnused?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void }) {
+  if (typeof o.out !== "string" || !o.out.trim()) throw new M.EditError("package needs the new folder to write", "bad_value", "e.g. /path/to/My Project (portable)");
+  const p = openProject(project);
+  const { packageProject: pack } = await import("./portable.ts");
+  return { ok: true, project: p.root, ...(await pack(p, { ...o, out: given(o.out) })) };
 }
 
 /** Hand the edit to a human editor: FCPXML (Final Cut Pro) or OpenTimelineIO (DaVinci Resolve, Premiere, Avid...). */
@@ -415,6 +565,8 @@ async function renderStill(project: string | undefined, out: string, o: { start?
 export async function render(project: string | undefined, o: {
   out?: string; start?: number | string; end?: number | string; scale?: number; quality?: string; draft?: boolean;
   sheet?: boolean; workers?: number; fast?: boolean; codec?: string; alpha?: boolean; subtitles?: boolean; progress?: (d: number, n: number) => void;
+  /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed in range-bounded pieces with no loudness master, and no QA (encode.ts RenderOpts.preview) */
+  preview?: boolean; onPart?: (part: string) => void;
   /** abort the render (MCP shutdown): children are stopped, temp files removed, the call rejects with signal.reason */
   signal?: AbortSignal;
 } = {}) {
@@ -445,6 +597,7 @@ export async function render(project: string | undefined, o: {
     const res: M.Dict = await renderVideo(FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
+      preview: o.preview, onPart: o.onPart,
     });
     // The output is committed. A cancel during the subtitle mux rejects (the output stays, without its subtitle stream); after it, the contact sheet
     // and the loudness pass are skipped once the signal is aborted, and the result says so, so the render is done.
@@ -457,7 +610,7 @@ export async function render(project: string | undefined, o: {
       res.subtitles = { cues: inRange.length, codec: SUB.embedCodec(out) };
     }
     const qa = (async () => {
-      if (res.codec === "gif") return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare
+      if (res.codec === "gif" || o.preview) return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare; a preview is watched, not delivered
       try {
         o.signal?.throwIfAborted();
         res.qa = await AN.outputQa(out, { duration: res.duration, width: res.width, height: res.height, fps: res.fps, has_audio: res.has_audio }, seenVideo(M.resolve(M.clone(tl))), start, o.signal);
@@ -498,6 +651,12 @@ export async function render(project: string | undefined, o: {
 export const undo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.undo(steps, revision, author); return { undone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
 export const redo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.redo(steps, revision, author); return { redone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
 export const history = (project?: string) => openProject(project).history();
+/** What one history entry changed (changes.ts), with the revision and duration of the states on each side: the page's activity list opens one entry at a time */
+export const change = (project: string | undefined, stack: "undo" | "redo", revision: number) => {
+  const { entry, before, after } = openProject(project).change(stack, revision);
+  const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
+  return { entry, stack, before: side(before), after: side(after), ...diffTimelines(before, after) };
+};
 export const probe = (path: string) => probeMedia(presolve(path));
 export const fonts = async (q = "", limit = 60) => { await loadCanvas(); return { fonts: listFonts(q, limit) }; };
 export const voices = (lang?: string) => { const r = AN.ttsVoices(); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
@@ -510,6 +669,7 @@ export function capabilities() {
     fit_modes: M.FITS, positions: M.POSITIONS, caption_styles: M.CAPTION_STYLES, animatable: M.ANIMATABLE,
     text_presets: pick(TEXT_PRESETS), caption_presets: pick(CAPTION_PRESETS),
     templates: Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }])),
+    directions: Object.fromEntries(Object.entries(DIRECTIONS).map(([k, v]) => [k, v])),
     canvas_presets: Object.fromEntries(Object.entries(M.PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])),
     output_formats: [...FMT.videoFormatsList(), FMT.GIF,
       `${Object.keys(FMT.AUDIO_FORMATS).join("/")} (audio only)`,
@@ -544,7 +704,7 @@ export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & 
   return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.beats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
-  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
+  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
 
 export const feedback = {
   add: (a: M.Dict) => FB.addNote(a as any),
@@ -560,14 +720,87 @@ export const feedback = {
 
 /** Compute the derived assets the timeline needs (mattes, vision analyses) and apply the pending vision requests. Slow:
  *  MCP runs it as a background job (render_status); preview/render fail with not_prepared until it ran. */
-export const prepare = (project?: string, o: { progress?: (done: number, total: number, download?: PREP.DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean; author?: string } = {}) => {
+/** allowDownload: true, or the models the person agreed to download (any other missing one is model_not_cached) */
+export const prepare = (project?: string, o: { progress?: (done: number, total: number, download?: PREP.DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean | readonly string[]; author?: string } = {}) => {
   checkAuthor(o.author); // before the sweep and any computing: a call with no identity does nothing
   const p = openProject(project);
   CACHE.sweepStale(p);
   return PREP.prepare(p, o).then(({ dropped, ...r }) => ({ ...r, ...historyDropped(dropped) }));
 };
 export const prepareStatus = (project?: string) => PREP.prepareStatus(openProject(project));
+/** What an import of many files would do: every file under `paths` (files and folders), or in the public Drive folder `drive` (allowNetwork must be true: nothing is fetched without it). Writes nothing. */
+export async function importPlan(project: string | undefined, o: { paths?: string[]; drive?: string; allowNetwork?: boolean; fetch?: ING.Fetch; signal?: AbortSignal }) {
+  const p = openProject(project);
+  return { project: p.root, revision: p.load().revision, ...(await planOf(p, o)) };
+}
+async function planOf(p: Project, o: { paths?: string[]; drive?: string; allowNetwork?: boolean; fetch?: ING.Fetch; signal?: AbortSignal }) {
+  if ((o.paths === undefined) === (o.drive === undefined)) throw new M.EditError("give paths (files or folders) or drive (a public Google Drive folder link), not both", "bad_request");
+  if (o.drive === undefined) return ING.planLocal(p, o.paths!);
+  if (o.allowNetwork !== true) throw new M.EditError("reading a Google Drive folder needs allow_network=true: nothing was fetched", "network_not_allowed",
+    "pass allow_network=true (CLI --allow-network) to read the public folder from drive.google.com; or download it yourself and import the local folder");
+  return ING.planDrive(p, o.drive, { fetch: o.fetch, signal: o.signal });
+}
+
+/** The planned import: the files chosen (`select`, names from the plan; default every new and downloaded one) are downloaded (Drive) and probed a few at a time,
+ *  then imported in one batch at `revision` (one undo step). A file that fails to download or probe is reported and left out; the others are imported.
+ *  Downloads land in media/ before the batch: a cancelled or failed run keeps them, and the next plan lists them as downloaded (imported without downloading
+ *  them again). copy: local files are copied into media/ (never over another file). Asking for a file the plan does not offer to import is bad_value. */
+export async function importFiles(project: string | undefined, o: { paths?: string[]; drive?: string; select?: string[]; copy?: boolean; allowNetwork?: boolean; revision: number | undefined; author: string;
+  fetch?: ING.Fetch; signal?: AbortSignal; progress?: (done: number, total: number) => void }) {
+  checkAuthor(o.author); requireRevision(o.revision);
+  const p = openProject(project);
+  p.checkRevision(o.revision, p.load().revision); // before any download: an import on a stale view does nothing
+  const plan = await planOf(p, o), items = plan.items, offered = items.filter((i) => i.status === "new" || i.status === "downloaded");
+  if (o.select !== undefined) {
+    if (!Array.isArray(o.select) || o.select.some((s) => typeof s !== "string")) throw new M.EditError("select must be a list of names from the plan", "bad_value");
+    const bad = o.select.filter((s) => !offered.some((i) => i.name === s || i.source === s));
+    if (bad.length) throw new M.EditError(`not files this import offers: ${bad.slice(0, 5).map((s) => JSON.stringify(s)).join(", ")}${bad.length > 5 ? ` and ${bad.length - 5} more` : ""}`, "bad_value",
+      "select names (or sources) the plan lists as new or downloaded (import_plan); files already in the project, duplicates and unsupported files are not imported");
+  }
+  const want = new Set(o.select ?? offered.map((i) => i.source)), picked = (i: ING.PlanItem) => want.has(i.name) || want.has(i.source), chosen = offered.filter(picked);
+  for (const i of offered) if (!picked(i)) { i.status = "skipped"; i.reason = "not selected"; }
+  const total = chosen.reduce((n, i) => n + (i.status === "new" && i.source.startsWith("drive:") ? Math.max(1, i.bytes ?? 1) : 0), 0) + chosen.length;
+  let done = 0;
+  const tick = (n: number) => { done += n; o.progress?.(done, total); };
+  // downloads two at a time (Drive throttles more), probes four at a time; each failure stays with its file
+  const down = makeLimiter(2), look = makeLimiter(4);
+  // every file settles before the call ends: a cancel returns only once no download or probe of it is still running
+  await Promise.allSettled(chosen.map(async (i) => {
+    if (i.status === "new" && i.source.startsWith("drive:")) {
+      let got = 0;
+      try { i.media = await down(() => { o.signal?.throwIfAborted(); return ING.downloadDrive(p, i, { fetch: o.fetch, signal: o.signal, onBytes: (n) => { tick(n - got); got = n; } }); }); i.status = "downloaded"; }
+      catch (e: any) { if (o.signal?.aborted) throw o.signal.reason; i.status = "failed"; i.reason = e?.message ?? String(e); return; }
+      finally { tick(Math.max(1, i.bytes ?? 1) - got); }
+    }
+    try { await look(() => { o.signal?.throwIfAborted(); return probeMedia(i.media ?? i.source); }); }
+    catch (e: any) { if (o.signal?.aborted) throw o.signal.reason; i.status = "failed"; i.reason = e?.message ?? String(e); }
+    finally { tick(1); }
+  }));
+  o.signal?.throwIfAborted();
+  const go = chosen.filter((i) => i.status === "new" || i.status === "downloaded");
+  const local = o.drive === undefined;
+  let r: M.Dict | undefined;
+  if (go.length) {
+    r = await apply(p.root, go.map((i) => ({ op: "import_media", path: i.media ?? i.source, ...(local && o.copy ? { copy: true } : {}) })),
+      { revision: o.revision, author: o.author, signal: o.signal, label: `import ${go.length} file${go.length > 1 ? "s" : ""}` });
+    go.forEach((i, k) => { i.status = "imported"; i.asset = r!.results[k].asset; });
+  }
+  return { ok: true, project: p.root, revision: r?.revision ?? o.revision, imported: go.length, items, counts: ING.counts(items), ...(plan.truncated ? { truncated: plan.truncated } : {}), ...(r?.history_dropped ? { history_dropped: r.history_dropped, history_hint: r.history_hint } : {}) };
+}
+
+/** The moment catalog (moments.ts): index measures the project's media once per file version (a background job: one file at a time, low priority); find searches it. */
+export const moments = {
+  index: (project: string | undefined, o: { assets?: string[]; words?: boolean; subjects?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) => MOM.indexMoments(openProject(project), o),
+  find: (project: string | undefined, o: MOM.FindOpts = {}) => MOM.findMoments(openProject(project), o),
+};
+
 export const cache = {
   info: (project?: string) => CACHE.cacheInfo(openProject(project)),
-  prune: (project?: string, o: { maxMb?: number; olderThan?: string | number } = {}) => { const p = openProject(project); const swept = CACHE.sweepStale(p); return { ...CACHE.prune(p, o), swept }; }, // swept: what a process that is gone left in .agentcut/tmp and the cache dir
+  /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default) or proxies (the user cache's, shared by every project). */
+  prune: (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean } = {}) => {
+    const p = openProject(project), area = o.area as (typeof CACHE.PRUNE_AREAS)[number] | undefined;
+    if (o.dryRun) return CACHE.prune(p, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: true });
+    const swept = CACHE.sweepStale(p); // what a process that is gone left in .agentcut/tmp and the cache dir
+    return { ...CACHE.prune(p, { maxMb: o.maxMb, olderThan: o.olderThan, area }), swept };
+  },
 };

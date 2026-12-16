@@ -8,7 +8,7 @@ import { request } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
 import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, removeTmp, settled, sleep, SRC_CLI, until } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, settled, sleep, SRC_CLI, until } from "./harness.ts";
 
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
   const ch = spawn(SRC_CLI[0], [...SRC_CLI.slice(1), ...args.map(String)], { env: cliEnv("ui-test") });
@@ -23,6 +23,7 @@ process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set be
 mkdirSync(join(tmp, "cache", "models", "u2netp"), { recursive: true }); writeFileSync(join(tmp, "cache", "models", "u2netp", "u2netp.onnx"), ""); // the default matte model is cached
 const api = await import("./author-api.ts");
 const { startUi } = await import("../src/ui.ts");
+const { playName } = await import("../src/preview-names.ts");
 const { JOBS_KEPT } = await import("../src/jobs.ts");
 const dir = join(tmp, "proj"), media = join(tmp, "media");
 mkdirSync(media);
@@ -127,11 +128,27 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
     encodeStill: (b: Buffer) => b,
     Renderer: class { layers = []; n = ++made; close() {} async frame() { if (this.n === 1) { current = tlOf(2, 1); throw new Error("decoder died"); } return Buffer.from(`made by renderer ${this.n}`); } },
   });
-  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
+  const ask = (t: number) => renderCachedFrame({ p, tl: current, scale: 0.25, light: false, t, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod }, 0).catch((x) => x);
   const [a, b, c]: any[] = await Promise.all([ask(0.5), ask(0.5), ask(2)]);
   const shown = (x: any) => x instanceof Error ? { error: String(x), code: (x as any).code } : { ...x, data: String(x.data) };
   check("requests queued on a failing cached Renderer are answered from the reloaded project: its revision, and a time past its new end is refused",
     a instanceof Error && b.revision === 2 && b.t === 0.5 && String(b.data) === "made by renderer 2" && c?.code === "bad_value", { a: shown(a), b: shown(b), c: shown(c) });
+}
+{ // a cached frame Renderer is the files' it was made for: a source rewritten in place (its size, mtime and inode kept) gets a new one; nothing changed, the same one
+  const { renderCachedFrame, closeFrameCache } = await import("../src/frame-cache.ts");
+  const file = join(tmp, "frame-swap.bin"), sec = Math.floor(Date.now() / 1000) - 60;
+  writeFileSync(file, "aaaa"); utimesSync(file, sec, sec);
+  const tl: any = { revision: 1, settings: { fps: 30, duration: 2 }, tracks: [], assets: { a: { kind: "video", path: file } } };
+  const p: any = { root: join(tmp, "frame-swap"), load: () => tl, requireValid: () => {}, absolutized: (x: any) => x };
+  let made = 0;
+  const renderMod: any = async () => ({ encodeStill: (b: Buffer) => b, Renderer: class { layers = []; n = ++made; close() {} async frame() { return Buffer.from(String(this.n)); } } });
+  const ask = async () => String((await renderCachedFrame({ p, tl, scale: 0.25, light: false, t: 0.5, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod })).data);
+  const first = await ask(), same = await ask(), was = statSync(file);
+  writeFileSync(file, "bbbb"); utimesSync(file, sec, sec);
+  const now = statSync(file), kept = now.size === was.size && now.mtimeMs === was.mtimeMs && now.ino === was.ino, swapped = await ask();
+  await closeFrameCache(p.root);
+  check("a cached frame Renderer: the same one while its files are unchanged, a new one once a source is rewritten in place with its size, mtime and inode kept",
+    kept && first === "1" && same === "1" && swapped === "2", { kept, first, same, swapped });
 }
 {
   const layersDir = join(tmp, "layers"), madeLayers = api.create(layersDir, { preset: "square" });
@@ -162,7 +179,7 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
         Renderer: class { layers = []; constructor() { n.made++; } close() {} async frame() { n.frames++; if (o.frame && n.frames === 1) await o.frame.pass(); return Buffer.from("frame"); } } };
     };
     const drawable = (_: any, x: any) => { n.drawables++; o.drawn?.(n.drawables); return x; };
-    const ask = (signal?: AbortSignal) => renderCachedFrame({ p, tl, scale: 0.25, t: 0.5, guides: false, format: "jpeg", signal, drawable, renderMod }).then((r) => r, (e) => e);
+    const ask = (signal?: AbortSignal) => renderCachedFrame({ p, tl, scale: 0.25, light: false, t: 0.5, guides: false, format: "jpeg", signal, drawable, renderMod }).then((r) => r, (e) => e);
     return { n, ask, root: p.root };
   };
   const isAbort = (x: unknown) => (x as any)?.name === "AbortError";
@@ -258,6 +275,23 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   captionsUi.server.closeAllConnections?.();
   await new Promise((ok) => captionsUi.server.close(ok));
   await api.closeFrameCache(captionsDir);
+}
+{ // a drag's picture (light=1) is an interactive one (graded after the resize, media.ts): drawn by its own cached renderer, so the exact picture
+  // asked between two light ones is still byte for byte the fresh exact frame
+  const gradedDir = join(tmp, "graded"), madeGraded = api.create(gradedDir, { preset: "square" });
+  await api.apply(gradedDir, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 2, color: { look: "teal_orange" } }], { revision: madeGraded.revision });
+  const gradedUi = await startUi(gradedDir, { port: 0 });
+  try {
+    const ask = (light: boolean) => raw(`/api/frame?t=0.5&scale=0.25${light ? "&light=1" : ""}`, { port: gradedUi.port });
+    const light1 = await ask(true), exact = await ask(false), light2 = await ask(true), fresh = await api.frameImage(gradedDir, 0.5, { scale: 0.25 });
+    check("a light frame of a graded clip is drawn apart from the exact one: the exact frame between two light ones is the fresh exact frame, and the light ones differ from it",
+      [light1, exact, light2].every((x) => x.status === 200) && exact.body.equals(fresh.data) && light1.body.equals(light2.body) && !light1.body.equals(exact.body),
+      { status: [light1.status, exact.status, light2.status], exactFresh: exact.body.equals(fresh.data), lightSame: light1.body.equals(light2.body) });
+  } finally {
+    gradedUi.server.closeAllConnections?.();
+    await new Promise((ok) => gradedUi.server.close(ok));
+    await api.closeFrameCache(gradedDir);
+  }
 }
 {
   const alphaDir = join(tmp, "alpha-bg"), red = join(media, "red.png"), green = join(media, "green.png");
@@ -475,6 +509,35 @@ const un = await jget("/api/undo", { method: "POST", body: { revision: ext.revis
 check("undo via HTTP", un.status === 200 && un.j.undone?.length === 1 && un.j.revision === ext.revision + 1, un.j);
 check("the page's undo reports the agent's author and 'you' as who undid it", un.j.undone[0].author === "ui-test" && un.j.undone[0].movedBy === "you", un.j.undone);
 
+{ // the activity list reads the history itself: each entry's revision, author and change, and the state it holds drawn by the same renderer
+  const a1 = await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Activity", at: 0.2, duration: 1, id: "act1" }], { author: "agent-x" });
+  const a2 = await applyLatest(dir, [{ op: "update_clip", id: "act1", set: { text: "Activity 2", opacity: 0.5 } }]);
+  const a3 = await applyLatest(dir, [{ op: "remove_clip", id: "act1" }], { author: "agent-x" });
+  const h = (await jget("/api/state")).j.history, top = h.undo.slice(-3);
+  check("history entries carry the revision of the state they hold and when they were stored, and how many each stack holds",
+    top.map((e: any) => e.revision).join() === [a1.revision - 1, a2.revision - 1, a3.revision - 1].join() && top.every((e: any) => typeof e.time === "number")
+    && h.total.undo >= h.undo.length && h.total.redo === h.redo.length, { top, total: h.total });
+  const ch = async (rev: number, stack = "undo") => jget("/api/change?stack=" + stack + "&revision=" + rev);
+  const add = (await ch(a1.revision - 1)).j, upd = (await ch(a2.revision - 1)).j, rem = (await ch(a3.revision - 1)).j;
+  check("/api/change: an added clip, by its author, between the two revisions, placed on the timeline",
+    add.ok && add.entry.author === "agent-x" && add.before.revision === a1.revision - 1 && add.after.revision === a1.revision
+    && add.changes.some((c: any) => c.kind === "added" && c.what === "clip" && c.id === "act1" && c.track === "text" && c.t === 0.2 && c.end === 1.2), add);
+  const f = upd.changes?.find((c: any) => c.id === "act1")?.fields ?? [];
+  check("  a changed clip lists each field before and after, and nothing else", upd.entry.author === "test" && upd.changes.length === 1
+    && f.map((x: any) => x.key).join() === "opacity,text" && f[1].before === '"Activity"' && f[1].after === '"Activity 2"' && f[0].before === undefined && f[0].after === "0.5", upd);
+  check("  a removed clip keeps where it was, so it can be found", rem.changes.some((c: any) => c.kind === "removed" && c.id === "act1" && c.t === 0.2 && c.type === "text") && rem.after.revision === a3.revision, rem);
+  const old = await raw("/api/frame?t=0.5&scale=0.25&revision=" + (a3.revision - 1)), oldApi = await api.frameImage(dir, 0.5, { scale: 0.25, revision: a3.revision - 1 }), now = await raw("/api/frame?t=0.5&scale=0.25");
+  check("/api/frame?revision draws a kept state (the clip before it was removed), not project.json", old.status === 200 && Number(old.headers["x-revision"]) === a3.revision - 1
+    && old.body.equals(oldApi.data) && !old.body.equals(now.body), { status: old.status, rev: old.headers["x-revision"] });
+  const gone = await ch(a3.revision), bad = await ch(1, "sideways"), badFrame = await jget("/api/frame?t=0.5&revision=-1");
+  check("/api/change on a revision no stack holds is 404 not_found naming the cure; a bad stack or revision is 400", gone.status === 404 && gone.j.error.code === "not_found" && /reload the history/.test(gone.j.error.hint)
+    && bad.status === 400 && bad.j.error.code === "bad_request" && badFrame.status === 400, [gone.j, bad.j, badFrame.j]);
+  const un3 = await jget("/api/undo", { method: "POST", body: { revision: a3.revision } }), redoCh = (await ch(a3.revision, "redo")).j; // the redo entry holds what project.json was before the undo
+  check("  an undone entry is read from the redo stack in redo's direction: what redo would do again", un3.status === 200
+    && redoCh.changes?.some((c: any) => c.kind === "removed" && c.id === "act1") && redoCh.before.revision === un3.j.revision && redoCh.after.revision === a3.revision, redoCh);
+  await jget("/api/redo", { method: "POST", body: { revision: un3.j.revision } });
+}
+
 // ---------------------------------------------------------------- guards
 console.log("guards");
 for (const p of ["/files/../project.json", "/files/renders/../../project.json", "/files/%2e%2e/project.json", "/media/..%2f..%2fetc%2fpasswd"]) {
@@ -541,6 +604,15 @@ const opsOctet = await new Promise<number>((ok) => {
   rq.end("{}");
 });
 check("  and /api/ops still takes JSON only", opsOctet === 415, opsOctet);
+{ // an upload the page cancels mid-body (the Media queue's Cancel aborts the request): nothing lands in media/ and its scratch is removed
+  let sentPart = false;
+  await new Promise<void>((ok) => {
+    const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/upload?name=halfway.jpg", method: "POST", headers: { host: `127.0.0.1:${ui.port}`, "content-type": "application/octet-stream", "content-length": "100000" } });
+    rq.on("error", () => ok());
+    rq.write(Buffer.alloc(40_000), () => { sentPart = true; setTimeout(() => { rq.destroy(); ok(); }, 200); });
+  });
+  check("an upload aborted mid-body leaves no file in media/ and no scratch", sentPart && await until(() => scratchLeft().length === 0, 5000) && !existsSync(join(dir, "media", "halfway.jpg")), { sentPart, scratch: scratchLeft(), media: readdirSync(join(dir, "media")) });
+}
 for (const f of ["drop.jpg", "drop-1.jpg"]) rmSync(join(dir, "media", f));
 // a clip's waveform: 50 peaks per second of the asset's sound; a file with no sound is an error, not an empty wave
 ff("-f", "lavfi", "-i", "sine=frequency=440:duration=2", join(media, "tone.wav"));
@@ -613,6 +685,139 @@ check("SSE reported the job", await waitJob(job.id));
   const empty = await play(0, 0.001), invalid = await play(-1, 1);
   check("play refuses empty normalized ranges and invalid starts before making jobs", empty.error?.code === "empty" && invalid.error?.code === "bad_value", { empty, invalid });
 }
+{ // a Play follows the files it draws, not only its revision and range: a source outside the project replaced in place (the same path, size, mtime and inode, no edit)
+  // is played anew, picture and sound, also on an audio track and inside a compound; an unchanged one is still the cached file; a source gone is not served from the cache
+  const dirC = join(tmp, "play-source"), vid = join(media, "swap.avi"), voice = join(media, "swap-voice.wav"), inner = join(media, "swap-inner.avi");
+  const sound = (tone: boolean) => tone ? "sine=f=440:r=48000:d=1" : "anullsrc=r=48000:cl=mono";
+  const av = (out: string, color: string, tone: boolean) => ff("-f", "lavfi", "-i", `color=c=${color}:s=160x120:r=30:d=1`, "-f", "lavfi", "-i", sound(tone), "-t", "1", "-ac", "1", "-c:v", "rawvideo", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", out);
+  const wav = (out: string, tone: boolean) => ff("-f", "lavfi", "-i", sound(tone), "-t", "1", "-ac", "1", "-c:a", "pcm_s16le", out);
+  av(vid, "red", true); av(inner, "green", false); wav(voice, false);
+  /** the file's bytes rewritten where it is (its inode kept) and its mtime set back: only its change time tells */
+  const swap = (file: string, make: (out: string) => void) => {
+    const sec = Math.floor(Date.now() / 1000) - 60; utimesSync(file, sec, sec);
+    const was = statSync(file), next = file.replace(/(\.\w+)$/, "-next$1");
+    make(next); writeFileSync(file, readFileSync(next)); rmSync(next); utimesSync(file, sec, sec);
+    const now = statSync(file);
+    return now.size === was.size && now.mtimeMs === was.mtimeMs && now.ino === was.ino;
+  };
+  const rgb = (file: string, t: number) => [...spawnSync("ffmpeg", ["-v", "error", "-ss", String(t), "-i", file, "-frames:v", "1", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout] as number[];
+  const peak = (file: string) => { const b = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-vn", "-ac", "1", "-f", "s16le", "-"]).stdout as Buffer; let m = 0; for (let i = 0; i + 1 < b.length; i += 2) m = Math.max(m, Math.abs(b.readInt16LE(i))); return m / 32768; };
+  const hue = ([r, g, b]: number[]) => r > 150 && g > 150 && b < 90 ? "yellow" : r > 150 && g < 90 && b < 90 ? "red" : b > 150 && r < 90 ? "blue" : g > 100 && r < 90 && b < 90 ? "green" : JSON.stringify([r, g, b]);
+  api.create(dirC, { preset: "720p" });
+  await applyLatest(dirC, [{ op: "add_clip", track: "main", src: vid, duration: 1 }, { op: "add_clip", track: "main", src: inner, duration: 1 }, { op: "add_clip", track: "voice", src: voice, at: 0, duration: 1 }]);
+  await applyLatest(dirC, [{ op: "make_compound", ids: ["main#1"] }]);
+  const uc = await startUi(dirC, { port: 0 }), rev = (await api.info(dirC)).revision;
+  try {
+    const ask = async (start: number, end: number, quick = false) => (await jget("/api/render", { method: "POST", port: uc.port, body: { play: true, quick, start, end } })).j;
+    const ended = async (j: any) => { let s = j; for (let i = 0; i < 400 && s.status === "running"; i++) { await sleep(50); s = (await jget(`/api/jobs/${j.id}`, { port: uc.port })).j; } return s; };
+    const play = async (start: number, end: number, quick = false) => { const j = await ask(start, end, quick), s = await ended(j); return { asked: j.status, status: s.status, out: s.result?.output as string | undefined, error: s.error?.code }; };
+    const seen = (r: { out?: string }) => (r.out ? { picture: hue(rgb(r.out, 0.5)), peak: +peak(r.out).toFixed(3) } : null);
+    const frame = async () => { const f = join(tmp, "play-source-frame.jpg"); writeFileSync(f, (await raw("/api/frame?t=0.5&scale=0.25", { port: uc.port })).body); return hue(rgb(f, 0)); };
+    const before = await play(0, 1), quickBefore = await play(0, 1, true), frameBefore = await frame();
+    const kept = swap(vid, (o) => av(o, "blue", false));
+    const after = await play(0, 1), quickAfter = await play(0, 1, true), frameAfter = await frame();
+    const looks = [seen(before), seen(after), seen(quickBefore), seen(quickAfter)];
+    check("a Play of the same range and revision after its video source is replaced in place (same size, mtime and inode) shows the new picture and sound; a quick Play and a scrubbed frame too",
+      kept && (await api.info(dirC)).revision === rev && before.status === "done" && after.asked === "running" && after.status === "done" && after.out !== before.out
+        && looks[0]?.picture === "red" && looks[0]!.peak > 0.05 && looks[1]?.picture === "blue" && looks[1]!.peak < 0.01
+        && quickAfter.asked === "running" && looks[2]?.picture === "red" && looks[3]?.picture === "blue" && frameBefore === "red" && frameAfter === "blue",
+      { kept, before, after, quickBefore, quickAfter, looks, frameBefore, frameAfter });
+    const again = await play(0, 1), quickAgain = await play(0, 1, true);
+    check("  asked again with nothing changed: the cached file, at once", again.asked === "done" && again.out === after.out && quickAgain.asked === "done" && quickAgain.out === quickAfter.out, { again, quickAgain });
+    const racing = await ask(0, 1 - 1 / 30), joined = await ask(0, 1 - 1 / 30), keptVoice = swap(voice, (o) => wav(o, true)), raced = await ask(0, 1 - 1 / 30), voiced = await ended(raced);
+    check("  an audio track's source replaced while a Play of its range renders: the same Play asked before joins, the one asked after neither joins nor reuses it, and has the new sound",
+      keptVoice && joined.id === racing.id && joined.joined === true && raced.id !== racing.id && !raced.joined && voiced.status === "done" && peak(voiced.result.output) > 0.05,
+      { keptVoice, racing: racing.id, joined, raced, voiced: voiced.status });
+    await ended(racing);
+    const nestedBefore = await play(1, 2), keptInner = swap(inner, (o) => av(o, "yellow", false)), nestedAfter = await play(1, 2);
+    check("  a source inside a compound replaced in place: the new picture", keptInner && seen(nestedBefore)?.picture === "green" && nestedAfter.asked === "running" && seen(nestedAfter)?.picture === "yellow",
+      { nestedBefore, nestedAfter, looks: [seen(nestedBefore), seen(nestedAfter)] });
+    rmSync(inner);
+    const gone = await play(1, 2);
+    check("  a source gone: the Play is not served from the cache", gone.asked === "running" && gone.status === "failed", gone);
+  } finally { uc.server.closeAllConnections?.(); await new Promise((ok) => uc.server.close(ok)); await api.closeFrameCache(dirC); }
+}
+{ // a quick Play is streamed while it renders: the page opens /api/play/<id> before the job ends and reads a playable MP4 of the whole range from it;
+  // a Play its last reader leaves is cancelled when none comes back within ui.ts PLAY_LEFT_MS (a page that stopped or seeked)
+  const tone = join(media, "stream-tone.mp4"), dirS = join(tmp, "play-stream");
+  ff("-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=6", "-f", "lavfi", "-i", "sine=f=440:d=6", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", tone);
+  api.create(dirS, { preset: "720p" });
+  // the tone, then a still long enough that a Play of it is still rendering when its reader leaves
+  await applyLatest(dirS, [{ op: "add_clip", track: "main", src: tone, duration: 6 }, { op: "add_clip", track: "main", src: tone, duration: 3600, loop: true }]);
+  const us = await startUi(dirS, { port: 0 });
+  try {
+    const quick = async (start: number, end: number) => (await jget("/api/render", { method: "POST", port: us.port, body: { play: true, quick: true, start, end } })).j;
+    const status = async (id: string) => (await jget(`/api/jobs/${id}`, { port: us.port })).j;
+    const job = await quick(0, 6);
+    const streamed = await raw(job.stream ?? "/api/play/none", { port: us.port });
+    const after = await status(job.id);
+    const out = join(tmp, "streamed.mp4");
+    writeFileSync(out, streamed.body);
+    const v = probeJson(out).streams ?? [];
+    const dur = (k: string) => Number(v.find((x: any) => x.codec_type === k)?.duration);
+    check("a quick Play streams its MP4 while it renders: the stream ends with the job done, and holds the whole range, picture and sound",
+      job.status === "running" && job.stream === `/api/play/${job.id}` && streamed.status === 200 && streamed.type === "video/mp4" && after.status === "done"
+        && Math.abs(dur("video") - 6) < 0.05 && Math.abs(dur("audio") - 6) < 0.1, { job, status: streamed.status, after: after.status, v });
+    // the page's first picture waits for the first fragment: fragments of about 0.1 s, and an encoder that holds no frames back to reorder them
+    const moofs = (() => { let n = 0; for (let at = 0; at + 8 <= streamed.body.length;) { const size = streamed.body.readUInt32BE(at); if (streamed.body.toString("latin1", at + 4, at + 8) === "moof") n++; if (size < 8) break; at += size; } return n; })();
+    const reorder = Number(v.find((x: any) => x.codec_type === "video")?.has_b_frames);
+    check("  its pictures come in fragments of about 0.1 s from an encoder with no reorder delay", moofs >= 6 / 0.15 && reorder === 0, { moofs, reorder });
+    // a Play of one or two frames can be done (its part file renamed to the cached one) before or while its page opens the stream: the page still gets the whole file
+    const tiny = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+      const j = await quick(i / 30, (i + 1 + (i % 2)) / 30), s = await raw(j.stream ?? "/api/play/none", { port: us.port }).catch((e) => ({ status: 0, body: Buffer.alloc(0), error: String(e?.code ?? e) }));
+      await until(async () => (await status(j.id)).status !== "running", 10_000, 20);
+      const st = await status(j.id);
+      return { status: s.status, bytes: s.body.length, same: st.status === "done" && s.body.equals(readFileSync(st.result.output)) };
+    }));
+    check("  Plays of one or two frames opened as they finish: every stream answers 200 with the committed file", tiny.every((x) => x.status === 200 && x.same), tiny);
+    const done = await raw(job.stream, { port: us.port });
+    check("  a finished Play's stream is its file", done.status === 200 && done.body.equals(readFileSync(after.result.output)), { status: done.status, bytes: done.body.length });
+    const left = await quick(6, 3606);
+    await new Promise<void>((ok) => { const rq = request({ agent: false, host: "127.0.0.1", port: us.port, path: left.stream, headers: { host: `127.0.0.1:${us.port}` } }, (res) => { res.once("data", () => { rq.destroy(); ok(); }); }); rq.on("error", () => ok()); rq.end(); });
+    await until(async () => (await status(left.id)).status !== "running", 45_000, 100);
+    check("  a Play its last reader leaves is cancelled", (await status(left.id)).status === "cancelled", await status(left.id));
+
+    // two pages read one Play: the first leaving does not stop it for the other
+    const shared = await quick(6, 3606);
+    const open = () => new Promise<import("node:http").ClientRequest>((ok) => { const rq = request({ agent: false, host: "127.0.0.1", port: us.port, path: shared.stream, headers: { host: `127.0.0.1:${us.port}` } }, (res) => { res.on("data", () => {}); res.once("data", () => ok(rq)); }); rq.on("error", () => {}); rq.end(); });
+    const [r1, r2] = await Promise.all([open(), open()]);
+    r1.destroy();
+    // a reader waits for more bytes every 40 ms: each wait's abort listener goes when the wait ends, so a long read holds a bounded number (this server runs in this process)
+    const ET = EventTarget.prototype, add = ET.addEventListener, del = ET.removeEventListener;
+    let net = 0;
+    ET.addEventListener = function (this: EventTarget, type: string, ...a: any[]) { if (type === "abort") net++; return (add as any).call(this, type, ...a); };
+    ET.removeEventListener = function (this: EventTarget, type: string, ...a: any[]) { if (type === "abort") net--; return (del as any).call(this, type, ...a); };
+    try { await sleep(2500); } finally { ET.addEventListener = add; ET.removeEventListener = del; }
+    check("  a reader that waits ~60 times for the render holds no abort listener per wait", net < 10, { net });
+    const still = await status(shared.id);
+    r2.destroy();
+    await until(async () => (await status(shared.id)).status !== "running", 45_000, 100);
+    check("  a Play two pages read goes on when one leaves, and stops when the other does", still.status === "running" && (await status(shared.id)).status === "cancelled", { still: still.status, end: (await status(shared.id)).status });
+
+    // Stop, then Play of the same range again: the job its reader left is joined while it renders, and its stream reads from its first byte
+    const firstBytes = (path: string) => new Promise<{ rq: import("node:http").ClientRequest; head: Buffer }>((ok) => { const rq = request({ agent: false, host: "127.0.0.1", port: us.port, path, headers: { host: `127.0.0.1:${us.port}` } }, (res) => { res.once("data", (d: Buffer) => ok({ rq, head: d.subarray(0, 64) })); }); rq.on("error", () => {}); rq.end(); });
+    const once1 = await quick(6, 3606), a = await firstBytes(once1.stream);
+    a.rq.destroy();
+    await sleep(1500);
+    const again = await quick(6, 3606), b = await firstBytes(again.stream);
+    check("  Play asked again for a range right after its reader left joins that render, and reads it from its start",
+      again.id === once1.id && again.joined === true && again.status === "running" && b.head.equals(a.head) && (await status(once1.id)).status === "running", { once1: once1.id, again, same: b.head.equals(a.head) });
+    // one unread Play at a time: after the second Stop, a Play of another range cancels the left one at once (no orphan beside the new render)
+    b.rq.destroy();
+    await sleep(300);
+    const other = await quick(60, 3606), left2 = await status(once1.id);
+    await until(async () => (await status(once1.id)).status !== "running", 5000, 50);
+    check("  a Play of another range cancels a Play every reader left, without waiting for its timer", (await status(once1.id)).status === "cancelled" && other.id !== once1.id, { left2: left2.status, end: (await status(once1.id)).status });
+    // and a new revision cancels it: what it renders would never be played again
+    const o2 = await firstBytes(other.stream);
+    o2.rq.destroy();
+    await sleep(300);
+    await applyLatest(dirS, [{ op: "add_marker", t: 1, label: "rev" }]);
+    await until(async () => (await status(other.id)).status !== "running", 5000, 50);
+    check("  a new revision cancels a Play every reader left", (await status(other.id)).status === "cancelled", await status(other.id));
+  } finally { us.server.closeAllConnections?.(); await new Promise((ok) => us.server.close(ok)); }
+}
+
 { // the history panel undoes back to an entry: steps on /api/undo and /api/redo; the review panel runs review
   await applyLatest(dir, [{ op: "add_marker", t: 0.11, label: "h1" }]);
   await applyLatest(dir, [{ op: "add_marker", t: 0.12, label: "h2" }]);
@@ -664,7 +869,11 @@ check("frame of an unprepared project -> 422 not_prepared with hint", np.status 
 check("page offers the Prepare action for not_prepared", pageJs.body.toString().includes("/api/prepare"));
 const pj = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 const pj2 = (await jget("/api/prepare", { method: "POST", body: {} })).j;
-check("prepare starts a job; a second request joins it", pj.ok && pj.kind === "prepare" && pj2.id === pj.id, [pj, pj2]);
+check("prepare starts a job; a second request joins it, and is told it joined (the page that sent it does not own it)", pj.ok && pj.kind === "prepare" && !pj.joined && pj2.id === pj.id && pj2.joined === true, [pj, pj2]);
+{
+  const listed = (await jget("/api/jobs")).j;
+  check("GET /api/jobs lists the kept jobs, the running prepare among them, with no joined flag (the list is no request's own)", listed.ok && listed.jobs.some((x: any) => x.id === pj.id && x.kind === "prepare" && x.joined === undefined), listed);
+}
 let pdone: any = null;
 for (let i = 0; i < 300 && !pdone; i++) { const s = (await jget(`/api/jobs/${pj.id}`)).j; if (s.status !== "running") pdone = s; else await sleep(100); }
 check("prepare job finishes done with the result", pdone?.status === "done" && pdone.result?.ready === true, pdone);
@@ -683,7 +892,8 @@ renameSync(pfAway, pf);
 check("prepare that throws at once: the job fails with no_project", fj.kind === "prepare" && fdone?.status === "failed" && fdone.error?.code === "no_project", { fj, fdone });
 check("  the slot is free: the next request is a new job", !!fj.id && fj2.kind === "prepare" && fj2.id !== fj.id, { fj, fj2 });
 
-// download consent: only a literal allow_download=true reaches the helper; without it the job fails with the model list and nothing runs
+// download consent: the page names the models its dialog showed (allow_download: [names]); only those are fetched. Without it, or naming another model
+// (the project changed after the dialog), the job fails with the model list and nothing runs
 console.log("prepare consent");
 {
   const log = join(tmp, "consent-uv.log"), capture = fakePath(join(tmp, "consent-uv"));
@@ -707,20 +917,24 @@ process.exit(1);
     return r;
   };
   const runs = () => { try { return readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
-  for (const [what, text] of [["no body", ""], ["{}", "{}"], ['"true" (a string)', '{"allow_download":"true"}'], ["1", '{"allow_download":1}'], ["false", '{"allow_download":false}']] as const) {
+  for (const [what, text] of [["no body", ""], ["{}", "{}"], ["[] (nothing agreed)", '{"allow_download":[]}'], ['["u2net"] (consent for another model)', '{"allow_download":["u2net"]}']] as const) {
     const r = await prep({ text });
     check(`prepare with allow_download ${what}: model_not_cached with the model list, the helper never runs`,
       r.j.status === "failed" && r.j.error?.code === "model_not_cached" && r.j.error.models?.[0]?.model === "u2net_human_seg" && r.j.error.models[0].approx_mb === 176 && runs().length === 0, r);
   }
+  for (const [what, text] of [["true (no model named)", '{"allow_download":true}'], ['"true" (a string)', '{"allow_download":"true"}'], ["1", '{"allow_download":1}'], ["false", '{"allow_download":false}'], ["[1]", '{"allow_download":[1]}']] as const) {
+    const r = await prep({ text });
+    check(`prepare with allow_download ${what}: bad_request, nothing starts`, r.status === 400 && r.j.error?.code === "bad_request" && runs().length === 0, r);
+  }
   const bad = await prep({ text: '{"allow_download":tru' });
   check("a malformed body is refused and nothing runs", bad.status === 400 && runs().length === 0, bad);
-  const xo2 = await jget("/api/prepare", { method: "POST", port: uc.port, text: '{"allow_download":true}', origin: "http://evil.example" });
+  const xo2 = await jget("/api/prepare", { method: "POST", port: uc.port, text: '{"allow_download":["u2net_human_seg"]}', origin: "http://evil.example" });
   check("cross-origin prepare with the flag -> 403, nothing runs", xo2.status === 403 && runs().length === 0, xo2);
   // the download is stubbed (no network): it records the URL and answers 404
   const realFetch = globalThis.fetch, asked: string[] = [];
   globalThis.fetch = (async (u: any) => { asked.push(String(u)); return new Response("no", { status: 404 }); }) as typeof fetch;
-  const yes = await prep({ text: '{"allow_download":true}' }).finally(() => { globalThis.fetch = realFetch; });
-  check("allow_download true reaches the model download once (the pinned URL), and the helper is not started", asked.join() === (await import("../src/model.ts")).MATTE_PINS.u2net_human_seg.url && yes.j.status === "failed" && yes.j.error?.code === "model_download_failed" && runs().length === 0, { asked, runs: runs(), yes });
+  const yes = await prep({ text: '{"allow_download":["u2net_human_seg"]}' }).finally(() => { globalThis.fetch = realFetch; });
+  check("allow_download naming the missing model reaches the model download once (the pinned URL), and the helper is not started", asked.join() === (await import("../src/model.ts")).MATTE_PINS.u2net_human_seg.url && yes.j.status === "failed" && yes.j.error?.code === "model_download_failed" && runs().length === 0, { asked, runs: runs(), yes });
   uc.server.closeAllConnections?.();
   await new Promise((ok) => uc.server.close(ok));
 }
@@ -767,7 +981,8 @@ else { fs.writeFileSync(${JSON.stringify(started)}, ""); process.on("SIGTERM", (
     const [ghost, ghostCancel] = [await get("i"), await cancel("i")];
     check("a play request that fails before it starts leaves no job: GET and cancel on it answer 404 not_found", failed.status >= 400 && failed.j.ok === false && ghost.status === 404 && ghost.j.error?.code === "not_found" && ghostCancel.status === 404 && ghostCancel.j.error?.code === "not_found", { failed, ghost, ghostCancel });
     mkdirSync(join(dirJ, "previews", "ui"), { recursive: true });
-    writeFileSync(join(dirJ, "previews", "ui", `play-r${(await api.info(dirJ)).revision}-f0-${(await api.info(dirJ, "json")).timeline.settings.fps}.mp4`), "x"); // a cached range: a play on it is done at once, with no job end to follow
+    const pJ = api.openProject(dirJ), tlJ = pJ.load();
+    writeFileSync(join(dirJ, "previews", "ui", playName(pJ, tlJ, 0, tlJ.settings.fps, false)), "x"); // a cached range: a play on it is done at once, with no job end to follow
     const hits: string[] = [];
     for (let i = 0; i < JOBS_KEPT + 2; i++) hits.push((await jget("/api/render", { method: "POST", port: uj.port, body: { play: true, start: 0, end: 3 } })).j.id);
     const [firstHit, lastHit] = [await get(hits[0]), await get(hits.at(-1)!)];
@@ -813,7 +1028,7 @@ console.log("cancel");
   await poll(() => played().some((f) => f.includes(".part-")));
   const pc = await jget(`/api/jobs/${p1.id}/cancel`, { method: "POST", port: uk.port, body: {} });
   const shared = (await jget(`/api/jobs/${p2.id}`, { port: uk.port })).j;
-  check("a play job shared by two requests is cancelled for both", p1.id === p2.id && pc.j.status === "cancelled" && shared.status === "cancelled" && !played().length, { p1: p1.id, p2: p2.id, pc, shared });
+  check("a play job shared by two requests is cancelled for both (the second request was told it joined)", p1.id === p2.id && !p1.joined && p2.joined === true && pc.j.status === "cancelled" && shared.status === "cancelled" && !played().length, { p1: p1.id, p2: p2.id, pc, shared });
   // a cancel takes effect until the output is written: with the loudness pass held by a stand-in ffmpeg on PATH, the cancel gives a done job with the output
   {
     const bin = join(tmp, "stub-bin"), mark = join(tmp, "stub-loud.mark"), tone = join(media, "with-audio.mp4");
@@ -1080,6 +1295,95 @@ hold.close();
   rmSync(join(dir, "renders", "big.bin"));
 }
 
+// ---------------------------------------------------------------- chat limits: the scope a UI chat run may edit (changes.ts), enforced on every batch
+console.log("chat scope");
+{
+  const { parseScope, scopeViolations } = await import("../src/changes.ts");
+  const sd = join(tmp, "scope"), made = api.create(sd, { preset: "square" });
+  // main (magnetic): c0 0-2, c1 2-4, c2 3.5-5.5 (its 0.5 s crossfade overlaps c1), c3 5.5-8.5; a title on c1, free overlays 0.5-1.5 and 4.5-5.5, a voice clip 7-8 (music ducks under it)
+  await api.apply(sd, [
+    { op: "add_clip", track: "main", type: "color", color: "#111111", duration: 2, id: "c0" },
+    { op: "add_clip", track: "main", type: "color", color: "#222222", duration: 2, id: "c1" },
+    { op: "add_clip", track: "main", type: "color", color: "#333333", duration: 2, id: "c2", transition: { type: "crossfade", duration: 0.5 } },
+    { op: "add_clip", track: "main", type: "color", color: "#444444", duration: 3, id: "c3" },
+    { op: "add_clip", track: "text", text: "T", attach_to: "c1", offset: 0.2, duration: 1, id: "t1" },
+    { op: "add_clip", track: "overlay", type: "color", color: "#ff0000", at: 4.5, duration: 1, id: "o1", size: ["20%", "20%"] },
+    { op: "add_clip", track: "overlay", type: "color", color: "#00ff00", at: 0.5, duration: 1, id: "o2", size: ["20%", "20%"] },
+    { op: "add_clip", track: "voice", src: join(media, "a.mp4"), at: 7, duration: 1, id: "v1" },
+  ], { revision: made.revision });
+  const disk = () => JSON.parse(readFileSync(join(sd, "project.json"), "utf8"));
+  const tryApply = async (ops: any[], scope: any, dryRun = false) => {
+    const rev = disk().revision;
+    try { const r = await api.apply(sd, ops, dryRun ? { dryRun: true, scope } : { revision: rev, scope }); return { ok: true, r, rev }; }
+    catch (e: any) { return { ok: false, code: e.code, message: e.message, rev, same: disk().revision === rev }; }
+  };
+  const refused = (x: any, re?: RegExp) => !x.ok && x.code === "out_of_scope" && x.same !== false && (!re || re.test(x.message));
+  const range = { range: [4, 6.5] };
+  const inside = await tryApply([{ op: "update_clip", id: "o1", set: { opacity: 0.5 } }], range);
+  check("a scoped batch inside the range applies", inside.ok && disk().revision === inside.rev + 1, inside);
+  const outside = await tryApply([{ op: "update_clip", id: "o2", set: { opacity: 0.5 } }], range);
+  check("  a change to a clip outside the range is out_of_scope; nothing is written", refused(outside, /'o2'/), outside);
+  const ripple = await tryApply([{ op: "trim_clip", id: "c1", trim_end: 0.5 }], { range: [2, 4.2] });
+  check("  an indirect change counts: trimming c1 inside the range ripples c2, c3 (main is magnetic) and moves the attached title: refused, naming a moved clip",
+    refused(ripple, /'c3'/), ripple);
+  const crossfade = await tryApply([{ op: "update_clip", id: "c2", set: { color: "#999999" } }], { range: [4, 6] });
+  check("  a clip whose transition plays before the range start reaches outside it: refused", refused(crossfade, /'c2'/), crossfade);
+  const tail = await tryApply([{ op: "update_clip", id: "c3", set: { color: "#999999" } }], { range: [5.5, 9] });
+  check("  ...and the same edit with the range covering the clip applies", tail.ok, tail);
+  const prot = await tryApply([{ op: "update_clip", id: "o1", set: { opacity: 0.4 } }], { clips: ["o1"] });
+  const protTrack = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#0000ff", at: 9, duration: 1 }], { tracks: ["overlay"] });
+  const elsewhere = await tryApply([{ op: "add_clip", track: "text", text: "X", at: 9, duration: 1 }], { clips: ["o1"], tracks: ["overlay"] });
+  check("  a protected clip and a clip on a protected track are refused; a clip elsewhere applies", refused(prot, /protected clip 'o1'/) && refused(protTrack, /protected track 'overlay'/) && elsewhere.ok, { prot, protTrack, elsewhere });
+  const removeTarget = await tryApply([{ op: "remove_clip", id: "c1" }], { clips: ["t1"] });
+  check("  removing a clip that a protected clip is attached to (it goes too) is refused", refused(removeTarget, /'t1'/), removeTarget);
+  const duck = await tryApply([{ op: "update_clip", id: "v1", set: { volume: 0.8 } }], { range: [7, 8] });
+  check("  a speech clip's ducking ramp reaches 0.25 s around it: a range that ends at its edges refuses it", refused(duck, /'v1'/), duck);
+  const settings = await tryApply([{ op: "set_settings", background: "#101010" }], range);
+  const trackSet = await tryApply([{ op: "update_track", id: "music", set: { volume: 0.5 } }], range);
+  check("  project settings and a track's own settings apply to the whole timeline: refused under a range", refused(settings, /settings/) && refused(trackSet, /track 'music'/), { settings, trackSet });
+  const dry = await tryApply([{ op: "update_clip", id: "o2", set: { opacity: 0.2 } }], range, true);
+  check("  a dry run is checked too (a review-mode proposal is a dry run)", !dry.ok && dry.code === "out_of_scope", dry);
+  const markerIn = await tryApply([{ op: "add_marker", t: 5, label: "in" }], range), markerOut = await tryApply([{ op: "add_marker", t: 1, label: "out" }], range);
+  check("  a marker inside the range applies, one outside is refused", markerIn.ok && refused(markerOut, /marker/), { markerIn, markerOut });
+  const bad = [{ range: [3, 2] }, { range: [-1, 2] }, { clips: "c1" }, { other: 1 }, [1]].map((s) => { try { parseScope(s); return "accepted"; } catch (e: any) { return e.code; } });
+  check("parseScope refuses a malformed scope (bad_request); an empty one is no scope", bad.every((c) => c === "bad_request") && parseScope({}) === undefined && parseScope(null) === undefined, bad);
+  const tl = disk(), moved = structuredClone(tl);
+  const ov = moved.tracks.find((t: any) => t.id === "overlay");
+  ov.clips.reverse();
+  check("scopeViolations: reordering a free track (its draw order) changes both clips", scopeViolations(tl, moved, { clips: [ov.clips[0].id] }).length > 0);
+  const untilEnd = await tryApply([{ op: "add_clip", track: "music", src: join(media, "a.mp4"), until_end: true, id: "bed", fade_out: 0.5 }], null);
+  const longer = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#00ffff", at: 9.5, duration: 1.5 }], { range: [9, 11.5] });
+  check("  an until_end bed follows the end: lengthening the timeline from inside the range changes only its tail, which plays in the range", untilEnd.ok && longer.ok, longer);
+  // a relink changes the picture of every clip that uses the asset, with no clip field changed: those clips count as changed
+  const { diffTimelines } = await import("../src/changes.ts");
+  ff("-f", "lavfi", "-i", "color=c=blue:size=320x240", "-frames:v", "1", join(media, "p2.jpg"));
+  const im = await tryApply([{ op: "add_clip", track: "overlay", src: join(media, "p.jpg"), at: 12, duration: 1, id: "im", size: ["20%", "20%"] }], null);
+  const imAsset = (disk().tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "im") ?? {}).asset;
+  const relinkOps = [{ op: "relink_asset", id: imAsset, path: join(media, "p2.jpg") }];
+  const relinkProt = await tryApply(relinkOps, { clips: ["im"] }), relinkOut = await tryApply(relinkOps, { range: [0, 1] }), relinkIn = await tryApply(relinkOps, { range: [11.5, 13.5] }, true);
+  check("  relinking an asset changes each clip that uses it: refused when one is protected or plays outside the range, allowed when they all play inside it",
+    im.ok && refused(relinkProt, /protected clip 'im'/) && refused(relinkOut, /'im'/) && relinkIn.ok, { relinkProt, relinkOut, relinkIn });
+  const relinked = structuredClone(disk()); relinked.assets[imAsset] = { ...relinked.assets[imAsset], path: "elsewhere.jpg" };
+  const relinkDiff = diffTimelines(disk(), relinked).changes.find((c) => c.what === "assets");
+  check("  ...and the activity diff names a relinked asset with its old and new file", !!relinkDiff?.fields?.some((f) => f.key === imAsset && f.before === JSON.stringify(disk().assets[imAsset].path).slice(0, 79) + "…" && /elsewhere/.test(f.after ?? "")), relinkDiff);
+  // a track's place in the list is its draw order: moving it changes how its clips composite, though no field changes
+  const trackIds = disk().tracks.map((t: any) => t.id), moveText = [{ op: "move_track", id: "text", index: trackIds.indexOf("overlay") }];
+  const reorder = await tryApply(moveText, { range: [4, 6.5] }), reorderProt = await tryApply(moveText, { tracks: ["text"] });
+  const movedTracks = structuredClone(disk()); movedTracks.tracks.splice(trackIds.indexOf("overlay"), 0, ...movedTracks.tracks.splice(trackIds.indexOf("text"), 1));
+  const orderDiff = diffTimelines(disk(), movedTracks).changes.filter((c) => c.what === "track" && c.fields?.some((f) => f.key === "index"));
+  check("  moving a track (draw order) changes its clips: refused under a range they play outside and on a protected track; the diff names the new order",
+    refused(reorder, /'t1'|track 'text'/) && refused(reorderProt, /protected/) && orderDiff.some((c) => c.id === "text"), { reorder, reorderProt, orderDiff });
+  // a length that a clip's motion is spread over: a Ken Burns zoom over 10 s stretched to 12 s changes every frame, not only the new tail
+  const kb = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#808080", at: 20, duration: 10, id: "kb", size: ["30%", "30%"], motion: "ken_burns" }], null);
+  const kbLonger = await tryApply([{ op: "update_clip", id: "kb", set: { duration: 12 } }], { range: [29.5, 32] }); // the until_end bed's 0.5 s fade moves with the end too
+  const exitLonger = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#808080", at: 40, duration: 4, id: "ex", size: ["30%", "30%"], exit: { type: "fade", duration: 1 } }], null);
+  const exStretch = await tryApply([{ op: "update_clip", id: "ex", set: { duration: 5 } }], { range: [43.5, 46] }); // its 1 s exit moves from 43-44 to 44-45
+  const plain = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#808080", at: 50, duration: 4, id: "pl", size: ["30%", "30%"] }], null);
+  const plainStretch = await tryApply([{ op: "update_clip", id: "pl", set: { duration: 5 } }], { range: [53.5, 56] });
+  check("  lengthening a clip whose picture depends on its length (motion over the clip, an exit animation) reaches its earlier frames: refused under a range of the new tail only; a still clip's new tail applies",
+    kb.ok && refused(kbLonger, /'kb'/) && exitLonger.ok && refused(exStretch, /'ex'/) && plain.ok && plainStretch.ok, { kbLonger, exStretch, plainStretch });
+}
+
 // ---------------------------------------------------------------- chat: the agent CLI (a stand-in claude here) on one message, its events to every page
 console.log("chat");
 {
@@ -1096,6 +1400,12 @@ console.log("chat");
   check("chatLaunch omp: a scratch .mcp.json, no built-in tools or extensions; the session resumed",
     omp.cwd === join("/p/root", ".agentcut", "chat", "omp") && JSON.stringify(named(omp.files)) === JSON.stringify([[join(omp.cwd, ".mcp.json"), "/p/root"]]) && omp.args.includes("--no-tools") && omp.args.includes("--no-extensions")
     && omp.args[omp.args.indexOf("--resume") + 1] === "s0", omp);
+  const rv = { url: "http://127.0.0.1:1/api/chat/proposal", token: "t0" }, envOf = (f: [string, string][]) => JSON.parse(f[0][1]).mcpServers.agentcut.env;
+  const cR = chatLaunch("claude", "/p/root", undefined, rv).args, piR = chatLaunch("pi", "/p/root", undefined, rv), ompR = chatLaunch("omp", "/p/root", undefined, rv);
+  check("chatLaunch in review mode: each CLI's locked server gets the review address and token in its config, and the instructions say edits wait for review; without it neither",
+    [JSON.parse(cR[cR.indexOf("--mcp-config") + 1]).mcpServers.agentcut.env, envOf(piR.files), envOf(ompR.files)].every((e) => e.AGENTCUT_REVIEW_URL === rv.url && e.AGENTCUT_REVIEW_TOKEN === "t0" && e.AGENTCUT_LOCK_PROJECT === "1")
+    && /reviews each apply_ops/.test(cR[cR.indexOf("--append-system-prompt") + 1]) && /reviews each apply_ops/.test(piR.args[piR.args.indexOf("--append-system-prompt") + 1])
+    && envOf(pi.files).AGENTCUT_REVIEW_URL === undefined && !/reviews each/.test(a[a.indexOf("--append-system-prompt") + 1]), { cR, piR });
   const pe = (lines: unknown[]) => { const last = {}; return JSON.stringify(lines.flatMap((o) => piEvents(JSON.stringify(o), last))); };
   check("piEvents: the session, a finished assistant message's text and tool calls (server prefix dropped), tool results, the end with the session; a failed model request ends with its error",
     pe([{ type: "session", id: "p1" }, { type: "message_update" }, { type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "ok" }, { type: "toolCall", name: "mcp__agentcut_project_info", arguments: { a: 1 } }] } },
@@ -1128,24 +1438,27 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
     process.env.PATH = `${bin}${delimiter}${PATH}`;
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await sleep(50); } return false; };
-      const first = await jget("/api/chat", { method: "POST", body: { message: "- hi there" } });
+      const first = await jget("/api/chat", { method: "POST", body: { review: false, message: "- hi there" } });
       const got = (k: string) => waitEvent((e) => e.event === "chat" && e.data.kind === k);
       check("POST /api/chat runs the agent: the message, its text, tool call, tool result and end reach every page as chat events", first.j.ok && await got("user") && await got("text") && await got("tool") && await got("tool_result") && await got("done")
         && events.some((e) => e.event === "chat" && e.data.kind === "tool" && e.data.name === "project_info"), events.filter((e) => e.event === "chat").map((e) => e.data));
+      // the run is over only once the server clears it, a tick after its done event: a page that connected in between was told busy and heard no done, so the clearing is its own news
+      const lastUser = events.findLastIndex((e) => e.event === "chat" && e.data.kind === "user");
+      check("  when the run ends the server says so on the stream (chatmode busy false after the user event), for a page whose stream came back mid-run", await waitEvent((e) => e.event === "chatmode" && e.data.busy === false && events.indexOf(e) > lastUser), events.slice(lastUser).map((e) => [e.event, e.data.kind ?? e.data.busy]));
       check("  in the project folder, with the message on stdin (a leading '-' is not an option), and the next message resumes its session", await idle() && (await jget("/api/chat")).j.session === "s1"
-        && readFileSync(argsFile + ".msg", "utf8") === "- hi there" && !readFileSync(argsFile, "utf8").includes("hi there") && readFileSync(argsFile + ".cwd", "utf8").trim() === realpathSync(dir) && (await jget("/api/chat", { method: "POST", body: { message: "more" } })).j.ok && await idle()
+        && readFileSync(argsFile + ".msg", "utf8") === "- hi there" && !readFileSync(argsFile, "utf8").includes("hi there") && readFileSync(argsFile + ".cwd", "utf8").trim() === realpathSync(dir) && (await jget("/api/chat", { method: "POST", body: { review: false, message: "more" } })).j.ok && await idle()
         && readFileSync(argsFile, "utf8").includes("--resume\ns1\n"), readFileSync(argsFile, "utf8"));
       writeFileSync(slow, "");
-      const run = await jget("/api/chat", { method: "POST", body: { message: "slow" } }), again = await jget("/api/chat", { method: "POST", body: { message: "x" } });
+      const run = await jget("/api/chat", { method: "POST", body: { review: false, message: "slow" } }), again = await jget("/api/chat", { method: "POST", body: { review: false, message: "x" } });
       check("  one run at a time: a second message while it answers is busy (409)", run.j.ok && again.status === 409 && again.j.error.code === "busy", again);
       const t0 = Date.now(), stop = await jget("/api/chat/stop", { method: "POST", body: {} });
       check("  stop ends the run at once and says so", stop.j.stopping === true && await idle() && Date.now() - t0 < 3000 && await waitEvent((e) => e.event === "chat" && e.data.kind === "done" && e.data.stopped === true));
       rmSync(slow);
-      const reset = await jget("/api/chat/reset", { method: "POST", body: {} }), empty = await jget("/api/chat", { method: "POST", body: { message: "  " } });
+      const reset = await jget("/api/chat/reset", { method: "POST", body: {} }), empty = await jget("/api/chat", { method: "POST", body: { review: false, message: "  " } });
       check("  New chat forgets the session; an empty message is bad_request", reset.j.ok && (await jget("/api/chat")).j.session === null && empty.status === 400, empty.j);
       process.env.PATH = join(tmp, "no-agent-bin"); // a folder that does not exist: no program is found
 
-      const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { message: "hi" } });
+      const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { review: false, message: "hi" } });
       check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
     } finally { process.env.PATH = PATH; }
     // a start the reaper's guard refuses (here: a runtime dir with mode 0755) is an error of the call, thrown before anything starts, as a missing
@@ -1183,21 +1496,21 @@ process.exit(0);
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
-      const eng = await jget("/api/chat"), bad = await jget("/api/chat", { method: "POST", body: { message: "hi", cli: "bash" } });
+      const eng = await jget("/api/chat"), bad = await jget("/api/chat", { method: "POST", body: { review: false, message: "hi", cli: "bash" } });
       check("the panel lists the agent CLIs found on PATH; an unknown CLI is bad_request", eng.j.clis.includes("pi") && eng.j.clis.includes("claude") && bad.status === 400 && bad.j.error.code === "bad_request", [eng.j, bad.j]);
       const n = events.length;
-      await jget("/api/chat", { method: "POST", body: { message: "hi", cli: "pi" } });
+      await jget("/api/chat", { method: "POST", body: { review: false, message: "hi", cli: "pi" } });
       check("POST /api/chat with cli pi: run in its scratch folder, whose .pi/mcp.json names this project's server; its text, tool call, result and end reach the page",
         await idle() && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Pi here"
         && readFileSync(piArgs + ".cwd", "utf8").trim() === realpathSync(join(dir, ".agentcut", "chat", "pi")) && JSON.parse(readFileSync(join(dir, ".agentcut", "chat", "pi", ".pi", "mcp.json"), "utf8")).mcpServers.agentcut.env.AGENTCUT_PROJECT === dir, since(n));
-      await jget("/api/chat", { method: "POST", body: { message: "again", cli: "pi" } });
+      await jget("/api/chat", { method: "POST", body: { review: false, message: "again", cli: "pi" } });
       check("  the next pi message resumes its session", await idle() && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
-      await jget("/api/chat", { method: "POST", body: { message: "now claude", cli: "claude" } });
+      await jget("/api/chat", { method: "POST", body: { review: false, message: "now claude", cli: "claude" } });
       check("  switching to claude starts a new conversation: pi's session is not resumed", await idle() && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
       // ACP child (devin) that exits immediately settles cleanly with done+error instead of hanging
       fakeBin(bin, "devin", "process.exit(1);");
       const nc = events.length;
-      const crash = await jget("/api/chat", { method: "POST", body: { message: "crash", cli: "devin" } });
+      const crash = await jget("/api/chat", { method: "POST", body: { review: false, message: "crash", cli: "devin" } });
       check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
       { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
         const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
@@ -1237,7 +1550,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
         const na = events.length;
         await jget("/api/chat/reset", { method: "POST", body: {} });
-        await jget("/api/chat", { method: "POST", body: { message: "hi devin", cli: "devin" } });
+        await jget("/api/chat", { method: "POST", body: { review: false, message: "hi devin", cli: "devin" } });
         const done1 = await settled(na), l1 = logged(), first1 = since(na);
         const sent = (method: string) => l1.find((x) => x.method === method)?.params, started = l1.find((x) => "cwd" in x && !x.method)?.cwd, answer = (id: number) => l1.find((x) => x.answer === id);
         const srv = sent("session/new")?.mcpServers?.[0], env = Object.fromEntries((srv?.env ?? []).map((e: any) => [e.name, e.value]));
@@ -1252,7 +1565,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
           && first1[4].ok === true && first1[4].text === "rev 3" && first1[5].session === "d1" && !first1[5].error, first1);
         writeFileSync(acpLog, "");
         const nb = events.length;
-        await jget("/api/chat", { method: "POST", body: { message: "and again", cli: "devin" } });
+        await jget("/api/chat", { method: "POST", body: { review: false, message: "and again", cli: "devin" } });
         const done2 = await settled(nb), l2 = logged(), second = since(nb);
         check("  the next message loads the session: the replayed history is not shown, Code mode is not set again, the prompt is the bare message, and its reply ends done without an error",
           done2 && second.some((e) => e.kind === "text" && e.text === "Hello from devin") && second.at(-1)?.kind === "done" && !second.at(-1)?.error && l2.find((x) => x.method === "session/load")?.params?.sessionId === "d1" && !l2.some((x) => x.method === "session/new" || x.method === "session/set_mode")
@@ -1260,7 +1573,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         writeFileSync(acpLog, ""); writeFileSync(noMode, "");
         await jget("/api/chat/reset", { method: "POST", body: {} });
         const nn = events.length;
-        await jget("/api/chat", { method: "POST", body: { message: "no code mode", cli: "devin" } });
+        await jget("/api/chat", { method: "POST", body: { review: false, message: "no code mode", cli: "devin" } });
         const done3 = await settled(nn), third = since(nn), last = third.at(-1);
         check("  an agent that will not switch to Code mode is never prompted: the message ends with an error",
           done3 && last?.kind === "done" && /accept-edits/.test(last.error ?? "") && !logged().some((x) => x.method === "session/prompt"), { third, log: logged() });

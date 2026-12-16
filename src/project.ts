@@ -3,10 +3,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as presolve, sep } from "node:path";
-import { FONT_FILE, fontCheck, registerFontDir } from "./fonts.ts";
+import { fontCheck, registerFontDir } from "./fonts.ts";
 import {
   clipDur, clipStart, clone, EditError, type Issue, newTimeline, parseTime, presetSize, resolve, round6, SCHEMA_VERSION, type Timeline, transitionOf,
-  type Clip, type ClipRef, REF_FIELDS, refOf, totalDuration, type Track, validate,
+  type Clip, clipFileRefs, type ClipRef, REF_FIELDS, refOf, totalDuration, type Track, validate,
 } from "./model.ts";
 import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
@@ -83,6 +83,8 @@ export const UI_AUTHOR = "you";
 export const UNKNOWN_AUTHOR = "unknown";
 /** What history, undo and redo report per entry: who made the edit, and (once it was undone or redone) who last moved it between the stacks. */
 export interface HistoryEntry { label: string; author: string; movedBy?: string }
+/** What history() lists per entry: also the revision of the state the entry holds (its id: every state has its own) and when it was stored (ms) */
+export interface ListedEntry extends HistoryEntry { revision: number; time?: number }
 const authorRule = `1 to ${AUTHOR_MAX} characters: letters (accented ones too), digits, spaces and . _ - : @ / + (no leading or trailing space)`;
 /** Every history write goes through this: no caller identity is missing_author, a value that is not plain text of at most AUTHOR_MAX characters is bad_author. */
 export function checkAuthor(v: unknown): string {
@@ -119,10 +121,8 @@ export function refuseSource(root: string, tl: Pick<Timeline, "assets" | "tracks
     const s = st?.isFile() ? stat(f, true) : undefined; // follows a symlinked asset to the file it reads
     return !!s && s.isFile() && s.ino === st!.ino && s.dev === st!.dev;
   };
-  // resolveFont opens these as given. tl may be an unvalidated project.json (tts): whatever is not a track list, track, clip or string cannot name a font file and is skipped
-  const fontsIn = (tracks: unknown): string[] => (Array.isArray(tracks) ? tracks : []).flatMap((tr) => (Array.isArray(tr?.clips) ? tr.clips : []).flatMap((c: any) =>
-    [...(typeof c?.font === "string" && FONT_FILE.test(c.font) ? [c.font] : []), ...fontsIn(c?.tracks)]));
-  const fontFiles = fontsIn(tl?.tracks);
+  // tl may be an unvalidated project.json (tts): whatever is not a track list, track, clip or string cannot name a font file and is skipped
+  const fontFiles = clipFileRefs(tl?.tracks).filter((r) => r.kind === "font").map((r) => (isAbsolute(r.get()) ? r.get() : join(root, r.get())));
   const what = inside(hist) ? "the project's history folder"
     : inside(fonts) ? "the project's fonts folder"
     : same(join(root, PROJECT_FILE)) ? "project.json"
@@ -269,13 +269,25 @@ export class Project {
   /** Analyses (transcribe, tts, silence) that this api.apply call has computed, by request: what the synchronous ops read (analyze.ts `analysis`). `tmp` is a folder to delete at the end of the call. */
   readonly analyses = new Map<string, { value?: unknown; error?: EditError; tmp?: string }>();
 
-  /** The millisecond a voiceover of this call is named after, taken once: a media name must not change from round to round, since an analysis is keyed by the file's path. */
-  readonly stamp = Date.now();
+  /** The millisecond a voiceover of this call is named after, taken once: a media name must not change from round to round, since an analysis is keyed by the file's path.
+   *  An approved proposal sets the one its review was made with (api.propose), so the batch names its media as reviewed. */
+  stamp = Date.now();
+
+  /** A dry run (a proposal included) speaks nothing: add_voiceover gets silence of an estimated length (analyze.ts estimateSpeech), so no TTS engine runs,
+   *  no provider is paid and nothing is downloaded before a person approves; the result says so (speech_estimated). */
+  deferSpeech = false;
+  speechEstimated = false;
+  /** who makes this batch (api.apply's author; a dry run may have none): an op that records who said something (annotate_moment) reads it */
+  author: string | undefined;
+  /** Set while a batch is bound to a review (api.propose, an approved apply): the sha256 of each media file an op copied into media/, by project-relative path. */
+  copies: Map<string, string> | undefined;
 
   /** Files an op wrote into media/ while a batch was applied (imports, synthesized speech). A batch that is not saved discards them. */
   private staged: string[] = [];
-  private readonly historyCache = new Map<string, { key: string; meta: HistoryEntry }>();
+  private readonly historyCache = new Map<string, { key: string; meta: ListedEntry }>();
   stage(file: string) { this.staged.push(file); return file; }
+  /** a file an op of this batch wrote (a copy, synthesized speech): its bytes come from the batch, not from a file the batch reads */
+  isStaged(file: string) { const f = presolve(file); return this.staged.some((x) => presolve(x) === f); }
   /** Remove the staged files again; only a regular file directly in media/ is ever removed. keep: the batch was saved. */
   discardStaged(keep = false) {
     const media = join(this.root, "media");
@@ -399,7 +411,7 @@ export class Project {
   /** A history entry (label, author, revision, timeline text, and who last moved it between the stacks); an entry that is not valid JSON, has no revision that is a
    *  whole number >= 0, or names an author that is not plain text, is a named error. The one place that reads an entry without an author as UNKNOWN_AUTHOR,
    *  and the only reader of an entry's revision (never its timeline text). `beside`: the state of project.json the hint may speak of (see entryFix); only a read that knows the file is fine, or never looked, says "sound". */
-  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; timeline: string; revision: number } {
+  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; timeline: string; revision: number; time?: number } {
     const at = `${stack}/${basename(file)}`, hint = entryFix(at, beside);
     let d: any;
     try { d = JSON.parse(readFileSync(file, "utf8")); }
@@ -460,11 +472,11 @@ export class Project {
   /** base: the revision the caller saw, required (missing_revision), except for an undo while project.json is unreadable (a redo there fails with the file's error); any other revision on disk is a conflict. `author` is who undoes or redoes: the moved entry keeps its own author and records this one as movedBy. */
   undo(steps = 1, base?: number, author?: string) { return this.step("undo", "redo", steps, base, author); }
   redo(steps = 1, base?: number, author?: string) { return this.step("redo", "undo", steps, base, author); }
-  /** The last 20 entries of each stack. An entry that cannot be read is a named error whose hint speaks of project.json only as far as this call's own read of it: any failure of that read is "unfit". */
+  /** The last 20 entries of each stack, how many each holds, and the most it keeps. An entry that cannot be read is a named error whose hint speaks of project.json only as far as this call's own read of it: any failure of that read is "unfit". */
   history() {
-    const listed = new Set<string>();
+    const listed = new Set<string>(), total = { undo: 0, redo: 0 };
     let beside: Beside | undefined;
-    const list = (n: string) => this.entries(n, false).slice(-20).map((p): HistoryEntry => {
+    const list = (n: "undo" | "redo") => { const all = this.entries(n, false); total[n] = all.length; return all.slice(-20).map((p): ListedEntry => {
       listed.add(p);
       let key: string | undefined;
       try {
@@ -483,16 +495,52 @@ export class Project {
           }
           entry = Project.readEntry(p, n, beside);
         }
-        const { label, author, movedBy } = entry;
-        meta = { label, author, ...(movedBy === undefined ? {} : { movedBy }) };
+        const { label, author, movedBy, revision, time } = entry;
+        meta = { label, author, ...(movedBy === undefined ? {} : { movedBy }), revision, ...(typeof time === "number" ? { time } : {}) };
         if (key !== undefined) this.historyCache.set(p, { key, meta });
       }
-      const { label, author, movedBy } = meta;
-      return { label, author, ...(movedBy === undefined ? {} : { movedBy }) };
-    });
+      return { ...meta };
+    }); };
     const undo = list("undo"), redo = list("redo");
     for (const p of this.historyCache.keys()) if (!listed.has(p)) this.historyCache.delete(p);
-    return { undo, redo };
+    return { undo, redo, total, cap: MAX_HISTORY };
+  }
+
+  /** One entry's change, read under the lock so its two states belong together: the state the entry holds and the one next to it in its chain.
+   *  The undo stack and project.json are one chain, oldest first: an undo entry's change led from its state to the entry above it, or to project.json.
+   *  Redo goes the other way: the newest redo entry is what redo puts over project.json, each one below it what the next redo puts over the one above.
+   *  not_found when the stack no longer holds a state of that revision (it was undone, redone, or the cap dropped it). Creates nothing in the history. */
+  change(stack: "undo" | "redo", revision: number): { entry: ListedEntry; before: Timeline; after: Timeline } {
+    return this.locked(() => {
+      const files = this.entries(stack, false), at = `${stack}/`;
+      let k = -1, d: ReturnType<typeof Project.readEntry> | undefined;
+      for (let i = files.length - 1; i >= 0; i--) { // revisions rise with the position: read from the newest until it is found or passed
+        const e = Project.readEntry(files[i], stack);
+        if (e.revision === revision) { k = i; d = e; break; }
+        if (e.revision < revision) break;
+      }
+      if (!d) throw new EditError(`the ${stack} history holds no state of revision ${revision}`, "not_found", "the history moved on (an undo, a redo, or the 100-entry cap): reload the history");
+      const mine = parse(d.timeline, at + basename(files[k]));
+      const next = k + 1 < files.length ? (() => { const n = Project.readEntry(files[k + 1], stack); return parse(n.timeline, at + basename(files[k + 1])); })() : this.load();
+      const entry: ListedEntry = { label: d.label, author: d.author, ...(d.movedBy === undefined ? {} : { movedBy: d.movedBy }), revision: d.revision, ...(typeof d.time === "number" ? { time: d.time } : {}) };
+      return stack === "undo" ? { entry, before: mine, after: next } : { entry, before: next, after: mine };
+    });
+  }
+
+  /** The state of this revision: project.json when it is the current one, else the history entry (either stack) that holds it. Read-only; not_found when neither does. */
+  stateAt(revision: number): Timeline {
+    const cur = this.load();
+    if (cur.revision === revision) return cur;
+    for (const stack of ["undo", "redo"]) {
+      const files = this.entries(stack, false);
+      for (let i = files.length - 1; i >= 0; i--) {
+        let e: ReturnType<typeof Project.readEntry>;
+        try { e = Project.readEntry(files[i], stack); } catch (err: any) { if (err?.code === "ENOENT") continue; throw err; } // an entry moved between the listing and the read
+        if (e.revision === revision) return parse(e.timeline, `${stack}/${basename(files[i])}`);
+        if (e.revision < revision) break;
+      }
+    }
+    throw new EditError(`no state of revision ${revision} is kept (now ${cur.revision})`, "not_found", "the history moved on (an undo, a redo, or the 100-entry cap): reload the history");
   }
 
   // ---------------------------------------------------------------- paths
@@ -500,13 +548,15 @@ export class Project {
    *  on Windows); outside it, absolute. */
   rel(p: string) { const a = presolve(p); const r = relative(this.root, a); return outside(r) ? a : r.split(sep).join("/"); }
   abs(p: string) { return isAbsolute(p) ? p : join(this.root, p); }
-  absolutized(tl: Timeline): Timeline {
-    const t = clone(tl);
+  absolutized(tl: Timeline): Timeline { return this.absolutize(clone(tl)); }
+  /** tl itself with absolute asset paths, and absolute font, srt and LUT paths (clipFileRefs): for a copy the caller owns */
+  private absolutize(t: Timeline): Timeline {
     for (const a of Object.values(t.assets)) if (a.path) a.path = this.abs(a.path);
+    for (const r of clipFileRefs(t.tracks)) if (!isAbsolute(r.get())) r.set(this.abs(r.get()));
     return t;
   }
   validate(tl?: Timeline): Issue[] {
-    const t = this.absolutized(resolve(clone(tl ?? this.load())));
+    const t = this.absolutize(resolve(clone(tl ?? this.load())));
     return validate(t, { exists: (p) => existsSync(p), fontCheck });
   }
   /** Throws invalid_timeline when the timeline has validation errors: render, preview and prepare all stop here before any media tool runs. */

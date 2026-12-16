@@ -2,12 +2,13 @@
 // parallel worker processes (one Skia compositor per core pair) and joined losslessly.
 // Output options (src/formats.ts): codec (auto picks by extension), alpha (transparent video where a codec keeps it), and audio-only exports that skip video entirely.
 import { once } from "node:events";
-import { statSync } from "node:fs";
+import type { Writable } from "node:stream";
+import { readFileSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { extname, join } from "node:path";
-import { audioSources, buildAudio } from "./audio.ts";
+import { audioSources, buildAudio, PREVIEW_MIX } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { alphaDoc, AUDIO_FORMATS, type Codec, CODEC_NAMES, CODECS, ENCODED_EXTS, FORMATS, GIF, QUALITY, type VideoCodec } from "./formats.ts";
+import { alphaDoc, AUDIO_FORMATS, type Codec, CODEC_NAMES, CODECS, ENCODED_EXTS, FORMATS, GIF, PREVIEW_ENCODE, QUALITY, type VideoCodec } from "./formats.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
 import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
@@ -15,6 +16,7 @@ import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDur
 import { hwDecodeWorks, Renderer } from "./render.ts";
 import { refuseSource } from "./project.ts";
 import { commit, createFile, liveTemp, partSibling, removeTemp, scratchDir, sweepDeadParts } from "./safe-write.ts";
+
 
 /** A VideoToolbox encoder is used when this FFmpeg has it and it did not fail its try (renderVideo awaits videoToolbox before it plans the output). */
 const hasVideoToolbox = (enc: string) => process.platform === "darwin" && hasCodec("encoders", enc) && videoToolboxKnown()[enc] !== false;
@@ -26,6 +28,9 @@ function needEncoder(name: string, what: string) {
 /** The conversion every video output goes through, in place of a bare -pix_fmt: the RGBA frame is converted to YUV with the BT.709 matrix and limited range, the four tags
  *  that say so are set on the frames (the encoders write them), then the pixel format is chosen. Tags and pixels agree, whatever the size. */
 const bt709 = (pix: string) => ["-vf", `scale=out_color_matrix=bt709:out_range=tv,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,format=${pix}`];
+
+/** The quick Play's encoder (formats.ts PREVIEW_ENCODE) with the BT.709 conversion every video output goes through */
+const PREVIEW_VIDEO = [...PREVIEW_ENCODE.encoder.slice(0, 2), ...bt709("yuv420p"), ...PREVIEW_ENCODE.encoder.slice(2)];
 
 /** Encoder args for a video codec. `mux` are output-container args that must go on the final file (not on segments). */
 function videoArgs(codec: VideoCodec, quality: string, hwEncode: boolean, alpha = false, ext = ""): { v: string[]; mux: string[] } {
@@ -100,20 +105,27 @@ function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha?: bool
 export interface SegmentJob { tl: Timeline; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string; vt: Record<string, boolean> }
 
 
+/** The sound an encode muxes: a mixed file, or (fed) 16-bit stereo PCM at sr that feed writes into the encoder's fd 3 while the frames go in, then ends. */
+type EncodeAudio = { a: string[] } & ({ wav: string } | { sr: number; feed: (sink: Writable, signal?: AbortSignal) => Promise<void> });
+
 /** Render frames [i0, i1) to `out` (video only, or muxed with audio when given). `signal` stops the encoder and ends the loop. */
 export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: number, v: string[], out: string,
-  audio?: { wav: string; a: string[] }, onFrame?: (done: number) => void, signal?: AbortSignal) {
-  const fps = r.fps, n = i1 - i0;
+  audio?: EncodeAudio, onFrame?: (done: number) => void, signal?: AbortSignal) {
+  const fps = r.fps, n = i1 - i0, fed = audio && "feed" in audio ? audio : undefined;
   const args = ["-v", "error", "-y", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${r.W}x${r.H}`, "-r", String(fps), ...inp("pipe:0")];
-  if (audio) args.push(...inp(audio.wav), "-map", "0:v", "-map", "1:a");
+  if (audio) args.push(...(fed ? ["-f", "s16le", "-ar", String(fed.sr), "-ac", "2", ...inp("pipe:3")] : inp((audio as { wav: string }).wav)), "-map", "0:v", "-map", "1:a");
   args.push(...v, ...(audio ? audio.a : ["-an"]), "-t", (n / fps).toFixed(6), out);
-  const enc = spawnChild("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+  const enc = spawnChild("ffmpeg", args, { stdio: fed ? ["pipe", "ignore", "pipe", "pipe"] : ["pipe", "ignore", "pipe"] });
   let err = "";
   enc.stderr!.on("data", (d) => { if (err.length < 4000) err += d; });
   const exited = once(enc, "exit");
   stopOnAbort(enc, signal);
-  let broken = false, failed = true;
+  let broken = false, failed = true, feedFailure: unknown;
   enc.stdin!.on("error", () => { broken = true; });
+  // the sound is mixed while the frames are drawn; a failed mix stops the encoder, and is the error reported
+  const sink = fed ? enc.stdio[3] as Writable : undefined;
+  sink?.on("error", () => { /* the encoder exited before reading it all: its status, or the feed's own failure, says why */ });
+  const feeding = fed?.feed(sink!, signal).catch((e) => { feedFailure = e; enc.kill(); });
   try {
     for (let i = i0; i < i1 && !broken && enc.exitCode === null; i++) {
       signal?.throwIfAborted();
@@ -136,8 +148,10 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
     await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again
     if (failed || signal?.aborted) { enc.kill(); await exited; }
+    await feeding;
   }
   signal?.throwIfAborted();
+  if (feedFailure) throw feedFailure;
   const [code] = await exited;
   if (code !== 0) throw new EditError(`encoder failed: ${err.slice(-600)}`, "encode_failed");
 }
@@ -161,6 +175,11 @@ export function defaultWorkers(frames: number, fps: number) {
 
 interface RenderOpts {
   start?: number; end?: number; scale?: number; quality?: string; workers?: number; hwEncode?: boolean;
+  /** The UI's quick Play (an .mp4 only): one process, a fragmented MP4 that plays while it is still written, and the sound mixed in short
+   *  range-bounded pieces as the frames go (audio.ts MixBounds: no loudness master, so its level is not the export's). Its pictures are interactive ones (Renderer). */
+  preview?: boolean;
+  /** the file the encoder writes before it is committed as the output: a preview can be read while it grows */
+  onPart?: (part: string) => void;
   fontDirs?: string[]; progress?: (done: number, total: number) => void;
   /** Abort the render: encoders and workers are stopped, the tmp dir and part file are removed, the call rejects with signal.reason. */
   signal?: AbortSignal;
@@ -202,6 +221,25 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   return res;
 }
 
+/** The mix of [start, end) in pieces, each mixed bounded (audio.ts MixBounds) and written to sink as 16-bit PCM: a short first piece, so the
+ *  picture is not held back for long, then longer ones. Pieces tile the range sample for sample (each is [round(a*sr), round(b*sr))). */
+async function feedMix(tl: Timeline, start: number, end: number, sr: number, tmp: string, sink: Writable, signal?: AbortSignal) {
+  for (let a = start, len = PREVIEW_MIX.first; a < end - 1e-9; len = Math.min(len * 2, PREVIEW_MIX.longest)) {
+    const b = Math.min(end, a + len), wav = await buildAudio(structuredClone(tl), join(tmp, "piece.wav"), a, b, signal, PREVIEW_MIX.bounds);
+    if (sink.destroyed) return; // the encoder is gone (stopped, or failed: its status says why)
+    if (!sink.write(wavData(readFileSync(wav)))) await new Promise<void>((ok) => { const go = () => { sink.off("drain", go).off("close", go).off("error", go); ok(); }; sink.on("drain", go).on("close", go).on("error", go); });
+    a = b;
+  }
+  sink.end();
+}
+
+/** The samples of a RIFF/WAVE file: its "data" chunk */
+function wavData(b: Buffer): Buffer {
+  for (let i = 12; i + 8 <= b.length; i += 8 + b.readUInt32LE(i + 4) + (b.readUInt32LE(i + 4) & 1))
+    if (b.toString("latin1", i, i + 4) === "data") return b.subarray(i + 8, i + 8 + b.readUInt32LE(i + 4));
+  throw new EditError("the audio mix wrote no samples", "audio_failed");
+}
+
 /** What a video output draws: its plan, the timeline and the scale. Frame profiles use it too, so they draw what a render draws. */
 export function outputDraw(tl: Timeline, extension: string, o: RenderOpts = {}) {
   const ext = extension.toLowerCase(), gif = ext === GIF;
@@ -220,7 +258,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   // VideoToolbox is tried once per process before this render would use it, both tries at once: one that hangs or fails leaves the render (and the
   // later ones of this process) to software, with a warning
   // the encoder asked for is named from the codec, not from the plan: once its try failed the plan already holds the software one, and every later render still says why
-  const codec = outputDraw(tl, ext, o).plan.codec, vtEnc = o.hwEncode && (codec === "h264" || codec === "hevc") && process.platform === "darwin" && hasCodec("encoders", `${codec}_videotoolbox`) ? `${codec}_videotoolbox` : null;
+  const codec = outputDraw(tl, ext, o).plan.codec, vtEnc = o.hwEncode && !o.preview && (codec === "h264" || codec === "hevc") && process.platform === "darwin" && hasCodec("encoders", `${codec}_videotoolbox`) ? `${codec}_videotoolbox` : null;
   const tries = Promise.all([vtEnc ? videoToolbox(vtEnc) : true, hwDecodeWorks(tl)]);
   const [encOk, decOk] = o.signal ? await Promise.race([tries, new Promise<never>((_, no) => o.signal!.addEventListener("abort", () => no(o.signal!.reason), { once: true }))]) : await tries;
   o.signal?.throwIfAborted();
@@ -236,18 +274,27 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   if (end - start <= 0) throw new EditError("nothing to render (duration is 0 or range empty)", "empty", "add clips or fix start/end");
   const n = Math.round((end - start) * fps);
   if (o.workers !== undefined && !(Number.isInteger(o.workers) && o.workers >= 1)) throw new EditError(`workers must be a whole number >= 1, got ${JSON.stringify(o.workers)}`, "bad_value");
-  const workers = o.workers ?? defaultWorkers(n, fps);
+  if (o.preview && ext !== ".mp4") throw new EditError(`a preview is an .mp4, not ${ext}`, "bad_format");
+  const workers = o.preview ? 1 : o.workers ?? defaultWorkers(n, fps);
   const began = performance.now();
   // no audible clip (and a gif has no audio): no mix, no audio stream
   const audible = !gif && audioSources(tl).length > 0;
   if (!gif && !audible) plan.warnings.push("timeline has no audible clips: the video has no audio track");
   sweepDeadParts(output);
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(scratchDir(root, "render"));
+  o.onPart?.(part);
   try {
     const wav = join(tmp, "mix.wav");
     const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };
     const target = gif ? join(tmp, "tmp.mp4") : part;
-    if (workers <= 1) {
+    if (o.preview) {
+      // a keyframe every second and a fragment every PREVIEW_ENCODE.fragUs, each written out as it closes: the page plays the file while it grows, and its
+      // first picture waits for the first fragment. The encoder holds no frames back (VideoToolbox buffered ~0.2 s more before the first bytes here).
+      // delay_moov: the header waits for the first packets, so its edit list skips the AAC encoder's priming samples (without it the sound plays 1024 samples late)
+      const sr = Number(tl.settings.sample_rate ?? 48000), frag = ["-g", String(Math.round(fps)), "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov", "-frag_duration", String(PREVIEW_ENCODE.fragUs), "-flush_packets", "1"];
+      await encodeFrames(new Renderer(structuredClone(rtl), scale, false, true), start, 0, n, [...PREVIEW_VIDEO, ...frag], target,
+        audible ? { a, sr, feed: (sink, signal) => feedMix(tl, start, end, sr, tmp, sink, signal) } : undefined, (d) => o.progress?.(d, n), o.signal);
+    } else if (workers <= 1) {
       await mix(o.signal);
       await encodeFrames(new Renderer(structuredClone(rtl), scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else {
@@ -314,7 +361,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
     output, duration: +(n / fps).toFixed(3), frames: n, width: W, height: H, fps, range: [start, end], workers,
-    codec: gif ? "gif" : plan.codec, alpha: plan.alpha, has_audio: audible, encoder: gif ? "gif" : v[1],
+    codec: gif ? "gif" : plan.codec, alpha: plan.alpha, has_audio: audible, encoder: gif ? "gif" : o.preview ? PREVIEW_VIDEO[1] : v[1],
     render_seconds: +el.toFixed(2), speed_x: +((n / fps) / el).toFixed(2), size_bytes: statSync(output).size,
   };
   if (plan.warnings.length) res.warnings = plan.warnings;

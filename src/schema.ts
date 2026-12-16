@@ -152,6 +152,7 @@ export const ASSET_FIELDS: Record<string, [string[], string]> = {
   path: [["string"], "file path"], kind: [["string"], ASSET_KINDS.join("|")],
   duration: [["number"], "seconds, a number >= 0"], video_duration: [["number"], "seconds the picture lasts when the sound is longer (absent: the file's duration)"], width: [["number"], "px, a positive integer"], height: [["number"], "px, a positive integer"],
   fps: [["number"], "a number > 0 (null: a still or unknown)"], has_audio: [["boolean"], "has an audio stream"], alpha: [["boolean"], "has an alpha channel"],
+  stream_group: [["number"], "image file: the HEIC/AVIF stream group (tile grid, alpha pair) its picture is composed from, an integer >= 0 (absent: its first picture stream)"],
   codec: [["string"], "video codec name"], sample_rate: [["number"], "Hz, a positive integer"], channels: [["number"], "audio channels, a positive integer"],
   pix_fmt: [["string"], "video pixel format from ffprobe; only YUV formats use the source matrix rule; relink older assets to record it"],
   container_start: [["number"], "video file: seconds the container starts at (ffprobe format start_time); `in` counts from it"],
@@ -162,11 +163,12 @@ export const ASSET_FIELDS: Record<string, [string[], string]> = {
   color_space: [["string"], "video file: the matrix its picture is read with, as ffprobe names it, one of COLOR_SPACES; 'unknown' or 'reserved' when the file has no tag (then bt2020nc when its primaries are converted from BT.2020, else HD is read as bt709, smaller as the decoder's default); import_media records the file's own tag, a name set by hand replaces it"],
   color_primaries: [["string"], "video file: the primaries the picture is tagged with, as ffprobe names it ('unknown' when untagged); bt2020 is converted to BT.709, and so is unknown under a PQ or HLG transfer (both are defined on BT.2020 primaries)"],
   color_transfer: [["string"], "video file: the transfer curve the picture is tagged with, as ffprobe names it ('unknown' when untagged); smpte2084 (PQ) and arib-std-b67 (HLG) are converted to BT.709"],
+  moments: [["array"], "labelled ranges of the media, [{start, end, label, by}] in source seconds (annotate_moment; find_moments searches them)"],
 };
 const posInt = [(n: number) => Number.isInteger(n) && n > 0, "a positive integer"] as const;
 export const ASSET_NUMBERS: Record<string, readonly [(n: number) => boolean, string]> = {
   duration: [(n) => n >= 0, "a number >= 0"], video_duration: [(n) => n > 0, "a number > 0"], fps: [(n) => n > 0, "a number > 0"], width: posInt, height: posInt, sample_rate: posInt, channels: posInt,
-  video_start: [(n) => n >= 0, "a number >= 0"], reorder: [(n) => Number.isInteger(n) && n >= 0, "an integer >= 0"], key_gap: [(n) => n > 0, "a number > 0"],
+  video_start: [(n) => n >= 0, "a number >= 0"], reorder: [(n) => Number.isInteger(n) && n >= 0, "an integer >= 0"], stream_group: [(n) => Number.isInteger(n) && n >= 0, "an integer >= 0"], key_gap: [(n) => n > 0, "a number > 0"],
 };
 
 /** What the probe records about a video file for FrameSource (the asset fields above). `key_gap` is present for a format off the SEEK_BEFORE list. */
@@ -331,7 +333,15 @@ export const FIELD_SECTIONS = {
   color: COLOR_FIELDS, lottie: LOTTIE_FIELDS, compound: COMPOUND_FIELDS,
 } satisfies Record<FieldSection, FieldTable>;
 
-export function fieldsFor(t: string): FieldTable {
+const FIELDS_OF = new Map<string, Readonly<FieldTable>>();
+/** The fields a clip of type t takes (one frozen table per type: validate asks for it per clip). */
+export function fieldsFor(t: string): Readonly<FieldTable> {
+  let f = FIELDS_OF.get(t);
+  if (!f) FIELDS_OF.set(t, f = Object.freeze(composeFields(t)));
+  return f;
+}
+
+function composeFields(t: string): FieldTable {
   const f: FieldTable = { ...COMMON_FIELDS };
   if (VISUAL_TYPES.has(t)) {
     Object.assign(f, VISUAL_FIELDS);
@@ -499,6 +509,28 @@ export function* iterClips(tl: Timeline): Generator<[Track, number, number, Clip
 export function* allClips(tracks: Track[]): Generator<Clip> {
   for (const tr of tracks) for (const c of tr.clips || []) { yield c; if (c.type === "compound" && Array.isArray(c.tracks)) yield* allClips(c.tracks); }
 }
+
+/** A file a clip names besides its asset: a font file (font), a captions .srt/.vtt (srt), a LUT (a lut filter's path). A relative one is relative to the
+ *  project folder (Project.abs), so a project and the files it holds move together (portable.ts writes them so); Project.absolutized makes them absolute. Tolerates an unvalidated timeline. */
+/** a font spec that names a file rather than a family */
+export const FONT_FILE = /\.(ttf|otf|ttc|woff2?)$/i;
+
+export interface ClipFileRef { kind: "font" | "srt" | "lut"; clip: string; get(): string; set(v: string): void }
+export function clipFileRefs(tracks: unknown): ClipFileRef[] {
+  const out: ClipFileRef[] = [];
+  const walk = (trs: unknown) => {
+    for (const tr of Array.isArray(trs) ? trs : []) for (const c of Array.isArray((tr as any)?.clips) ? (tr as any).clips : []) {
+      if (!c || typeof c !== "object") continue;
+      if (typeof c.font === "string" && FONT_FILE.test(c.font)) out.push({ kind: "font", clip: c.id, get: () => c.font, set: (v) => { c.font = v; } });
+      if (typeof c.srt === "string" && c.srt) out.push({ kind: "srt", clip: c.id, get: () => c.srt, set: (v) => { c.srt = v; } });
+      for (const f of Array.isArray(c.filters) ? c.filters : []) if (f && typeof f === "object" && f.type === "lut" && typeof f.path === "string" && f.path) out.push({ kind: "lut", clip: c.id, get: () => f.path, set: (v) => { f.path = v; } });
+      walk(c.tracks);
+    }
+  };
+  walk(tracks);
+  return out;
+}
+
 
 export const subTimeline = (tl: Timeline, c: Clip): Timeline =>
   ({ version: tl.version, revision: tl.revision, name: c.name ?? c.id, settings: { ...tl.settings, duration: null }, assets: tl.assets, tracks: c.tracks ?? [], markers: [] });

@@ -31,6 +31,11 @@ function lufs(f: string): number {
   const r = spawnSync("ffmpeg", ["-v", "info", "-nostdin", "-i", f, "-vn", "-af", "ebur128", "-f", "null", "-"], { encoding: "utf8" });
   return Number(/I:\s+(-?[\d.]+)\s+LUFS/.exec(r.stderr.slice(r.stderr.lastIndexOf("Summary:")))?.[1]);
 }
+/** the mono samples (48 kHz) of a file */
+function pcmOf(f: string): Float32Array {
+  const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-i", f, "-af", "pan=mono|c0=0.5*c0+0.5*c1", "-f", "f32le", "-ar", "48000", "-"], { maxBuffer: 1 << 28 });
+  return new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 4);
+}
 /** dominant frequency (Hz) by zero crossings of channel 0 in [a, b) */
 function freq(f: string, a: number, b: number): number {
   const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", "-i", f, "-af", `atrim=start=${a}:end=${b},pan=mono|c0=c0`, "-f", "f32le", "-ar", "48000", "-"], { maxBuffer: 1 << 26 });
@@ -237,6 +242,55 @@ const plain = rms(await mix("plain"), 0.5, 2.5);
 check(`high_pass 2 kHz cuts a 440 Hz tone by > 20 dB (${plain.toFixed(1)} -> ${hp.toFixed(1)})`, hp < plain - 20);
 await apply([{ op: "update_clip", id: "aud2", set: { compressor: { type: "voice", makeup: 0, threshold: -30, ratio: 8 } } }]);
 check(`compressor lowers a loud tone (${plain.toFixed(1)} -> ${rms(await mix("comp"), 0.5, 2.5).toFixed(1)})`, rms(await mix("comp"), 0.5, 2.5) < plain - 6);
+
+console.log("the whole mix is as long as the timeline, every time (many inputs ended early: a time-based pad sometimes left the mix short)");
+{
+  const proj = join(tmp, "fulllen");
+  api.create(proj, { width: 320, height: 240, fps: 24 });
+  const ops: any[] = [];
+  for (let i = 0; i < 12; i++) ops.push({ op: "add_clip", track: "main", src: join(m, "talk.mp4"), in: 0.1 * i, duration: 0.3 });
+  ops.push({ op: "add_clip", track: "main", type: "color", color: "#202020", duration: 2 });
+  for (let i = 0; i < 13; i++) ops.push({ op: "add_clip", track: i % 2 ? "voice" : "music", src: join(m, "tone.wav"), at: i * 0.07, duration: 1.5 });
+  await applyLatest(proj, ops);
+  const p = api.openProject(proj), tl = p.absolutized(p.load()), want = 12 * 0.3 + 2, lens: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    const w = await buildAudio(structuredClone(tl), join(tmp, `fulllen${i}.wav`));
+    lens.push(Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", w], { encoding: "utf8" }).stdout.trim()));
+  }
+  check(`sixteen whole mixes of a ${want} s timeline last ${want} s: ${[...new Set(lens)].join(" ")}`, lens.every((d) => Math.abs(d - want) < 0.002));
+}
+
+console.log("the mastered mix keeps its last sound: a click 15 ms before the end of the timeline is heard, at its place");
+{
+  const proj = join(tmp, "endclick");
+  api.create(proj, { width: 320, height: 240, fps: 24 });
+  ff("-f", "lavfi", "-i", "aevalsrc='0.05*sin(2*PI*200*t)+if(between(t,6.02,6.035),0.5*sin(2*PI*1000*t),0)':d=6.037:s=48000", "-ac", "2", join(m, "endclick.wav"));
+  await applyLatest(proj, [{ op: "add_clip", track: "main", type: "color", color: "#202020", duration: 6.037 }, { op: "add_clip", track: "voice", src: join(m, "endclick.wav"), at: 0, duration: 6.037 }]);
+  const p = api.openProject(proj), tl = p.absolutized(p.load()); // loudness master on (-14)
+  const w = await buildAudio(structuredClone(tl), join(tmp, "endclick-out.wav"));
+  const x = pcmOf(w);
+  let mx = 0; for (const v of x) mx = Math.max(mx, Math.abs(v));
+  let last = -1; for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 0.5 * mx) last = i;
+  check(`the mix lasts 6.037 s (${(x.length / 48000).toFixed(3)}) and its loudest sound is the click at 6.02-6.035 s (last loud sample ${(last / 48000).toFixed(3)})`, Math.abs(x.length / 48000 - 6.037) < 0.002 && last / 48000 > 6.02);
+}
+
+console.log("keep_sound: edges are exact in the mixed sound (fade 0 leaks nothing outside a kept range)");
+{
+  const kp = join(tmp, "keepproj");
+  api.create(kp, { width: 320, height: 240, fps: 24 });
+  ff("-f", "lavfi", "-i", "sine=f=440:d=5", "-ac", "2", join(m, "tone5.wav"));
+  const mixOf = async (tag: string) => { const p = api.openProject(kp), tl = p.absolutized(p.load()); tl.settings.loudness = null; return buildAudio(tl, join(tmp, `keep-${tag}.wav`)); };
+  await applyLatest(kp, [{ op: "add_clip", track: "voice", src: join(m, "tone5.wav"), at: 0, duration: 5, id: "k1" }]);
+  for (const [name, ranges, fade] of [["one range, fade 0", [[2, 3]], 0], ["two ranges, fade 0", [[1, 1.5], [3, 4]], 0], ["range at the clip's start and end, fade 0", [[0, 1], [4, 5]], 0], ["one range, default fade", [[2, 3]], undefined]] as const) {
+    await applyLatest(kp, [{ op: "keep_sound", id: "k1", ranges, ...(fade === undefined ? {} : { fade }) }]);
+    const w = await mixOf(name.replace(/\W+/g, "-")), kept = ranges as readonly (readonly number[])[], pad = fade === undefined ? 0.06 : 0.012; // fade 0: the gain is evaluated every 256 samples (5.3 ms), so an edge is exact to one such frame
+    const inside = kept.every(([a, b]) => rms(w, a + pad, b - pad) > -30), gaps: [number, number][] = []; let at = 0;
+    for (const [a, b] of kept) { if (a - at > 2 * pad) gaps.push([at + pad, a - pad]); at = b; }
+    if (5 - at > 2 * pad) gaps.push([at + pad, 5 - pad]);
+    const outside = gaps.map(([a, b]) => rms(w, a, b)), silent = outside.every((x) => !(x > -60));
+    check(`${name}: the kept ranges play, and the sound outside them is silent (inside ${kept.map(([a, b]) => rms(w, a + pad, b - pad).toFixed(1)).join(", ")} dB, outside ${outside.map((x) => x.toFixed(1)).join(", ")} dB)`, inside && silent);
+  }
+}
 
 console.log("track bus");
 await apply([
@@ -803,6 +857,90 @@ console.log("inherited names are no eq or compressor presets");
   const r: any = await api.render(L, { out: join(L, "renders", "late.wav") });
   const head = rms(r.output, 0, a0 - 0.05), body = rms(r.output, a0 + 0.05, a0 + 0.5);
   check(`late sound (starts at ${a0.toFixed(3)} s): silent before it, the tone after`, a0 > 0.3 && !(head > -60) && body > -30, { a0, head, body });
+}
+
+console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples for its range, and its pieces join with no seam");
+{
+  // clips that start before the range (cut at the origin, or kept whole for denoise, normalize, tempo and pitch), a bus compressor that needs its preroll,
+  // ducking under the voice, volume automation, fades, a crossfade, and media read from far into their files (the input seek)
+  const sr = 48000, mb = join(tmp, "bounded"), B = join(tmp, "bounded-proj");
+  mkdirSync(mb);
+  ff("-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.05:seed=3:duration=30", "-f", "lavfi", "-i", "sine=f=330:duration=30", "-filter_complex",
+    "[1]volume='0.3+0.25*sin(t*2)':eval=frame[s];[0][s]amix=inputs=2:normalize=0", "-ac", "2", "-ar", String(sr), join(mb, "music.wav"));
+  ff("-f", "lavfi", "-i", "sine=f=600:duration=12", "-af", "volume='0.5*gt(sin(t*5),0)':eval=frame", "-ac", "2", "-ar", String(sr), join(mb, "voice.wav"));
+  ff("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=10", "-f", "lavfi", "-i", "sine=f=220:duration=10", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(mb, "v.mp4"));
+  api.create(B, { width: 160, height: 120, fps: 24 });
+  await applyLatest(B, [
+    { op: "add_clip", track: "main", src: join(mb, "v.mp4"), duration: 6, fade_in: 0.5 },
+    { op: "add_clip", track: "main", src: join(mb, "v.mp4"), in: 2, duration: 6, speed: 1.5, transition: "crossfade", pan: -0.4 },
+    { op: "add_clip", track: "main", src: join(mb, "v.mp4"), duration: 8, eq: [{ type: "high_pass", f: 200 }], pitch: 2 },
+    { op: "add_clip", track: "music", src: join(mb, "music.wav"), until_end: true, fade_in: 1, fade_out: 2 },
+    { op: "add_clip", track: "music", src: join(mb, "music.wav"), at: 4, in: 9.37, duration: 7, volume: 0.5 },
+    { op: "add_clip", track: "music", src: join(mb, "v.mp4"), at: 9, in: 5.11, duration: 4.5 },
+    { op: "add_clip", track: "voice", src: join(mb, "voice.wav"), at: 3, duration: 10, denoise: true },
+    { op: "add_clip", track: "voice", src: join(mb, "voice.wav"), at: 15, duration: 4, normalize: true },
+    { op: "set_keyframes", id: "aud1", prop: "volume", keyframes: [[0, 1], [6, 0.4], [12, 1]] },
+    { op: "update_track", id: "music", set: { compressor: "music", eq: [{ type: "low_shelf", gain: 3 }] } },
+  ]);
+  const { PREVIEW_MIX } = await import("../src/audio.ts");
+  const pb = api.openProject(B), tlOf = (loud: number | null = null) => { const tl = pb.absolutized(pb.load()); tl.settings.loudness = loud; return tl; };
+  const pcm = (f: string) => { const r = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-f", "f32le", "-ac", "2", "-ar", String(sr), "-"], { maxBuffer: 1 << 28 }); return new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 4); };
+  /** how far b is from a (the first n values of a from i0), in dB under a's level */
+  const errDb = (a: Float32Array, i0: number, b: Float32Array) => { let e = 0, s = 0; for (let i = 0; i < b.length; i++) { e += (b[i] - a[i0 + i]) ** 2; s += a[i0 + i] ** 2; } return e === 0 ? -Infinity : 10 * Math.log10(e / s); };
+  const whole = pcm(await buildAudio(tlOf(), join(tmp, "bounded-whole.wav")));
+  const rows: Record<string, unknown>[] = [];
+  for (const [a, b] of [[0, 5], [4.3, 9.1], [11, 16], [14.2, 18.7], [16.5, 19.4]]) {
+    const got = pcm(await buildAudio(tlOf(), join(tmp, "bounded.wav"), a, b, undefined, PREVIEW_MIX.bounds));
+    rows.push({ range: [a, b], samples: got.length / 2, want: Math.round(b * sr) - Math.round(a * sr), errDb: +errDb(whole, Math.round(a * sr) * 2, got).toFixed(1) });
+  }
+  // -60 dB: the tempo filter (atempo) reads its windows from where the input is opened, and the input seek moves that by whole seconds: ~-70 dB here
+  check("each range of a bounded mix is the whole mix's samples there (loudness master off on both), at its exact length",
+    rows.every((r) => r.samples === r.want && (r.errDb as number) < -60), rows);
+  // the master on: a bounded mix has a fixed limiter at the master's ceiling in place of loudness normalization, so pieces join sample for sample
+  const one = pcm(await buildAudio(tlOf(-14), join(tmp, "bounded-one.wav"), 3, 15, undefined, PREVIEW_MIX.bounds));
+  const parts: number[] = [];
+  for (const [a, b] of [[3, 5], [5, 9], [9, 15]]) parts.push(...pcm(await buildAudio(tlOf(-14), join(tmp, "bounded-piece.wav"), a, b, undefined, PREVIEW_MIX.bounds)));
+  let peak = 0; for (const x of one) peak = Math.max(peak, Math.abs(x));
+  check("bounded pieces of a range join into the range mixed at once, sample for sample, and stay under the master's ceiling",
+    parts.length === one.length && errDb(one, 0, Float32Array.from(parts)) === -Infinity && 20 * Math.log10(peak) <= -1.4, { parts: parts.length, one: one.length, peakDb: 20 * Math.log10(peak) });
+
+  // a long fade-out the origin falls inside: a 60 s clip fading over its last 30 s, played from 46 s (origin 36 s, 6 s into the fade), and pieces across 48 s
+  const F = join(tmp, "bounded-fade"), tone = join(mb, "tone60.wav");
+  ff("-f", "lavfi", "-i", "sine=f=330:duration=60", "-ac", "2", "-ar", String(sr), tone);
+  api.create(F, { width: 160, height: 120, fps: 24 });
+  await applyLatest(F, [{ op: "add_clip", track: "music", src: tone, duration: 60, fade_out: 30 }]);
+  const pf = api.openProject(F), tlF = () => { const tl = pf.absolutized(pf.load()); tl.settings.loudness = null; return tl; };
+  const wholeF = pcm(await buildAudio(tlF(), join(tmp, "fade-whole.wav")));
+  const fade: { range: number[]; errDb: number }[] = [];
+  for (const [a, b] of [[46, 48], [48, 52], [46, 52]]) fade.push({ range: [a, b], errDb: errDb(wholeF, Math.round(a * sr) * 2, pcm(await buildAudio(tlF(), join(tmp, "fade-piece.wav"), a, b, undefined, PREVIEW_MIX.bounds))) });
+  check("  a bounded mix whose origin falls inside a long fade-out plays the whole mix's samples (the fade is not restarted at the cut), pieces included",
+    fade.every((f) => f.errDb === -Infinity), fade);
+
+
+  // a 44.1 kHz source in a 48 kHz project, starting one frame in (30 fps): a piece far into it cuts the source at a time that is no whole 44.1 kHz sample;
+  // the resampler's phase must stay the whole mix's, or a high tone comes out shifted (a high tone shows it most)
+  const H = join(tmp, "bounded-441"), hi = join(mb, "hi441.wav");
+  ff("-f", "lavfi", "-i", "sine=f=9000:sample_rate=44100:duration=40", "-ac", "2", hi);
+  api.create(H, { width: 160, height: 120, fps: 30 });
+  await applyLatest(H, [{ op: "add_clip", track: "main", type: "color", color: "#000000", duration: 1 / 30 }, { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 30 }, { op: "add_clip", track: "music", src: hi, at: 1 / 30, duration: 30 }]);
+  const ph = api.openProject(H), tlH = () => { const tl = ph.absolutized(ph.load()); tl.settings.loudness = null; return tl; };
+  const wholeH = pcm(await buildAudio(tlH(), join(tmp, "h-whole.wav")));
+  const phase: { range: number[]; errDb: number }[] = [];
+  for (const [a, b] of [[12.3, 14], [20.7, 22.2], [26.01, 27.5]]) phase.push({ range: [a, b], errDb: +errDb(wholeH, Math.round(a * sr) * 2, pcm(await buildAudio(tlH(), join(tmp, "h-piece.wav"), a, b, undefined, PREVIEW_MIX.bounds))).toFixed(1) });
+  check("  a bounded mix of a 44.1 kHz source in a 48 kHz project plays the whole mix's samples far into it (the resampler's phase is kept)", phase.every((r) => r.errDb < -60), phase);
+  // a compressor that holds its state longer than the base preroll: 2 s attack and 9 s release (the longest the schema allows) on a track whose sound
+  // drops from loud to quiet at 20 s. A piece from 30 s must start with the gain the whole mix has there (with a fixed 10 s preroll it was 35-40 dB off)
+  const K = join(tmp, "bounded-slow-comp"), lq = join(mb, "loud-quiet.wav");
+  ff("-f", "lavfi", "-i", "sine=f=330:duration=40", "-af", "volume='if(lt(t,20),0.9,0.05)':eval=frame", "-ac", "2", "-ar", String(sr), lq);
+  api.create(K, { width: 160, height: 120, fps: 24 });
+  await applyLatest(K, [{ op: "add_clip", track: "music", src: lq, duration: 40 }, { op: "add_clip", track: "voice", src: lq, duration: 40, compressor: { type: "music", threshold: -40, ratio: 8, attack: 2000, release: 9000 } },
+    { op: "update_track", id: "music", set: { compressor: { type: "music", threshold: -40, ratio: 8, attack: 2000, release: 9000 } } }]);
+  const pk = api.openProject(K), tlK = () => { const tl = pk.absolutized(pk.load()); tl.settings.loudness = null; return tl; };
+  const wholeK = pcm(await buildAudio(tlK(), join(tmp, "slow-whole.wav")));
+  const slow: { range: number[]; errDb: number }[] = [];
+  for (const [a, b] of [[30, 34], [24, 28]]) slow.push({ range: [a, b], errDb: errDb(wholeK, Math.round(a * sr) * 2, pcm(await buildAudio(tlK(), join(tmp, "slow-piece.wav"), a, b, undefined, PREVIEW_MIX.bounds))) });
+  check("  a bounded mix under a slow compressor (attack 2 s, release 9 s; on the track's bus and on a clip) plays the whole mix's samples: its preroll follows the compressor's time",
+    slow.every((x) => x.errDb === -Infinity), slow);
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);

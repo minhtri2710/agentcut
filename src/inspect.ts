@@ -4,15 +4,17 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import * as AN from "./analyze.ts";
 import { loadDarkMemo, saveDarkMemo } from "./cache.ts";
-import { ffmpegVersion, HWACCEL, HW_DECODE_MIN, type FrameSource } from "./media.ts";
+import { ffmpegVersion, HWACCEL, hwDecodes, type FrameSource } from "./media.ts";
 import {
-  type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, PAIR, parseTime, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf,
+  type Clip, clipDur, clipEnd, clipStart, EditError, type Issue, musicClips, beatsOnTimeline, PAIR, parseTime, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf,
 } from "./model.ts";
 import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, tileSize } from "./render.ts";
 import { playsFrom, transitionSpan } from "./pair.ts";
-import { cachedFaces } from "./ops-vision.ts";
-import { reviewScale, safeCentredWidth, safeZones, TITLE_INSET } from "./safe-area.ts";
+import { editorial } from "./editorial.ts";
+import { cachedSubject } from "./ops-vision.ts";
+import { overFace, reviewScale, safeCentredWidth, safeZones, TITLE_INSET } from "./safe-area.ts";
 import { VERSION } from "./version.ts";
+import { conversionStamp } from "./hdr-lut.ts";
 
 const r3 = (x: number) => +x.toFixed(3);
 const visual = (tl: Timeline) => tl.tracks.filter((t) => !t.hidden && (t.kind ?? "video") !== "audio");
@@ -66,19 +68,14 @@ interface ReviewOpts {
   progress?: (done: number, total: number) => void; // black-frame samples taken of all to take
   stats?: ScanStats; // filled with how the black-frame samples were answered
 }
-interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string } // text_ids: black_frames only, the text and captions clips over the stretch
+interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string; confidence?: number; basis?: Record<string, number | string>; limits?: string; fix?: { ops: Record<string, unknown>[]; label: string } } // text_ids: black_frames only, the text and captions clips over the stretch
 
 /** Beat times on the timeline: explicit list, "music" (analyse the music-role tracks' clips), else markers named beat*. */
 async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: AbortSignal): Promise<{ beats: number[]; from: string }> {
   if (Array.isArray(b)) return { beats: b.map(Number).sort((x, y) => x - y), from: "option" };
   if (b === "music") {
     const out: number[] = [];
-    for (const tr of tl.tracks) if (tr.role === "music" && !tr.muted) for (const c of tr.clips) {
-      const a = tl.assets[c.asset];
-      if (!a || c.type !== "audio" && c.type !== "video") continue;
-      const cin = parseTime(c.in ?? 0), sp = Number(c.speed ?? 1) || 1, s = clipStart(c), e = clipEnd(c);
-      for (const x of (await AN.beats(a.path, signal)).beats) { const t = s + (x - cin) / sp; if (t >= s - 1e-6 && t <= e + 1e-6) out.push(t); }
-    }
+    for (const c of musicClips(tl)) out.push(...beatsOnTimeline(c, (await AN.beats(tl.assets[c.asset].path, signal)).beats));
     if (!out.length) throw new EditError("no beats found on music tracks", "no_beats", "add music (track role=music) or pass beats as a list of timeline seconds");
     return { beats: out.sort((x, y) => x - y), from: "music" };
   }
@@ -161,22 +158,22 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
   // black frames: sample the composite at low resolution
   if (o.black !== false && T > 0) for (const f of await blackRuns(tl, root, T, fps, o)) out.push(f);
 
+  const ed = editorial(tl, root, { beats, tol: Math.max(1.5 / fps, 0.05), signal: o.signal });
+  out.push(...ed.findings);
+
   out.sort((a, b) => a.t - b.t);
   const counts: Record<string, number> = {};
   for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
-  return { clean: !out.length, findings: out, counts, checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false, faces: faceChecks } };
+  return { clean: !out.length, findings: out, counts, checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false, faces: faceChecks, editorial: { catalogs: ed.indexed, unindexed: ed.unindexed, ...(ed.unchecked_speech.length && { speech_unchecked: ed.unchecked_speech }) } } };
 }
 
-/** A text box is reported over a face when their overlap is at least this share of the smaller box (a small label inside the face counts,
- *  and so does a wide band across its chin). */
-const FACE_COVER = 0.25;
 
 /** text_over_face: text and captions boxes over the largest face of a picture clip drawn below them (on a lower track), read from cached subject
  *  analyses only. Returns how many picture clips were checked and which could not be (no cached analysis, or a layout vision ops cannot map). */
 async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Layer[], out: Finding[], signal?: AbortSignal) {
   const trackOf = new Map<string, number>();
   tl.tracks.forEach((tr, i) => { for (const c of tr.clips) trackOf.set(c.id, i); });
-  const faces = new Map<string, ReturnType<typeof cachedFaces>>(), unchecked: { id: string; reason: string }[] = [];
+  const faces = new Map<string, ReturnType<typeof cachedSubject>>(), unchecked: { id: string; reason: string }[] = [];
   for (const L of texts) {
     const ti = trackOf.get(L.c.id);
     if (ti === undefined) continue; // inside a compound
@@ -186,7 +183,7 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
         const a = Math.max(L.start, clipStart(u)), b = Math.min(L.end, clipEnd(u));
         if (b - a <= 0) continue;
         if (!faces.has(u.id)) {
-          const f = cachedFaces(root, tl, u);
+          const f = cachedSubject(root, tl, u);
           faces.set(u.id, f);
           if ("unchecked" in f) unchecked.push({ id: u.id, reason: f.unchecked });
         }
@@ -195,19 +192,18 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
         const hits: { T: number; share: number }[] = [];
         for (let T = a + f.step / 2; T < b; T += f.step) {
           signal?.throwIfAborted();
-          const fb = f.at(T);
-            if (!fb) continue;
+          const sub = f.at(T);
+          if (sub?.kind !== "face") continue;
+          const fb = sub.box;
           const tb = await r.layoutBox(L, T - L.start);
           if (!tb) continue;
-          const [x, y, w, h] = tb.map((v) => v / r.k);
-          const ix = Math.min(x + w, fb[0] + fb[2]) - Math.max(x, fb[0]), iy = Math.min(y + h, fb[1] + fb[3]) - Math.max(y, fb[1]);
-          const inter = ix > 0 && iy > 0 ? ix * iy : 0;
-          if (inter >= FACE_COVER * Math.min(w * h, fb[2] * fb[3])) hits.push({ T, share: inter / (fb[2] * fb[3]) });
+          const share = overFace(tb.map((v) => v / r.k) as [number, number, number, number], fb);
+          if (share) hits.push({ T, share });
         }
         if (!hits.length) continue;
         const t0 = hits[0].T, t1 = hits[hits.length - 1].T, most = Math.max(...hits.map((h) => h.share));
         out.push({ type: "text_over_face", t: r3(t0), end: r3(t1), id: L.c.id, message: `${L.c.id} covers up to ${Math.round(most * 100)}% of the face in ${u.id} (${t0.toFixed(2)}-${t1.toFixed(2)}s)`,
-          hint: `move ${L.c.id} off the face (y / position / margin), or shorten it; check with preview_frame at ${t0.toFixed(2)}` });
+          hint: `move ${L.c.id} off the face (y / position / margin; suggest_layout proposes a place), or shorten it; check with preview_frame at ${t0.toFixed(2)}` });
       }
     }
   }
@@ -289,13 +285,13 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
     if (c.type === "compound") return eligible(c.tracks ?? []);
     if (c.type !== "video" && c.type !== "image") return true;
     const a = r.tl.assets[c.asset], m = c._matte;
-    if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && (m?.w ?? a.width ?? 0) * (m?.h ?? a.height ?? 0) >= HW_DECODE_MIN)) return false;
+    if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && hwDecodes(a.codec, m?.w ?? a.width ?? 0, m?.h ?? a.height ?? 0))) return false;
     assets.set(c.asset, a);
     return addFile(a.path) && (!m || addFile(m.path)) &&
       (c.filters ?? []).every((f: any) => f?.type !== "lut" || addFile(f.path));
   }));
   if (!eligible(r.tl.tracks)) return;
-  const data = [VERSION, process.platform, process.arch, assets.size ? ffmpegVersion() : null,
+  const data = [VERSION, process.platform, process.arch, assets.size ? ffmpegVersion() : null, conversionStamp(Object.fromEntries(assets)),
     r.W, r.H, r.tl.settings, r.tl.tracks, [...assets], [...files], times, drawn];
   return `composite-dark-v1:${createHash("sha256").update(JSON.stringify(data)).digest("hex")}`;
 }

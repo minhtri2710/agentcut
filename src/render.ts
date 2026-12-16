@@ -7,7 +7,7 @@ import * as A from "./anim.ts";
 import { ease } from "./ease.ts";
 import { applyEffects, applyMask, shapePath } from "./effects.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { coverOffset, FrameSource, HW_DECODE_MIN, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
+import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { pairOps, playsFrom, transitionSpan } from "./pair.ts";
 import { run } from "./proc.ts";
 import { edgesOf, ringPx, safeCentredWidth, safeZones } from "./safe-area.ts";
@@ -82,6 +82,17 @@ export class Layer {
     if (this.type === "color") this.opaque = isOpaqueClip(r.tl, c);
   }
 
+  /** the source second a video's picture comes from at clip-local time tl, as media() reads it: in + the offset; reversed, read back from the segment's end;
+   *  frozen, the in-point; looped, wrapped into the source's length */
+  sourceAt(tl: number) {
+    const c = this.c, cin = parseTime(c.in ?? 0);
+    if (c.freeze) return cin;
+    // reversed: read back from the segment's end by what the clip has used (a ramp's integral), held at the in-point once the segment is used up (audio.ts likewise)
+    const speed = Number(c.speed ?? 1) || 1, used = this.ramp ? A.speedIntegral(this.ramp, tl, 1 / 240) : tl * speed, u = c.reverse ? Math.max(0, this.dur * speed - used) : used;
+    const D = this.asset ? sourceLen(this.asset as never, c.type) : 0, s = cin + u;
+    return isOn(c, "loop") && D > 0 && s >= D ? s % D : s;
+  }
+
   /** source seconds since the in-point at clip-local time tl */
   private srcOffset(tl: number) {
     if (this.ramp) {
@@ -104,9 +115,9 @@ export class Layer {
         path: mt ? mt.path : a.path, kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps: a.fps,
         srcIn: parseTime(c.in ?? 0), segLen: this.dur * speed,
         rate: this.ramp ? (a.fps || r.fps) : r.fps / speed,
-        fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan,
+        fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan, interactive: r.interactive,
         loop: isOn(c, "loop"), srcDuration: sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
-        ...(mt ? { facts: MATTE_FACTS } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts }),
+        ...(mt ? { facts: MATTE_FACTS } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts, streamGroup: a.stream_group }),
       });
     }
     return this.src;
@@ -118,7 +129,7 @@ export class Layer {
       if (this.r.closed) throw new Error("renderer closed: no nested renderer starts after close()");
       const r = this.r, { effects, ...st } = r.tl.settings;
       const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null },
-        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText);
+        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText, r.interactive);
       this.child = ch;
     }
     return this.child;
@@ -348,11 +359,11 @@ export const tileSize = (tl: Timeline, tileW: number) => frameSize(tl.settings, 
 /** The scale review lays text out at for its safe-area check: the smallest scale whose boxes must stay safe. */
 
 /** Whether hwaccel decode works, tried (videoToolbox) only when a drawn clip would use it: a video clip, on a visible track or in a compound, whose
- *  source is 2560x1440 or larger. Footage that is only imported, or only heard, tries nothing. Awaited before a render plans its workers and before
+ *  source is one hwDecodes names (2560x1440 or larger; 1920x1080 for HEVC). Footage that is only imported, or only heard, tries nothing. Awaited before a render plans its workers and before
  *  black-frame review takes its cache keys, so both see the decoder their reads will use. */
 export function hwDecodeWorks(tl: Timeline): Promise<boolean> {
   const plays = (tracks: Timeline["tracks"]): boolean => tracks.some((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio" && tr.clips.some((c) => c.enabled !== false &&
-    (c.type === "video" ? (tl.assets[c.asset]?.width ?? 0) * (tl.assets[c.asset]?.height ?? 0) >= HW_DECODE_MIN : c.type === "compound" && Array.isArray(c.tracks) && plays(c.tracks))));
+    (c.type === "video" ? hwDecodes(tl.assets[c.asset]?.codec, tl.assets[c.asset]?.width ?? 0, tl.assets[c.asset]?.height ?? 0) : c.type === "compound" && Array.isArray(c.tracks) && plays(c.tracks))));
   return HWACCEL && plays(tl.tracks) ? videoToolbox("decode") : Promise.resolve(true);
 }
 
@@ -362,8 +373,9 @@ export class Renderer {
   canvas: Canvas; ctx: SKRSContext2D; bg: string; transparent: boolean; opaque: boolean;
   private layerCanvases = new Map<Layer, Canvas>();
   /** skipText: text and captions clips get no layer (the black-frame scan judges the picture under them). Layout is still resolved on the whole timeline.
-   *  A skipped clip ends its track's run like a gap, so the clip after it has no transition partner: the scan shows that clip alone, with no blend. */
-  constructor(public tl: Timeline, scale = 1, public readonly skipText = false) {
+   *  A skipped clip ends its track's run like a gap, so the clip after it has no transition partner: the scan shows that clip alone, with no blend.
+   *  interactive: the pictures are a quick Play's or a drag's, not exact ones: a source may be converted and graded after it is made smaller (media.ts colourAfterResize). */
+  constructor(public tl: Timeline, scale = 1, public readonly skipText = false, public readonly interactive = false) {
     resolve(tl);
     const st = tl.settings;
     this.W0 = st.width; this.H0 = st.height;
@@ -438,28 +450,12 @@ export class Renderer {
     await this.warm(t); // decode visible media in parallel before compositing in order
     for (const L of this.layers) {
       if (!(L.start - 1e-9 <= t && t < L.end - 1e-9)) { if (t > L.end + 1) L.close(); this.layerCanvases.delete(L); continue; } // a finished layer keeps no full-size canvas
-      const c = L.c, tl = t - L.start;
-      const m = new A.Mods();
-      const kf = c.keyframes || {};
-      const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
-      A.motionMods(c, tl, L.dur, m, W, H);
-      A.enterExit(c, tl, L.dur, m, W, H);
-      let overlay: ReturnType<typeof A.transitionMods> = null;
-      const tr = this.trans(L);
-      if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], ease(tr[2], tl / tr[1]), m, null, W, H);
-      for (const N of L.next) {
-        const tn = this.trans(N);
-        if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], ease(tn[2], (t - N.start) / tn[1]), new A.Mods(), m, W, H);
-      }
+      const c = L.c, tl = t - L.start, { m, overlay, P } = this.mods(L, t);
       let opacity = P("opacity", 1) * m.opacity;
       if (opacity <= 0.001) { if (overlay) this.overlay(overlay); continue; }
       const fr = await L.frame(tl, m);
       if (!fr) { if (overlay) this.overlay(overlay); continue; }
-      const base = P("scale", 1);
-      const sx = base * P("scale_x", 1) * m.scale * m.sx / L.q, sy = base * P("scale_y", 1) * m.scale * m.sy / L.q;
-      let [cx, cy] = this.place(L, tl, fr);
-      cx += m.dx; cy += m.dy;
-      const rot = P("rotation", 0) + m.rotation;
+      const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P);
       const blur = P("blur", 0) * this.k + m.blur;
       const blend = c.blend ?? "normal";
       const fx = [...(c.effects || []), ...m.fx.map((f) => ({ type: f.type, intensity: f.p, p: f.p }))];
@@ -497,6 +493,30 @@ export class Renderer {
     return this.canvas;
   }
 
+  /** what animates layer L at timeline time t: its motion, entrance/exit and transitions (in, and out into the next clips), the transition's solid overlay, and its keyframed fields */
+  private mods(L: Layer, t: number) {
+    const { W, H } = this, c = L.c, tl = t - L.start, m = new A.Mods(), kf = c.keyframes || {};
+    const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
+    A.motionMods(c, tl, L.dur, m, W, H);
+    A.enterExit(c, tl, L.dur, m, W, H);
+    let overlay: ReturnType<typeof A.transitionMods> = null;
+    const tr = this.trans(L);
+    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], ease(tr[2], tl / tr[1]), m, null, W, H);
+    for (const N of L.next) {
+      const tn = this.trans(N);
+      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], ease(tn[2], (t - N.start) / tn[1]), new A.Mods(), m, W, H);
+    }
+    return { m, overlay, P };
+  }
+
+  /** where frame() draws layer L's frame: its centre, its scale per axis (negative mirrors; per layer px) and its rotation (degrees) */
+  private pose(L: Layer, tl: number, fr: Frame, m: A.Mods, P: (p: string, d: number) => number) {
+    const base = P("scale", 1);
+    const sx = base * P("scale_x", 1) * m.scale * m.sx / L.q, sy = base * P("scale_y", 1) * m.scale * m.sy / L.q;
+    const [x, y] = this.place(L, tl, fr);
+    return { sx, sy, cx: x + m.dx, cy: y + m.dy, rot: P("rotation", 0) + m.rotation };
+  }
+
   /** layer centre + size in canvas px at clip-local tl from layout fields and keyframes (no enter/exit/motion/transition) */
   private place(L: Layer, tl: number, fr: Frame): [number, number, number, number] {
     const c = L.c, kf = c.keyframes || {};
@@ -507,6 +527,24 @@ export class Renderer {
     if (kf.x) cx = A.kfValue(kf.x, tl) * this.k;
     if (kf.y) cy = A.kfValue(kf.y, tl) * this.k;
     return [cx, cy, w, h];
+  }
+
+  /** The clips drawn at timeline time t whose layout box (as placed, before animation) meets the region [x, y, w, h] (0..1 of the frame), top first:
+   *  each with its clip time and, for a video, the source second its picture comes from (render's own mapping: speed or ramp, reverse, freeze, loop). */
+  async clipsAt(t: number, region: [number, number, number, number]): Promise<{ id: string; type: string; track: string; clip_t: number; source_t: number | null }[]> {
+    const [rx, ry, rw, rh] = region, X0 = rx * this.W, Y0 = ry * this.H, X1 = (rx + rw) * this.W, Y1 = (ry + rh) * this.H, out = [];
+    for (const L of this.live(t).reverse()) {
+      // as frame() draws it: animated, rotated, mirrored; not one drawn fully transparent. Its box (not the drawn pixels inside it) is what counts
+      const tl = t - L.start, { m, P } = this.mods(L, t);
+      if (P("opacity", 1) * m.opacity <= 0.001) continue;
+      const fr = await L.frame(tl, m);
+      if (!fr) continue;
+      const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
+      const hw = ((fr.under ? fr.under.w : fr.w) * Math.abs(sx)) / 2, hh = ((fr.under ? fr.under.h : fr.h) * Math.abs(sy)) / 2;
+      if (!(hw > 0 && hh > 0) || !boxMeetsRect(cx, cy, hw, hh, cos, sin, X0, Y0, X1, Y1)) continue;
+      out.push({ id: L.c.id, type: L.type, track: L.track.id, clip_t: +tl.toFixed(3), source_t: L.type === "video" ? +L.sourceAt(tl).toFixed(3) : null });
+    }
+    return out;
   }
 
   /** The centre [x, y] in project px where clip `id` is placed at its clip-local time tl (layout and x/y keys, before animation), or null when it draws nothing then. */
@@ -610,6 +648,16 @@ export class Renderer {
     const d = this.ctx.getImageData(0, 0, this.W, this.H).data;
     return Buffer.from(d.buffer, d.byteOffset, d.byteLength);
   }
+}
+
+/** Whether the box centred at (cx, cy) with half sides hw, hh turned by the angle of (cos, sin) meets the axis-aligned rectangle [X0, X1] x [Y0, Y1]
+ *  (separating axes: the rectangle's two and the box's two) */
+function boxMeetsRect(cx: number, cy: number, hw: number, hh: number, cos: number, sin: number, X0: number, Y0: number, X1: number, Y1: number): boolean {
+  const ex = hw * Math.abs(cos) + hh * Math.abs(sin), ey = hw * Math.abs(sin) + hh * Math.abs(cos);
+  if (cx + ex <= X0 || cx - ex >= X1 || cy + ey <= Y0 || cy - ey >= Y1) return false;
+  const rcx = (X0 + X1) / 2 - cx, rcy = (Y0 + Y1) / 2 - cy, rhw = (X1 - X0) / 2, rhh = (Y1 - Y0) / 2;
+  for (const [ux, uy, h] of [[cos, sin, hw], [-sin, cos, hh]] as const) if (Math.abs(rcx * ux + rcy * uy) >= h + rhw * Math.abs(ux) + rhh * Math.abs(uy)) return false;
+  return true;
 }
 
 /** JPEG's limit on either side as Skia's encoder reports it: 65500 px encodes, 65501 fails ("Get jpeg data from surface failed"); pinned in tests/codecs.ts. PNG has no limit that can be reached. */

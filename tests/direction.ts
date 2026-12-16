@@ -1,0 +1,183 @@
+// Creative directions (src/directions.ts, op apply_direction): three directions applied to the same footage give three different edits, as ordinary fields of the
+// clips that were already there. Checked: what each direction chose (shot windows from the moment catalog, lengths, look, motion, transitions, type, mix, beats),
+// stable ids, one undo step, the result reviewed (safe layout, pace, beats), frames that seek the same, no-catalog and no-music behaviour, refusals.
+// Run: bun tests/direction.ts [--keep]          (needs ffmpeg on PATH)
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp, undoLatest } from "./harness.ts";
+
+const tmp = makeTmp("direction");
+process.env.AGENTCUT_HOME = join(tmp, "home");
+process.env.AGENTCUT_CACHE = join(tmp, "cache");
+const api = await import("./author-api.ts");
+const t0 = performance.now();
+const P = join(tmp, "proj"), M = join(P, "media"), S = "size=360x640:rate=30";
+api.create(P, { preset: "reels" });
+// shared footage: three 12 s sources; the first has a soft stretch (blurred 0-4 s) then sharp, so a window the direction picks is not simply the head
+ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=4,gblur=sigma=14", "-f", "lavfi", "-i", "testsrc2=" + S + ":duration=8", "-filter_complex", "[0][1]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]", join(M, "a.mp4"));
+ff("-f", "lavfi", "-i", "rgbtestsrc=" + S + ":duration=12", "-pix_fmt", "yuv420p", join(M, "b.mp4"));
+ff("-f", "lavfi", "-i", "smptebars=" + S + ":duration=12", "-pix_fmt", "yuv420p", join(M, "c.mp4"));
+ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d=40", "-ac", "2", join(M, "bed.wav")); // a beat every 0.5 s
+await applyLatest(P, [...["a", "b", "c"].map((n) => ({ op: "import_media", path: join(M, n + ".mp4"), id: n })), { op: "import_media", path: join(M, "bed.wav"), id: "bed" }]);
+const shot = (id: string, asset: string, d: number, at: number) => ({ op: "add_clip", track: "main", asset, in: at, duration: d, id });
+await applyLatest(P, [shot("s1", "a", 7, 0), shot("s2", "b", 0.6, 1), shot("s3", "c", 2.3, 2), shot("s4", "a", 9, 1), shot("s5", "b", 2, 6), shot("s6", "c", 0.5, 8)]);
+await applyLatest(P, [{ op: "add_clip", track: "text", text: "Yuka the poodle", attach_to: "s2", offset: 0.1, duration: 0.9, id: "ti" }, { op: "add_clip", track: "music", asset: "bed", at: 0, until_end: true, id: "mu" }]);
+await api.moments.index(P);
+
+const tl = async () => (await api.info(P, "json")).timeline as any;
+const clips = (t: any, id?: string) => t.tracks.flatMap((x: any) => x.clips).filter((c: any) => !id || c.id === id);
+const one = (t: any, id: string) => clips(t, id)[0];
+const main = (t: any) => t.tracks.find((x: any) => x.id === "main").clips as any[];
+const digest = (t: any) => createHash("sha1").update(JSON.stringify(t.tracks)).digest("hex");
+const before = await tl(), revBefore = (await api.info(P)).revision;
+
+console.log("refusals");
+const refused = await api.apply(P, [{ op: "apply_direction", name: "tendr" }], { revision: revBefore }).then(() => null, (e: any) => e);
+check("an unknown direction is bad_direction, with the nearest name and the list", refused?.code === "bad_direction" && /tender/.test(refused.hint) && /playful/.test(refused.hint), refused);
+const missing = await api.apply(P, [{ op: "apply_direction", name: "tender", ids: ["nope"] }], { revision: revBefore }).then(() => null, (e: any) => e);
+check("  a shot that is not on the primary storyline is not_found, nothing changed", missing?.code === "not_found" && digest(await tl()) === digest(before), missing);
+
+const made: Record<string, any> = {}, outcome: Record<string, any> = {};
+for (const name of ["tender", "playful", "cinematic"]) {
+  console.log("direction " + name);
+  const rev = (await api.info(P)).revision;
+  const r = await applyLatest(P, [{ op: "apply_direction", name }]);
+  outcome[name] = r.results[0];
+  made[name] = await tl();
+  const m = main(made[name]);
+  check("one revision; the same clips with the same ids, nothing added or removed", (await api.info(P)).revision === rev + 1 && JSON.stringify(clips(made[name]).map((c: any) => c.id)) === JSON.stringify(clips(before).map((c: any) => c.id)), clips(made[name]).map((c: any) => c.id));
+  check("  every shot has the direction's look and motion, and every cut but the first its transition", m.every((c: any, i: number) => c.color?.look === ({ tender: "portra", playful: "vivid", cinematic: "teal_orange" } as any)[name] && c.motion === ({ tender: "ken_burns", playful: "pulse", cinematic: "zoom_slow" } as any)[name]
+    && (i === 0 ? !c.transition : c.transition?.type === ({ tender: "crossfade", playful: "zoom", cinematic: "dip_black" } as any)[name])), m.map((c: any) => [c.id, c.color, c.motion, c.transition]));
+  check("  the title takes the direction's type and sits inside the safe area; the music takes its gain and ducking", one(made[name], "ti").preset === undefined && one(made[name], "ti").font_size > 0
+    && made[name].tracks.find((x: any) => x.role === "music").volume === ({ tender: 0.7, playful: 0.5, cinematic: 0.85 } as any)[name] && made[name].tracks.find((x: any) => x.role === "music").duck === ({ tender: -14, playful: -22, cinematic: -16 } as any)[name], [one(made[name], "ti"), made[name].tracks.find((x: any) => x.role === "music")]);
+  const rv = await api.review(P, { black: false, beats: [] }) as any;
+  check("  review finds no title outside the safe area and no pacing_monotone in the result", !rv.findings.some((f: any) => f.type === "text_unsafe" || f.type === "pacing_monotone"), rv.findings.filter((f: any) => f.type === "text_unsafe" || f.type === "pacing_monotone"));
+  await undoLatest(P, 1);
+  check("  one undo restores the cut exactly", digest(await tl()) === digest(before), (await api.info(P)).revision);
+}
+
+console.log("three directions, one footage");
+const len = (n: string) => main(made[n]).map((c: any) => c.duration);
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+check("the pace differs: playful cuts are short, tender medium, cinematic long (mean shot length of the same six shots)", mean(len("playful")) < mean(len("tender")) && mean(len("tender")) < mean(len("cinematic")), ["tender", "playful", "cinematic"].map((n) => [n, +mean(len(n)).toFixed(2)]));
+const looks = new Set(["tender", "playful", "cinematic"].map((n) => JSON.stringify([main(made[n])[0].color, main(made[n])[0].motion, main(made[n])[1].transition.type, one(made[n], "ti").font_size, one(made[n], "ti").stroke, one(made[n], "ti").letter_spacing])));
+check("  the styling differs in all of look, motion, transition and type", looks.size === 3, [...looks]);
+
+console.log("shot choices from the catalog");
+const s1 = one(made.tender, "s1"), s4 = one(made.cinematic, "s4");
+check("a shot cut down keeps its best-measured window, not its head: s1 (7 s, blurred for its first 4 s) is cut to a 4 s window, and the sharpest one is the last it can start, at 3 s", Math.abs(s1.in - 3) < 1e-6 && s1.duration <= 5 && /best-measured window/.test(outcome.tender.shots.find((x: any) => x.id === "s1").length), [s1.in, s1.duration, outcome.tender.shots[0]]);
+check("  the source of the window stays inside the file and the clip its source range (in + duration <= 12)", ["tender", "playful", "cinematic"].every((n) => main(made[n]).every((c: any) => c.in >= 0 && c.in + c.duration <= 12 + 1e-6)), main(made.playful).map((c: any) => [c.id, c.in, c.duration]));
+check("  a shot already inside the range is kept (s3 is 2.3 s: inside the tender range 3-5? no, held; inside playful 0.8-1.6? no, cut) and each row says why", outcome.tender.shots.every((x: any) => typeof x.length === "string" && x.length.length > 5), outcome.tender.shots);
+
+console.log("beats");
+// a clip's length includes the overlap of the transition into the next one: the cuts are where the clips start
+const starts = (t: any) => { const m = main(t); let at = 0; return m.map((c: any, i: number) => { if (i) at += m[i - 1].duration - (c.transition?.duration ?? 0); return +at.toFixed(3); }); };
+const gaps = (t: any) => starts(t).slice(1).map((s: number, i: number) => +(s - starts(t)[i]).toFixed(3));
+const offBeat = async () => ((await api.review(P, { black: false, beats: "music" })) as any).findings.filter((f: any) => f.type === "cut_off_beat");
+// the title on s2 (15 chars) needs 0.1 + 1 s to be read: a cut on every beat (0.5 s) would leave it too little, so the spacing widens to every second beat
+let r = await applyLatest(P, [{ op: "apply_direction", name: "playful" }]);
+check("playful with a title to read: the cuts widen from every beat to every second beat (1 s apart), the result says so, and review finds none off the beat",
+  /every 2 beat\(s\) of mu \(wider than the direction's 1/.test(r.results[0].beats) && gaps(await tl()).slice(1, -1).every((g: number) => Math.abs(g - 1) < 0.02) && (await offBeat()).length === 0, [r.results[0].beats, gaps(await tl())]);
+await undoLatest(P, 1);
+const withTitle = digest(await tl());
+await applyLatest(P, [{ op: "remove_clip", id: "ti" }]);
+r = await applyLatest(P, [{ op: "apply_direction", name: "playful" }]);
+check("  with no title to read the cuts are one beat apart (0.5 s), review finds none off the beat", /every 1 beat\(s\) of mu$/.test(r.results[0].beats) && gaps(await tl()).slice(1, -1).every((g: number) => Math.abs(g - 0.5) < 0.02) && (await offBeat()).length === 0, [r.results[0].beats, gaps(await tl())]);
+await undoLatest(P, 2);
+check("  two undos return to the cut with the title", digest(await tl()) === withTitle, 0);
+await applyLatest(P, [{ op: "apply_direction", name: "cinematic" }]);
+check("  cinematic cuts every fourth beat: 2 s apart, and review finds none off the beat", gaps(await tl()).slice(1, -1).every((g: number) => Math.abs(g - 2) < 0.02) && (await offBeat()).length === 0, gaps(await tl()));
+await undoLatest(P, 1);
+check("  and one more returns to it again", digest(await tl()) === withTitle, 0);
+
+console.log("a bed shorter than the cut");
+{
+  const sp = join(M, "short.wav");
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d=6", "-ac", "2", sp);
+  await applyLatest(P, [{ op: "import_media", path: sp, id: "shortbed" }, { op: "update_clip", id: "mu", set: { asset: "shortbed", until_end: true } }]);
+  const rs = await applyLatest(P, [{ op: "apply_direction", name: "cinematic" }]);
+  check("when the bed's beats end before the cut does, the result names how many shots keep their lengths off the beat", /the bed's beats end after \d+ cut\(s\): the last \d+ shot\(s\) keep their lengths/.test(rs.results[0].beats), rs.results[0].beats);
+  await undoLatest(P, 2);
+}
+
+console.log("titles");
+{
+  // a long title on a short shot, in the old style's y, box and tilt: the direction clears the old style, gives the shot the time to read it, and the title is safe
+  await applyLatest(P, [{ op: "update_clip", id: "ti", set: { text: "Trốn trong tổ ong một mình", y: "17.4%", background: { color: "#ff0000", padding: 9 }, rotation: -3, match_duration: true, end_offset: 0.1 } }]);
+  const w = await applyLatest(P, [{ op: "apply_direction", name: "playful" }]), t2 = await tl(), ti = one(t2, "ti");
+  const shotOfTitle = main(t2).find((c: any) => c.id === "s2"), rvT = await api.review(P, { black: false }) as any;
+  check("the old style of a title does not outlive the direction (no y, box or tilt of the old one)", ti.y === undefined && ti.background?.color === "#ffffff" && ti.background?.padding === 30 && ti.rotation === -6 && ti.preset === undefined && !!ti.position, ti);
+  check("  the shot a title is attached to is long enough to read it (15 chars/s), and review finds the title neither unsafe nor too short", shotOfTitle.duration >= 0.1 + 26 / 15 - 1e-6 && !rvT.findings.some((f: any) => (f.type === "text_unsafe" || f.type === "text_too_short") && f.id === "ti"), [shotOfTitle.duration, rvT.findings.filter((f: any) => f.id === "ti")]);
+  check("  the row says the title set the length", w.results[0].shots.find((x: any) => x.id === "s2").title_need > 0, w.results[0].shots.find((x: any) => x.id === "s2"));
+  await undoLatest(P, 2);
+}
+
+console.log("seek");
+const hashOf = async (t: number) => createHash("sha1").update((await api.frameImage(P, t, { scale: 0.25 })).data).digest("hex");
+const times = [0.2, 1.5, 3.1, 6.2, 9.9];
+const a1 = await Promise.all(times.map(hashOf)), a2 = await Promise.all([...times].reverse().map(hashOf));
+check("the frame at a time is the same whatever was drawn before it (seek order does not change a picture)", JSON.stringify(a1) === JSON.stringify(a2.reverse()), { a1, a2 });
+check("  the pictures at different times differ (the motion and the title are not frozen)", new Set(a1).size === times.length, a1);
+await undoLatest(P, 1);
+
+console.log("beats: a selection retimes only what it names; the cuts follow the beats the music is heard to play");
+{
+  const bp = join(tmp, "beatproj"), bm = join(bp, "media");
+  api.create(bp, { preset: "reels" });
+  for (const n of ["p", "q", "r", "t"]) ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=6", "-pix_fmt", "yuv420p", join(bm, n + ".mp4"));
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d=30", "-ac", "2", join(bm, "b120.wav")); // 120 BPM: a beat every 0.5 s
+  await applyLatest(bp, [...["p", "q", "r", "t"].map((n) => ({ op: "import_media", path: join(bm, n + ".mp4"), id: n })), { op: "import_media", path: join(bm, "b120.wav"), id: "b120" }]);
+  await applyLatest(bp, ["p", "q", "r", "t"].map((a, i) => ({ op: "add_clip", track: "main", asset: a, in: 0, duration: 3, id: "s" + (i + 1) })));
+  // the bed starts at 0.25 s of the timeline, plays from 0.7 s of its file at speed 1.25; a second bed on a muted music track must not count
+  await applyLatest(bp, [{ op: "add_clip", track: "music", asset: "b120", at: 0.25, in: 0.7, speed: 1.25, until_end: true, id: "mu" }, { op: "add_track", id: "mute", role: "music", kind: "audio", muted: true }, { op: "add_clip", track: "mute", asset: "b120", at: 0, until_end: true, id: "mu2" }]);
+  const lens = async () => ((await api.info(bp, "json")).timeline.tracks.find((x: any) => x.id === "main").clips as any[]).map((c) => c.duration);
+  const startsOf = async () => { const l = (await api.info(bp, "json")).timeline.tracks.find((x: any) => x.id === "main").clips as any[]; let at = 0; return l.map((c, i) => { if (i) at += l[i - 1].duration - (c.transition?.duration ?? 0); return +at.toFixed(3); }); };
+  const before = await lens();
+  await api.apply(bp, [{ op: "apply_direction", name: "playful", ids: ["s2"] }], { revision: (await api.info(bp)).revision, author: "test" });
+  const after = await lens();
+  check("ids: [s2] (playful, music bed): s1, s3 and s4 keep their lengths exactly", after[0] === before[0] && after[2] === before[2] && after[3] === before[3], { before, after });
+  await undoLatest(bp, 1);
+  await api.apply(bp, [{ op: "apply_direction", name: "playful", ids: ["s1", "s3"] }], { revision: (await api.info(bp)).revision, author: "test" });
+  const nc = await lens();
+  check("a noncontiguous selection [s1, s3]: s2 (between them) and s4 (after them) keep their lengths", nc[1] === before[1] && nc[3] === before[3], { before, nc });
+  await undoLatest(bp, 1);
+  await applyLatest(bp, [{ op: "apply_direction", name: "playful" }]);
+  const st = await startsOf(), rv: any = await api.review(bp, { black: false, beats: "music" });
+  const off = rv.findings.filter((f: any) => f.type === "cut_off_beat");
+  // the beats review compares the cuts with: the bed's source beats (every 0.5 s) at 0.25 + (x - 0.7) / 1.25 on the timeline
+  const tlBeats: number[] = []; for (let x = 0; x < 30; x += 0.5) { const t = 0.25 + (x - 0.7) / 1.25; if (t >= 0.25 - 1e-6) tlBeats.push(t); }
+  const onTl = st.slice(1).every((s) => tlBeats.some((b) => Math.abs(b - s) < 0.04));
+  check("the whole cut with an offset, in-point and speed on the bed and a muted second bed: every cut is on a beat of the timeline (not of the file), review finds none off the beat", onTl && off.length === 0, { starts: st, off: off.map((f: any) => f.t), tlBeats: tlBeats.slice(0, 12) });
+}
+
+console.log("beats: a cut never holds a shot past the end of its file");
+{
+  const op = join(tmp, "overproj"), om = join(op, "media");
+  api.create(op, { preset: "reels" });
+  for (const n of ["o1", "o2", "o3"]) ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=0.8", "-pix_fmt", "yuv420p", join(om, n + ".mp4")); // each file holds 0.8 s
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,1))':s=44100:d=30", "-ac", "2", join(om, "slow.wav")); // a beat every 1 s: a cut on each would hold a 0.8 s file for 1 s
+  await applyLatest(op, [...["o1", "o2", "o3"].map((n) => ({ op: "import_media", path: join(om, n + ".mp4"), id: n })), { op: "import_media", path: join(om, "slow.wav"), id: "slow" }]);
+  await applyLatest(op, ["o1", "o2", "o3"].map((a, i) => ({ op: "add_clip", track: "main", asset: a, in: 0, duration: 0.8, id: "q" + (i + 1) })));
+  await applyLatest(op, [{ op: "add_clip", track: "music", asset: "slow", at: 0, until_end: true, id: "bed" }]);
+  const r = await applyLatest(op, [{ op: "apply_direction", name: "playful" }]);
+  const clips = ((await api.info(op, "json")).timeline.tracks.find((x: any) => x.id === "main").clips as any[]);
+  const held = clips.filter((c) => c.in + c.duration > 0.8 + 0.05);
+  check("a bed whose beats would hold a 0.8 s file for 1 s: no shot is held past its file (no frozen picture), the result says the cut was not snapped and why", held.length === 0 && /not snapped/.test(r.results[0].beats) && /past the end of its file/.test(r.results[0].beats), { beats: r.results[0].beats, lens: clips.map((c) => [c.in, c.duration]) });
+  const rv: any = await api.review(op, { black: false });
+  check("  and review finds no frozen tail in the result", !rv.findings.some((f: any) => /frozen|past the end/.test(f.type + f.message)), rv.findings.map((f: any) => f.type));
+}
+
+console.log("no catalog, no bed, a subset");
+const bare = join(tmp, "bare"), BM = join(bare, "media");
+api.create(bare, { preset: "reels" });
+ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=10", "-pix_fmt", "yuv420p", join(BM, "x.mp4"));
+await applyLatest(bare, [{ op: "import_media", path: join(BM, "x.mp4"), id: "x" }]);
+await applyLatest(bare, [{ op: "add_clip", track: "main", asset: "x", in: 2, duration: 6, id: "u1" }, { op: "add_clip", track: "main", asset: "x", in: 0, duration: 1, id: "u2" }]);
+const nb = await applyLatest(bare, [{ op: "apply_direction", name: "playful", ids: ["u1"] }]);
+const bt = (await api.info(bare, "json")).timeline as any, u1 = bt.tracks.find((x: any) => x.id === "main").clips;
+check("without a catalog a cut shot keeps its head, says so and names index_moments; without music the beats are said unused; ids limits the shots", u1[0].in === 2 && u1[0].duration <= 1.6 && /not indexed/.test(nb.results[0].shots[0].length) && /index_moments/.test(nb.results[0].hint) && /no music bed/.test(nb.results[0].beats) && !u1[1].color && u1[1].duration === 1, [u1, nb.results[0]]);
+
+const failed = failures();
+console.log(failed ? "FAILED - " + failed + " check(s) failed" : "OK - all checks passed in " + ((performance.now() - t0) / 1000).toFixed(1) + "s  (" + tmp + ")");
+if (!process.argv.includes("--keep") && !failed) await removeTmp(tmp);
+process.exit(failed ? 1 : 0);

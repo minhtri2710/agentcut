@@ -485,6 +485,22 @@ if (process.platform === "darwin" && process.env.AGENTCUT_HWACCEL !== "0") {
   sw.close(); hw.close();
   row("a 2560x1440 source decoded with hwaccel shows the frames software decoding shows", bad);
   check("hwaccel was in use for that row", usesHw === true);
+  // 1080p HEVC (an iPhone's HLG original) starts slow in software, so it is hardware-decoded from 1920x1080; 1080p H.264 stays in software
+  const hev = join(m, "hevc1080.mp4");
+  ff("-f", "lavfi", "-i", pic("25", 2, 1920, 1080, 160), "-c:v", "libx265", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params", "keyint=12:log-level=none", hev);
+  const h264 = join(m, "h264-1080.mp4");
+  ff("-f", "lavfi", "-i", pic("25", 2, 1920, 1080, 160), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", h264);
+  const mk2 = async (f: string, hw?: boolean) => { const info = await api.probe(f), s = new FrameSource({ path: f, kind: "video", srcW: 1920, srcH: 1080, srcFps: 25, srcIn: 0.31, rate: 30, fit: "fill", box: [1920, 1080], srcDuration: info.duration, facts: info, codec: info.codec }); if (hw !== undefined) (s as any).hw = hw; return s; };
+  const pol = { hevc: await mk2(hev), h264: await mk2(h264) };
+  check("hwaccel policy: 1080p HEVC is decoded in hardware, 1080p H.264 in software", (pol.hevc as any).hw === true && (pol.h264 as any).hw === false, { hevc: (pol.hevc as any).hw, h264: (pol.h264 as any).hw });
+  pol.hevc.close(); pol.h264.close();
+  const bad2: string[] = [];
+  const sw2 = await mk2(hev, false), hw2 = await mk2(hev, true);
+  for (let k = 0; k < 12; k++) { const a = num(await sw2.readAt(k / 30), 1920, 1080, 160), b = num(await hw2.readAt(k / 30), 1920, 1080, 160); if (a !== b) bad2.push(`k=${k} software ${a} hwaccel ${b}`); }
+  const usesHw2 = (hw2 as any).hw;
+  sw2.close(); hw2.close();
+  row("a 1080p HEVC source decoded with hwaccel shows the frames software decoding shows", bad2);
+  check("hwaccel was in use for the HEVC row", usesHw2 === true);
 } else console.log("  - hwaccel row skipped: this platform or AGENTCUT_HWACCEL=0 has no hwaccel decode");
 
 console.log("exports, validation and relinking");
@@ -582,6 +598,43 @@ console.log("exports, validation and relinking");
   writeFileSync(join(P, "project.json"), JSON.stringify(unlisted, null, 2));
   const noGap: any = await api.validate(P);
   check("a video asset in a format outside the measured list needs the keyframe gap too", !noGap.valid && /key_gap/.test(JSON.stringify(noGap)), noGap);
+}
+
+console.log("what the chat's frame note names: the clips a region covers as drawn, and the source time a reversed ramp shows");
+{
+  const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
+  const P = join(tmp, "note-boxes"), made = api.create(P, { width: 320, height: 180, fps: 30 });
+  await api.apply(P, [
+    { op: "add_clip", track: "overlay", type: "color", color: "#ff0000", at: 0, duration: 2, id: "rot", size: [200, 20], x: 40, y: 90, rotation: 90 },
+    { op: "add_clip", track: "overlay", type: "color", color: "#00ff00", at: 0, duration: 2, id: "mir", size: [40, 40], x: 280, y: 40, scale_x: -1 },
+    { op: "add_clip", track: "overlay", type: "color", color: "#0000ff", at: 0, duration: 2, id: "ghost", size: [40, 40], x: 280, y: 150, opacity: 0 },
+    { op: "add_clip", track: "overlay", type: "color", color: "#ffff00", at: 0, duration: 2, id: "drop", size: [40, 40], x: 160, y: 90, enter: { type: "drop", duration: 1, ease: "linear" } },
+  ], { revision: made.revision });
+  const pj = new Project(P), R = new Renderer(pj.absolutized(resolve(pj.load())), 1);
+  try {
+    await R.frame(0.5);
+    const ids = async (region: [number, number, number, number]) => (await R.clipsAt(0.5, region)).map((c) => c.id);
+    const got = { rot: await ids([0.1, 0, 0.06, 0.1]), mir: await ids([0.85, 0.18, 0.05, 0.05]), ghost: await ids([0.85, 0.8, 0.05, 0.05]), dropNow: await ids([0.45, 0.25, 0.1, 0.12]), dropPlaced: await ids([0.45, 0.58, 0.1, 0.03]) };
+    check("a region names the clips as drawn: a rotated box where it turned to, a mirrored one (negative scale_x), a title where its entrance has moved it; not one fully transparent",
+      got.rot.join() === "rot" && got.mir.join() === "mir" && got.ghost.length === 0 && got.dropNow.join() === "drop" && got.dropPlaced.length === 0, got);
+  } finally { await R.close(); }
+  // a reversed clip with a speed ramp: the source time named is the one its picture shows (the ramp's integral back from the segment's end, held at the in-point once used up)
+  const grey = join(tmp, "grey-count.mp4");
+  ff("-f", "lavfi", "-i", "nullsrc=s=64x36:r=30:d=1.2", "-vf", "geq=lum='20+6*N':cb=128:cr=128", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "1", "-crf", "1", grey);
+  const Q = join(tmp, "note-ramp"), mq = api.create(Q, { width: 64, height: 36, fps: 30 });
+  await api.apply(Q, [{ op: "add_clip", track: "main", src: grey, duration: 1, id: "rv", reverse: true }, { op: "set_keyframes", id: "rv", prop: "speed", keyframes: [[0, 1], [1, 2]] }], { revision: mq.revision });
+  const pq = new Project(Q), RQ = new Renderer(pq.absolutized(resolve(pq.load())), 1);
+  try {
+    const rows: { tl: number; shown: number; named: number }[] = [];
+    for (const tl of [0.2, 0.5, 0.9]) {
+      await RQ.frame(tl);
+      const px = RQ.pixels(); let s = 0, n = 0;
+      for (let y = 14; y < 22; y++) for (let x = 28; x < 36; x++) { s += px[(y * 64 + x) * 4 + 1]; n++; }
+      const shown = Math.round(((s / n) * 219 / 255 + 16 - 20) / 6) / 30, named = (await RQ.clipsAt(tl, [0, 0, 1, 1]))[0]?.source_t ?? NaN;
+      rows.push({ tl, shown: +shown.toFixed(3), named });
+    }
+    check("  a reversed ramp's source time is the frame it shows at each time, also once the ramp has used the segment up (held at the in-point)", rows.every((r) => Math.abs(r.shown - r.named) <= 1.5 / 30), rows);
+  } finally { await RQ.close(); }
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);

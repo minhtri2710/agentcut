@@ -7,7 +7,7 @@ import { t } from "./i18n.ts";
 import { browserKey } from "./keyboard.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
-import { changed, findClip, S, st, V } from "./state.ts";
+import { changed, findClip, S, st, useChannel, V } from "./state.ts";
 import type { ApiError, Clip } from "./types.ts";
 import { playsForward } from "../playback.ts";
 import { seek } from "./viewer.tsx";
@@ -37,6 +37,7 @@ function cut(c: Clip) {
 }
 
 export function Transcript() {
+  useChannel("t"); // the word under the playhead is marked
   const c = txClip(), tx = c ? st.tx[keyOf(c)] : undefined;
   if (!c) return <div id="transcript" className="pbody"><EmptyState isCompact icon={ico(AudioLines)} title={t("transcript")} description={t("txPick")} /></div>;
   if (!tx || !tx.words) return (

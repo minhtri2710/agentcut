@@ -11,7 +11,7 @@ import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
 import { makeLimiter, run } from "./proc.ts";
 import type { Project } from "./project.ts";
 import { ensureDir, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
-import { VERSION } from "./version.ts";
+import { libraryName } from "./preview-names.ts";
 
 export const LIBRARY: Record<LibraryKind, string[]> = {
   look: Object.keys(LOOKS), effect: Object.keys(EFFECTS), transition: [...TRANSITIONS], text: Object.keys(TEXT_PRESETS), caption: Object.keys(CAPTION_PRESETS),
@@ -76,7 +76,7 @@ const making = new Map<string, Promise<string>>();
 /** The file of a library item's still in previews/ui/library, made once per AgentCut version (the renderer it shows); concurrent requests share one making. */
 export function libraryStill(p: Project, kind: string, name: string): Promise<string> {
   if (!isLibraryKind(kind) || !LIBRARY[kind].includes(name)) throw new EditError(`no library item ${kind}/${name}`, "not_found", "kinds: " + Object.keys(LIBRARY).join(", "));
-  const file = join(p.root, "previews", "ui", "library", `${kind}-${name}-${VERSION}.jpg`);
+  const file = join(p.root, "previews", "ui", "library", libraryName(kind, name));
   if (existsSync(file)) return Promise.resolve(file);
   if (!making.has(file)) making.set(file, libraryPreview(p.root, kind, name).then((jpg) => {
     ensureDir(p.root, join(p.root, "previews", "ui", "library"));

@@ -1,0 +1,130 @@
+// Interactive source proxies: a small copy of a large source (long side PROXY_LONG_SIDE, YUV 4:4:4, H.264 CRF 16, a keyframe every 6 frames, no B-frames)
+// that keeps every frame's own timestamp, so a slot shows the same source frame from it as from the source (media.ts FrameSource). It is built in the
+// background the first time an interactive read (a quick Play, a drag) asks for the source, one build at a time, in the user cache (never the project),
+// which AGENTCUT_PROXY_MAX_MB bounds (oldest used first out; 0: no proxies). A proxy an open read holds (in any AgentCut process: holds.ts) is never removed.
+// Imports node: and leaf modules only, so media.ts may import it.
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
+import { stampOf } from "./file-stamp.ts";
+import { heldFiles, holdFile, releaseFile } from "./holds.ts";
+import { setPriority } from "node:os";
+import { join } from "node:path";
+import { spawnChild, terminate } from "./proc.ts";
+import { alive } from "./reaper.ts";
+import { commit, partPid, tmpSibling } from "./safe-write.ts";
+import { userCache } from "./user-cache.ts";
+
+export const PROXY_LONG_SIDE = 960;
+/** The longest picture (s) proxied: a build reads the whole file (about 4x realtime for 4K H.264 here, ~0.3 MB/s of proxy), so a longer one is read from the source. */
+export const PROXY_MAX_SECONDS = 300;
+const ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", "6", "-bf", "0", "-threads", "2"];
+const NAME = /^[0-9a-f]{40}\.mp4$/;
+const maxMb = () => Number(process.env.AGENTCUT_PROXY_MAX_MB ?? 1024);
+const maxBytes = () => maxMb() * (1 << 20);
+const proxyDir = () => join(userCache(), "proxies");
+
+/** A source to proxy: its file, its picture size (after rotation, as probed) and length, the matrix it is read with (tagged on the proxy, which is too small for the
+ *  HD rule to name it), the FFmpeg that reads it (another may decode other pixels), and whether its build may decode with VideoToolbox. */
+export interface ProxySource { path: string; w: number; h: number; seconds?: number; matrix: string; version: string; hw: () => Promise<boolean> }
+
+/** The proxy's picture size: the long side PROXY_LONG_SIDE, the aspect kept, even sides. */
+export function proxySize(w: number, h: number): [number, number] {
+  const k = PROXY_LONG_SIDE / Math.max(w, h), even = (v: number) => Math.max(2, 2 * Math.round(v / 2));
+  return [even(w * k), even(h * k)];
+}
+
+let building: { file: string; stop: () => void; done: Promise<void> } | null = null;
+const failed = new Set<string>(); // a build that failed is not tried again by this process (the source may not decode: the read of the source says why)
+
+/** The ready proxy of the source (its file, used again now), else null: then one is built in the background when none is building.
+ *  A file returned is held until releaseProxy(file) (the reader's close): the cap removes no proxy a read holds. */
+export function proxyFor(s: ProxySource): string | null {
+  if (!(maxBytes() > 0) || !(s.seconds! > 0 && s.seconds! <= PROXY_MAX_SECONDS)) return null;
+  const st = statSync(s.path, { bigint: true, throwIfNoEntry: false });
+  if (!st?.isFile()) return null;
+  const file = join(proxyDir(), `${createHash("sha1").update(JSON.stringify([s.path, stampOf(st), s.version, s.matrix, ENCODE, PROXY_LONG_SIDE])).digest("hex")}.mp4`);
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+    try { const now = new Date(); utimesSync(file, now, now); } catch { /* the cap may count it older: no harm */ }
+    holdFile(file); // a later seek opens it again
+    return file;
+  }
+  if (!building && !failed.has(file)) build(s, file);
+  return null;
+}
+
+function build(s: ProxySource, file: string) {
+  let stopped = false, kill = () => {};
+  const stop = () => { stopped = true; kill(); };
+  const done = (async () => {
+    try {
+      mkdirSync(proxyDir(), { recursive: true, mode: 0o700 });
+      sweepParts();
+      const hw = await s.hw(), part = tmpSibling(file), [w, h] = proxySize(s.w, s.h);
+      if (stopped) return;
+      const ch = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...(hw ? ["-hwaccel", "videotoolbox"] : []), "-copyts", "-protocol_whitelist", "file", "-i", s.path,
+        "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", `setparams=colorspace=${s.matrix},scale=${w}:${h}:flags=bicubic,format=yuv444p`, ...ENCODE,
+        "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "mp4", part], { stdio: ["ignore", "ignore", "ignore"] });
+      kill = () => terminate(ch);
+      try { setPriority(ch.pid!, 10); } catch { /* not allowed here: it runs at the normal priority */ }
+      const code = await new Promise<number | null>((ok) => { ch.once("error", () => ok(null)); ch.once("close", (c) => ok(c)); });
+      if (code === 0 && !stopped) { commit(part, file); cap(file); }
+      else { rmSync(part, { force: true }); if (!stopped) failed.add(file); }
+    } catch { failed.add(file); }
+    finally { building = null; }
+  })();
+  building = { file, stop, done };
+}
+
+/** The read that proxyFor handed `file` to is closed: once no read holds it, the cap may remove it. */
+export const releaseProxy = (file: string) => releaseFile(file);
+
+/** Stop the build that runs (its part file is removed), and wait for it. */
+export async function stopProxyBuild() { const b = building; if (b) { b.stop(); await b.done; } }
+/** The build that runs, to wait for (tests, profiles). */
+export const proxyBuilding = () => building?.done;
+
+/** Part files of builds whose process is gone (killed mid-build). */
+function sweepParts() {
+  for (const n of readdirSync(proxyDir())) { const pid = partPid(n); if (pid !== null && !alive(pid)) rmSync(join(proxyDir(), n), { force: true }); }
+}
+
+/** The proxy files (by name: nothing else in the folder is counted or removed), least recently used first, each with its real path. */
+function proxies() {
+  const d = proxyDir();
+  let names: string[];
+  try { names = readdirSync(d); } catch { return []; }
+  let real = d;
+  try { real = realpathSync(d); } catch { /* removed meanwhile */ }
+  return names.filter((n) => NAME.test(n)).map((n) => ({ f: join(d, n), real: join(real, n), st: lstatSync(join(d, n), { throwIfNoEntry: false }) }))
+    .filter((x) => x.st?.isFile()).map((x) => ({ ...x, st: x.st! })).sort((a, b) => a.st.mtimeMs - b.st.mtimeMs);
+}
+
+/** Keep the proxies under AGENTCUT_PROXY_MAX_MB: the least recently used go first; the one just built and those an open read holds stay. */
+function cap(keep: string) {
+  const all = proxies(), hold = heldFiles();
+  let total = all.reduce((t, x) => t + x.st.size, 0);
+  for (const x of all) {
+    if (total <= maxBytes()) break;
+    if (x.f === keep || hold.has(x.real)) continue;
+    rmSync(x.f, { force: true }); total -= x.st.size;
+  }
+}
+
+const mbOf = (n: number) => +(n / (1 << 20)).toFixed(2);
+/** The proxies' count, size and budget (cache.ts cacheInfo). */
+export function proxyInfo() {
+  const all = proxies();
+  return { dir: proxyDir(), files: all.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0)), max_mb: maxMb(), oldest_days: all.length ? +((Date.now() - all[0].st.mtimeMs) / 864e5).toFixed(2) : null };
+}
+
+/** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. */
+export function pruneProxies(dryRun: boolean) {
+  const hold = heldFiles(), out: typeof all = [], kept: string[] = [], all = proxies();
+  for (const x of all) {
+    if (hold.has(x.real) || x.f === building?.file) { kept.push(x.f); continue; }
+    if (!dryRun) rmSync(x.f, { force: true });
+    out.push(x);
+  }
+  return { ...(dryRun ? { dry_run: true } : {}), removed: { files: out.length, mb: mbOf(out.reduce((t, x) => t + x.st.size, 0)) }, removed_referenced: 0, removed_stale: 0,
+    files: out.map((x) => x.f), held: kept, in_use: [] as string[], left: { files: kept.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0) - out.reduce((t, x) => t + x.st.size, 0)) } };
+}

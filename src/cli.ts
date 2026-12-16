@@ -11,11 +11,11 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "allow-network", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "drive", "select", "tags", "asset", "protect"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -26,20 +26,31 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              from the previous result's "revision" (init returns 0). If the project moved past N the call fails with code "conflict", names who changed what, and changes nothing
              (undo needs no revision only while project.json is damaged; prepare takes none)
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
+Import:      import PATH... | --drive LINK --allow-network  [--plan] [--select a,b] [--copy]  (files and folders, or a public Google Drive folder, in one batch:
+             --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
+             files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author. Drive is read only with --allow-network)
 Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
 Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
+             layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
+             the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
 Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
              separate_audio need; preview and render fail with code not_prepared until it ran, audio-only renders only for missing stems)
-             cache [info] · cache prune [--max-mb N] [--older-than 7d]  (.agentcut/cache + previews/; unreferenced files first)
+             cache [info] · cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies] [--dry-run]  (generated files only: stale, then unreferenced
+             first; never media, exports, fonts or history, nor a file an open reader holds; info lists them all by owner and kind, and what a prune frees)
 Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draft] [--fast] [--quality ${QUALITIES.join("|")}]
                     [--codec ${CODEC_NAMES.join("|")}] [--alpha] [--subtitles] [--workers N] [--no-sheet]
              (the result has has_audio, contact_sheet in previews/ and loudness; a timeline with no audible clip gets no audio track)
              captions -o subs${extsOf(SUB_FORMATS, "|subs")} [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
              export -o edit${extsOf(INTERCHANGE_FORMATS, "|edit")}  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
+             package DIR [--revision N] [--include-unused]  (a portable copy: a new project folder with the current timeline and every file it uses under
+             relative paths, cached mattes and stems included; revision 0, no history; omitted lists what could not be copied and why)
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
+Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the project's media once per file version: shots, sharpness, motion, light, sound, duplicates;
+             --words transcribes, --subjects finds faces) · moments find ["words"] [--tags face,static] [--asset ID] [--limit 20] [--include-excluded]
+             (searches labels from annotate_moment, transcript words, file names and the measured tags; there is no visual concept model)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema · ops · capabilities · mcp (start the MCP server on stdio)
@@ -248,7 +259,14 @@ export async function main(argv = process.argv.slice(2)) {
       case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
         progress }); break;
       case "audio": res = await api.audioCheck(P, { source: f.source ?? pos[0], spectrogram: f.spectrogram, start: f.start, end: f.end, width: num(f.width, "--width"), minSilence: num(f["min-silence"], "--min-silence"), out: f.output, signal }); break;
+      case "layout": {
+        let protect: unknown;
+        if (f.protect !== undefined) try { protect = JSON.parse(String(f.protect)); } catch { throw new EditError("--protect is a JSON list of {region: [x, y, w, h], start?, end?}", "bad_json"); }
+        res = await api.suggestLayout(P, { ids: f.ids === undefined ? undefined : String(f.ids).split(",").map((x) => x.trim()).filter(Boolean), protect: protect as any, preview: !!f.preview, out: f.output, signal });
+        break;
+      }
       case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width") }); break;
+      case "package": res = await api.packageProject(P, { out: need(pos[0], "DIR", "package DIR [--revision N] [--include-unused]", { file: true }), revision: num(f.revision, "--revision"), includeUnused: f["include-unused"], signal, progress }); break;
       case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output }); break;
       case "render": {
         if ((INTERCHANGE_NAMES as string[]).includes(f.format) || formatOfExt(INTERCHANGE_FORMATS, extname(f.output ?? ""))) { res = await api.exportTimeline(P, { format: f.format, out: f.output }); break; }
@@ -273,6 +291,14 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "history": res = api.history(P); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
+      case "import": {
+        if (f.drive !== undefined && pos.length) throw new EditError("import takes PATH... or --drive LINK, not both", "usage", "run one import per source");
+        const src = f.drive !== undefined ? { drive: String(f.drive) } : { paths: [need(pos[0], "PATH", "import PATH... (files or folders) | --drive LINK --allow-network", { file: true }), ...pos.slice(1)] };
+        const select = f.select === undefined ? undefined : String(f.select).split(",").map((s) => s.trim()).filter(Boolean);
+        if (f.plan) { res = await api.importPlan(P, { ...src, allowNetwork: f["allow-network"], signal }); break; }
+        res = await api.importFiles(P, { ...src, select, copy: f.copy, allowNetwork: f["allow-network"], revision: based(), author: who(), signal, progress });
+        break;
+      }
       case "beats": {
         const file = need(pos[0], "FILE", "beats FILE [--markers]", { file: true });
         const author = f.markers ? who() : undefined, revision = f.markers ? based() : undefined; // before the analysis: a refused author or a missing revision costs nothing
@@ -294,6 +320,13 @@ export async function main(argv = process.argv.slice(2)) {
         try { root = api.openProject(P).root; } catch (e: any) { if (e.code !== "no_project" || P || process.env.AGENTCUT_PROJECT) throw e; }
         res = await api.analyze.subject(file, num(f.fps, "--fps"), f["allow-download"], root); break;
       }
+      case "moments": {
+        const sub = pos.shift() ?? "find", list = (v: unknown) => (v === undefined ? undefined : String(v).split(",").map((s) => s.trim()).filter(Boolean));
+        if (sub === "index") res = await api.moments.index(P, { assets: list(f.ids), words: f.words, subjects: f.subjects, signal, progress });
+        else if (sub === "find") res = api.moments.find(P, { query: pos.join(" ") || undefined, tags: list(f.tags), asset: f.asset, limit: num(f.limit, "--limit"), includeExcluded: f["include-excluded"] });
+        else return emit({ ok: false, error: { code: "usage", message: `unknown moments command '${sub}'`, hint: "moments index [--ids a,b] [--words] [--subjects] | moments find [words] [--tags face] [--asset ID] [--limit N] [--include-excluded]" } }, 2);
+        break;
+      }
       case "prepare": {
         if (f.status) { res = api.prepareStatus(P); break; }
         res = await api.prepare(P, { allowDownload: f["allow-download"], author: who(), signal, progress });
@@ -302,8 +335,8 @@ export async function main(argv = process.argv.slice(2)) {
       case "cache": {
         const sub = pos.shift() ?? "info";
         if (sub === "info") res = api.cache.info(P);
-        else if (sub === "prune") res = api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"] });
-        else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d]" } }, 2);
+        else if (sub === "prune") res = api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"] });
+        else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies] [--dry-run]" } }, 2);
         break;
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;

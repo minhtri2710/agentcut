@@ -861,6 +861,11 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
         new Set([pq, hlg, wide].map((d) => d.job.convert)).size === 3 && [pq, hlg, wide].every((d) => typeof d.job.convert === "string") && new Set([pq.file, hlg.file, wide.file, plain.file]).size === 4
         && !("convert" in sdr.job) && !("convert" in plain.job) && !("convert" in still.job) && sdr.file === plain.file && still.file === mj(1920, 1080, "unknown", "image").file,
         { pq: pq.job.convert, hlg: hlg.job.convert, wide: wide.job.convert, sdr: sdr.job.convert });
+      // a PQ or HLG conversion runs through a generated LUT: its hash is in the job (so in the cache key), and a changed curve is another file; the exact BT.2020 SDR one has none
+      const { lutSha } = await import("../src/hdr-lut.ts");
+      check("matte job: a PQ and an HLG job carry their LUT's hash, the BT.2020 SDR one none",
+        pq.job.convert_lut === lutSha(String(pq.job.convert))!.slice(0, 16) && hlg.job.convert_lut === lutSha(String(hlg.job.convert))!.slice(0, 16) && pq.job.convert_lut !== hlg.job.convert_lut && !("convert_lut" in wide.job),
+        { pq: pq.job.convert_lut, hlg: hlg.job.convert_lut, wide: wide.job.convert_lut });
       check("matte job: a video without its primaries or its transfer is refused before a job is made",
         refuses(() => mj(1920, 1080, "bt709", "video", [undefined, "unknown"])) === "bad_media" && refuses(() => mj(1920, 1080, "bt709", "video", ["unknown", undefined])) === "bad_media");
     }
@@ -1013,12 +1018,15 @@ sys.stdout.buffer.write(next(g["frames"](a["path"], None, None, None, 64, 36, "r
         const refused = ["bt709,format=gray", "bt2020c"].map((matrix) => run1({ kw: { matrix } }));
         check("helper: a matrix name outside the project's list (an injected filter, a name the scaler cannot convert) is refused before ffmpeg starts",
           refused.every((r) => r.status !== 0 && /not a name this helper reads with/.test(r.stderr)), refused.map((r) => ({ status: r.status, err: r.stderr.slice(-200) })));
-        // PQ: the same conversion, by the key the matte job carries; the real reader text against the real ffmpeg again
+        // PQ: the same conversion, by the key the matte job carries; the real reader text against the real ffmpeg again. A PQ or HLG key reads its LUT from the run dir
+        // (the helper's cwd), where vision.ts writes it before a run: written here the same way
         const pqFile = join(m, "pq-flat.mp4");
         ff("-f", "lavfi", "-i", "color=c=0x7a9ec8:s=1280x720:r=24:d=1,format=rgba", "-vf", "scale=out_color_matrix=bt2020:out_range=tv,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv,format=yuv420p", "-c:v", "libx264", pqFile);
         const keyFor = (primaries: string, transfer: string) => V.matteJob(join(m, "rb.mp4"), { kind: "video", fps: 30, duration: 2, container_start: 0, srcW: 1280, srcH: 720, colorSpace: "bt2020nc", colorPrimaries: primaries, colorTransfer: transfer }).job.convert as string;
         const pqKey = keyFor("bt2020", "smpte2084"), pqInfo = (await api.probe(pqFile)), pqSrc = new FrameSource({ path: pqFile, kind: "video", srcW: pqInfo.width, srcH: pqInfo.height, rate: 24, fit: "fill", box: [64, 36], facts: pqInfo as any });
         const pqFs = await pqSrc.readAt(0); pqSrc.close();
+        const { lutText } = await import("../src/hdr-lut.ts"), { HELPER_LUT } = await import("../src/vision-py.ts");
+        writeFileSync(join(run, HELPER_LUT), lutText(pqKey));
         const pqMine = [pqFs[(18 * 64 + 32) * 4], pqFs[(18 * 64 + 32) * 4 + 1], pqFs[(18 * 64 + 32) * 4 + 2]], pqHelper = read({ matrix: "bt2020nc", convert: pqKey }, pqFile), pqPlain = read({ matrix: "bt2020nc" }, pqFile);
         check("helper: the frame reader, given the PQ conversion key, gives the same RGB as FrameSource for a PQ source; without the key it gives the unconverted picture",
           Array.isArray(pqHelper) && pqHelper.every((x, i) => Math.abs(x - pqMine[i]) <= 3) && Array.isArray(pqPlain) && pqPlain.some((x, i) => Math.abs(x - pqMine[i]) > 20), { fs: pqMine, withKey: pqHelper, without: pqPlain });

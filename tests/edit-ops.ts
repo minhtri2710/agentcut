@@ -15,6 +15,7 @@ const api = await import("./author-api.ts");
 const { applyOps } = await import("../src/ops.ts");
 const { PAIR } = await import("../src/model.ts");
 const { playsFrom } = await import("../src/pair.ts");
+const { MAX_HISTORY } = await import("../src/project.ts");
 const { newTimeline, validate, resolve, canLoop, parseColor, totalDuration } = await import("../src/model.ts");
 
 const t0 = performance.now();
@@ -1807,16 +1808,18 @@ console.log("op arguments, documented ranges, undo steps");
   // who made each change: recorded by apply, kept when an entry moves between the stacks, and who moved it is recorded too
   const real = await import("../src/api.ts"); // no default author here, unlike ./author-api.ts
   const ha = join(tmp, "author-proj"), same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  // history() as listed, with each entry's stored time checked as a clock value and left out of the comparison (it is the wall clock)
+  const listed = () => { const h: any = api.history(ha), timed = [...h.undo, ...h.redo].every((e: any) => typeof e.time === "number"), drop = (l: any[]) => l.map(({ time: _t, ...e }: any) => e); return timed ? { ...h, undo: drop(h.undo), redo: drop(h.redo) } : h; };
   const hmade = api.create(ha, { preset: "720p" });
   const a1 = await api.apply(ha, [{ op: "add_marker", t: 1, label: "m1" }], { label: "one", author: "alice", revision: hmade.revision });
   const a2 = await api.apply(ha, [{ op: "add_marker", t: 2, label: "m2" }], { label: "two", author: "bob", revision: a1.revision });
-  check("history lists each entry's label and author, oldest first", same(api.history(ha).undo, [{ label: "one", author: "alice" }, { label: "two", author: "bob" }]), api.history(ha));
+  check("history lists each entry's label, author and the revision of the state it holds, oldest first, and how many each stack holds", same(listed(), { undo: [{ label: "one", author: "alice", revision: 0 }, { label: "two", author: "bob", revision: 1 }], redo: [], total: { undo: 2, redo: 0 }, cap: MAX_HISTORY }), api.history(ha));
   const un2: any = api.undo(ha, 2, a2.revision, "carol");
   check("undo reports each entry's author and who undid it", same(un2.undone, [{ label: "two", author: "bob", movedBy: "carol" }, { label: "one", author: "alice", movedBy: "carol" }]), un2);
-  check("the redo stack keeps the authors and the mover", same(api.history(ha), { undo: [], redo: [{ label: "two", author: "bob", movedBy: "carol" }, { label: "one", author: "alice", movedBy: "carol" }] }), api.history(ha));
+  check("the redo stack keeps the authors and the mover", same(listed(), { undo: [], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }, { label: "one", author: "alice", movedBy: "carol", revision: 3 }], total: { undo: 0, redo: 2 }, cap: MAX_HISTORY }), api.history(ha));
   const re2: any = api.redo(ha, 1, un2.revision, "dave");
   check("redo reports the author and its own mover, and the entry moves back with both", same(re2.redone, [{ label: "one", author: "alice", movedBy: "dave" }])
-    && same(api.history(ha), { undo: [{ label: "one", author: "alice", movedBy: "dave" }], redo: [{ label: "two", author: "bob", movedBy: "carol" }] }), { re2, h: api.history(ha) });
+    && same(listed(), { undo: [{ label: "one", author: "alice", movedBy: "dave", revision: 4 }], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }], total: { undo: 1, redo: 1 }, cap: MAX_HISTORY }), { re2, h: api.history(ha) });
   const before = readFileSync(join(ha, "project.json"), "utf8"), count = () => readdirSync(join(ha, ".agentcut", "history", "undo")).length, n0 = count();
   const refused = async (what: string, f: () => unknown, code: string) => {
     const e: any = await Promise.resolve().then(f).then(() => ({}), (x: any) => x);
