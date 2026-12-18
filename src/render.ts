@@ -8,12 +8,12 @@ import { ease } from "./ease.ts";
 import { applyEffects, applyMask, shapePath } from "./effects.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
-import { pairOps, playsFrom, transitionSpan } from "./pair.ts";
+import { transitionSpan } from "./pair.ts";
 import { run } from "./proc.ts";
 import { edgesOf, ringPx, safeCentredWidth, safeZones } from "./safe-area.ts";
 import {
   type Blend, type Clip, css, type Dict, type Mask, type Shape, EditError, isOn, isOpaqueClip, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
-  type Track, type Transition, transitionOf, type VideoFacts, drawn,
+  type Track, type Transition, transitionOf, type VideoFacts, visualPlan,
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, pageSpans, splitWords } from "./captions.ts";
 import { revealIssues } from "./schema.ts";
@@ -58,8 +58,8 @@ export class Layer {
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
   private pan = false; private panBuf?: Buffer;
   private ramp?: any[]; private rampT = 0; private rampU = 0; private staticFr?: Frame; private child?: Renderer;
-  constructor(public r: Renderer, public track: Track, public c: Clip) {
-    this.type = c.type; this.start = parseTime(c.start ?? 0); this.dur = parseTime(c.duration ?? 0); this.end = this.start + this.dur;
+  constructor(public r: Renderer, public track: Track, public c: Clip, start: number, duration: number) {
+    this.type = c.type; this.start = start; this.dur = duration; this.end = this.start + this.dur;
     const k = r.k;
     if (this.type === "video" || this.type === "image" || this.type === "lottie") {
       this.asset = r.tl.assets[c.asset];
@@ -381,7 +381,38 @@ export function hwDecodeWorks(tl: Timeline): Promise<boolean> {
   return HWACCEL && plays(tl.tracks) ? videoToolbox("decode") : Promise.resolve(true);
 }
 
+/** Intervals sorted by start, with the latest end of each balanced subtree at its midpoint.
+ *  Return hits in the original draw order, including on unordered free tracks. */
+function layerQuery(layers: Layer[]) {
+  const order = layers.map((_, i) => i).sort((a, b) => layers[a].start - layers[b].start);
+  const sorted = order.every((x, i) => x === i);
+  const ends = new Float64Array(order.length);
+  function build(lo: number, hi: number): number {
+    if (lo >= hi) return -Infinity;
+    const mid = (lo + hi) >>> 1;
+    return ends[mid] = Math.max(layers[order[mid]].end, build(lo, mid), build(mid + 1, hi));
+  }
+  build(0, order.length);
+  return (t: number) => {
+    const hits: number[] = [];
+    function visit(lo: number, hi: number) {
+      if (lo >= hi) return;
+      const mid = (lo + hi) >>> 1;
+      if (t >= ends[mid] - 1e-9 || t < layers[order[lo]].start - 1e-9) return;
+      visit(lo, mid);
+      const l = layers[order[mid]];
+      if (l.start - 1e-9 <= t && t < l.end - 1e-9) hits.push(order[mid]);
+      visit(mid + 1, hi);
+    }
+    visit(0, order.length);
+    if (!sorted) hits.sort((a, b) => a - b);
+    return hits.map((i) => layers[i]);
+  };
+}
+
 export class Renderer {
+  private readonly query: (t: number) => Layer[];
+  private readonly recent = new Set<Layer>();
   W0: number; H0: number; W: number; H: number; k: number; fps: number; duration: number;
   layers: Layer[] = [];
   canvas: Canvas; ctx: SKRSContext2D; bg: string; transparent: boolean; opaque: boolean;
@@ -404,22 +435,25 @@ export class Renderer {
     this.duration = totalDuration(tl);
     this.canvas = createCanvas(this.W, this.H);
     this.ctx = this.canvas.getContext("2d");
-    const at = { ...pairOps<Clip>((c) => parseTime(c.start ?? 0), (c) => parseTime(c.duration ?? 0)), drawn: (c: Clip) => drawn(c, skipText) };
     for (const tr of tl.tracks) {
-      if (tr.hidden || (tr.kind ?? "video") === "audio") continue;
       const of = new Map<Clip, Layer>();
-      for (const c of tr.clips) if (at.drawn(c)) { const L = new Layer(this, tr, c); of.set(c, L); this.layers.push(L); }
-      // a transition plays from the clip pair.ts names: on a free track by time, not by the list's (draw) order
-      tr.clips.forEach((c, i) => { const L = of.get(c), P = L && c.transition ? of.get(playsFrom(tr, i, at)!) : undefined; if (L && P) { L.prev = P; P.next.push(L); } }); // a layer blends only from a layer
+      for (const { clip, start, duration, prev } of visualPlan(tr, skipText)) {
+        const layer = new Layer(this, tr, clip, start, duration);
+        if (prev) { layer.prev = of.get(prev)!; layer.prev.next.push(layer); }
+        of.set(clip, layer);
+        this.layers.push(layer);
+      }
     }
+    this.query = layerQuery(this.layers);
   }
 
 
   /** layers visible at time t */
-  live(t: number) { return this.layers.filter((L) => L.start - 1e-9 <= t && t < L.end - 1e-9); }
+  live(t: number) { return this.query(t); }
   /** start decoding every visible media layer at t in parallel (FFmpeg processes); compounds warm their children */
-  async warm(t: number) {
-    const live = this.live(t).filter((L) => L.type === "video" || L.type === "image" || L.type === "compound");
+  async warm(t: number, active = this.live(t)) {
+    for (const L of active) this.recent.add(L);
+    const live = active.filter((L) => L.type === "video" || L.type === "image" || L.type === "compound");
     if (live.length > 1 || live.some((L) => L.type === "compound")) await Promise.all(live.map((L) => L.warm(t - L.start)));
   }
 
@@ -462,9 +496,13 @@ export class Renderer {
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; ctx.filter = "none";
     if (!this.opaque) ctx.clearRect(0, 0, W, H);
     if (!this.transparent) { ctx.fillStyle = this.bg; ctx.fillRect(0, 0, W, H); }
-    await this.warm(t); // decode visible media in parallel before compositing in order
-    for (const L of this.layers) {
-      if (!(L.start - 1e-9 <= t && t < L.end - 1e-9)) { if (t > L.end + 1) L.close(); this.layerCanvases.delete(L); continue; } // a finished layer keeps no full-size canvas
+    const active = this.live(t);
+    for (const L of this.recent) {
+      if (t < L.start - 1e-9 || t >= L.end - 1e-9) this.layerCanvases.delete(L);
+      if (t > L.end + 1 || t < L.start - 1) { L.close(); this.recent.delete(L); }
+    }
+    await this.warm(t, active);
+    for (const L of active) {
       const c = L.c, tl = t - L.start, { m, overlay, P } = this.mods(L, t);
       let opacity = P("opacity", 1) * m.opacity;
       if (opacity <= 0.001) { if (overlay) this.overlay(overlay); continue; }

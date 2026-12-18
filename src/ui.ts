@@ -3,10 +3,9 @@
 // processes (CLI/MCP) are picked up by polling project.json and pushed to the page over Server-Sent Events.
 import { notice } from "./notice.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, utimesSync, watchFile } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
-import { open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
 import { peaks } from "./analyze.ts";
@@ -22,7 +21,8 @@ import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { conversionStamp } from "./hdr-lut.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { libraryStill } from "./library.ts";
-import { chatFrameName, playName, transcriptName } from "./preview-names.ts";
+import { playSessions } from "./play-session.ts";
+import { chatFrameName, transcriptName } from "./preview-names.ts";
 import { alphaDecoder, MEDIA_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type Timeline, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
@@ -46,12 +46,6 @@ const UPLOAD_MAX_MB = () => {
   if (v?.trim() === "" || !Number.isFinite(n) || n < 0) throw new EditError(`AGENTCUT_UPLOAD_MAX_MB must be a number of MB >= 0, got ${JSON.stringify(v)}`, "bad_value", "e.g. 4096; 0 = no limit");
   return n;
 };
-/** A quick Play's stream: the file its encoder writes, the pages reading it, and the timer that cancels it once nobody does */
-type Stream = { part?: string; readers: number; left?: boolean; timer?: ReturnType<typeof setTimeout> };
-/** a quick Play nobody opened is cancelled after PLAY_UNOPENED_MS; one its last reader left, after PLAY_LEFT_MS, so a Play asked again for the same range
- *  after a Stop and a seek or two joins it (its first frames are written) instead of rendering it anew. At most one such Play goes on unread: a Play of
- *  another range and a new revision cancel it at once. While it goes on it takes CPU from the viewer's pictures (one draft render, at 1/4 scale). */
-const PLAY_UNOPENED_MS = 10_000, PLAY_LEFT_MS = 30_000;
 const STATUS: Record<string, number> = { too_large: 413, conflict: 409, busy: 409, rejected: 409, bad_revision: 400, missing_revision: 400, forbidden: 403, not_found: 404, bad_json: 400, bad_request: 400 };
 const PEAK_RATE = 50;
 /** the longest stretch of a source's sound one listen request plays, seconds */
@@ -75,17 +69,6 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   const root = p.root;
   const clients = new Set<ServerResponse>();
   const runner = new JobRunner();
-  const playing = new Map<string, JobRecord>(); // play output path -> running job
-  // a quick Play streams while it renders: its job id -> the file the encoder writes, and how many pages are reading it (when the last one leaves, the job stops)
-  const streams = new Map<string, Stream>();
-  /** a quick Play nobody reads (its page moved on before it opened the stream, or closed it) is cancelled after this long */
-  const unread = (id: string, s: Stream, ms: number) => {
-    clearTimeout(s.timer);
-    s.timer = setTimeout(() => { if (s.readers === 0 && runner.get(id)?.record.status === "running") runner.cancel(id, "nobody is watching this Play"); }, ms);
-    s.timer.unref?.();
-  };
-  /** cancel the quick Plays every reader left (after a Stop), but keep */
-  const dropLeft = (keep?: string) => { for (const [id, s] of streams) if (s.left && s.readers === 0 && id !== keep) runner.cancel(id, "another Play or a new revision replaced this one"); };
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   let importing: JobRecord | null = null; // the running folder or Drive import: one at a time
@@ -114,6 +97,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   const send = (res: ServerResponse, event: string, data: unknown) => { if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
   const broadcast = (event: string, data: unknown) => { for (const c of clients) send(c, event, data); };
   const fileUrl = (abs: string) => "/files/" + relative(root, abs).split(sep).map(encodeURIComponent).join("/");
+  const plays = playSessions({ p, runner, cacheDir, broadcast, fileUrl, sendFile });
 
   const server = serve(route);
 
@@ -212,7 +196,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (req.method === "GET" && path === "/api/chat") return json(res, 200, { ok: true, ...chatEngine(), session: chat.session ?? null, cli: chat.cli ?? null, ...chatMode(), proposal: pending?.view ?? null, proposal_seq: proposalSeq });
     if (req.method === "GET" && path.startsWith("/media/")) return sendFile(req, res, asset(path.slice("/media/".length)).abs);
     if (req.method === "GET" && path.startsWith("/files/")) return sendFile(req, res, servedFile(path.slice("/files/".length)));
-    if (req.method === "GET" && path.startsWith("/api/play/")) return playStream(req, res, path.slice("/api/play/".length));
+    if (req.method === "GET" && path.startsWith("/api/play/")) return plays.stream(req, res, path.slice("/api/play/".length));
     if (req.method === "GET" && path === "/api/storage") return json(res, 200, { ok: true, ...api.cache.info(root) }); // what the project and the user cache hold; reads only
     if (req.method === "GET" && path === "/api/jobs") return json(res, 200, { ok: true, jobs: runner.list() }); // a page that reconnects catches up on what it missed
     if (req.method === "GET" && path.startsWith("/api/jobs/")) {
@@ -264,7 +248,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         if (!Number.isFinite(t) || t < 0) throw new EditError("t must be a finite non-negative number", "bad_request");
         return json(res, 200, { ok: true, ...(await api.placedAt(root, String(body.id), t)) });
       }
-      if (path === "/api/render") return json(res, 200, { ok: true, ...render(body) });
+      if (path === "/api/render") return json(res, 200, { ok: true, ...(body.play ? plays.start(body) : render(body)) });
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(consentOf(body.allow_download)) });
       // the Media tab's folder and Drive import: the plan (writes nothing), then the import of the files the person kept, as a job
       if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { ...importSource(body), signal: gone.signal })) });
@@ -277,99 +261,23 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     json(res, 404, { ok: false, error: { code: "not_found", message: `${req.method} ${path}` } });
   }
 
-  /** play=true: draft of [start,end) into previews/ui/ (cached per revision, range and the versions of the files it plays) for the viewer; else a normal render into renders/. */
+  /** an export: a normal render into renders/ */
   function render(body: Dict) {
-    const kind = body.play ? "play" : "export";
-    let start = Number(body.start ?? 0), end = body.end === undefined ? undefined : Number(body.end);
-    let out: string | undefined, snapshot: Timeline | undefined;
-    if (body.play) {
-      const saved = p.load();
-      snapshot = structuredClone(saved); // the render draws this one: its name and its pictures are of the same revision whatever commits meanwhile
-      const tl = resolveTimeline(saved), fps = tl.settings.fps, duration = totalDuration(tl);
-      if (!Number.isFinite(start) || start < 0 || (end !== undefined && (!Number.isFinite(end) || end <= start)))
-        throw new EditError("play range must have a finite non-negative start and an end after start", "bad_value");
-      const first = Math.round(start * fps), last = Math.round(Math.min(end ?? duration, duration) * fps);
-      if (last <= first) throw new EditError("play range contains no frames", "empty", "choose a range of at least one frame inside the timeline");
-      start = first / fps; end = last / fps;
-      out = join(cacheDir, playName(p, saved, first, last, body.quick === true));
-    }
-    if (!body.play && body.format !== undefined) { // the export dialog names a format; the file goes in renders/ under the project's name, never a path from the page
+    const start = Number(body.start ?? 0), end = body.end === undefined ? undefined : Number(body.end);
+    let out: string | undefined;
+    if (body.format !== undefined) { // the export dialog names a format; the file goes in renders/ under the project's name, never a path from the page
       if (!RENDER_EXTS.includes(body.format)) throw new EditError(`unknown export format ${JSON.stringify(body.format)}`, "bad_value", `one of ${RENDER_EXTS.join(" ")}`);
       out = p.defaultOutput(body.format, body.draft ? "draft" : "");
     }
-    if (body.play) dropLeft(playing.get(out!)?.id); // a Play of another range or revision: the one every reader left is not kept running beside it
-    if (body.play && existsSync(out!)) {
-      const now = new Date(); utimesSync(out!, now, now);
-      const job = runner.recordDone(kind, { result: { output: out }, url: fileUrl(out!) });
-      broadcast("job", job);
-      return job;
-    }
-    const live = body.play ? playing.get(out!) : undefined;
-    if (live && !runner.get(live.id)?.ctl.signal.aborted) { // same range already rendering: share that job (joined: not the caller's own), unless it is being cancelled
-      const s = streams.get(live.id);
-      if (s && s.readers === 0) { s.left = false; unread(live.id, s, PLAY_UNOPENED_MS); } // asked again after its readers left: the page that asked has as long to open it as a new one
-      return { ...live, joined: true };
-    }
-    // api.render writes to a .part-<pid>- file and renames to `out` only when complete, so the cache check above never serves a half-written file
     let last = 0;
-    const quick = body.play && body.quick === true, stream: Stream = { readers: 0 };
     const managed = runner.start({
-      kind,
-      run: (progress, signal) => api.render(root, {
-        out, start, end, timeline: snapshot, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal,
-        ...(body.play ? (quick ? { scale: 0.25, preview: true, onPart: (f: string) => { stream.part = f; } } : {}) : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
-        progress,
-      }),
+      kind: "export",
+      run: (progress, signal) => api.render(root, { out, start, end, draft: !!body.draft, sheet: true, signal, codec: body.codec, quality: body.quality, subtitles: body.subtitles === true, progress }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
       onDone: (j, r: any) => { j.url = fileUrl(r.output ?? out); j.sheet_url = r.contact_sheet ? fileUrl(r.contact_sheet) : undefined; broadcast("job", j); },
-      onError: (j) => { if (!body.play && out) p.releaseOutput(out); broadcast("job", j); }, // an export that wrote nothing gives back the name it reserved
-      onFinally: (j) => { if (out && playing.get(out) === j) playing.delete(out); clearTimeout(stream.timer); streams.delete(j.id); },
+      onError: (j) => { if (out) p.releaseOutput(out); broadcast("job", j); }, // an export that wrote nothing gives back the name it reserved
     });
-    if (quick) { streams.set(managed.record.id, stream); managed.record.stream = "/api/play/" + managed.record.id; unread(managed.record.id, stream, PLAY_UNOPENED_MS); }
-    if (body.play) playing.set(out!, managed.record);
     return managed.record;
-  }
-
-  /** A quick Play's video while it is rendered: the fragmented MP4 as the encoder writes it, then the rest once the job is done (the committed file is
-   *  the same one, renamed, so the open handle reads on). A failed or cancelled job ends the response early. A finished job is its file. When the last
-   *  page reading a running job goes away (a Stop, a seek, a closed tab) and none comes back within PLAY_LEFT_MS, the job is cancelled; a Play asked
-   *  again for the same range and revision within it joins the job and reads it from its start. */
-  async function playStream(req: IncomingMessage, res: ServerResponse, id: string) {
-    const m = runner.get(id), s = streams.get(id);
-    if (!m || m.record.kind !== "play") throw new EditError("no such play job", "not_found");
-    if (!s) { // over: its file, or its error
-      if (m.record.status !== "done") throw new EditError(`the play job ${m.record.status}`, "not_found");
-      return sendFile(req, res, (m.record.result as Dict).output);
-    }
-    s.readers++; s.left = false;
-    const gone = new AbortController();
-    res.once("close", () => {
-      gone.abort();
-      if (--s.readers === 0) { s.left = true; unread(id, s, PLAY_LEFT_MS); }
-    });
-    // each wait removes its abort listener when it ends: a long read polls every 40 ms and holds none per poll
-    const wait = () => new Promise<void>((ok) => { const end = () => { clearTimeout(t); gone.signal.removeEventListener("abort", end); ok(); }, t = setTimeout(end, 40); gone.signal.addEventListener("abort", end, { once: true }); });
-    // the part file, once it exists. A job that finished first (its part renamed to the cached file, even between the check and the open) serves that file: the same bytes
-    let fh: Awaited<ReturnType<typeof open>> | undefined;
-    while (!fh) {
-      if (gone.signal.aborted) return void res.destroy();
-      if (m.record.status === "done") return sendFile(req, res, (m.record.result as Dict).output);
-      if (m.record.status !== "running") return void res.destroy();
-      if (s.part) fh = await open(s.part, "r").catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
-      if (!fh) await wait();
-    }
-    try {
-      res.writeHead(200, { "content-type": "video/mp4", "cache-control": "no-store", "content-security-policy": "sandbox; frame-ancestors 'none'" });
-      const buf = Buffer.alloc(1 << 18);
-      for (let pos = 0; !gone.signal.aborted;) {
-        const over = m.record.status !== "running"; // read before the bytes: every byte written before the job ended is read below
-        const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
-        // a full socket: wait for it to drain, or for the page to go (gone: also when it went before this wait began, so the handle is always closed below)
-        if (bytesRead > 0) { pos += bytesRead; if (!res.write(buf.subarray(0, bytesRead)) && !gone.signal.aborted) await new Promise<void>((ok) => { const go = () => { res.off("drain", go); gone.signal.removeEventListener("abort", go); ok(); }; res.on("drain", go); gone.signal.addEventListener("abort", go); }); continue; }
-        if (over) { if (m.record.status === "done") res.end(); else res.destroy(); return; }
-        await wait();
-      }
-    } finally { await fh.close(); }
   }
 
   /** the page's download consent: the names of the models its dialog showed (each was clicked through), or none. Only those may be fetched: a missing model
@@ -712,7 +620,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     pushing = pushing.then(async () => {
       try {
         const s = await state();
-        if (s.revision !== lastRev) { lastRev = s.revision; broadcast("state", s); dropLeft(); } // a left Play shows a revision nobody will play again
+        if (s.revision !== lastRev) { lastRev = s.revision; broadcast("state", s); plays.dropLeft(); } // a left Play shows a revision nobody will play again
         if (pending && s.revision !== pending.revision) expire(`the project changed (revision ${s.revision}) while the edit waited`);
       }
       catch (e: any) { broadcast("error", errJson(e)); }

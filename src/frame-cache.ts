@@ -4,7 +4,10 @@ import { fileStamps, timelineStamps } from "./file-stamp.ts";
 import { frameStore } from "./frame-store.ts";
 import { clearReadCost } from "./media.ts";
 import { frameTime, resolve, totalDuration } from "./layout.ts";
-import { clone } from "./schema.ts";
+import { allClips, clone } from "./schema.ts";
+
+/** the prepared outputs (`_matte`, `_stem`) a drawable timeline adds to the files its saved timeline names */
+const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._stem].filter((x): x is string => typeof x === "string"));
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
@@ -72,7 +75,7 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
   o.signal?.throwIfAborted();
   const { p, tl, scale, light, guides, format, drawable, renderMod } = o;
-  const validFp = `${JSON.stringify(tl)}\n${timelineStamps(p, tl)}`;
+  const stamps = timelineStamps(p, tl), validFp = `${JSON.stringify(tl)}\n${stamps}`;
   const key = `${p.root}|${scale}|${light ? "light" : "exact"}`;
   const candidate = frameCache.get(key);
   const known = candidate?.validFp === validFp ? candidate.T : undefined;
@@ -83,7 +86,8 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   const { Renderer, encodeStill } = await renderMod();
   o.signal?.throwIfAborted();
   const dt = drawable(p, tl);
-  const fp = `${JSON.stringify(dt)}\n${fileStamps(dt)}`;
+  // the drawable timeline adds only prepared outputs (mattes, stems) to the files the saved one names: stamped here, the rest is `stamps`
+  const fp = `${JSON.stringify(dt)}\n${stamps}\n${fileStamps(preparedFiles(dt))}`;
   let entry = frameCache.get(key);
   if (entry && entry.fp !== fp) {
     retireFrameEntry(key, entry);
@@ -115,7 +119,6 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     }
     try {
       const canvas = await cur.r.frame(tt, guides);
-      for (const L of cur.r.layers) if (tt < L.start - 1 || tt > L.end + 1) L.close();
       return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format) };
     } catch (e) {
       if (!cur.failed) {

@@ -14,6 +14,47 @@ const { frameStore } = await import("../src/frame-store.ts");
 const t0 = performance.now();
 const W = 160, H = 120;
 
+{
+  const { newTimeline } = await import("../src/schema.ts"), { Project } = await import("../src/project.ts");
+  const { playNamer } = await import("../src/preview-names.ts");
+  const tl = newTimeline(W, H), tr = tl.tracks.find((t) => t.id === "text")!;
+  tr.clips = [
+    { type: "text", id: "behind", start: 0, duration: 2.1, text: "A" },
+    { type: "text", id: "top", start: 1, duration: 1.1, text: "B" },
+    { type: "text", id: "in", start: 2, duration: 3, text: "C", transition: { type: "crossfade", duration: 1 } },
+  ];
+  const path = join(tmp, "partners");
+  api.create(path, { width: W, height: H });
+  const name = () => playNamer(new Project(path), tl)(69, 90, true);
+  const before = name();
+  tr.clips[0].text = "not the partner";
+  check("only the actual partner of an incoming transition keeps an earlier title in the range", name() === before);
+  tr.clips[1].duration = 0.9;
+  check("a different partner invalidates that range", name() !== before);
+}
+
+{
+  const { Renderer } = await import("../src/render.ts"), { newTimeline } = await import("../src/schema.ts");
+  const tl = newTimeline(W, H);
+  tl.tracks[1].clips = Array.from({ length: 2048 }, (_, i) => ({ type: "color", id: "layer" + i, color: "red", start: (i * 151) % 2048, duration: i % 83 ? 2 : 500 }));
+  const r = new Renderer(tl, 1, false, false, true);
+  let visits = 0;
+  const order = r.layers.map((l) => {
+    const { start, end } = l;
+    Object.defineProperty(l, "start", { get() { visits++; return start; } });
+    return { start, end, l };
+  });
+  try {
+    for (const t of [723, 0, 1.9999999999, 2050, 507, 723]) {
+      const expected = order.filter((x) => x.start - 1e-9 <= t && t < x.end - 1e-9);
+      const live = r.live(t);
+      check("overlap query preserves draw order at " + t, live.length === expected.length && live.every((l, i) => l === expected[i].l));
+      await r.frame(t);
+    }
+    check("sparse frame queries and retirement skip unrelated layers", visits < order.length, { visits });
+  } finally { await r.close(); }
+}
+
 const clip = join(tmp, "noisy.mp4");
 const mk = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=2,noise=alls=40:allf=t+u:all_seed=7`, "-pix_fmt", "yuv420p", "-g", "15", clip], { encoding: "utf8" });
 if (mk.status) { console.error(mk.stderr); process.exit(1); }

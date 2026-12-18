@@ -1,6 +1,7 @@
 // Timeline layout resolution: magnetic tracks, connected clips (attach_to), computed lengths (match_duration, until_end, end_at),
 // free-track draw order, and played-cut mapping for transcription.
-import { pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
+import { drawn } from "./clip-types.ts";
+import { playsFrom, pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { type Anim, EditError, normAnim, parseTime } from "./parse.ts";
 import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track } from "./schema.ts";
@@ -170,6 +171,17 @@ export function unfollow(clips: Iterable<Clip>, gone: (id: string) => boolean): 
 
 /** pair.ts with resolved clip times */
 export const PAIR = pairOps<Clip>(clipStart, clipDur);
+
+/** Draw order and actual transition edges of a resolved track. Resources belong to the consumer. */
+export function* visualPlan(tr: Track, skipText = false) {
+  if (tr.hidden || tr.kind === "audio") return;
+  const at = skipText ? { ...PAIR, drawn: (c: Clip) => drawn(c, true) } : PAIR;
+  for (const [i, clip] of tr.clips.entries()) {
+    if (!at.drawn(clip)) continue;
+    const prev = clip.transition ? playsFrom(tr, i, at) : null;
+    yield { clip, start: clipStart(clip), duration: clipDur(clip), prev: prev && at.drawn(prev) ? prev : null } as const;
+  }
+}
 
 export function reposition(tr: Track, c: Clip) {
   if (tr.magnetic) return;

@@ -6,7 +6,7 @@ import { PREVIEW_MIX } from "./audio.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { PREVIEW_ENCODE } from "./formats.ts";
 import { conversionStamp } from "./hdr-lut.ts";
-import { clipEnd, clipStart, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
+import { clipEnd, clipStart, visualPlan, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
 import type { Project } from "./project.ts";
 import { PROXY_LONG_SIDE } from "./proxy.ts";
 import { VERSION } from "./version.ts";
@@ -18,10 +18,10 @@ const QUICK_KEY = createHash("sha1").update(JSON.stringify({ scale: 0.25, mix: P
 export const playHash = (p: Project, tl: Timeline) => createHash("sha1").update(`${timelineStamps(p, tl)}\n${conversionStamp(tl.assets)}`).digest("hex").slice(0, 12);
 
 /** The text clips a Play can never show, found once per timeline: a top-level text clip on a track that is not magnetic and that no string of the resolved timeline `r` but its own id names (no clip attaches to it,
- *  matches or ends at it; no "track#n" reference can count it: start and duration are final in `r`, whatever attach_to, match_duration, until_end or end_at made them), and that shares no time (within a frame)
- *  with a clip of its track that has a transition (such a clip may be that transition's partner, pair.ts playsFrom: nothing names it). Of these, a range leaves out the ones ending a frame or more before it or
+ *  matches or ends at it; no "track#n" reference can count it: start and duration are final in `r`, whatever attach_to, match_duration, until_end or end_at made them), and that is not
+ *  a transition partner (an implicit dependency). Of these, a range leaves out the ones ending a frame or more before it or
  *  starting a frame or more after it. Nothing else is left out: a clip that might reach the range, or that another clip follows, stays in the name, so the answer for any doubt is a new name. */
-function candidates(r: Timeline, m: number) {
+function candidates(r: Timeline) {
   const named = new Map<string, number>();
   const walk = (x: unknown) => {
     if (typeof x === "string") named.set(x, (named.get(x) ?? 0) + 1);
@@ -32,8 +32,9 @@ function candidates(r: Timeline, m: number) {
   const tracks = new Set([...named.keys()].flatMap((s) => { const i = s.lastIndexOf("#"); return i > 0 && /^-?\d+$/.test(s.slice(i + 1)) ? [s.slice(0, i)] : []; }));
   return r.tracks.map((t) => {
     const free = !t.magnetic && !tracks.has(t.id);
-    const moving = free ? t.clips.filter((x) => x.transition) : [];
-    const lone = (c: Clip) => free && c.type === "text" && (named.get(c.id) ?? 0) === 1 && !moving.some((x) => x !== c && clipStart(x) < clipEnd(c) + m && clipEnd(x) > clipStart(c) - m);
+    const partners = new Set<Clip>();
+    if (free && t.clips.some((c) => c.transition)) for (const { prev } of visualPlan(t)) if (prev) partners.add(prev);
+    const lone = (c: Clip) => free && c.type === "text" && (named.get(c.id) ?? 0) === 1 && !partners.has(c);
     return t.clips.map((c) => (lone(c) ? ([clipStart(c), clipEnd(c)] as [number, number]) : null));
   });
 }
@@ -42,17 +43,23 @@ function candidates(r: Timeline, m: number) {
  *  through (a source replaced in place is another name, and neither the cached file nor the running job of the old one is used for it), and a digest of the resolved timeline as that range sees it: every
  *  clip, setting, asset and the duration, but not the revision and not the text clips `candidates` leaves out of this range. So an edit the range cannot show (a title far off, another revision of the same picture and sound) keeps the name,
  *  an undo that restores the content gets the old file back, and any edit that could change a frame or a sample of the range is another name.
- *  The timeline is walked and serialized once (each clip is its own string): a name hashes those strings, so it costs the clips it keeps, not a new serialization of the timeline. */
+ *  The timeline is walked, serialized and hashed once: the clips every range keeps are one digest, so a name costs a pass over the range-dependent titles and the digests of the ones it keeps. */
 export function playNamer(p: Project, tl: Timeline) {
   const r = resolve(clone(tl)), files = playHash(p, tl), T = totalDuration(r), fps = Number(r.settings.fps), m = 1 / fps;
-  const cand = candidates(r, m);
-  const head = JSON.stringify({ ...r, revision: undefined, tracks: undefined }), tracks = r.tracks.map((t) => ({ head: JSON.stringify({ ...t, clips: undefined }), clips: t.clips.map((c) => JSON.stringify(c)) }));
-  return (first: number, last: number, quick: boolean) => {
-    const t0 = first / fps, t1 = last / fps, h = createHash("sha1").update(`${files}\n${T}\n${head}`);
-    tracks.forEach((t, i) => {
-      h.update(`\n${t.head}`);
-      t.clips.forEach((c, j) => { const w = cand[i][j]; if (!w || !(w[1] <= t0 - m || w[0] >= t1 + m)) h.update(`,${c}`); });
+  const cand = candidates(r), fixed = createHash("sha1").update(`${files}\n${T}\n${JSON.stringify({ ...r, revision: undefined, tracks: undefined })}`);
+  const optional: { at: string; from: number; to: number; digest: string }[] = [];
+  r.tracks.forEach((t, i) => {
+    fixed.update(`\n${JSON.stringify({ ...t, clips: undefined })}`);
+    t.clips.forEach((c, j) => {
+      const s = JSON.stringify(c), w = cand[i][j];
+      if (w) { optional.push({ at: `${i}:${j}`, from: w[0], to: w[1], digest: createHash("sha1").update(s).digest("hex") }); fixed.update(`,?${i}:${j}`); }
+      else fixed.update(`,${s}`);
     });
+  });
+  const base = fixed.digest("hex");
+  return (first: number, last: number, quick: boolean) => {
+    const t0 = first / fps, t1 = last / fps, h = createHash("sha1").update(base);
+    for (const o of optional) if (!(o.to <= t0 - m || o.from >= t1 + m)) h.update(`\n${o.at}:${o.digest}`);
     return `play-${h.digest("hex").slice(0, 16)}-f${first}-${last}${quick ? `-quick-${QUICK_KEY}` : ""}.mp4`;
   };
 }

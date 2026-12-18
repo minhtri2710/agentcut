@@ -866,6 +866,8 @@ process.env.AGENTCUT_UV = fake;
 await applyLatest(dir, [{ op: "remove_background", id: vid.id }]);
 const np = await jget("/api/frame?t=0.5&scale=0.25");
 check("frame of an unprepared project -> 422 not_prepared with hint", np.status === 422 && np.j.error.code === "not_prepared" && /prepare/.test(np.j.error.hint), np);
+const npFar = await jget("/api/frame?t=9999&scale=0.25");
+check("a time outside an unprepared timeline is refused for the time first, as an uncached frame is", npFar.j.error?.code !== "not_prepared", npFar);
 check("page offers the Prepare action for not_prepared", pageJs.body.toString().includes("/api/prepare"));
 const pj = (await jget("/api/prepare", { method: "POST", body: {} })).j;
 const pj2 = (await jget("/api/prepare", { method: "POST", body: {} })).j;
