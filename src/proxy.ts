@@ -1,4 +1,4 @@
-// Interactive source proxies: a small copy of a large source (long side PROXY_LONG_SIDE, YUV 4:4:4, H.264 CRF 16, a keyframe every 6 frames, no B-frames)
+// Interactive source proxies: a small copy of a large source (long side PROXY_LONG_SIDE, YUV 4:4:4, H.264 CRF 16, a keyframe every 6 frames, no B-frames; an HDR one converted to BT.709)
 // that keeps every frame's own timestamp, so a slot shows the same source frame from it as from the source (media.ts FrameSource). It is built in the
 // background the first time an interactive read (a quick Play, a drag) asks for the source, one build at a time, in the user cache (never the project),
 // which AGENTCUT_PROXY_MAX_MB bounds (oldest used first out; 0: no proxies). A proxy an open read holds (in any AgentCut process: holds.ts) is never removed.
@@ -25,7 +25,9 @@ const proxyDir = () => join(userCache(), "proxies");
 
 /** A source to proxy: its file, its picture size (after rotation, as probed) and length, the matrix it is read with (tagged on the proxy, which is too small for the
  *  HD rule to name it), the FFmpeg that reads it (another may decode other pixels), and whether its build may decode with VideoToolbox. */
-export interface ProxySource { path: string; w: number; h: number; seconds?: number; matrix: string; version: string; hw: () => Promise<boolean> }
+export interface ProxySource { path: string; w: number; h: number; seconds?: number; matrix: string; version: string; hw: () => Promise<boolean>;
+  /** an HDR source's conversion to BT.709 (media.ts conversionChain, its LUT file named by its content): applied after the resize, the proxy is BT.709 and read as such */
+  conversion?: string[] }
 
 /** The proxy's picture size: the long side PROXY_LONG_SIDE, the aspect kept, even sides. */
 export function proxySize(w: number, h: number): [number, number] {
@@ -42,7 +44,7 @@ export function proxyFor(s: ProxySource): string | null {
   if (!(maxBytes() > 0) || !(s.seconds! > 0 && s.seconds! <= PROXY_MAX_SECONDS)) return null;
   const st = statSync(s.path, { bigint: true, throwIfNoEntry: false });
   if (!st?.isFile()) return null;
-  const file = join(proxyDir(), `${createHash("sha1").update(JSON.stringify([s.path, stampOf(st), s.version, s.matrix, ENCODE, PROXY_LONG_SIDE])).digest("hex")}.mp4`);
+  const file = join(proxyDir(), `${createHash("sha1").update(JSON.stringify([s.path, stampOf(st), s.version, s.matrix, ENCODE, PROXY_LONG_SIDE, ...(s.conversion ? [s.conversion] : [])])).digest("hex")}.mp4`);
   if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
     try { const now = new Date(); utimesSync(file, now, now); } catch { /* the cap may count it older: no harm */ }
     holdFile(file); // a later seek opens it again
@@ -62,7 +64,8 @@ function build(s: ProxySource, file: string) {
       const hw = await s.hw(), part = tmpSibling(file), [w, h] = proxySize(s.w, s.h);
       if (stopped) return;
       const ch = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...(hw ? ["-hwaccel", "videotoolbox"] : []), "-copyts", "-protocol_whitelist", "file", "-i", s.path,
-        "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", `setparams=colorspace=${s.matrix},scale=${w}:${h}:flags=bicubic,format=yuv444p`, ...ENCODE,
+        "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", [`setparams=colorspace=${s.matrix}`, `scale=${w}:${h}:flags=bicubic`, ...(s.conversion ? [...s.conversion, "scale=out_color_matrix=bt709:out_range=tv", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"] : []), "format=yuv444p"].join(","), ...ENCODE,
+        ...(s.conversion ? ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"] : []),
         "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "mp4", part], { stdio: ["ignore", "ignore", "ignore"] });
       kill = () => terminate(ch);
       try { setPriority(ch.pid!, 10); } catch { /* not allowed here: it runs at the normal priority */ }

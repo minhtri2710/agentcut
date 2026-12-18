@@ -552,17 +552,20 @@ export class FrameSource {
     const cw = Math.max(2, Math.round(o.srcW * (1 - cl - cr))), ch = Math.max(2, Math.round(o.srcH * (1 - ct - cb)));
     // the picture is tagged with the matrix it is read with first (the asset's own name, else bt2020nc for an untagged one converted from BT.2020, else bt709 for an untagged HD one), so every conversion after it (a filter's own `format=rgba` included) uses that matrix;
     // PQ, HLG and BT.2020 primaries are then converted to BT.709 (conversionChain; PQ and HLG through their LUT in the user cache), before crop, the clip's filters and the grade
-    const convert = o.kind === "video" ? conversionFor(o.facts!.color_primaries, o.facts!.color_transfer) : undefined, matrix = o.kind === "video" ? matrixFor(o.facts!.color_space, o.srcW, o.srcH, convert, o.facts!.pix_fmt) : undefined;
-    const conversion = convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : [];
+    let convert = o.kind === "video" ? conversionFor(o.facts!.color_primaries, o.facts!.color_transfer) : undefined, matrix = o.kind === "video" ? matrixFor(o.facts!.color_space, o.srcW, o.srcH, convert, o.facts!.pix_fmt) : undefined;
+    let conversion = convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : [];
     const vf: string[] = matrix ? [`setparams=colorspace=${matrix}`] : [];
     const grade = gradeChain(o.color);
     const fb = fitBox(cw, ch, Math.max(1, Math.round(o.box[0])), Math.max(1, Math.round(o.box[1])), o.fit);
-    // an interactive read of a large SDR source whose picture is no larger than the proxy gives reads the proxy when it is ready (proxy.ts); the geometry stays the source's,
-    // only the crop is taken in the proxy's pixels. Not for a picture a size-dependent filter, an alpha or a conversion shapes, which the exact source keeps
+    // an interactive read of a large source whose picture is no larger than the proxy gives reads the proxy when it is ready (proxy.ts); the geometry stays the source's,
+    // only the crop is taken in the proxy's pixels. Not for a picture a size-dependent filter or an alpha shapes, which the exact source keeps. An HDR source's proxy holds
+    // its conversion to BT.709 (made after the resize, as an interactive read of the source converts), from the size its codec is hardware-decoded at: its GOP is the seek's cost
     const [pw, ph] = proxySize(o.srcW, o.srcH);
-    this.proxy = o.interactive && o.kind === "video" && matrix && !convert && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS && o.srcW * o.srcH >= HW_DECODE_MIN
+    this.proxy = o.interactive && o.kind === "video" && matrix && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS
+      && (convert ? hwDecodes(o.codec, o.srcW, o.srcH) : o.srcW * o.srcH >= HW_DECODE_MIN)
       && fb.w <= (cw * pw) / o.srcW + 1 && fb.h <= (ch * ph) / o.srcH + 1
-      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)) }) : null;
+      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}) }) : null;
+    if (this.proxy && convert) { vf[0] = "setparams=colorspace=bt709"; convert = undefined; conversion = []; } // the proxy is BT.709: read as an SDR source
     if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
     const [iw, ih] = this.proxy ? [pw, ph] : [o.srcW, o.srcH], [icw, ich] = this.proxy ? [Math.max(2, Math.round(pw * (1 - cl - cr))), Math.max(2, Math.round(ph * (1 - ct - cb)))] : [cw, ch];
     const late = colourAfterResize(o, convert, grade, icw * ich, fb.w * fb.h);

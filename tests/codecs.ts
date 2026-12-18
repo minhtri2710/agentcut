@@ -1584,15 +1584,15 @@ console.log("an interactive read of a large source reads its proxy once it is bu
   check("  a cropped and a rotated source are drawn from the proxy where the exact read draws them (mean difference under 4 of 255)", Object.values(geo).every((v) => v < 4), geo);
   const kept = [
     ["an alpha source", { alpha: true }], ["a clip filter", { filters: [{ type: "blur", radius: 4 }] }], ["a matte", { facts: MATTE_FACTS }],
-    ["HDR converted", { facts: { ...(await api.probe(files.cfr)), color_primaries: "bt2020", color_transfer: "smpte2084" } }], ["a picture larger than the proxy", { box: [1280, 720] }],
+    ["a picture larger than the proxy", { box: [1280, 720] }],
     ["a small source", { srcW: 1280, srcH: 720 }], [`a picture longer than ${PROXY_MAX_SECONDS} s`, { srcDuration: PROXY_MAX_SECONDS + 1 }],
   ] as const;
   const used: string[] = [];
   for (const [label, o] of kept) if ((await keyOf(files.cfr, { ...o, interactive: true })) !== null) used.push(label);
-  check("  an alpha source, a clip filter, a matte, an HDR conversion, a picture larger than the proxy, a small source and a long one are read from the source", used.length === 0 && !proxyBuilding(), used);
+  check("  an alpha source, a clip filter, a matte, a picture larger than the proxy, a small source and a long one are read from the source", used.length === 0 && !proxyBuilding(), used);
 
-  // real codecs, not stand-in facts: an HEVC and a ProRes 422 source are proxied and show the exact read's frame at every slot; a real PQ HEVC (converted
-  // to BT.709) and a ProRes 4444 with alpha are read from the source
+  // real codecs, not stand-in facts: an HEVC and a ProRes 422 source are proxied and show the exact read's frame at every slot; a real PQ HEVC is proxied
+  // with its conversion to BT.709 applied, and a ProRes 4444 with alpha is read from the source
   const enc = (name: string, args: string[]) => { const f = join(m, name); ff("-i", files.cfr, ...args, f); return f; };
   const real = { hevc: enc("big-hevc.mp4", ["-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]),
     prores: enc("big-prores.mov", ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"]) };
@@ -1606,15 +1606,37 @@ console.log("an interactive read of a large source reads its proxy once it is bu
   const pq = enc("big-pq.mp4", ["-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le"]);
   const alphaSrc = join(m, "big-alpha.mov");
   ff("-f", "lavfi", "-i", "color=c=red@0.5:s=2560x1440:r=30:d=0.5,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", alphaSrc);
-  const notProxied: Record<string, unknown> = {};
-  for (const [name, path] of [["PQ HEVC", pq], ["ProRes 4444 alpha", alphaSrc]] as const) {
-    const f = await api.probe(path);
-    const key = await keyOf(path, { interactive: true }), building = proxyBuilding();
-    notProxied[name] = { transfer: f.color_transfer, alpha: f.alpha, key, building: !!building };
+  {
+    const f = await api.probe(alphaSrc);
+    const key = await keyOf(alphaSrc, { interactive: true }), building = proxyBuilding();
     await building; // a wrong build would leave a file for the rows after this one to count
+    check("  a ProRes 4444 with alpha is read from the source: no proxy used or built", f.alpha === true && key === null && !building, { alpha: f.alpha, key, building: !!building });
   }
-  check("  a real PQ HEVC and a ProRes 4444 with alpha are read from the source: no proxy used or built",
-    Object.values(notProxied).every((v: any) => v.key === null && !v.building) && (notProxied["PQ HEVC"] as any).transfer === "smpte2084" && (notProxied["ProRes 4444 alpha"] as any).alpha === true, notProxied);
+  {
+    const pf = await api.probe(pq);
+    if ((await keyOf(pq, { interactive: true })) === null) await proxyBuilding();
+    const pqKey = await keyOf(pq, { interactive: true });
+    const hlg = { facts: { ...pf, color_transfer: "arib-std-b67" } };
+    if ((await keyOf(pq, { ...hlg, interactive: true })) === null) await proxyBuilding();
+    const hlgKey = await keyOf(pq, { ...hlg, interactive: true });
+    const read = async (q: Record<string, unknown>) => { const s = await src(pq, q); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
+    const [a, b] = [await read({}), await read({ interactive: true })];
+    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
+    const row = { transfer: pf.color_transfer, pqKey, hlgKey, exactKey: await keyOf(pq), diff: a.length === b.length ? d / (a.length * 0.75) : Infinity };
+    check("  a real PQ HEVC: an interactive read draws from a proxy converted to BT.709 (mean difference to the exact read under 4 of 255), another conversion is another proxy, the exact read opens none",
+      row.transfer === "smpte2084" && row.pqKey !== null && row.hlgKey !== null && row.pqKey !== row.hlgKey && row.exactKey === null && row.diff < 4, row);
+  }
+  { // a coloured 1080p PQ HEVC (smaller than an SDR source is proxied at, the size HEVC is hardware-decoded from): proxied, its colours within 4 of 255 of the exact read's
+    const hd = join(m, "hd-pq.mp4");
+    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=0.5", "-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le", hd);
+    if ((await keyOf(hd, { interactive: true })) === null) await proxyBuilding();
+    const read = async (q: Record<string, unknown>) => { const s = await src(hd, q); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
+    const [a, b] = [await read({}), await read({ interactive: true })];
+    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
+    const row = { key: await keyOf(hd, { interactive: true }), h264: await keyOf(hd, { interactive: true, codec: "h264" }), diff: a.length === b.length ? d / (a.length * 0.75) : Infinity };
+    check("  a coloured 1080p PQ HEVC is read from its converted proxy (colours within 4 of 255 of the exact read); a 1080p converted source of another codec is not proxied",
+      row.key !== null && row.h264 === null && row.diff < 4, row);
+  }
 
   // a source rewritten in place (its path, size, mtime and inode kept): the proxy of its old bytes is not read for it, and a new one shows its new frames
   const swapped = big("big-swap.mp4"), next = readFileSync(big("big-swap-next.mp4", [], ",negate")), sec = Math.floor(Date.now() / 1000) - 60;
