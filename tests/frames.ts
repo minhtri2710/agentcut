@@ -637,6 +637,80 @@ console.log("what the chat's frame note names: the clips a region covers as draw
   } finally { await RQ.close(); }
 }
 
+console.log("retained frames: random access reuses decoded slots without a new decoder, within a byte cap");
+{
+  const { frameStore } = await import("../src/frame-store.ts");
+  const starts = { n: 0 }, orig = (FrameSource.prototype as any).spawnAt;
+  (FrameSource.prototype as any).spawnAt = function (this: unknown, ...a: unknown[]) { starts.n++; return orig.apply(this, a); };
+  const keep = (file: string, r: number, srcIn: number, o: Opts & { box?: [number, number] } = {}) => source(file, r, srcIn, { retain: true, ...o } as Opts);
+  try {
+    frameStore.clear();
+    const s = await keep(v24.plain, 30, 0.1), at = async (k: number) => read(s, k, 30);
+    for (let k = 0; k <= 40; k++) await at(k);
+    starts.n = 0;
+    const back = [] as number[];
+    for (const k of [38, 12, 33, 3, 40, 21, 21, 0]) back.push(await at(k));
+    check("seeks back and forth over frames the source already decoded start no decoder", starts.n === 0, { starts: starts.n });
+    check("  and show the frames the rule names", back.every((n, i) => n === rule(v24.plain, 0.1, 30, [38, 12, 33, 3, 40, 21, 21, 0][i])), back);
+    s.close();
+    starts.n = 0;
+    const t = await keep(v24.plain, 30, 0.1), again = [await read(t, 30, 30), await read(t, 7, 30)];
+    check("a new source of the same file, in-point and filter chain finds them too: no decoder", starts.n === 0 && again[0] === rule(v24.plain, 0.1, 30, 30) && again[1] === rule(v24.plain, 0.1, 30, 7), { starts: starts.n, again });
+    t.close();
+    const u = await keep(v24.plain, 30, 0.1 + 0.4 / 30);
+    starts.n = 0;
+    const phase = await read(u, 30, 30);
+    check("another in-point (another slot grid) does not share them", starts.n === 1 && phase === rule(v24.plain, 0.1 + 0.4 / 30, 30, 30), { starts: starts.n, phase });
+    u.close();
+    const small = await keep(v24.plain, 30, 0.1, { box: [80, 60] } as any), px = await small.readAt(30 / 30);
+    check("another size of the same file is another picture, not a shared one", px.length === 80 * 60 * 4, px.length);
+    small.close();
+    const plain = await source(v24.plain, 30, 0.1);
+    starts.n = 0;
+    await read(plain, 12, 30); await read(plain, 3, 30);
+    check("a source that did not ask to retain neither reads nor leaves frames", starts.n === 2, starts.n);
+    plain.close();
+    // arbitrary seek order over several containers, compared with the rule
+    const bad: string[] = [];
+    for (const [name, file, r, srcIn] of [["nz25", nz25, 24, 1.02], ["mkv24", mkv24, 30, 0.37], ["ts closed", tsc, 25, 0.5], ["ts open late", tsoLate, 25, 1.2], ["ntsc30", ntsc30, 30, 16.3], ["op25", op25, 30, 0.9]] as const) {
+      frameStore.clear();
+      const x = await keep(file, r, srcIn);
+      let seed = 11; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+      const order = Array.from({ length: 24 }, () => Math.floor(rnd() * 60));
+      for (const k of [...order, ...order.slice().reverse()]) { const got = await read(x, k, r), want = rule(file, srcIn, r, k); if (got !== want) bad.push(`${name} k=${k}: ${got} rule ${want}`); }
+      x.close();
+    }
+    check("random seek order, repeated and reversed, shows the rule's frame (mp4, mkv, ts, open GOP, late start, 29.97)", bad.length === 0, bad.slice(0, 6));
+    const flipped = await keep(v24.plain, 30, 0, { reverse: true, segLen: 1 }), loops = await keep(loop2k, 25, 0, { loop: true });
+    const rv = [] as number[]; for (let k = 0; k < 30; k++) rv.push(await read(flipped, k, 30));
+    const lp = [] as number[]; for (const k of [60, 3, 55, 3]) lp.push(await read(loops, k, 25));
+    check("reverse and loop clips keep their own reads: the rule's frames", rv.every((n, i) => n === rule(v24.plain, 0, 30, 29 - i)) && lp[1] === lp[3] && lp[0] === rule(loop2k, 0, 25, 60, 2) && lp[1] === rule(loop2k, 0, 25, 3, 2), { rv, lp });
+    flipped.close(); loops.close();
+    // the cap
+    frameStore.clear();
+    const cap = frameStore.capBytes; frameStore.capBytes = W * H * 4 * 5;
+    const c = await keep(v24.plain, 30, 0);
+    for (let k = 0; k < 30; k++) await read(c, k, 30);
+    check("the store never holds more than its cap (5 frames here), the newest kept", frameStore.bytes <= frameStore.capBytes && frameStore.bytes > 0, { bytes: frameStore.bytes, cap: frameStore.capBytes });
+    starts.n = 0; await read(c, 29, 30); await read(c, 27, 30);
+    check("  the newest frames still answer a seek back with no decoder", starts.n === 0, starts.n);
+    starts.n = 0; await read(c, 2, 30);
+    check("  a frame it let go of is decoded again", starts.n === 1, starts.n);
+    frameStore.capBytes = cap; c.close();
+    // a file replaced at the same path
+    const rep = join(m, "replaced.mp4"), fs = await import("node:fs");
+    fs.copyFileSync(v24.plain, rep);
+    frameStore.clear();
+    const a1 = await keep(rep, 30, 0), before = await read(a1, 20, 30); a1.close();
+    fs.copyFileSync(v25.plain, rep);
+    const a2 = await keep(rep, 30, 0), after = await read(a2, 20, 30); a2.close();
+    check("a file replaced at its path is not answered from the frames of the one before", before === rule(v24.plain, 0, 30, 20) && after === rule(v25.plain, 0, 30, 20) && before !== after, { before, after });
+    // teardown
+    await api.closeFrameCache();
+    check("closing the frame cache releases every retained frame", frameStore.bytes === 0 && frameStore.size === 0, { bytes: frameStore.bytes });
+  } finally { (FrameSource.prototype as any).spawnAt = orig; frameStore.clear(); }
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

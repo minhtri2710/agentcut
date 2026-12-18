@@ -115,7 +115,7 @@ export class Layer {
         path: mt ? mt.path : a.path, kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps: a.fps,
         srcIn: parseTime(c.in ?? 0), segLen: this.dur * speed,
         rate: this.ramp ? (a.fps || r.fps) : r.fps / speed,
-        fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan, interactive: r.interactive,
+        fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan, interactive: r.interactive, retain: r.retain,
         loop: isOn(c, "loop"), srcDuration: sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
         ...(mt ? { facts: MATTE_FACTS } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts, streamGroup: a.stream_group }),
       });
@@ -129,7 +129,7 @@ export class Layer {
       if (this.r.closed) throw new Error("renderer closed: no nested renderer starts after close()");
       const r = this.r, { effects, ...st } = r.tl.settings;
       const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null },
-        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText, r.interactive);
+        assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText, r.interactive, r.retain);
       this.child = ch;
     }
     return this.child;
@@ -374,8 +374,9 @@ export class Renderer {
   private layerCanvases = new Map<Layer, Canvas>();
   /** skipText: text and captions clips get no layer (the black-frame scan judges the picture under them). Layout is still resolved on the whole timeline.
    *  A skipped clip ends its track's run like a gap, so the clip after it has no transition partner: the scan shows that clip alone, with no blend.
+   *  retain: the editor's cached frame Renderer (frame-cache.ts): its sources keep their decoded frames in the frame store, so a seek back needs no new decoder (frame-store.ts).
    *  interactive: the pictures are a quick Play's or a drag's, not exact ones: a source may be converted and graded after it is made smaller (media.ts colourAfterResize). */
-  constructor(public tl: Timeline, scale = 1, public readonly skipText = false, public readonly interactive = false) {
+  constructor(public tl: Timeline, scale = 1, public readonly skipText = false, public readonly interactive = false, public readonly retain = false) {
     resolve(tl);
     const st = tl.settings;
     this.W0 = st.width; this.H0 = st.height;

@@ -377,7 +377,7 @@ async function measureFixture(fx: Fixture) {
       step("seek");
       const seeks: number[] = [];
       for (let i = 0; i < atLeast(20); i++) seeks.push(await seekAt(rb.view0 + span() * ((i * 0.37) % 1), rb.y));
-      res.seekClick = stat(seeks);
+      res.seekClick = { ...stat(seeks), raw: seeks.map((x) => +x.toFixed(1)), loadAvgDuring: loadavg().map((x) => +x.toFixed(2)) }; // the samples, so a tail is told from a shift, and the load as the seeks ended (a matched run compares both trees under it)
     }
 
     // Right arrow with nothing focused: -> playhead commit -> next frame, and -> that time's picture shown
@@ -559,7 +559,7 @@ async function measureFixture(fx: Fixture) {
     // completed cache: a range played until its render has written all of it, then played again three times: each answer must be the cached file
     if (!cold.some((c) => c.timedOutMs)) { await playOnce(xs[1], true); for (let i = 0; i < repeats; i++) done.push(await playOnce(xs[1])); }
     const by = (xs: any[], s: string) => xs.filter((c) => c.source === s).map((c) => c.toFirstPresented);
-    res.play = { cold: stat(cold.map((c) => c.toFirstPresented ?? NaN)), warm: stat(warmP.map((c) => c.toFirstPresented ?? NaN)),
+    res.play = { cold: { ...stat(cold.map((c) => c.toFirstPresented ?? NaN)), raw: cold.map((c) => c.toFirstPresented ?? null), loadAvgDuring: loadavg().map((x) => +x.toFixed(2)) }, warm: stat(warmP.map((c) => c.toFirstPresented ?? NaN)),
       warmBySource: Object.fromEntries(["cached", "joined", "new", "unknown"].map((s) => [s, stat(by(warmP, s))]).filter(([, v]: any) => v.n)),
       completedCache: stat(done.map((c) => c.toFirstPresented ?? NaN)), completedCacheSources: done.map((c) => c.source),
       timedOut: cold.filter((c) => c.timedOutMs).length, samplesCold: cold, samplesWarm: warmP, samplesCompleted: done,

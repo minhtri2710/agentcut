@@ -6,6 +6,7 @@ import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { run, spawnChild } from "./proc.ts";
 import { fileStamp } from "./file-stamp.ts";
+import { frameStore } from "./frame-store.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
 import { lutFile } from "./hdr-lut.ts";
@@ -437,6 +438,8 @@ interface SourceOpts {
   facts?: VideoFacts; // the asset's probe info: where the file's streams start, and how far a seek may miss; required for a video
   /** the caller's intent is an interactive picture (a quick Play, a drag), not the exact one: an eligible source is converted and graded after it is made smaller (colourAfterResize) */
   interactive?: boolean;
+  /** keep the frames this source decodes in the process's frame store (frame-store.ts), and answer a slot from it: for the editor's pictures, which seek back and forth. Not for a render. */
+  retain?: boolean;
 }
 
 /** Whether an interactive read may convert and grade after the resize instead of before it: the HDR conversion and the grade are per-pixel colour maps, so on a
@@ -492,6 +495,19 @@ export function seekArgs(t: number, f?: VideoFacts, fps?: number | null): { inpu
 }
 
 /** RGBA frames of a video/image fitted to an exact size. readAt(u) = frame at u source-seconds after the in-point. */
+/** how many slots up to a read's target the frame store keeps: a step or a short drag back is answered from them */
+const KEEP_BEHIND = 8;
+const TEMPORAL = new Set(["denoise", "stabilize"]);
+
+/** What a retained picture costs to read here, measured by the reads themselves and shared by every source of the same picture (its pixelKey): a new decoder (its first frame, pre-roll included, ms) and a frame more of a
+ *  running one (ms). A forward jump on a running decoder is decoded through or given to a new decoder, whichever the measure says costs less: a heavy chain (HDR conversion, 4K) makes the catch-up dear, a light one cheap.
+ *  Only for retained reads (the editor's pictures, which never carry a temporal filter, reverse, loop or freeze): a render keeps its one stream. Bounded: the least recently measured picture goes first. */
+const READ_COST = new Map<string, { spawn?: number; frame?: number }>();
+const READ_COST_PICTURES = 64;
+const COST_SMOOTH = 0.5, COST_PROBE_FRAMES = 8;
+/** Forget what the reads measured (the frame store is cleared with it, frame-cache.ts): the next reads of a picture start untrained. */
+export const clearReadCost = () => READ_COST.clear();
+
 export class FrameSource {
   w: number; h: number; view: [number, number];
   private vf: string[];
@@ -517,6 +533,7 @@ export class FrameSource {
   private passEnd = Infinity; // a loop clip: the last slot of the pass the running stream reads (Infinity: it is the un-sought looping stream, which wraps by itself)
   private dry = false; // a loop clip: the running stream ended before its pass did, so the slots up to the pass's end hold `hold`
   private hold: Buffer | null = null;
+  private storeKey: string | null = null; // the frame store's name for this source's slots (null: not retained): the picture, the file's version, the grid
   private proxy: string | null; // the ready proxy this interactive read decodes in place of the source (proxy.ts), or null
   private held: string | null = null; // a background-removal matte this source reads (every seek opens it again): held from cache cleanup until close (holds.ts)
   constructor(private o: SourceOpts) {
@@ -569,6 +586,12 @@ export class FrameSource {
     if (vtKnown.decode === false) this.hw = false;
     this.hwTry = this.hw;
     this.input = [...(dec ? ["-c:v", dec] : []), ...inp(this.proxy ?? o.path), ...VIDEO_MAP];
+    // a reverse, loop or frozen clip reads by passes and from its end: the slot does not name a frame of the stream alone, so those keep their own reads
+    // denoise and stabilize carry their state from frame to frame: the picture at a slot depends on where the stream started, so it is never kept
+    if (o.retain && o.kind === "video" && !o.reverse && !o.loop && !o.freeze && !o.filters?.some((f) => TEMPORAL.has(f.type))) {
+      const st = fileStamp(o.path), luts = (o.filters ?? []).filter((f) => f.type === "lut").map((f) => fileStamp(String(f.path)));
+      if (st && luts.every(Boolean)) this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts, o.srcIn ?? 0, o.facts!.container_start, o.facts!.video_start]);
+    }
   }
 
   /** The filters after the input: a picture composed from a stream group (stillPicture in probe) is read through a filter graph that names it, the only way FFmpeg decodes a group. */
@@ -785,22 +808,43 @@ export class FrameSource {
     return frame;
   }
 
+  private measured(part: "spawn" | "frame", ms: number) {
+    const key = this.pixelKey, c = READ_COST.get(key) ?? {};
+    READ_COST.delete(key);
+    if (READ_COST.size >= READ_COST_PICTURES) READ_COST.delete(READ_COST.keys().next().value!);
+    READ_COST.set(key, { ...c, [part]: c[part] === undefined ? ms : c[part]! + COST_SMOOTH * (ms - c[part]!) });
+  }
+
   private async readFrame(u: number): Promise<Buffer> {
     const o = this.o;
     if (this.hwTry) { this.hwTry = false; this.hw &&= await videoToolbox("decode"); } // before the first hwaccel stream: a VideoToolbox that hangs would hang it for good
     const k = Math.max(0, Math.round(u * o.rate));
     if (this.eof && k > this.pos) return this.ending!;
     if (k === this.pos && this.tip) return this.tip;
-    if (!this.proc || k < this.pos || (k === this.pos && !this.tip) || k - this.pos > Math.max(4, o.rate * 2)) { // k is pos with no frame: a stream that was empty from its first slot
-      if (o.reverse && this.proc && k > this.pos) { /* keep streaming */ } else this.spawnAt(k);
+    const kept = this.storeKey ? frameStore.get(this.storeKey, k) : undefined;
+    if (kept) return kept; // a slot this picture decoded before: the running stream (if any) stays where it is
+    const t0 = performance.now(), from = this.pos, c = this.storeKey ? READ_COST.get(this.pixelKey) : undefined;
+    const costed = c?.spawn !== undefined && c.frame !== undefined;
+    let spawnedAt: number | null = null, clean = this.storeKey !== null;
+    // k is pos with no frame: a stream that was empty from its first slot. A retained forward jump on the running stream is decoded through unless a new decoder is measured to cost less (nothing measured yet: the span of two seconds)
+    const dear = this.storeKey !== null && costed ? (k - this.pos) * c!.frame! > c!.spawn! : k - this.pos > Math.max(4, o.rate * 2);
+    if (!this.proc || k < this.pos || (k === this.pos && !this.tip) || dear) {
+      if (o.reverse && this.proc && k > this.pos) { /* keep streaming */ } else {
+        spawnedAt = k;
+        this.spawnAt(k);
+      }
     }
+    const catching = spawnedAt === null && from >= 0 && !!this.storeKey; // a running stream catching up: its pace is measured, and a jump that proves dear is given to a new decoder
     while (this.pos < k) {
-      if (this.pos + 1 > this.passEnd) { this.spawnAt(this.pos + 1); continue; } // a loop clip: the next pass starts at its own first slot
+      if (this.pos + 1 > this.passEnd) { this.spawnAt(this.pos + 1); clean = false; continue; } // a loop clip: the next pass starts at its own first slot
       if (this.dry) { this.pos++; this.tip = this.hold; continue; }
+      if (catching && spawnedAt === null && c?.spawn !== undefined && this.pos - from >= COST_PROBE_FRAMES && (k - this.pos) * ((performance.now() - t0) / (this.pos - from)) > c.spawn) {
+        spawnedAt = k; clean = false; this.spawnAt(k); continue; // the frames decoded so far cost more per frame than a new decoder costs altogether
+      }
       const f = await this.stream!.read();
       if (!f) {
         const end = await this.ended!;
-        if (end.retry && this.hw) { this.hw = false; this.spawnAt(k); continue; } // retry once in software
+        if (end.retry && this.hw) { this.hw = false; clean = false; this.spawnAt(k); continue; } // retry once in software
         if (end.fail) throw new EditError(`decode failed for ${o.path}: ${end.fail.slice(0, 300)}`, "decode_failed");
         // a clean end: past the probed length the last frame is held (the documented 'clip needs more source' warning);
         // a source that ends well inside its probed length is damaged or was replaced, and a hold would hide that
@@ -823,6 +867,12 @@ export class FrameSource {
       }
       this.pos++;
       this.tip = f;
+      if (this.storeKey && this.pos > k - KEEP_BEHIND) frameStore.put(this.storeKey, this.pos, f); // the catch-up from the keyframe is decoded and dropped: copying it is churn that holds memory until a collection
+    }
+    if (clean) { // what this read cost, when nothing but decoding went into it
+      const ms = performance.now() - t0, n = this.pos - from;
+      if (spawnedAt === null && catching && n >= COST_PROBE_FRAMES) this.measured("frame", ms / n);
+      else if (spawnedAt !== null && spawnedAt === k) this.measured("spawn", ms);
     }
     return this.tip!;
   }
