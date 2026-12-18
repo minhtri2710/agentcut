@@ -11,7 +11,7 @@ import { heldFiles } from "./holds.ts";
 import { EditError, type Timeline } from "./model.ts";
 import { missingFor } from "./prepare.ts";
 import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
-import { catalogName, chatFrameStale, libraryStale, playHash, playStale, transcriptName } from "./preview-names.ts";
+import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transcriptName } from "./preview-names.ts";
 import type { Project } from "./project.ts";
 import { proxyInfo, pruneProxies } from "./proxy.ts";
 import { alive } from "./reaper.ts";
@@ -37,10 +37,10 @@ function previewKind(rel: string) {
 /** Which previews the current timeline would not ask for again (by kind and file name); nothing is stale when the project cannot be read. */
 function staleness(p: Project): (kind: string, name: string) => boolean {
   try {
-    const tl = p.load(), hash = playHash(p, tl);
+    const tl = p.load(), namer = playNamer(p, tl);
     const paths = Object.values(tl.assets ?? {}).flatMap((a) => (a?.path ? [p.abs(a.path)] : []));
     const words = new Set(paths.map(transcriptName)), catalogs = new Set(paths.map(catalogName));
-    return (kind, name) => kind === "play" ? playStale(name, tl.revision, hash) : kind === "library" ? libraryStale(name)
+    return (kind, name) => kind === "play" ? playStale(name, namer) : kind === "library" ? libraryStale(name)
       : kind === "transcripts" ? !words.has(name) : kind === "chat" ? chatFrameStale(name, tl.revision) : kind === "moments" ? !catalogs.has(name) : false;
   } catch (e) { if (e instanceof EditError) return () => false; throw e; }
 }

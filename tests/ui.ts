@@ -8,7 +8,7 @@ import { request } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
 import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, settled, sleep, SRC_CLI, until } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, settled, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
 
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
   const ch = spawn(SRC_CLI[0], [...SRC_CLI.slice(1), ...args.map(String)], { env: cliEnv("ui-test") });
@@ -1854,6 +1854,82 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   await sleep(400);
   const filesLeft = existsSync(join(slowDir, "renders")) ? readdirSync(join(slowDir, "renders")) : [];
   check("closing the UI server aborts a running background render and leaves no finished output", started.ok && started.status === "running" && filesLeft.length === 0, { started, filesLeft });
+}
+{ // a Play's file name is the content the range sees, not the revision: an edit the range cannot show keeps it, anything that could change a frame or a sample gives another
+  const { playNamer } = await import("../src/preview-names.ts");
+  const dirN = join(tmp, "play-names");
+  ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=12", "-f", "lavfi", "-i", "sine=frequency=330:duration=12", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(media, "names.mp4"));
+  api.create(dirN, { width: 320, height: 180, fps: 30 });
+  await applyLatest(dirN, [
+    { op: "add_clip", track: "main", src: join(media, "names.mp4"), id: "v1", duration: 12 },
+    { op: "add_clip", track: "text", id: "far", text: "far", at: 9, duration: 2 },
+    { op: "add_clip", track: "text", id: "near", text: "near", at: 1, duration: 2 },
+    { op: "add_clip", track: "text", id: "anchor", text: "anchor", at: 10, duration: 1 },
+    { op: "add_clip", track: "text", id: "follow", text: "follow", at: 3, duration: 1, match_duration: "anchor" },
+    { op: "add_clip", track: "text", id: "edge", text: "edge", at: 6, duration: 1 },
+  ]);
+  const P = api.openProject(dirN), nameOf = (first: number, last: number) => playNamer(P, P.load())(first, last, true);
+  const R = [60, 150]; // 2 s .. 5 s: "near" ends inside it, "follow" is inside it, "far" is 4 s after it, "edge" starts 1 s after it
+  const before = nameOf(R[0], R[1]);
+  const edit = async (ops: any[]) => { await applyLatest(dirN, ops); return nameOf(R[0], R[1]); };
+  check("a Play of the saved revision names the same file again", nameOf(R[0], R[1]) === before);
+  check("another range is another name", nameOf(R[0], R[1] + 1) !== before);
+  check("changing a title the range cannot show keeps the name (far after it)", (await edit([{ op: "update_clip", id: "far", set: { text: "far 2" } }])) === before);
+  check("moving it, still outside the range, keeps the name", (await edit([{ op: "update_clip", id: "far", set: { start: 9.5 } }])) === before);
+  check("adding a marker is another name (conservative: every setting but the text outside the range counts)", (await edit([{ op: "add_marker", t: 1 }])) !== before);
+  const afterMarker = nameOf(R[0], R[1]);
+  check("a title that starts at the range's end is not outside it (an edge is another name)", (await edit([{ op: "update_clip", id: "edge", set: { start: 5, text: "edge 2" } }])) !== afterMarker);
+  const withEdge = nameOf(R[0], R[1]);
+  check("a title that ends inside the range is another name", (await edit([{ op: "update_clip", id: "near", set: { text: "near 2" } }])) !== withEdge);
+  const nearEdited = nameOf(R[0], R[1]);
+  check("a title another follows (match_duration target) is another name when it is edited, though it is outside the range", (await edit([{ op: "update_clip", id: "anchor", set: { text: "anchor 2" } }])) !== nearEdited);
+  const anchorEdited = nameOf(R[0], R[1]);
+  { // an implicit transition partner (pair.ts playsFrom: nothing names it) is part of the name though it is outside the range: trimming it away changes what the range draws
+    const dirT = join(tmp, "play-names-partner");
+    api.create(dirT, { width: 320, height: 180, fps: 30 });
+    await applyLatest(dirT, [
+      { op: "add_clip", track: "main", src: join(media, "names.mp4"), id: "bg", duration: 6 },
+      { op: "add_clip", track: "text", id: "pa", text: "AAAA", at: 0, duration: 2.1 },
+      { op: "add_clip", track: "text", id: "pb", text: "BBBB", at: 2, duration: 3, transition: { type: "crossfade", duration: 1 } },
+    ]);
+    const PT = api.openProject(dirT), nm = () => playNamer(PT, PT.load())(69, 90, true), was = nm();
+    await applyLatest(dirT, [{ op: "trim_clip", id: "pa", trim_end: 0.2 }]);
+    check("a title a transitioning title overlaps (its implicit partner), trimmed out of the way, is another name though it is outside the range", nm() !== was);
+  }
+  check("a title that pulls the timeline's end out is another name (the duration is part of it)", (await edit([{ op: "update_clip", id: "far", set: { start: 14 } }])) !== anchorEdited);
+  const moved = nameOf(R[0], R[1]);
+  check("the picture's own change is another name (trim)", (await edit([{ op: "trim_clip", id: "v1", trim_start: 0.5 }])) !== moved);
+  const trimmed = nameOf(R[0], R[1]);
+  check("sound is part of it (volume)", (await edit([{ op: "update_clip", id: "v1", set: { volume: 0.5 } }])) !== trimmed);
+  await undoLatest(dirN, 1);
+  check("undo to the content a file was made for names that file again", nameOf(R[0], R[1]) === trimmed);
+  const stampBefore = nameOf(R[0], R[1]);
+  const mp4 = join(media, "names.mp4"), alt = join(media, "names-alt.mp4");
+  ff("-f", "lavfi", "-i", "smptebars=size=320x180:rate=30:duration=12", "-f", "lavfi", "-i", "sine=frequency=330:duration=12", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", alt);
+  copyFileSync(alt, mp4);
+  check("a source replaced in place is another name, with no edit", nameOf(R[0], R[1]) !== stampBefore);
+  // the file a hit serves is the file a cold render makes: the same pictures and the same sound
+  const a = join(tmp, "play-a.mp4"), b = join(tmp, "play-b.mp4"), md5 = (f: string, m: string) => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-map", m, "-f", m === "0:v" ? "framemd5" : "md5", "-"], { encoding: "utf8" }).stdout.split("\n").filter((l) => !l.startsWith("#")).join("\n");
+  await api.render(dirN, { out: a, start: 2, end: 5, draft: true, workers: 1, scale: 0.25, preview: true });
+  await applyLatest(dirN, [{ op: "update_clip", id: "far", set: { text: "far 3" } }]);
+  await api.render(dirN, { out: b, start: 2, end: 5, draft: true, workers: 1, scale: 0.25, preview: true });
+  check("a render after the edit the name ignores has the same pictures and sound as the one served for it", md5(a, "0:v") === md5(b, "0:v") && md5(a, "0:a") === md5(b, "0:a") && md5(a, "0:a").length > 10);
+}
+{ // the UI names a Play from the saved timeline it read and renders that same one (api.render timeline): a commit between the read and the render cannot put another revision's picture under that name
+  const dirR = join(tmp, "play-snapshot");
+  api.create(dirR, { width: 320, height: 180, fps: 30 });
+  await applyLatest(dirR, [{ op: "add_clip", track: "main", src: join(media, "names.mp4"), id: "v", duration: 3 }, { op: "add_clip", track: "text", id: "t", text: "BEFORE", at: 0, duration: 3, font_size: 120 }]);
+  const PR = api.openProject(dirR), snap = structuredClone(PR.load());
+  const vmd5 = (f: string) => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-map", "0:v", "-f", "framemd5", "-"], { encoding: "utf8" }).stdout.split("\n").filter((l) => l && !l.startsWith("#")).map((l) => l.split(",")[5]).join();
+  const o = (n: string) => join(tmp, "snap-" + n + ".mp4"), opts = { start: 0, end: 1, draft: true, workers: 1, scale: 0.25, preview: true };
+  await api.render(dirR, { ...opts, out: o("old") });
+  await applyLatest(dirR, [{ op: "update_clip", id: "t", set: { text: "AFTER", color: "#ff0000" } }]); // the commit lands after the name was made
+  await api.render(dirR, { ...opts, out: o("snap"), timeline: snap });
+  await api.render(dirR, { ...opts, out: o("new") });
+  check("a Play rendered from the snapshot its name was made from draws that revision (not the one committed since); the saved one draws another picture", vmd5(o("snap")) === vmd5(o("old")) && vmd5(o("new")) !== vmd5(o("old")));
+  await undoLatest(dirR, 1);
+  await api.render(dirR, { ...opts, out: o("undo") });
+  check("  after an undo the saved revision draws what the snapshot drew (the name of that content is the old file's)", vmd5(o("undo")) === vmd5(o("old")));
 }
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");

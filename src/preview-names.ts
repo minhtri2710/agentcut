@@ -6,7 +6,7 @@ import { PREVIEW_MIX } from "./audio.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { PREVIEW_ENCODE } from "./formats.ts";
 import { conversionStamp } from "./hdr-lut.ts";
-import type { Timeline } from "./model.ts";
+import { clipEnd, clipStart, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
 import type { Project } from "./project.ts";
 import { PROXY_LONG_SIDE } from "./proxy.ts";
 import { VERSION } from "./version.ts";
@@ -17,15 +17,51 @@ const QUICK_KEY = createHash("sha1").update(JSON.stringify({ scale: 0.25, mix: P
 /** The versions of the files `tl` plays and the HDR LUTs it converts through, in short. */
 export const playHash = (p: Project, tl: Timeline) => createHash("sha1").update(`${timelineStamps(p, tl)}\n${conversionStamp(tl.assets)}`).digest("hex").slice(0, 12);
 
-/** The file in previews/ui of a Play of frames [first, last) of the saved timeline `tl`: named by its revision, range, kind, the versions of the files it plays and the HDR LUTs it converts through,
- *  so a source replaced in place (no edit, so no new revision) is another name, and neither the cached file nor the running job of the old one is used for it. */
-export const playName = (p: Project, tl: Timeline, first: number, last: number, quick: boolean) =>
-  `play-r${tl.revision}-f${first}-${last}-${playHash(p, tl)}${quick ? `-quick-${QUICK_KEY}` : ""}.mp4`;
+/** The text clips a Play can never show, found once per timeline: a top-level text clip on a track that is not magnetic and that no string of the resolved timeline `r` but its own id names (no clip attaches to it,
+ *  matches or ends at it; no "track#n" reference can count it: start and duration are final in `r`, whatever attach_to, match_duration, until_end or end_at made them), and that shares no time (within a frame)
+ *  with a clip of its track that has a transition (such a clip may be that transition's partner, pair.ts playsFrom: nothing names it). Of these, a range leaves out the ones ending a frame or more before it or
+ *  starting a frame or more after it. Nothing else is left out: a clip that might reach the range, or that another clip follows, stays in the name, so the answer for any doubt is a new name. */
+function candidates(r: Timeline, m: number) {
+  const named = new Map<string, number>();
+  const walk = (x: unknown) => {
+    if (typeof x === "string") named.set(x, (named.get(x) ?? 0) + 1);
+    else if (Array.isArray(x)) x.forEach(walk);
+    else if (x && typeof x === "object") Object.entries(x).forEach(([k, v]) => { if (!(k === "text" && (x as Clip).type === "text")) walk(v); }); // a title's own words are not a reference to a clip
+  };
+  walk(r);
+  const tracks = new Set([...named.keys()].flatMap((s) => { const i = s.lastIndexOf("#"); return i > 0 && /^-?\d+$/.test(s.slice(i + 1)) ? [s.slice(0, i)] : []; }));
+  return r.tracks.map((t) => {
+    const free = !t.magnetic && !tracks.has(t.id);
+    const moving = free ? t.clips.filter((x) => x.transition) : [];
+    const lone = (c: Clip) => free && c.type === "text" && (named.get(c.id) ?? 0) === 1 && !moving.some((x) => x !== c && clipStart(x) < clipEnd(c) + m && clipEnd(x) > clipStart(c) - m);
+    return t.clips.map((c) => (lone(c) ? ([clipStart(c), clipEnd(c)] as [number, number]) : null));
+  });
+}
 
-/** A Play file of another revision, other file versions or other preview rules than these: none the page asks for again. */
-export function playStale(name: string, revision: number, hash: string) {
-  const m = /^play-r(\d+)-f\d+-\d+-([0-9a-f]{12})(?:-quick-([0-9a-f]{8}))?\.mp4$/.exec(name);
-  return !m || Number(m[1]) !== revision || m[2] !== hash || (m[3] !== undefined && m[3] !== QUICK_KEY);
+/** The names of the Plays of the saved timeline `tl`, made once for any number of ranges. A name holds the range, the kind, the versions of the files the timeline plays and the HDR LUTs it converts
+ *  through (a source replaced in place is another name, and neither the cached file nor the running job of the old one is used for it), and a digest of the resolved timeline as that range sees it: every
+ *  clip, setting, asset and the duration, but not the revision and not the text clips `candidates` leaves out of this range. So an edit the range cannot show (a title far off, another revision of the same picture and sound) keeps the name,
+ *  an undo that restores the content gets the old file back, and any edit that could change a frame or a sample of the range is another name.
+ *  The timeline is walked and serialized once (each clip is its own string): a name hashes those strings, so it costs the clips it keeps, not a new serialization of the timeline. */
+export function playNamer(p: Project, tl: Timeline) {
+  const r = resolve(clone(tl)), files = playHash(p, tl), T = totalDuration(r), fps = Number(r.settings.fps), m = 1 / fps;
+  const cand = candidates(r, m);
+  const head = JSON.stringify({ ...r, revision: undefined, tracks: undefined }), tracks = r.tracks.map((t) => ({ head: JSON.stringify({ ...t, clips: undefined }), clips: t.clips.map((c) => JSON.stringify(c)) }));
+  return (first: number, last: number, quick: boolean) => {
+    const t0 = first / fps, t1 = last / fps, h = createHash("sha1").update(`${files}\n${T}\n${head}`);
+    tracks.forEach((t, i) => {
+      h.update(`\n${t.head}`);
+      t.clips.forEach((c, j) => { const w = cand[i][j]; if (!w || !(w[1] <= t0 - m || w[0] >= t1 + m)) h.update(`,${c}`); });
+    });
+    return `play-${h.digest("hex").slice(0, 16)}-f${first}-${last}${quick ? `-quick-${QUICK_KEY}` : ""}.mp4`;
+  };
+}
+export const playName = (p: Project, tl: Timeline, first: number, last: number, quick: boolean) => playNamer(p, tl)(first, last, quick);
+
+/** A Play file the timeline would not ask for again under that name: another content or file version, or other preview rules. */
+export function playStale(name: string, namer: ReturnType<typeof playNamer>) {
+  const m = /^play-[0-9a-f]{16}-f(\d+)-(\d+)(-quick-[0-9a-f]{8})?\.mp4$/.exec(name);
+  return !m || namer(Number(m[1]), Number(m[2]), m[3] !== undefined) !== name;
 }
 
 /** The words of the file at `abs` (as it is now) in previews/ui/transcripts. */

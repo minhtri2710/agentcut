@@ -567,6 +567,8 @@ export async function render(project: string | undefined, o: {
   sheet?: boolean; workers?: number; fast?: boolean; codec?: string; alpha?: boolean; subtitles?: boolean; progress?: (d: number, n: number) => void;
   /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed in range-bounded pieces with no loudness master, and no QA (encode.ts RenderOpts.preview) */
   preview?: boolean; onPart?: (part: string) => void;
+  /** the saved timeline to draw, when the caller named its output from one it already read (the UI's Play: its file name holds that snapshot): not read again, so a commit between the two reads cannot put another revision's picture under that name */
+  timeline?: M.Timeline;
   /** abort the render (MCP shutdown): children are stopped, temp files removed, the call rejects with signal.reason */
   signal?: AbortSignal;
 } = {}) {
@@ -578,7 +580,7 @@ export async function render(project: string | undefined, o: {
   if (o.out && FMT.STILL_FORMATS.includes(ext)) return renderStill(project, given(o.out), o);
   const p = openProject(project);
   CACHE.sweepStale(p);
-  const tl = p.load();
+  const tl = o.timeline ?? p.load();
   p.requireValid(tl);
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }

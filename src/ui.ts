@@ -281,9 +281,11 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   function render(body: Dict) {
     const kind = body.play ? "play" : "export";
     let start = Number(body.start ?? 0), end = body.end === undefined ? undefined : Number(body.end);
-    let out: string | undefined;
+    let out: string | undefined, snapshot: Timeline | undefined;
     if (body.play) {
-      const saved = p.load(), tl = resolveTimeline(saved), fps = tl.settings.fps, duration = totalDuration(tl);
+      const saved = p.load();
+      snapshot = structuredClone(saved); // the render draws this one: its name and its pictures are of the same revision whatever commits meanwhile
+      const tl = resolveTimeline(saved), fps = tl.settings.fps, duration = totalDuration(tl);
       if (!Number.isFinite(start) || start < 0 || (end !== undefined && (!Number.isFinite(end) || end <= start)))
         throw new EditError("play range must have a finite non-negative start and an end after start", "bad_value");
       const first = Math.round(start * fps), last = Math.round(Math.min(end ?? duration, duration) * fps);
@@ -314,7 +316,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     const managed = runner.start({
       kind,
       run: (progress, signal) => api.render(root, {
-        out, start, end, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal,
+        out, start, end, timeline: snapshot, draft: !!body.draft || !!body.play, sheet: !body.play, workers: body.play ? 1 : undefined, signal,
         ...(body.play ? (quick ? { scale: 0.25, preview: true, onPart: (f: string) => { stream.part = f; } } : {}) : { codec: body.codec, quality: body.quality, subtitles: body.subtitles === true }),
         progress,
       }),
