@@ -235,6 +235,14 @@ export function terminate(ch: ChildProcess, graceMs = 1500) {
   if (g) whenEmpty(ch, () => clearTimeout(t)); else ch.once("close", () => clearTimeout(t));
 }
 
+/** End a pipe to a child (its stdio fd 3 or above) and close its descriptor once the end is flushed. Bun can leave the descriptor of such a pipe open after
+ *  `end()` has finished (measured on macOS: about 1 in 1000 on a 12.8 KB write, none on stdin), and a child reading it (ffmpeg's audio input) then never sees EOF. */
+export async function endPipe(w: Writable) {
+  if (w.destroyed) return;
+  await new Promise<void>((ok) => w.end(() => ok()).once("close", ok).once("error", ok)); // an error or a close first: the child is gone, so nothing is left to flush
+  w.destroy();
+}
+
 /** An async semaphore: at most `max` of the functions it is given run at once, the rest wait in order (bounds bursts of tool processes). */
 export function makeLimiter(max: number) {
   let active = 0;

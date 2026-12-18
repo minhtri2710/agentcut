@@ -11,7 +11,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { alphaDoc, AUDIO_FORMATS, type Codec, CODEC_NAMES, CODECS, ENCODED_EXTS, FORMATS, GIF, PREVIEW_ENCODE, QUALITY, type VideoCodec } from "./formats.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
-import { run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
+import { endPipe, run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { hwDecodeWorks, Renderer } from "./render.ts";
 import { refuseSource } from "./project.ts";
@@ -230,7 +230,7 @@ async function feedMix(tl: Timeline, start: number, end: number, sr: number, tmp
     if (!sink.write(wavData(readFileSync(wav)))) await new Promise<void>((ok) => { const go = () => { sink.off("drain", go).off("close", go).off("error", go); ok(); }; sink.on("drain", go).on("close", go).on("error", go); });
     a = b;
   }
-  sink.end();
+  await endPipe(sink);
 }
 
 /** The samples of a RIFF/WAVE file: its "data" chunk */
