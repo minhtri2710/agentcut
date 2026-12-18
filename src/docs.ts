@@ -100,9 +100,10 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - filters (decode-time, video/image, before color): eq, lut (.cube), chromakey, stabilize, denoise, sharpen, vignette, blur, grayscale, hflip, vflip
 - masks: rect, circle, ellipse, heart, star, linear, mirror (+ feather, invert, x, y, width, height, angle)
 - layout: position+margin ('8%', or 'x y') or x/y (centre); fit cover|contain|fill|none|blur; size [w,h]; focus [fx,fy] (0..1 after crop); radius; border; shadow; blend; opacity
+- compositions (add_composition name params; update_composition id params): kinetic_title (text, unit grapheme|word, stagger, color, outline, size), photo_reveal (src*, caption, frame, tilt), lower_third (name*, role, accent): data-only groups of ordinary layers in one compound with ids <id>_<layer>; reveal: {unit, stagger, duration, ease, rise} on a text clip brings its letters or words in one by one
 - text presets: title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic
 - caption presets: tiktok, bold_pop, pill, clean, reveal, neon (styles: karaoke | word | reveal | line)
-- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y; easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out hold
+- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y; easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out spring_out hold
 `.trim(),
 };
 

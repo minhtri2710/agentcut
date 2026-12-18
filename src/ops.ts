@@ -21,6 +21,8 @@ import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerDirectionOps } from "./ops-direction.ts";
 import { registerVisionOps } from "./ops-vision.ts";
+import { digestOf } from "./motion.ts";
+import { registerMotionOps } from "./ops-motion.ts";
 
 const PREFIX: Record<string, string> = CLIP_PREFIX;
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
@@ -550,6 +552,7 @@ op("trim_clip", "Trim: trim_start cuts N s from the head (moves in-point of vide
 /** Give every clip nested in a copied compound a fresh id (ids are unique project-wide); fixes the nested references (CLIP_REFS). */
 function renameNested(tl: Timeline, c: Clip) {
   if (c.type !== "compound") return;
+  const pristine = !!c.composition && c.composition.built === digestOf(c.tracks); // a composition's digest names its layers: an untouched one is re-stamped under the new ids, an edited one stays refused
   const map = new Map<string, string>();
   const walk = (tracks: Track[]) => { for (const t of tracks) for (const x of t.clips) {
     const nid = newId(tl, PREFIX[x.type] ?? "clip"); map.set(x.id, nid); x.id = nid; // newId sees x's new id from now on
@@ -558,6 +561,7 @@ function renameNested(tl: Timeline, c: Clip) {
   walk(c.tracks ?? []);
   const fix = (tracks: Track[]) => { for (const t of tracks) for (const x of t.clips) { retarget(x, (id) => map.get(id)); if (x.type === "compound") fix(x.tracks ?? []); } };
   fix(c.tracks ?? []);
+  if (pristine) c.composition.built = digestOf(c.tracks);
 }
 
 /** right half of a split: the same curves (focus pan, volume, speed, ...) in its own clip-local time. Keys before its head stay (at negative times),
@@ -1056,6 +1060,7 @@ registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerDirectionOps(helpers);
 registerVisionOps(helpers);
+registerMotionOps(helpers);
 
 // ---------------------------------------------------------------- runner
 /** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip). */

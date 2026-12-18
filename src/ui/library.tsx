@@ -16,6 +16,7 @@ export const LIB_DRAG = "application/x-agentcut-library";
 
 /** put a library item on clip c (null: nothing selected), or say it does not go there */
 export function applyLib(kind: LibraryKind, name: string, c: Clip | null) {
+  if (kind === "motion") { st.motion = { name }; changed(); return; }
   const op = libEdit(kind, name, c);
   if (!op) return fail({ code: "bad_target", message: t(c ? "libNotFor" : "libPick", name, c ? c.type : "") });
   ops([op], kind + " " + name + (c ? " on " + c.id : ""));
@@ -26,7 +27,7 @@ export function Library({ only, templates }: { only: LibraryKind[]; templates?: 
   const c = st.S && st.sel && !V().nested ? findClip(st.sel) : null, off = !st.S || V().nested;
   return (
     <div id="library" className="pbody">
-      <div className="mut">{templates ? t("tplHint") : t("libHint")}</div>
+      <div className="mut">{templates ? t("tplHint") : only[0] === "motion" ? t("motHint") : t("libHint")}</div>
       {only.map((kind) => (
         <div key={kind} className="lgrid">
           {LIB[kind].map((name) => (

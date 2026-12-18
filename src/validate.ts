@@ -59,7 +59,7 @@ function rangeIssues(obj: Dict, path: string, issues: Issue[], keys = Object.key
 }
 
 const jtype = (v: unknown) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
-import { parseColor } from "./schema.ts";
+import { parseColor, revealIssues } from "./schema.ts";
 
 function colorIssue(v: unknown, path: string, issues: Issue[]) {
   try { parseColor(v); }
@@ -303,6 +303,10 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           issues.push({ level: "error", path: `${p}.${key}`, message: `invalid ${key} '${c[key]}'`, hint: s ? `did you mean '${s}'?` : `options: ${opts.join(", ")}` });
         }
       if (typeof c.margin === "string" && !MARGIN.test(c.margin.trim())) issues.push({ level: "error", path: `${p}.margin`, message: `invalid margin ${JSON.stringify(c.margin)}`, hint: "one length ('8%', '40px', 40) or 'x y' (left/right, then top/bottom)" });
+      if (c.reveal !== undefined && c.reveal !== null) {
+        if (c.type !== "text") issues.push({ level: "error", path: `${p}.reveal`, message: "reveal is for text clips" });
+        else for (const i of revealIssues(c.reveal)) issues.push({ level: "error", path: `${p}.reveal${i.path}`, message: i.message, hint: i.hint });
+      }
       if (c.mask) checkName(typeof c.mask === "string" ? c.mask : c.mask.shape, MASKS, `${p}.mask`, issues, "mask shape");
       (Array.isArray(c.filters) ? c.filters : []).forEach((f: any, fi: number) => {
         const ft = typeof f === "string" ? f : f?.type;

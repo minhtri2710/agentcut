@@ -20,4 +20,6 @@ declare const __OUT__: { formats: string[]; subtitled: string[]; mp4Codecs: stri
 /** the library's items (src/library.ts LIBRARY): kind -> names, each previewed at /api/library/<kind>/<name> */
 declare const __LIB__: Record<import("../library-kinds.ts").LibraryKind, string[]>;
 /** the templates (src/presets.ts TEMPLATES): name -> doc and args, each arg with its kind (media, audio, visual, text, lines, items, number, color, text_preset, transition) */
+/** the motion compositions (src/motion.ts COMPOSITIONS): name -> doc, track, default length and each param's kind, limits, default and doc */
+declare const __MOT__: Record<string, { doc: string; track: string; duration: number; params: Record<string, { type: "text" | "number" | "color" | "enum" | "path"; doc: string; required?: true; max?: number; min?: number; default?: string | number; values?: string[] }> }>;
 declare const __TPL__: Record<string, { doc: string; args: Record<string, { kind: string; doc: string; required?: true }> }>;

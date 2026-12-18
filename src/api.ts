@@ -23,6 +23,7 @@ import { makeLimiter } from "./proc.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { DIRECTIONS } from "./directions.ts";
+import { COMPOSITIONS } from "./motion.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
@@ -671,6 +672,7 @@ export function capabilities() {
     fit_modes: M.FITS, positions: M.POSITIONS, caption_styles: M.CAPTION_STYLES, animatable: M.ANIMATABLE,
     text_presets: pick(TEXT_PRESETS), caption_presets: pick(CAPTION_PRESETS),
     templates: Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }])),
+    compositions: Object.fromEntries(Object.entries(COMPOSITIONS).map(([k, v]) => [k, { doc: v.doc, track: v.track, duration: v.duration, params: v.params }])),
     directions: Object.fromEntries(Object.entries(DIRECTIONS).map(([k, v]) => [k, v])),
     canvas_presets: Object.fromEntries(Object.entries(M.PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])),
     output_formats: [...FMT.videoFormatsList(), FMT.GIF,

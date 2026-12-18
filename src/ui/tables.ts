@@ -4,3 +4,4 @@ export const FORM = __FORM__;
 export const OUT = __OUT__;
 export const LIB = __LIB__;
 export const TPL = __TPL__;
+export const MOT = __MOT__;

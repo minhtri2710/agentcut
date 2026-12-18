@@ -4,7 +4,7 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
-import { Boxes, Braces, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
+import { Boxes, Braces, Clapperboard, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
 import { ops } from "./api.ts";
 import { clipPatch, regroupIds } from "./edits.ts";
 import { t } from "./i18n.ts";
@@ -142,6 +142,7 @@ export function Side() {
       <div className="row wrap" id="cbtns">
         <Button id="delc" size="sm" variant="destructive" icon={ico(Trash2)} label={t("deleteClip")} style={{ display: c ? "" : "none" }} isDisabled={!c || nested} onClick={() => { ops([{ op: "remove_clip", id: st.sel }], "remove " + st.sel); }} />
         <Button id="openc" size="sm" icon={ico(FolderOpen)} label={t("openCompound")} style={{ display: cmp ? "" : "none" }} onClick={() => openPath(st.path.concat([st.sel!]))} />
+        <Button id="motc" size="sm" icon={ico(Clapperboard)} label={t("motEdit")} style={{ display: cmp && !nested && c?.composition ? "" : "none" }} onClick={() => { st.motion = { name: c!.composition.name, id: c!.id }; changed(); }} />
         <Button id="expc" size="sm" icon={ico(Ungroup)} label={t("expand")} style={{ display: cmp && !nested ? "" : "none" }} onClick={expand} />
         <Button id="group" size="sm" icon={ico(Group)} label={t("group", g.length)} style={{ display: g.length && !nested ? "" : "none" }} onClick={group} />
         <span id="regroups">{st.S && !nested && regroupIds(S().timeline.tracks).map((id) => <Button key={id} data-group={id} size="sm" icon={ico(Boxes)} label={t("regroup", id)} onClick={() => regroup(id)} />)}</span>

@@ -73,6 +73,21 @@ export const STEMS = ["voice", "music"];
 export const BLENDS = ["normal", "multiply", "screen", "add", "overlay", "darken", "lighten", "color_dodge", "soft_light", "difference"] as const;
 export type Blend = (typeof BLENDS)[number];
 export const POSITIONS = ["center", "top", "bottom", "left", "right", "top_left", "top_right", "bottom_left", "bottom_right"];
+/** Bounds of a text clip's `reveal`: the lift sizes the canvas a reveal is drawn on and the stagger and duration the time it takes, so each is checked before anything is allocated. */
+export const REVEAL_LIMITS = { stagger: [0.001, 5], duration: [0.01, 10], rise: [0, 400] } as const;
+export const REVEAL_UNITS = ["grapheme", "word"] as const;
+export function revealIssues(r: unknown): { path: string; message: string; hint?: string }[] {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return [{ path: "", message: "reveal must be an object", hint: "{unit, stagger, duration, ease, rise}" }];
+  const out: { path: string; message: string; hint?: string }[] = [], o = r as Record<string, unknown>;
+  for (const k of Object.keys(o)) if (!["unit", "stagger", "duration", "ease", "rise"].includes(k)) out.push({ path: `.${k}`, message: `unknown reveal field '${k}'`, hint: "unit, stagger, duration, ease, rise" });
+  if (o.unit !== undefined && !(REVEAL_UNITS as readonly unknown[]).includes(o.unit)) out.push({ path: ".unit", message: "reveal unit must be grapheme or word" });
+  if (o.ease !== undefined && !(typeof o.ease === "string" && Object.hasOwn(EASE, o.ease))) out.push({ path: ".ease", message: "unknown reveal ease", hint: `options: ${Object.keys(EASE).join(", ")}` });
+  for (const k of ["stagger", "duration", "rise"] as const) {
+    const v = o[k], [lo, hi] = REVEAL_LIMITS[k];
+    if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi)) out.push({ path: `.${k}`, message: `reveal ${k} must be a number from ${lo} to ${hi}` });
+  }
+  return out;
+}
 export const CAPTION_STYLES = ["karaoke", "word", "reveal", "line"];
 export const SHAPES = ["rect", "circle", "ellipse", "line", "triangle", "star", "heart", "arrow"] as const;
 export type Shape = (typeof SHAPES)[number];
@@ -252,7 +267,7 @@ export const SPEED_MIN = 0.1, SPEED_MAX = 8;
 /** A text box's line alignments. */
 export const ALIGNS = ["left", "center", "right"] as const;
 const SPEED_LENGTH = "update_clip speed scales the duration by old/new speed, so the clip plays the same source, and its keyframes, effect windows and fades scale with it (a duration, keyframes, effects or fades sent in the same edit are kept as sent; a freeze, a speed ramp, until_end, end_at and match_duration keep their length); detached audio at the same speed follows";
-export const OVERSHOOT = ["back_out", "elastic_out"];
+export const OVERSHOOT = ["back_out", "elastic_out", "spring_out"];
 export const SAMPLE_RATE_MIN = 8000, SAMPLE_RATE_MAX = 192000;
 export const MEDIA_FIELDS: FieldTable = {
   asset: [T("string"), "asset id"], src: [T("string"), "file path (auto-imported)"],
@@ -289,6 +304,7 @@ export const TEXT_FIELDS: FieldTable = {
   align: [T("string"), ALIGNS.join("|")],
   max_width: [T("number", "string"), "wrap width px or % (default 88%, captions 84%; narrower when a centred box would leave the safe area)"],
   line_height: [T("number"), "multiplier (1.15)"],
+  reveal: [T("object"), `{unit: grapheme|word, stagger ${REVEAL_LIMITS.stagger[0]}-${REVEAL_LIMITS.stagger[1]} s, duration ${REVEAL_LIMITS.duration[0]}-${REVEAL_LIMITS.duration[1]} s, ease, rise 0-${REVEAL_LIMITS.rise[1]} px}: the letters (or words) come in one after another, each rising 'rise' px into place; a letter with its marks is one unit`],
   uppercase: [T("boolean"), "force upper case in the burned-in text and exported titles; subtitle files and the embedded subtitle stream keep the source case"],
   letter_spacing: [T("number"), "extra px between characters"],
   italic: [T("boolean"), "italic style"],
@@ -324,6 +340,7 @@ export const COMPOUND_FIELDS: FieldTable = {
   in: [T("number", "string"), "seconds into the nested timeline (default 0)"],
   speed: [T("number"), `playback speed ${SPEED_MIN}..${SPEED_MAX} of the nested timeline (at a speed other than 1 nested audio is not mixed and nested captions are not exported as subtitles; validate warns); ${SPEED_LENGTH}`],
   volume: ranged("volume", "gain applied to all nested audio"), muted: [T("boolean"), "drop nested audio"],
+  composition: [T("object"), "{name, params, built}: written by add_composition (a motion composition) and kept by update_composition, which rebuilds the nested tracks from it"],
 };
 export const RAMPS = new Set(["video"]);
 

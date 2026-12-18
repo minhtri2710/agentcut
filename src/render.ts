@@ -16,7 +16,8 @@ import {
   type Track, type Transition, transitionOf, type VideoFacts, drawn,
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, pageSpans, splitWords } from "./captions.ts";
-import { maxWidthPx, renderText, TextStyle, widestWord } from "./text.ts";
+import { revealIssues } from "./schema.ts";
+import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
 
 setCanvas(Skia);
 
@@ -211,6 +212,7 @@ export class Layer {
         const text = String(c.text ?? "");
         const mw = this.wrapWidth(text, 0);
         const n = [...(st.uppercase ? text.toUpperCase() : text)].length;
+        if (c.reveal) return this.revealFrame(tl, text, st);
         const vc = m.chars === null ? null : Math.floor(m.chars * n + 1e-6);
         const nw = splitWords(text).length;
         const vw = m.words === null ? null : Math.ceil(m.words * nw - 1e-6);
@@ -254,6 +256,18 @@ export class Layer {
     tc.filter = "none";
     tc.fillStyle = "rgba(0,0,0,0.18)"; tc.fillRect(0, 0, tw, th);
     return { canvas: fg, w, h, under: { img: tiny, w: bw, h: bh } };
+  }
+
+  /** a text clip with `reveal`: its graphemes or words come in one after another; the drawn canvas is kept by the (rounded) state of every unit, so a frame is a function of its time alone */
+  private revealFrame(tl: number, text: string, st: TextStyle): Frame {
+    const bad = revealIssues(this.c.reveal ?? {})[0]; // a hand-edited project.json is not validated on the way in: the lift sizes the canvas, so it is checked before any is made
+    if (bad) throw new EditError(`clip '${this.c.id}': ${bad.message}${bad.hint ? " (" + bad.hint + ")" : ""}`, "bad_value");
+    const spec = { ...A.REVEAL_DEFAULTS, ...this.c.reveal } as Required<A.RevealSpec>, k = this.r.k;
+    const states = A.revealStates(spec, tl, revealCount(text, spec.unit, st.uppercase)).map((u) => ({ a: u.a, dy: u.dy * k }));
+    const key = `v${spec.unit}|` + states.map((u) => u.a + ":" + u.dy).join(",");
+    const mw = this.wrapWidth(text, 0);
+    const cv = this.cache.getOr(key, () => renderText(text, st, mw, { units: { unit: spec.unit, states }, room: spec.rise * k * 1.3 }));
+    return { canvas: cv, w: cv.width, h: cv.height };
   }
 
   private captionFrame(tl: number, m: A.Mods): Canvas | null {

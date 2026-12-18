@@ -420,6 +420,24 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const r = await call(tool, { project: RQ, ...args });
     check(`${tool} with no revision is missing_revision with a hint, and nothing changes`, r.json.ok === false && r.json.error.code === "missing_revision" && /project_info/.test(r.json.error.hint) && file() === before, r.json);
   }
+  // motion compositions: found in capabilities and the ops list, added and edited with a revision, one undo each, refused on a locked track, stale revision is a conflict
+  {
+    const caps: any = (await call("capabilities")).json, comp = caps.compositions;
+    check("capabilities lists the compositions with their params, and add_composition / update_composition are ops",
+      ["kinetic_title", "photo_reveal", "lower_third"].every((n) => comp[n]?.params && comp[n].doc) && comp.kinetic_title.params.text.required === true && caps.ops.includes("add_composition") && caps.ops.includes("update_composition"), Object.keys(comp));
+    const MP = join(tmp, "motion-mcp"), mk: any = await call("create_project", { path: MP, preset: "reels" });
+    const add = await call("apply_ops", { project: MP, revision: mk.json.revision, ops: [{ op: "add_composition", name: "lower_third", id: "lt", at: 1, params: { name: "Nguyễn Thị Hương", role: "Huấn luyện viên" } }] });
+    check("add_composition through apply_ops adds one compound with its layers", add.json.ok === true && add.json.revision === mk.json.revision + 1, add.json);
+    const edit = await call("apply_ops", { project: MP, revision: add.json.revision, ops: [{ op: "update_composition", id: "lt", params: { role: "Đạo diễn" } }] });
+    const stale = await call("apply_ops", { project: MP, revision: add.json.revision, ops: [{ op: "update_composition", id: "lt", params: { role: "Khác" } }] });
+    check("  a second edit at the revision before the first is a conflict and changes nothing", edit.json.ok === true && stale.json.error?.code === "conflict" && !readFileSync(join(MP, "project.json"), "utf8").includes("Khác"), stale.json);
+    await call("apply_ops", { project: MP, revision: edit.json.revision, ops: [{ op: "update_track", id: "text", set: { locked: true } }] });
+    const lock = await writeLatest(call, "apply_ops", { project: MP, ops: [{ op: "update_composition", id: "lt", params: { role: "Locked" } }] });
+    check("  a locked track refuses the edit", lock.json.error?.code === "locked", lock.json);
+    await writeLatest(call, "apply_ops", { project: MP, ops: [{ op: "update_track", id: "text", set: { locked: false } }] });
+    const un = await writeLatest(call, "undo", { project: MP, steps: 2 });
+    check("  undo takes the edit back, then the unlock; the composition stays with the first role", un.json.ok !== false && readFileSync(join(MP, "project.json"), "utf8").includes("Đạo diễn") === true, un.json);
+  }
   const dry = await call("apply_ops", { project: RQ, ops: [{ op: "add_marker", t: 2 }], dry_run: true });
   check("a dry run needs no revision", dry.json.ok === true && dry.json.dry_run === true && file() === before, dry.json);
   const stale = await call("apply_ops", { project: RQ, ops: [{ op: "add_marker", t: 2 }], revision: made.json.revision });

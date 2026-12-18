@@ -43,6 +43,7 @@ export function libEdit(kind: LibraryKind, name: string, c: Clip | null): Op | n
     case "transition": return { op: "add_transition", to: c.id, type: name };
     case "text": return c.type === "text" ? { op: "update_clip", id: c.id, set: { preset: name } } : null;
     case "caption": return c.type === "captions" ? { op: "update_clip", id: c.id, set: { preset: name } } : null;
+    case "motion": return null; // a composition takes params: its dialog builds the op (motion.tsx)
     default: return kind satisfies never;
   }
 }

@@ -17,6 +17,7 @@ import { Chat } from "./chat.tsx";
 import { Dashboard } from "./dashboard.tsx";
 import { ExportDialog, openExport } from "./export.tsx";
 import { TemplateDialog } from "./templates.tsx";
+import { MotionDialog } from "./motion.tsx";
 import { Library } from "./library.tsx";
 import { Media } from "./media.tsx";
 import { Review } from "./review.tsx";
@@ -93,7 +94,7 @@ function Consent() {
  *  (Text, Effects, Transitions, Filters, Captions); `lib` is the library kind the panel shows. */
 const LIB_TABS: Record<LibraryKind, { label: Key; icon: typeof Type }> = {
   text: { label: "railText", icon: Type }, effect: { label: "railEffects", icon: Sparkles }, transition: { label: "railTransitions", icon: ArrowLeftRight },
-  look: { label: "railFilters", icon: SwatchBook }, caption: { label: "railCaptions", icon: Captions },
+  look: { label: "railFilters", icon: SwatchBook }, caption: { label: "railCaptions", icon: Captions }, motion: { label: "railMotion", icon: Clapperboard },
 };
 const TABS = [
   { id: "media", label: () => t("media"), icon: Images, body: Media },
@@ -153,6 +154,7 @@ function App() {
       <Consent />
       <ExportDialog />
       <TemplateDialog />
+      <MotionDialog />
       <Commands />
       <KeyHelp />
       <div id="msg" role="status" aria-live="polite" onClick={(e) => { e.currentTarget.className = ""; }} />

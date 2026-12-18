@@ -3051,6 +3051,105 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     await untilPage("slideshow seen", atRev(load().revision));
     await click("#tab-media");
   }
+  // Motion compositions: a rail tab of stills (one per composition), a dialog of the composition's params that adds it at the playhead in one undo step, and an Edit motion button that rebuilds its layers under the same ids
+  console.log("motion");
+  {
+    const item = (k: string) => `document.querySelector('[data-lib="motion/${k}"]')`;
+    const comps = (tl: any) => tl.tracks.flatMap((x: any) => x.clips).filter((c: any) => c.composition);
+    await click("#tab-lib-motion");
+    check("the Motion tab shows each composition with a rendered still", await untilPage("motion stills", `!!${item("kinetic_title")} && [].every.call(document.querySelectorAll("#library .litem img"), function (i) { return i.complete && i.naturalWidth === 320; })`, 60_000)
+      && await js(`document.querySelectorAll("#library .litem").length`) === 3, await js(`$("library") && $("library").textContent.slice(0, 120)`));
+    await shot("motion-library-en");
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5); // the end: the new clip lands past every other clip, so a click on it is not on a clip drawn over it
+    const rev0 = load().revision;
+    await js(`${item("lower_third")}.click()`);
+    check("clicking one opens its params dialog without changing the project", await untilPage("dialog", `$("mot").open && !!$("mot").querySelector('[name="name"]')`) && load().revision === rev0);
+    await click("#mgo");
+    check("  Add without a required param is refused by name inside the dialog, nothing changes, the dialog stays open", await untilPage("refused", `!!$("merr") && $("mot").contains($("merr")) && $("merr").textContent.indexOf("name") >= 0 && $("mot").open`) && load().revision === rev0, await js(`$("merr") && $("merr").textContent`));
+    await js(`__set($("mot").querySelector('[name="name"]'), "Nguyễn Thị Hương")`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "Huấn luyện viên")`);
+    await shot("motion-dialog-en");
+    await click("#mgo");
+    check("  with a name it adds one composition at the playhead in one step and closes the dialog", await untilFile((tl) => tl.revision === rev0 + 1 && comps(tl).length === 1 && comps(tl)[0].composition.params.name === "Nguyễn Thị Hương") && await untilPage("closed", `!$("mot").open`), comps(load()));
+    const id = comps(load())[0].id, layers0 = JSON.stringify(comps(load())[0].tracks[0].clips.map((c: any) => c.id));
+    await untilPage("motion seen", atRev(load().revision));
+    // the playhead sat inside an older title on the same lane, which is drawn over the new clip: move the new one past the lane's other clips so a click reaches it
+    const clear = Math.ceil(Math.max(...resolved(load()).tracks.find((x: any) => x.id === "text")!.clips.filter((c: any) => c.id !== id).map((c: any) => c.start + c.duration))) + 0.5;
+    await applyLatest(dir, [{ op: "update_clip", id, set: { start: clear } }]);
+    await untilPage("moved seen", atRev(load().revision));
+    await clickClip(id);
+    check("  the compound shows an Edit motion button", await untilPage("edit button", `$("motc").style.display === ""`));
+    await click("#motc");
+    check("  Edit motion opens the dialog with the stored params", await untilPage("edit dialog", `$("mot").open && $("mot").querySelector('[name="role"]').value === "Huấn luyện viên"`));
+    await js(`__set($("mot").querySelector('[name="role"]'), "Đạo diễn")`);
+    await click("#mgo");
+    check("  Save rebuilds the layers under the same ids with the new role", await untilFile((tl) => tl.revision === rev0 + 3 && comps(tl)[0].composition.params.role === "Đạo diễn" && JSON.stringify(comps(tl)[0].tracks[0].clips.map((c: any) => c.id)) === layers0), comps(load())[0]?.composition);
+    await untilPage("edit seen", atRev(load().revision));
+    await click("#undo");
+    check("  one undo puts the old role back", await untilFile((tl) => tl.revision === rev0 + 4 && comps(tl)[0].composition.params.role === "Huấn luyện viên"));
+    await untilPage("undo seen", atRev(load().revision));
+    await lang("vi");
+    check("in Vietnamese the tab, the hint and the dialog buttons are translated", await untilPage("vi", `$("tab-lib-motion").title === "Chuyển động" && $("library").textContent.indexOf("Chuyển động là chữ hoặc ảnh") === 0`));
+    await shot("motion-library-vi");
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("vi dialog", `$("mot").open`);
+    check("  the dialog's button reads Lưu", await js(`$("mgo").textContent`) === "Lưu", await js(`$("mgo").textContent`));
+    await shot("motion-dialog-vi");
+    await js(`$("mot").querySelector("button").click()`);
+    await lang("en");
+    // a locked track: the dialog's save is refused by the server with the same error as any edit
+    await applyLatest(dir, [{ op: "update_track", id: comps(load())[0] && "text", set: { locked: true } }]);
+    await untilPage("locked seen", atRev(load().revision));
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("dialog again", `$("mot").open`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "Khoá")`);
+    const revL = load().revision;
+    await click("#mgo");
+    check("on a locked track Save is refused as locked, inside the dialog, and the project is unchanged", await untilPage("locked", `!!$("merr") && /locked/.test($("merr").textContent)`) && load().revision === revL, await js(`$("merr") && $("merr").textContent`));
+    await js(`$("mot").querySelector("button").click()`);
+    await applyLatest(dir, [{ op: "update_track", id: "text", set: { locked: false } }]);
+    await untilPage("unlocked seen", atRev(load().revision));
+    // clearing an optional field in an edit removes what it made
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("clear dialog", `$("mot").open && $("mot").querySelector('[name="role"]').value === "Huấn luyện viên"`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "")`);
+    await click("#mgo");
+    check("clearing the role in Edit motion removes the role layer and the param", await untilFile((tl) => { const c = comps(tl)[0]; return c.composition.params.role === undefined && !c.tracks[0].clips.some((l: any) => l.id.endsWith("_role")); }), JSON.stringify(comps(load())[0]?.composition));
+    await untilPage("cleared seen", atRev(load().revision));
+    // a dialog binds the revision it opened at: an edit saved meanwhile (an agent over MCP) makes Save a conflict, and nothing of it is overwritten
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("stale dialog", `$("mot").open`);
+    await applyLatest(dir, [{ op: "update_composition", id, params: { name: "Agent đã sửa" } }]);
+    const revAgent = load().revision;
+    await js(`__set($("mot").querySelector('[name="role"]'), "Của trình duyệt")`);
+    await click("#mgo");
+    check("Save after an agent edited the same composition is a conflict shown in the dialog, and the agent's edit stays", await untilPage("conflict", `!!$("merr") && $("mot").open`) && load().revision === revAgent && comps(load())[0].composition.params.name === "Agent đã sửa" && comps(load())[0].composition.params.role === undefined, await js(`$("merr") && $("merr").textContent`));
+    await js(`$("mot").querySelector("button").click()`);
+    await untilPage("agent edit seen", atRev(load().revision));
+    // the photo picker names an imported image, and the composition is built from that asset
+    const imgId = Object.entries(load().assets).find(([, a]: any) => a.kind === "image")![0];
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5);
+    const revP = load().revision;
+    await js(`${item("photo_reveal")}.click()`);
+    await untilPage("photo dialog", `$("mot").open && !!$("mot").querySelector('[data-arg="src"] [role="combobox"]')`);
+    await pick(`$("mot").querySelector('[data-arg="src"] [role="combobox"]')`, "p.jpg");
+    await js(`__set($("mot").querySelector('[name="caption"]'), "Ảnh từ thư viện")`);
+    await click("#mgo");
+    check("photo_reveal from an imported asset picked in the dialog is added with that asset, no path", await untilFile((tl) => tl.revision === revP + 1 && comps(tl).some((c: any) => c.composition.name === "photo_reveal" && c.composition.params.src === imgId && c.tracks[0].clips.some((l: any) => l.asset === imgId))) && await untilPage("photo closed", `!$("mot").open`), JSON.stringify(comps(load()).map((c: any) => c.composition)));
+    await untilPage("photo seen", atRev(load().revision));
+    // Vietnamese: labels, help text and option names of the whole dialog
+    await lang("vi");
+    await js(`${item("kinetic_title")}.click()`);
+    await untilPage("vi title dialog", `$("mot").open && !!$("mot").querySelector('[name="unit"]')`);
+    const viText = await js(`$("mot").textContent`);
+    check("in Vietnamese the dialog's labels and instructions are Vietnamese, not English", /Tiêu đề chuyển động/.test(viText) && /Độ trễ/.test(viText) && !/rise into place|seconds between|text colour|The title/i.test(viText), viText.slice(0, 200));
+    await js(`$("mot").querySelector("button").click()`);
+    await lang("en");
+  }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
   console.log("transcript");
   {
