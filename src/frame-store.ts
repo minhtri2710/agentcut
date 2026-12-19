@@ -1,13 +1,14 @@
 // Decoded frames kept across seeks (media.ts FrameSource, interactive reads only): a seek to a slot some source of the same file and picture already decoded needs no new ffmpeg.
-// One store for the process, capped in bytes AND in entries, least recently used first out. A frame is named by what shapes its pixels (the source's pixelKey: filter chain, decoder, rate, FFmpeg),
+// Two process-wide stores (32 MiB video + 96 MiB stills), each capped in bytes AND in entries, least recently used first out. A frame is named by what shapes its pixels (the source's pixelKey: filter chain, decoder, rate, FFmpeg),
 // the file's version (file-stamp.ts) and that of every external file a filter reads, its in-point and the container's start, and the slot, so a changed file or another grid never answers for it. Frames are never written after they are stored.
 // A picture's long name is held once (an id with a count of its frames), so the entries cost a few bytes each however small the frames are.
 
 export const FRAME_STORE_BYTES = 32 * 1024 * 1024;
+const STILL_STORE_BYTES = 96 * 1024 * 1024; // fit none keeps native pixels even in a small preview: a 24 MP RGBA still takes 96,000,000 bytes
 export const FRAME_STORE_ENTRIES = 1024;
 
 class FrameStore {
-  capBytes = FRAME_STORE_BYTES;
+  constructor(public capBytes: number) {}
   capEntries = FRAME_STORE_ENTRIES;
   bytes = 0;
   private pictures = new Map<string, { id: number; n: number }>(); // picture key -> its id and how many frames it holds
@@ -49,6 +50,6 @@ class FrameStore {
   clear() { this.frames.clear(); this.pictures.clear(); this.byId.clear(); this.bytes = 0; }
 }
 
-export const frameStore = new FrameStore();
+export const frameStore = new FrameStore(FRAME_STORE_BYTES);
 /** Decoded stills (an image clip's one picture), apart: the frames a video scrub keeps would push them out of the store above long before the playhead is back on the photo. */
-export const stillStore = new FrameStore();
+export const stillStore = new FrameStore(STILL_STORE_BYTES);

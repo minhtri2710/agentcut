@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { check, failures, makeTmp, removeTmp } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp } from "./harness.ts";
 
 const tmp = makeTmp("retained");
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -62,7 +62,6 @@ const W = 160, H = 120;
   const { Renderer } = await import("../src/render.ts"), { newTimeline } = await import("../src/schema.ts"), { resolve } = await import("../src/model.ts");
   const d = join(tmp, "stillseek");
   api.create(d, { width: W, height: H });
-  const { applyLatest } = await import("./harness.ts");
   await applyLatest(d, [{ op: "add_clip", track: "main", src: photo, duration: 2 }, { op: "add_clip", track: "main", type: "color", color: "red", duration: 6 }]);
   const { Project } = await import("../src/project.ts");
   const tl = resolve(new Project(d).load());
@@ -82,6 +81,22 @@ const W = 160, H = 120;
     await r.frame(0.5);
     check("the frames of videos read in between do not push the still out", decodes === 1, { decodes });
   } finally { (FrameSource.prototype as any).decodeStill = ds; await r.close(); frameStore.clear(); stillStore.clear(); }
+}
+
+{ // fit none keeps the photo's own pixels even at a quarter-scale preview
+  const photo = join(tmp, "native.jpg"), d = join(tmp, "native");
+  ff("-f", "lavfi", "-i", "testsrc2=s=6000x4000", "-frames:v", "1", photo);
+  api.create(d, { width: 1080, height: 1920 });
+  await applyLatest(d, [{ op: "add_clip", track: "main", src: photo, duration: 2, fit: "none" }, { op: "add_clip", track: "main", type: "color", color: "red", duration: 6 }]);
+  const frame = (t: number) => api.frameImage(d, t, { scale: 0.25, reuse: true, light: true });
+  stillStore.put("older", 0, Buffer.alloc(8 << 20));
+  try {
+    const first = await frame(0.5);
+    await frame(6);
+    const back = await frame(0.5);
+    check("a native 24 MP still stays cached across a seek, evicting older pictures within the 96 MiB budget",
+      stillStore.bytes === 6000 * 4000 * 4 && !stillStore.get("older", 0) && first.data.equals(back.data), { bytes: stillStore.bytes });
+  } finally { await api.closeFrameCache(); }
 }
 
 const clip = join(tmp, "noisy.mp4");
@@ -196,7 +211,7 @@ try {
   {
     const { unionMs } = await import("../scripts/intervals.ts");
     check("overlapping waits count once", unionMs([[0, 10], [2, 8], [5, 12], [20, 25]]) === 17, unionMs([[0, 10], [2, 8], [5, 12], [20, 25]]));
-    const d = join(tmp, "short"), { applyLatest } = await import("./harness.ts");
+    const d = join(tmp, "short");
     api.create(d, { preset: "720p" });
     await applyLatest(d, [
       { op: "add_clip", track: "main", src: clip, duration: 1.5 },
