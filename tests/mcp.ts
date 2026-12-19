@@ -62,7 +62,12 @@ check("MCP defaults to hook, shot, title and transition coverage; count still se
 check("MCP refuses unknown sheet options", (await call("contact_sheet", { cout: 5 })).r.isError);
 const rd = await call("render", { draft: true, wait_seconds: 60 });
 check("render draft", rd.json.ok && rd.json.status === "done" && rd.json.result.frames > 0, rd.json);
-check("export sheet audits its eight encoded frames", rd.json.result.tiles?.length === 8 && Array.isArray(rd.json.result.uncovered), rd.json.result);
+check("export sheet audits its eight encoded frames", rd.json.result.tiles?.length === 8 && Array.isArray(rd.json.result.uncovered)
+  && rd.json.result.tiles.every((tile: any, i: number) => {
+    const frame = Math.floor((i + 0.5) * rd.json.result.frames / 8), t = frame / rd.json.result.fps;
+    const [first, second] = ap.json.results[0].added;
+    return tile.t === t && tile.clips.includes(first.id) === (t < 2) && tile.clips.includes(second.id) === (t >= 1.5);
+  }), rd.json.result);
 if (process.platform === "darwin" && spawnSync("ffmpeg", ["-hide_banner", "-encoders"]).stdout.toString().includes("h264_videotoolbox")) {
   const sw = await call("render", { draft: true, fast: false, output: join(tmp, "draft-sw.mp4"), wait_seconds: 60 });
   check("MCP render draft uses the hardware encoder; fast:false with draft uses the software one", rd.json.result.encoder === "h264_videotoolbox" && sw.json.result.encoder === "libx264", { hw: rd.json.result?.encoder, sw: sw.json.result?.encoder });

@@ -86,6 +86,19 @@ async function expectError(f: () => Promise<unknown>) {
     r.tiles.some((x) => x.t === 1.75 && x.clips.join() === "a,b" && x.reason.includes("transition"))
     && !r.uncovered.some((x) => x.reason === "transition")), { manual, grid });
 }
+{
+  const dir = join(tmp, "sheet-range");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "before", type: "color", color: "red", duration: 0.05 },
+    { op: "add_clip", track: "main", id: "after", type: "color", color: "blue", duration: 1 },
+  ]);
+  const r: any = await api.render(dir, { out: join(dir, "renders", "short.mp4"), workers: 1, end: 0.05 });
+  const pixel = spawnSync("ffmpeg", ["-v", "error", "-i", r.contact_sheet, "-vf", "format=rgb24,crop=1:1:1062:330", "-f", "rawvideo", "-"]).stdout;
+  check("a final sheet ending between ticks shows only the two encoded red frames, even on its last tile", r.frames === 2
+    && r.tiles.length === 8 && r.tiles.every((x: any, i: number) => x.t === (i < 4 ? 0 : 1 / 30) && x.clips.join() === "before")
+    && pixel[0] > 200 && pixel[2] < 40, { r, pixel });
+}
 
 const m = join(tmp, "media");
 mkdirSync(m);
