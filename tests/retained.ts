@@ -15,25 +15,6 @@ const t0 = performance.now();
 const W = 160, H = 120;
 
 {
-  const { newTimeline } = await import("../src/schema.ts"), { Project } = await import("../src/project.ts");
-  const { playNamer } = await import("../src/preview-names.ts");
-  const tl = newTimeline(W, H), tr = tl.tracks.find((t) => t.id === "text")!;
-  tr.clips = [
-    { type: "text", id: "behind", start: 0, duration: 2.1, text: "A" },
-    { type: "text", id: "top", start: 1, duration: 1.1, text: "B" },
-    { type: "text", id: "in", start: 2, duration: 3, text: "C", transition: { type: "crossfade", duration: 1 } },
-  ];
-  const path = join(tmp, "partners");
-  api.create(path, { width: W, height: H });
-  const name = () => playNamer(new Project(path), tl)(69, 90, true);
-  const before = name();
-  tr.clips[0].text = "not the partner";
-  check("only the actual partner of an incoming transition keeps an earlier title in the range", name() === before);
-  tr.clips[1].duration = 0.9;
-  check("a different partner invalidates that range", name() !== before);
-}
-
-{
   const { Renderer } = await import("../src/render.ts"), { newTimeline } = await import("../src/schema.ts");
   const tl = newTimeline(W, H);
   tl.tracks[1].clips = Array.from({ length: 2048 }, (_, i) => ({ type: "color", id: "layer" + i, color: "red", start: (i * 151) % 2048, duration: i % 83 ? 2 : 500 }));

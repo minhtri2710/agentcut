@@ -200,7 +200,7 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
     const second = new Promise<void>((ok) => (queued = ok));
     const f = fake("queue", { frame, drawn: (n) => { if (n === 2) queued(); } }), ctl = new AbortController();
     const first = f.ask(), later = f.ask(ctl.signal);
-    await frame.at; await second; // the second request is queued behind the first: drawable runs right before it joins the queue, with no await between
+    await frame.at; await second; // after drawable, renderCachedFrame fingerprints the timeline, selects the cache entry and queues work before yielding
     ctl.abort(); frame.open();
     const [a, b] = await Promise.all([first, later]);
     check("a frame request aborted while queued behind another is not drawn", !isAbort(a) && isAbort(b) && f.n.frames === 1, { a: String(a), b: String(b), n: f.n });
@@ -1891,12 +1891,18 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
     api.create(dirT, { width: 320, height: 180, fps: 30 });
     await applyLatest(dirT, [
       { op: "add_clip", track: "main", src: join(media, "names.mp4"), id: "bg", duration: 6 },
-      { op: "add_clip", track: "text", id: "pa", text: "AAAA", at: 0, duration: 2.1 },
+      { op: "add_clip", track: "text", id: "behind", text: "behind", at: 0, duration: 2.1 },
+      { op: "add_clip", track: "text", id: "pa", text: "AAAA", at: 1, duration: 1.1 },
       { op: "add_clip", track: "text", id: "pb", text: "BBBB", at: 2, duration: 3, transition: { type: "crossfade", duration: 1 } },
     ]);
     const PT = api.openProject(dirT), nm = () => playNamer(PT, PT.load())(69, 90, true), was = nm();
+    await applyLatest(dirT, [{ op: "update_clip", id: "behind", set: { text: "not the partner" } }]);
+    check("editing an overlapping title outside the range keeps the name when it is not the partner", nm() === was);
     await applyLatest(dirT, [{ op: "trim_clip", id: "pa", trim_end: 0.2 }]);
-    check("a title a transitioning title overlaps (its implicit partner), trimmed out of the way, is another name though it is outside the range", nm() !== was);
+    const switched = nm();
+    check("a different partner invalidates that range", switched !== was);
+    await applyLatest(dirT, [{ op: "trim_clip", id: "behind", trim_end: 0.2 }]);
+    check("a title a transitioning title overlaps (its implicit partner), trimmed out of the way, is another name though it is outside the range", nm() !== switched);
   }
   check("a title that pulls the timeline's end out is another name (the duration is part of it)", (await edit([{ op: "update_clip", id: "far", set: { start: 14 } }])) !== anchorEdited);
   const moved = nameOf(R[0], R[1]);
