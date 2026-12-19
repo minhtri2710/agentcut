@@ -11,7 +11,7 @@ interface Item extends Window { reason: "shot" | "text" | "transition" }
 const EPS = 1e-9; // render.ts layerQuery
 const contains = ({ origin, spans }: Window, t: number) => spans.some(([a, b]) => a <= t - origin && t - origin < b);
 
-export const draftIndex = (t: number, start: number, frames: number, fps: number) =>
+export const sheetFrameIndex = (t: number, start: number, frames: number, fps: number) =>
   Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
 
 /** A captions clip can be active for seconds without any page on screen. */
@@ -37,7 +37,7 @@ function outside(spans: Span[], blends: Span[]): Span[] {
 }
 
 /** tl has absolute media paths (including .srt). Explicit samples keep their spacing and repeats. */
-export function planSheet(tl: Timeline, limit: number, samples?: number[], range?: { start: number; end: number; frames: number; draft: boolean }) {
+export function planSheet(tl: Timeline, limit: number, samples?: number[], range?: { start: number; end: number; frames: number }) {
   const T = totalDuration(resolve(tl)), fps = tl.settings.fps, start = range?.start ?? 0, end = range?.end ?? T;
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
@@ -93,7 +93,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     }
     return best;
   }
-  let times = samples;
+  let times = range ? samples?.map((t) => time(sheetFrameIndex(t, start, frames, fps))) : samples;
   if (!times) {
     // Aim for the midpoint, but audit the actual blend span, including off-grid explicit samples.
     const picks = new Set([0]);
@@ -115,8 +115,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     times = (grid.length <= limit ? grid : Array.from({ length: limit }, (_, i) => grid[Math.round(i * (grid.length - 1) / (limit - 1))])).map(time);
   }
   const covered = new Set<Item>();
-  const tiles = times.map((label) => {
-    const t = range?.draft ? time(draftIndex(label, start, frames, fps)) : label;
+  const tiles = times.map((t) => {
     const clips = visible.filter((c) => contains(c, t)).map((c) => c.id);
     const reasons = new Set<string>();
     if (t === start) reasons.add("hook");

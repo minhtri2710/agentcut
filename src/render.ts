@@ -17,7 +17,7 @@ import {
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords, WORD_POP } from "./captions.ts";
 import { revealIssues } from "./schema.ts";
-import { draftIndex } from "./sheet.ts";
+import { sheetFrameIndex } from "./sheet.ts";
 export { planSheet } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
 
@@ -787,7 +787,7 @@ export async function contactSheet(tl: Timeline, times: number[], cols = 4, tile
 
 /** Sample the committed draft in one decode, not eight new timeline composites. */
 export async function draftSheet(tl: Timeline, out: string, times: number[], start: number, frames: number, fps: number, signal?: AbortSignal) {
-  const indices = times.map((t) => draftIndex(t, start, frames, fps));
+  const indices = times.map((t) => sheetFrameIndex(t, start, frames, fps));
   const unique = [...new Set(indices)], { W, H } = tileSize(tl, 300), bytes = W * H * 4;
   const pick = unique.map((i) => `eq(n,${i})`).join("+");
   const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(out), ...VIDEO_MAP, "-an",

@@ -642,10 +642,11 @@ export async function render(project: string | undefined, o: {
         o.signal?.throwIfAborted();
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
         const draft = !!o.draft && !res.alpha, draw = draft ? p.absolutized(tl) : drawable(p, tl);
-        const plan = planSheet(draw, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames, draft });
+        // Draft labels keep the eight requested times. Composites and the audit use the encoded frame starts.
+        const plan = planSheet(draw, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames });
         const png = draft
           ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
-          : await contactSheet(draw, ts, 4, 300);
+          : await contactSheet(draw, plan.times, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
