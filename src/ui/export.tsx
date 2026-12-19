@@ -71,6 +71,7 @@ export function Out() {
   const o = st.out, r = o && o.result, qa = r && r.qa;
   const [viewing, setViewing] = useState(false);
   if (!o) return <div id="out" />;
+  const coverage = o.coverage ?? r;
   const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
   const ext = name.slice(name.lastIndexOf(".")); // the page names its renders (Project.defaultOutput): the extension is lower-case
   const mp4 = OUT.playable.includes(ext) ? o.url : undefined;
@@ -104,6 +105,11 @@ export function Out() {
         </ul>
       ))}
       {r && r.qa_error && <div className="mut">{r.qa_error}</div>}
+      {coverage?.uncovered?.length > 0 && <div>{t("sheetMiss")}: {coverage!.uncovered.map((x: Dict) =>
+        x.id + " (" + t(x.reason === "transition" ? "sheetBlend" : x.reason === "text" ? "sheetText" : "sheetShot") + ")").join(", ")}</div>}
+      {coverage?.tiles && <details><summary>{t("sheetMap")}</summary>
+        {coverage.tiles.map((x: Dict, i: number) => <div key={i}>{i + 1} · {x.t.toFixed(2)}s: {x.clips.join(", ")}</div>)}
+      </details>}
       {o.sheet && <img src={o.sheet} title={t("openFull")} alt="" onClick={() => { window.open(o.sheet); }} />}
     </div>
   );

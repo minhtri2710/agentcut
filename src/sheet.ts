@@ -1,0 +1,129 @@
+// Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
+import { animationDuration, REVEAL_DEFAULTS } from "./anim.ts";
+import { captionPages, captionWords, PAGE_POP, pageSpans, WORD_POP } from "./captions.ts";
+import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, transitionOf, visualPlan } from "./model.ts";
+import { transitionSpan } from "./pair.ts";
+import { revealCount } from "./text.ts";
+
+type Span = [number, number]; // half open, timeline seconds
+interface Item { id: string; reason: "shot" | "text" | "transition"; spans: Span[] }
+const EPS = 1e-9; // render.ts layerQuery
+const contains = ([a, b]: Span, t: number) => a <= t && t < b;
+
+export const draftIndex = (t: number, start: number, frames: number, fps: number) =>
+  Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
+
+/** A captions clip can be active for seconds without any page on screen. */
+function captionWindows(c: Clip, start: number) {
+  const words = captionWords(c), pages = captionPages(words, c.max_words);
+  const visible: Span[] = [], stable: Span[] = [];
+  pageSpans(words, pages).forEach(([a, b], i) => {
+    const pg = pages[i];
+    visible.push([start + a, start + b]);
+    if (c.style === "word") {
+      pg.forEach((w, j) => stable.push([start + words[w].start + WORD_POP, start + (j + 1 < pg.length ? words[pg[j + 1]].start : b)]));
+    } else {
+      const ready = c.style === "reveal" ? words[pg.at(-1)!].start : a;
+      stable.push([start + Math.max(a + PAGE_POP, ready), start + b]);
+    }
+  });
+  return { visible, stable };
+}
+
+/** Remove both sides of blends. A free-track partner can continue after the blend. */
+function outside(spans: Span[], blends: Span[]): Span[] {
+  for (const [a, b] of blends) spans = spans.flatMap(([s, e]): Span[] => [[s, Math.min(e, a)], [Math.max(s, b), e]]).filter(([s, e]) => s < e);
+  return spans;
+}
+
+/** tl has absolute media paths (including .srt). Explicit samples keep their spacing and repeats. */
+export function planSheet(tl: Timeline, limit: number, samples?: number[], range?: { start: number; end: number; frames: number; draft: boolean }) {
+  const T = totalDuration(resolve(tl)), fps = tl.settings.fps, start = range?.start ?? 0, end = range?.end ?? T;
+  const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
+  const time = (i: number) => start + i / fps;
+  const visible: { id: string; spans: Span[] }[] = [], items: Item[] = [];
+  const main = tl.tracks.find((tr) => tr.id === "main" && !tr.hidden && tr.kind !== "audio")
+    ?? tl.tracks.find((tr) => !visualPlan(tr).next().done);
+  for (const tr of tl.tracks) {
+    const layers = [...visualPlan(tr)], blends = new Map<Clip, Span[]>();
+    for (const { clip, prev, start: a, duration } of layers) {
+      const spec = transitionOf(clip);
+      if (!prev || !spec) continue;
+      const b = a + transitionSpan(spec.duration, duration, clipDur(prev));
+      if (b <= start || a >= end || b <= a) continue;
+      for (const c of [prev, clip]) {
+        if (!blends.has(c)) blends.set(c, []);
+        blends.get(c)!.push([a, b]);
+      }
+      items.push({ id: clip.id, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]] });
+    }
+    for (const { clip: c, start: s, duration: d } of layers) {
+      const e = s + d, id = c.id;
+      if (e <= start || s >= end) continue;
+      const captions = c.type === "captions" ? captionWindows(c, s) : undefined;
+      visible.push({ id, spans: captions ? captions.visible.map(([a, b]) => [a, Math.min(e - EPS, b)]) : [[s - EPS, e - EPS]] });
+      const text = TEXTY.has(c.type);
+      if (!text && tr !== main) continue;
+      let a = Math.max(start, s + EPS), b = Math.min(end, e - EPS);
+      if (text) {
+        a = Math.max(a, s + animationDuration(c, "enter", d));
+        b = Math.min(b, e - animationDuration(c, "exit", d) + EPS);
+        if (c.reveal) {
+          const r = { ...REVEAL_DEFAULTS, ...c.reveal };
+          a = Math.max(a, s + r.duration + (revealCount(c.text, r.unit, c.uppercase) - 1) * r.stagger);
+        }
+      }
+      const spans: Span[] = captions ? captions.stable.map(([l, h]) => [Math.max(a, l), Math.min(b, h)]) : [[a, b]];
+      items.push({ id, reason: text ? "text" : "shot", spans: outside(spans, blends.get(c) ?? []) });
+    }
+  }
+
+  // Find a real frame, not a rounded millisecond on the wrong side of a cut. Prefer the widest usable interval.
+  function middle(spans: Span[]) {
+    let best = -1, width = -1;
+    for (const [a, b] of spans) {
+      const lo = Math.max(0, Math.floor((a - start) * fps)), hi = Math.min(frames - 1, Math.ceil((b - start) * fps));
+      const first = time(lo) < a ? lo + 1 : lo, last = time(hi) >= b ? hi - 1 : hi;
+      if (last >= first && last - first > width) {
+        width = last - first;
+        best = Math.max(first, Math.min(last, Math.round(((a + b) / 2 - start) * fps)));
+      }
+    }
+    return best;
+  }
+  const picks = new Set([0]);
+  // Include transition midpoints and shot interiors first; a stable title can share one of these.
+  for (const item of items) {
+    if (item.reason === "text") continue;
+    const i = middle(item.spans);
+    if (i < 0) continue;
+    if (item.reason === "transition") item.spans = [[time(i) - EPS, time(i) + EPS]];
+    picks.add(i);
+  }
+  let times = samples;
+  if (!times) {
+    const base = [...picks].sort((a, b) => a - b).map(time);
+    const shared = ([a, b]: Span) => {
+      let l = 0, h = base.length;
+      while (l < h) { const m = (l + h) >>> 1; if (base[m] < a) l = m + 1; else h = m; }
+      return l < base.length && base[l] < b;
+    };
+    for (const item of items) if (item.reason === "text" && !item.spans.some(shared)) {
+      const i = middle(item.spans);
+      if (i >= 0) picks.add(i);
+    }
+    const grid = [...picks].sort((a, b) => a - b);
+    times = (grid.length <= limit ? grid : Array.from({ length: limit }, (_, i) => grid[Math.round(i * (grid.length - 1) / (limit - 1))])).map(time);
+  }
+  const covered = new Set<Item>();
+  const tiles = times.map((label) => {
+    const t = range?.draft ? time(draftIndex(label, start, frames, fps)) : label;
+    const clips = visible.filter((c) => c.spans.some((span) => contains(span, t))).map((c) => c.id);
+    const reasons = new Set<string>();
+    if (t === start) reasons.add("hook");
+    for (const item of items) if (item.spans.some((span) => contains(span, t))) { covered.add(item); reasons.add(item.reason); }
+    return { t, clips, reason: [...reasons].join("+") || "sample" };
+  });
+  const uncovered = items.filter((x) => !covered.has(x)).map(({ id, reason }) => ({ id, reason }));
+  return { times, tiles, uncovered };
+}

@@ -15,8 +15,10 @@ import {
   type Blend, type Clip, css, type Dict, type Mask, type Shape, EditError, isOn, isOpaqueClip, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
   type Track, type Transition, transitionOf, type VideoFacts, visualPlan,
 } from "./model.ts";
-import { captionPages, captionWords, type CWord, pageSpans, splitWords } from "./captions.ts";
+import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords, WORD_POP } from "./captions.ts";
 import { revealIssues } from "./schema.ts";
+import { draftIndex } from "./sheet.ts";
+export { planSheet } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
 
 setCanvas(Skia);
@@ -287,10 +289,10 @@ export class Layer {
       const j = active ?? 0;
       const w = words[pg[j]];
       const since = tl - w.start;
-      if (since < 0.12) m.scale *= 0.8 + 0.2 * ease("back_out", since / 0.12);
+      if (since < WORD_POP) m.scale *= 0.8 + 0.2 * ease("back_out", since / WORD_POP);
       return this.cache.getOr(`w${cur}|${j}`, () => renderText(w.text, st, mw, { activeWord: c.highlight_color ? 0 : null, highlightColor: c.highlight_color }));
     }
-    if (tl - pageStart < 0.1) m.scale *= 0.92 + 0.08 * ease("ease_out", (tl - pageStart) / 0.1);
+    if (tl - pageStart < PAGE_POP) m.scale *= 0.92 + 0.08 * ease("ease_out", (tl - pageStart) / PAGE_POP);
     if (style === "reveal") { const vis = (active ?? 0) + 1; return this.cache.getOr(`r${cur}|${vis}`, () => renderText(text, st, mw, { visibleWords: vis })); }
     if (style === "line") return this.cache.getOr(`l${cur}`, () => renderText(text, st, mw));
     return this.cache.getOr(`k${cur}|${active}`, () => renderText(text, st, mw, { activeWord: active, highlightColor: c.highlight_color ?? "#FFD60A", highlightBg: c.highlight_bg }));
@@ -758,7 +760,7 @@ export async function renderTiles(tl: Timeline, times: number[], tileW = 360, gu
       try {
         for (let i = j; i < order.length && !failed; i += R) {
           const t = times[order[i]];
-          const cv = await rr.frame(Math.min(t, Math.max(0, rr.duration - 1 / rr.fps)), guides);
+          const cv = await rr.frame(t, guides);
           const tile = createCanvas(rr.W, rr.H);
           const tc = tile.getContext("2d");
           tc.drawImage(cv, 0, 0);
@@ -779,13 +781,13 @@ export async function contactSheet(tl: Timeline, times: number[], cols = 4, tile
   cols = Math.max(1, Math.min(cols, n));
   const rows = Math.ceil(n / cols);
   if (fmt === "jpeg") refuseJpegSize("the sheet", tileW, (w) => { const t = tileSize(tl, w); return [cols * t.W + (cols - 1) * gap, rows * t.H + (rows - 1) * gap]; }, { width: ["fewer cols", "fewer frames", "a .png output"], height: ["more cols", "fewer frames", "a .png output"] });
-  const tiles = await renderTiles(tl, [...times].sort((a, b) => a - b), tileW, guides);
+  const tiles = await renderTiles(tl, times, tileW, guides);
   return assembleSheet(tiles, cols, fmt);
 }
 
 /** Sample the committed draft in one decode, not eight new timeline composites. */
 export async function draftSheet(tl: Timeline, out: string, times: number[], start: number, frames: number, fps: number, signal?: AbortSignal) {
-  const indices = times.map((t) => Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8))));
+  const indices = times.map((t) => draftIndex(t, start, frames, fps));
   const unique = [...new Set(indices)], { W, H } = tileSize(tl, 300), bytes = W * H * 4;
   const pick = unique.map((i) => `eq(n,${i})`).join("+");
   const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(out), ...VIDEO_MAP, "-an",

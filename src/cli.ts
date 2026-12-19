@@ -29,7 +29,7 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
 Import:      import PATH... | --drive LINK --allow-network  [--plan] [--select a,b] [--copy]  (files and folders, or a public Google Drive folder, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
              files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author. Drive is read only with --allow-network)
-Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
+Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] (default: hook, shots, text and transitions; check tiles and uncovered) · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
 Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
              layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
              the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
@@ -220,7 +220,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (cmd === "mcp") { const { startMcp } = await import("./mcp.ts"); await startMcp(); return; }
   installComplete();
-  const bad = Object.keys(f).filter((k) => !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
+  const bad = Object.keys(f).filter((k) => cmd === "sheet"
+    ? !["project", "output", "pretty", "json", "times", "every", "count", "cols", "tile-width", "guides"].includes(k)
+    : !BOOL.has(k) && !OPT.has(k) && !VALUE.has(k));
+  if (cmd === "sheet" && pos.length) return emit({ ok: false, error: { code: "usage", message: "sheet takes no positional arguments", hint: "pass --times a,b or -o out.jpg" } }, 2);
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
   if (typeof f.json === "string" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `--json takes JSON only after op NAME (op NAME --json '{...}'); for ${cmd} it is a switch, so the JSON after it was not read`, hint: "pass apply its ops with --ops '[...]', as a JSON file, or on stdin with '-'" } }, 2);
