@@ -48,6 +48,19 @@ async function expectError(f: () => Promise<unknown>) {
   try { await f(); return null; } catch (e: any) { return e; }
 }
 
+{
+  const dir = join(tmp, "sheet-story"), ids = ["a", "b", "c", "d"];
+  api.create(dir, { width: W, height: H, fps: 30, empty: true });
+  await applyLatest(dir, [
+    { op: "add_track", id: "bg" }, { op: "add_track", id: "story", magnetic: true },
+    { op: "add_clip", track: "bg", type: "color", color: "black", duration: 4 },
+    ...ids.map((id) => ({ op: "add_clip", track: "story", type: "color", id, color: "red", duration: 1 })),
+  ]);
+  const r = await api.sheet(dir);
+  check("sheet covers the magnetic story above a free background regardless of track names", !r.uncovered.length
+    && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
+}
+
 const m = join(tmp, "media");
 mkdirSync(m);
 console.log("media ->", tmp);

@@ -42,7 +42,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
   const visible: { id: string; spans: Span[] }[] = [], items: Item[] = [];
-  const main = tl.tracks.find((tr) => tr.id === "main" && !tr.hidden && tr.kind !== "audio")
+  const main = tl.tracks.find((tr) => tr.magnetic && !tr.hidden && tr.kind !== "audio")
     ?? tl.tracks.find((tr) => !visualPlan(tr).next().done);
   for (const tr of tl.tracks) {
     const layers = [...visualPlan(tr)], blends = new Map<Clip, Span[]>();
