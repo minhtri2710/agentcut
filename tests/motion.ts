@@ -29,8 +29,8 @@ const code = (p: Promise<unknown>) => p.then(() => "ok", (e: any) => e?.code ?? 
 
 const NAMES = ["kinetic_title", "photo_reveal", "lower_third"] as const;
 const PARAMS: Record<string, Record<string, unknown>> = {
-  kinetic_title: { text: "Yuka hồi bé xíu", unit: "grapheme" },
-  photo_reveal: { src: photo, caption: "Bé Yuka" },
+  kinetic_title: { text: "Mimi hồi bé xíu", unit: "grapheme" },
+  photo_reveal: { src: photo, caption: "Bé Mimi" },
   lower_third: { name: "Nguyễn Thị Hương", role: "Huấn luyện viên" },
 };
 
@@ -232,7 +232,7 @@ console.log("the dialog's words exist in English and Vietnamese for every compos
 console.log("kinetic_title position: top and bottom stay inside the safe area on 9:16 and 16:9");
 for (const pn of ["reels", "youtube"]) for (const position of ["top", "bottom"]) {
   const d = mk("pos-" + pn + position, pn);
-  await applyLatest(d, [{ op: "add_composition", name: "kinetic_title", id: "k", at: 0, duration: 3, params: { text: "Yuka ngủ gật", position } }]);
+  await applyLatest(d, [{ op: "add_composition", name: "kinetic_title", id: "k", at: 0, duration: 3, params: { text: "Mimi ngủ gật", position } }]);
   const rv: any = await api.review(d, { black: false });
   check(pn + " " + position + ": review finds no text outside the safe area", !rv.findings.some((f: any) => f.type === "text_unsafe"), rv.findings.slice(0, 2));
 }
@@ -240,7 +240,7 @@ for (const pn of ["reels", "youtube"]) for (const position of ["top", "bottom"])
 console.log("Vietnamese: a grapheme reveal never splits a letter; every unit shows once, in order");
 {
   const d = mk("vi", "reels");
-  const text = "Việt Nam ơi, bé Yuka đáng yêu quá";
+  const text = "Việt Nam ơi, bé Mimi đáng yêu quá";
   await applyLatest(d, [{ op: "add_composition", name: "kinetic_title", id: "vi", at: 0, duration: 4, params: { text, unit: "grapheme", stagger: 0.05 } }]);
   const title = layers(clip(await tl(d), "vi")).find((l: any) => l.type === "text");
   const seg = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text.replace(/\s+/g, ""))].length;
@@ -263,7 +263,7 @@ console.log("frames: random order equals sequential; drawn side by side equals d
 {
   const d = mk("frames", "reels");
   await applyLatest(d, [{ op: "add_composition", name: "photo_reveal", id: "p", at: 0, duration: 3, params: PARAMS.photo_reveal },
-    { op: "add_composition", name: "kinetic_title", id: "k", track: "text", at: 0.5, duration: 3, params: { text: "Yuka hồi bé xíu", unit: "grapheme" } },
+    { op: "add_composition", name: "kinetic_title", id: "k", track: "text", at: 0.5, duration: 3, params: { text: "Mimi hồi bé xíu", unit: "grapheme" } },
     { op: "add_composition", name: "lower_third", id: "l", track: "text", at: 1, duration: 3, params: PARAMS.lower_third }]);
   const pj = new Project(d), times = Array.from({ length: 24 }, (_, i) => Math.round((i * 0.125 + 0.03) * 1000) / 1000);
   const draw = async (order: number[]) => { const R = new Renderer(pj.absolutized(resolve(pj.load())), 0.25); try { const out = new Map<number, string>(); for (const i of order) { await R.frame(times[i]); out.set(i, digest(R.pixels())); } return out; } finally { await R.close(); } };

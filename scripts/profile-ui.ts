@@ -105,9 +105,9 @@ const FIXTURES: Fixture[] = ([
     api.create(d, { preset: "landscape" });
     await applyLatest(d, [{ op: "add_clip", track: "main", src: AV, duration: AV_SECONDS }]);
   } },
-  ...(process.env.AGENTCUT_PROFILE_YUKA ? [{ name: "yuka", spec: "Yuka 27 s 1080x1920: 13 main clips (HLG HEVC originals + SDR iPhone + JPEG), 7 titles, music bed (isolated copy)", build: async (d: string) => {
+  ...(process.env.AGENTCUT_PROFILE_REAL ? [{ name: "real", spec: "27 s 1080x1920 phone footage: HLG HEVC + SDR + JPEG, isolated copy", build: async (d: string) => {
     api.create(d, { preset: "reels" });
-    const fresh = JSON.parse(readFileSync(join(d, "project.json"), "utf8")), src = JSON.parse(readFileSync(join(process.env.AGENTCUT_PROFILE_YUKA!, "project.json"), "utf8"));
+    const fresh = JSON.parse(readFileSync(join(d, "project.json"), "utf8")), src = JSON.parse(readFileSync(join(process.env.AGENTCUT_PROFILE_REAL!, "project.json"), "utf8"));
     writeFileSync(join(d, "project.json"), JSON.stringify({ ...src, revision: fresh.revision }, null, 2));
   } }] : []),
 ] as Fixture[]).filter((f) => want(f.name));

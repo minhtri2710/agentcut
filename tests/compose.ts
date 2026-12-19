@@ -59,7 +59,7 @@ const within = (b: number[], H: number) => b[1] >= 0.1 * H - 1 && b[1] + b[3] <=
 
 console.log("vertical: a title over the face moves off it, as one undoable batch");
 {
-  const P = await project("v-mid", "reels", [{ src: files.mid }], [{ text: "Yuka hồi bé xíu", at: 0.2, duration: 2.5, y: "50%", id: "t1", ...BOX }]);
+  const P = await project("v-mid", "reels", [{ src: files.mid }], [{ text: "Mimi hồi bé xíu", at: 0.2, duration: 2.5, y: "50%", id: "t1", ...BOX }]);
   const c0 = nCalls(), r: any = await api.suggestLayout(P, { preview: true }), row = rowOf(r, "t1");
   check("the text over the face is a move, with the face measured where it is and clear where it goes, inside the safe area",
     row.status === "move" && row.current.over_face === 1 && row.suggested.over_face === 0 && within(row.suggested.box, 1920) && /over the face/.test(row.reason)
@@ -163,7 +163,7 @@ console.log("landscape");
 console.log("framing: the subject is read through the clip's own focus (auto_reframe's keyframes)");
 {
   // a 16:9 source with a face at 30% of its width, in a 9:16 canvas (cover): which part of the picture shows is the focus, so the same title is clear or over the face by framing alone
-  const place = (name: string, clipExtra: object) => project(name, "reels", [{ src: files.wide, ...clipExtra }], [{ text: "Yuka", at: 0, duration: 2, y: "50%", id: "t1", ...BOX }]);
+  const place = (name: string, clipExtra: object) => project(name, "reels", [{ src: files.wide, ...clipExtra }], [{ text: "Mimi", at: 0, duration: 2, y: "50%", id: "t1", ...BOX }]);
   const centred = rowOf(await api.suggestLayout(await place("f-centre", {})), "t1");
   const followed = rowOf(await api.suggestLayout(await place("f-follow", { focus: [0.3, 0.5] })), "t1");
   const keyed = rowOf(await api.suggestLayout(await place("f-keys", { keyframes: { focus_x: [[0, 0.3], [3, 0.3]], focus_y: [[0, 0.5], [3, 0.5]] } })), "t1");

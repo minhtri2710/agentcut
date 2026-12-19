@@ -84,15 +84,15 @@ check("package at a stale revision is a conflict and writes nothing", await code
 }
 
 // a copy whose process was killed left its hidden build folder: the next copy into that folder's parent removes it (its pid is gone)
-const leftover = join(tmp, "out", `.Yuka portable.portable-${spawnSync(process.execPath, ["-e", "0"]).pid}-0123456789ab`);
+const leftover = join(tmp, "out", `.Pet portable.portable-${spawnSync(process.execPath, ["-e", "0"]).pid}-0123456789ab`);
 mkdirSync(join(leftover, "media"), { recursive: true }); writeFileSync(join(leftover, "media", "half.mp4"), "half");
 
 // ---------------------------------------------------------------- the copy
-const out = join(tmp, "out", "Yuka portable");
+const out = join(tmp, "out", "Pet portable");
 const seen: number[] = [];
 const res: any = await api.packageProject(P, { out, revision: src.revision, progress: (d, n) => seen.push(d / n) });
 check("  a dead copy's hidden build folder beside it is removed", !existsSync(leftover), readdirSync(join(tmp, "out")));
-const Q = join(tmp, "moved", "Yuka portable");
+const Q = join(tmp, "moved", "Pet portable");
 mkdirSync(join(tmp, "moved"));
 renameSync(out, Q);
 const tl = JSON.parse(readFileSync(join(Q, "project.json"), "utf8"));

@@ -82,7 +82,7 @@ const page = (entries: any[][], more = false) => {
   return `<html><script nonce="x">window['_DRIVE_ivd'] = '${js}';if (window['_DRIVE_ivdc']) {window['_DRIVE_ivdc']();}</script></html>`;
 };
 const files: Record<string, { name: string; bytes: Buffer; size?: number; html?: boolean; redirect?: string }> = {
-  "1PngFileAAAAAAAAAAAAAAAAAAAAAAAA": { name: "Yuka ảnh 1.png", bytes: pngBytes },
+  "1PngFileAAAAAAAAAAAAAAAAAAAAAAAA": { name: "Mimi ảnh 1.png", bytes: pngBytes },
   "1WavFileBBBBBBBBBBBBBBBBBBBBBBBB": { name: "../../evil.wav", bytes: wavBytes },
   "1BigFileCCCCCCCCCCCCCCCCCCCCCCCC": { name: "huge.mov", bytes: Buffer.alloc(300_000) },
   "1ConfirmDDDDDDDDDDDDDDDDDDDDDDDD": { name: "scan.mov", bytes: Buffer.from("<html>confirm</html>"), html: true },
@@ -126,7 +126,7 @@ const mock: any = async (url: string, init: any) => {
   check("  a link that is not a Drive folder is bad_value, before any fetch", ["https://evil.example.com/drive/folders/" + ROOT, "http://drive.google.com/drive/folders/" + ROOT, "https://drive.google.com/file/d/" + ROOT + "/view", "x"].every((l) => { try { ING.driveFolderId(l); return false; } catch (e: any) { return e.code === "bad_value"; } }) && log.length === 0);
   const plan: any = await api.importPlan(D, { drive: `https://drive.google.com/drive/folders/${ROOT}?usp=sharing`.replace("?usp=sharing", ""), allowNetwork: true, fetch: mock });
   const by = (n: string) => plan.items.find((i: any) => i.name === n);
-  check("a Drive plan reads the folder and its subfolders (a redirect inside Drive is followed)", by("Video/../../evil.wav")?.status === "new" && by("Yuka ảnh 1.png")?.status === "new" && log.some((l) => l.includes("hop=1")), plan.items.map((i: any) => [i.name, i.status]));
+  check("a Drive plan reads the folder and its subfolders (a redirect inside Drive is followed)", by("Video/../../evil.wav")?.status === "new" && by("Mimi ảnh 1.png")?.status === "new" && log.some((l) => l.includes("hop=1")), plan.items.map((i: any) => [i.name, i.status]));
   check("  a subfolder Drive refuses is failed with the reason, the rest is planned", by("Private")?.status === "failed" && /404/.test(by("Private").reason), by("Private"));
   check("  a Google Docs file and a text file are unsupported with the reason", /Google Docs/.test(by("notes")?.reason) && by("readme.txt")?.status === "unsupported", [by("notes"), by("readme.txt")]);
   check("  an entry of another folder is not listed", !by("stray.png"));
@@ -140,8 +140,8 @@ const mock: any = async (url: string, init: any) => {
   let r: any;
   try { r = await api.importFiles(D, { drive: ROOT, allowNetwork: true, fetch: mock, revision: 0, author: "test" }); } finally { delete process.env.AGENTCUT_DRIVE_MAX_MB; }
   const st = (n: string) => r.items.find((i: any) => i.name === n);
-  check("the Drive import downloads into media/ under a safe name and imports in one batch", r.revision === 1 && st("Yuka ảnh 1.png").status === "imported" && st("Video/../../evil.wav").status === "imported"
-    && existsSync(join(D, "media", "Yuka ảnh 1.png")) && existsSync(join(D, "media", "_.._evil.wav")) && !existsSync(join(tmp, "evil.wav")), r.items.map((i: any) => [i.name, i.status, i.reason]));
+  check("the Drive import downloads into media/ under a safe name and imports in one batch", r.revision === 1 && st("Mimi ảnh 1.png").status === "imported" && st("Video/../../evil.wav").status === "imported"
+    && existsSync(join(D, "media", "Mimi ảnh 1.png")) && existsSync(join(D, "media", "_.._evil.wav")) && !existsSync(join(tmp, "evil.wav")), r.items.map((i: any) => [i.name, i.status, i.reason]));
   check("  a redirect inside Drive is followed; one to another host is refused (drive_refused) and nothing of it lands",
     st("hop.png").status === "imported" && st("away.png").status === "failed" && /evil\.example\.com/.test(st("away.png").reason) && !log.some((l) => l.includes("evil.example.com")), [st("hop.png"), st("away.png")]);
   check("  a file past AGENTCUT_DRIVE_MAX_MB is failed too_large, nothing of it written", st("huge.mov").status === "failed" && /larger than/.test(st("huge.mov").reason) && !existsSync(join(D, "media", "huge.mov")), st("huge.mov"));
@@ -155,16 +155,16 @@ const mock: any = async (url: string, init: any) => {
   let open!: () => void;
   gate = new Promise((ok) => { open = ok; });
   const ctl = new AbortController(), n0 = log.length;
-  const running = api.importFiles(E, { drive: ROOT, allowNetwork: true, fetch: mock, revision: 0, author: "test", select: ["Yuka ảnh 1.png", "Video/../../evil.wav"], signal: ctl.signal });
-  for (let i = 0; i < 100 && !existsSync(join(E, "media", "Yuka ảnh 1.png")); i++) await new Promise((ok) => setTimeout(ok, 20));
+  const running = api.importFiles(E, { drive: ROOT, allowNetwork: true, fetch: mock, revision: 0, author: "test", select: ["Mimi ảnh 1.png", "Video/../../evil.wav"], signal: ctl.signal });
+  for (let i = 0; i < 100 && !existsSync(join(E, "media", "Mimi ảnh 1.png")); i++) await new Promise((ok) => setTimeout(ok, 20));
   ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
   open(); gate = null;
   check("a cancelled Drive import ends aborted and imports nothing", (await code(running)) === "aborted" && (await rev(E)) === 0);
   const after: any = await api.importPlan(E, { drive: ROOT, allowNetwork: true, fetch: mock });
   const kept = after.items.filter((i: any) => i.status === "downloaded").map((i: any) => i.name);
-  const r2: any = await api.importFiles(E, { drive: ROOT, allowNetwork: true, fetch: mock, revision: 0, author: "test", select: ["Yuka ảnh 1.png", "Video/../../evil.wav"] });
+  const r2: any = await api.importFiles(E, { drive: ROOT, allowNetwork: true, fetch: mock, revision: 0, author: "test", select: ["Mimi ảnh 1.png", "Video/../../evil.wav"] });
   const fetched = log.slice(n0).filter((l) => l.includes("usercontent"));
-  check("  the picture downloaded before the cancel stays in media/ and the next plan lists it as downloaded", kept.length === 1 && kept[0] === "Yuka ảnh 1.png", after.items.map((i: any) => [i.name, i.status]));
+  check("  the picture downloaded before the cancel stays in media/ and the next plan lists it as downloaded", kept.length === 1 && kept[0] === "Mimi ảnh 1.png", after.items.map((i: any) => [i.name, i.status]));
   check("  the resumed import fetches only the sound again and imports both", r2.imported === 2 && fetched.filter((l) => l.includes("1PngFile")).length === 1 && fetched.filter((l) => l.includes("1WavFile")).length === 2, { kept, fetched });
   const last: any = await api.importPlan(E, { drive: ROOT, allowNetwork: true, fetch: mock });
   check("  a plan after the import lists them in_project", last.items.filter((i: any) => i.status === "in_project").length === 2, { items: last.items.map((i: any) => [i.name, i.status]), media: readdirSync(join(E, "media")), r2: r2.items.map((i: any) => [i.name, i.status, i.media]) });

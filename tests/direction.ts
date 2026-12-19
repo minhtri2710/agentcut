@@ -21,7 +21,7 @@ ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d
 await applyLatest(P, [...["a", "b", "c"].map((n) => ({ op: "import_media", path: join(M, n + ".mp4"), id: n })), { op: "import_media", path: join(M, "bed.wav"), id: "bed" }]);
 const shot = (id: string, asset: string, d: number, at: number) => ({ op: "add_clip", track: "main", asset, in: at, duration: d, id });
 await applyLatest(P, [shot("s1", "a", 7, 0), shot("s2", "b", 0.6, 1), shot("s3", "c", 2.3, 2), shot("s4", "a", 9, 1), shot("s5", "b", 2, 6), shot("s6", "c", 0.5, 8)]);
-await applyLatest(P, [{ op: "add_clip", track: "text", text: "Yuka the poodle", attach_to: "s2", offset: 0.1, duration: 0.9, id: "ti" }, { op: "add_clip", track: "music", asset: "bed", at: 0, until_end: true, id: "mu" }]);
+await applyLatest(P, [{ op: "add_clip", track: "text", text: "Mimi the poodle", attach_to: "s2", offset: 0.1, duration: 0.9, id: "ti" }, { op: "add_clip", track: "music", asset: "bed", at: 0, until_end: true, id: "mu" }]);
 await api.moments.index(P);
 
 const tl = async () => (await api.info(P, "json")).timeline as any;
