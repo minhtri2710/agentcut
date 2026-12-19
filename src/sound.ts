@@ -9,6 +9,8 @@ export interface SoundEvent { start: number; end: number; peak_db: number; rise_
 export interface Section { start: number; end: number; kind: "quiet" | "tonal" | "noise" | "mixed"; rms_db: number }
 export interface Sound { lufs: number | null; floor_db: number; sections: Section[]; events: SoundEvent[]; clipped: { start: number; end: number; peak_db: number }[]; rhythm: { period: number; strength: number } | null }
 
+/** Seconds per spectrum/level window and per onset sample, shared with the FFmpeg scan. */
+export const STEP = 0.25, ENV = 1 / 16;
 /** below this level (dBFS, per 0.25 s) a window is quiet */
 export const QUIET_DB = -50;
 /** spectral flatness: below TONAL the sound is tonal (music, a held tone), above NOISY broadband noise (wind, hiss) */
@@ -26,15 +28,16 @@ const r3 = (x: number) => Math.round(x * 1000) / 1000;
 const pct = (xs: number[], p: number) => { if (!xs.length) return -120; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 
 export function soundOf(a: Audio, duration: number): Sound {
-  const step = duration > 0 && a.rms.length ? Math.min(0.25, duration / a.rms.length) : 0.25, env = a.env, de = step / Math.round(step * 16) || 1 / 16;
+  // Partial windows and decoder padding affect the tail only, never the clock of earlier samples.
+  const step = STEP, de = ENV, end = duration || Infinity, env = a.env.slice(0, Math.ceil(end / de));
   const floor = pct(env, 0.2);
   // sections: each window by its level and flatness; runs shorter than MIN_SECTION take the kind of the longer neighbour
   const kindOf = (q: number): Section["kind"] => (a.rms[q] < QUIET_DB ? "quiet" : a.flatness[q] < TONAL ? "tonal" : a.flatness[q] > NOISY ? "noise" : "mixed");
   let runs: { k: Section["kind"]; a: number; b: number }[] = [];
-  for (let q = 0; q < a.rms.length; q++) { const k = kindOf(q), l = runs.at(-1); if (l && l.k === k) l.b = q + 1; else runs.push({ k, a: q, b: q + 1 }); }
+  for (let q = 0; q < a.rms.length && q * step < end; q++) { const k = kindOf(q), l = runs.at(-1); if (l && l.k === k) l.b = q + 1; else runs.push({ k, a: q, b: q + 1 }); }
   for (let changed = true; changed && runs.length > 1;) {
     changed = false;
-    const i = runs.findIndex((r) => (r.b - r.a) * step < MIN_SECTION);
+    const i = runs.findIndex((r) => Math.min(end, r.b * step) - r.a * step < MIN_SECTION);
     if (i < 0) break;
     const L = runs[i - 1], R = runs[i + 1], into = !L ? R : !R ? L : L.b - L.a >= R.b - R.a ? L : R;
     into.a = Math.min(into.a, runs[i].a); into.b = Math.max(into.b, runs[i].b);
@@ -52,7 +55,7 @@ export function soundOf(a: Audio, duration: number): Sound {
     const k: Section["kind"] = loud.length * 2 < r.b - r.a ? "quiet" : fl < TONAL ? "tonal" : fl > NOISY ? "noise" : "mixed", l = judged.at(-1);
     if (l && l.k === k) l.b = r.b; else judged.push({ k, a: r.a, b: r.b });
   }
-  const sections = judged.map((r) => ({ start: r3(r.a * step), end: r3(Math.min(duration || Infinity, r.b * step)), kind: r.k, rms_db: r3(pmean(a.rms.slice(r.a, r.b))) }));
+  const sections = judged.map((r) => ({ start: r3(r.a * step), end: r3(Math.min(end, r.b * step)), kind: r.k, rms_db: r3(pmean(a.rms.slice(r.a, r.b))) }));
   // transients on the fine level: a rise of RISE_DB over the lowest level of the RISE_S before it
   const events: SoundEvent[] = [], back = Math.max(1, Math.round(RISE_S / de));
   for (let i = 1; i < env.length; i++) {
@@ -69,15 +72,15 @@ export function soundOf(a: Audio, duration: number): Sound {
     if (!fell && j + 1 < env.length) { i = j; continue; }
     if (!fell && (j + 1 - i) * de >= MAX_EVENT - de) { i = j; continue; }
     const peak = Math.max(...a.peak.slice(Math.floor((i * de) / step), Math.floor((j * de) / step) + 1));
-    events.push({ start: r3(i * de), end: r3((j + 1) * de), peak_db: r3(Number.isFinite(peak) ? peak : top), rise_db: r3(top - before), confidence: r3(Math.min(1, (top - before) / (2 * RISE_DB))) });
+    events.push({ start: r3(i * de), end: r3(Math.min(end, (j + 1) * de)), peak_db: r3(Number.isFinite(peak) ? peak : top), rise_db: r3(top - before), confidence: r3(Math.min(1, (top - before) / (2 * RISE_DB))) });
     i = j + 1;
   }
   const clipped: Sound["clipped"] = [];
-  for (let q = 0; q < a.native_peak.length; q++) {
+  for (let q = 0; q < a.native_peak.length && q * step < end; q++) {
     if (a.native_peak[q] < CLIP_DB) continue;
-    const l = clipped.at(-1);
-    if (l && Math.abs(l.end - q * step) < 1e-6) { l.end = r3((q + 1) * step); l.peak_db = Math.max(l.peak_db, a.native_peak[q]); }
-    else clipped.push({ start: r3(q * step), end: r3((q + 1) * step), peak_db: a.native_peak[q] });
+    const l = clipped.at(-1), until = r3(Math.min(end, (q + 1) * step));
+    if (l && Math.abs(l.end - q * step) < 1e-6) { l.end = until; l.peak_db = Math.max(l.peak_db, a.native_peak[q]); }
+    else clipped.push({ start: r3(q * step), end: until, peak_db: a.native_peak[q] });
   }
   return { lufs: a.lufs, floor_db: r3(floor), sections, events, clipped, rhythm: rhythmOf(env, de) };
 }

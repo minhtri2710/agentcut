@@ -9,6 +9,7 @@ import { conversionStamp } from "./hdr-lut.ts";
 import { clipEnd, clipStart, visualPlan, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
 import type { Project } from "./project.ts";
 import { PROXY_LONG_SIDE } from "./proxy.ts";
+import { ENV, STEP } from "./sound.ts";
 import { VERSION } from "./version.ts";
 
 /** what a quick Play is (its scale and the bounded mix of its sound): part of its cache name, so a cached file made under other preview rules is never served */
@@ -87,4 +88,4 @@ export const UI_PREVIEWS = (root: string) => join(root, "previews", "ui");
 /** What a moment catalog holds and how it is measured: part of its name, so a catalog made by other rules is never read. */
 export const CATALOG_VERSION = 1;
 /** The moment catalog of the file at `abs` (as it is now) in .agentcut/cache: a file replaced in place is another name. */
-export const catalogName = (abs: string) => "moments-" + createHash("sha1").update(`${abs}|${fileStamp(abs)}|${CATALOG_VERSION}`).digest("hex").slice(0, 20) + ".json";
+export const catalogName = (abs: string) => "moments-" + createHash("sha1").update(`${abs}|${fileStamp(abs)}|${CATALOG_VERSION}|${STEP}|${ENV}`).digest("hex").slice(0, 20) + ".json";

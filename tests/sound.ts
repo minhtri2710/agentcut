@@ -15,6 +15,7 @@ process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache");
 const api = await import("./author-api.ts");
 const { readCatalog, transcriptFile } = await import("../src/catalog.ts");
+const { soundOf } = await import("../src/sound.ts");
 const { voiceSpans } = await import("../src/audio.ts");
 const { startUi } = await import("../src/ui.ts");
 const t0 = performance.now();
@@ -48,6 +49,13 @@ check("  the tone inside the noise is a transient of its own", ev.events.some((e
 check("the clipped tone is clipped (samples at full scale) around 10 s", ev.clipped.some((c) => c.start <= 10.05 && c.end >= 10.45 && c.peak_db >= -0.1), ev.clipped);
 check("the near-silent floor is quiet", ev.sections.some((s) => s.kind === "quiet" && s.start <= 9.1 && s.end >= 9.9) && ev.floor_db < -60, ev.sections);
 check("the integrated loudness is measured (ebur128)", typeof ev.lufs === "number" && ev.lufs < 0, ev.lufs);
+// A decoder may return a partial last window. It does not shorten any earlier window.
+const audio = readCatalog(P, join(M, "ev.wav"))!.audio!;
+const tail = { ...audio, rms: [...audio.rms, -80], env: [...audio.env, -80], native_peak: [...audio.native_peak, 0] };
+const partial = soundOf(tail, 11.03), padded = soundOf(tail, 11);
+check("a partial tail keeps every transient and clipped range on its measured clock", JSON.stringify(partial.events) === JSON.stringify(ev.events)
+  && JSON.stringify(partial.clipped.slice(0, -1)) === JSON.stringify(ev.clipped) && partial.clipped.at(-1)?.start === 11 && partial.clipped.at(-1)?.end === 11.03
+  && partial.sections.at(-1)?.end === 11.03 && JSON.stringify(padded) === JSON.stringify(ev), { partial, padded });
 const beat = snd("beat.wav");
 check("a click every 0.5 s over a tone is a steady pulse of 0.5 s", beat.rhythm !== null && near(beat.rhythm.period, 0.5, 0.07), beat.rhythm);
 check("a held tone is tonal with no transient; pink noise is noise; silence is quiet with no loudness", snd("tone.wav").sections.every((s) => s.kind === "tonal") && !snd("tone.wav").events.length

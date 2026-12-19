@@ -20,14 +20,12 @@ import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName, transcriptName, UI_PREVIEWS } from "./preview-names.ts";
 import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
-import { type Audio, type Sound, type SoundEvent, soundOf } from "./sound.ts";
+import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
 import type { Project } from "./project.ts";
 import { ensureDir, writeFile } from "./safe-write.ts";
 import * as V from "./vision.ts";
 
-/** seconds between samples; the sound is measured over the same windows */
-export const STEP = 0.25;
 /** the long side of the analysed picture, px (grey) */
 const LONG = 192;
 /** scdet threshold (0-100) for a cut, and the score that counts as a sure one */
@@ -35,7 +33,7 @@ const CUT_SCORE = 10, SURE_CUT = 30;
 /** a shot shorter than this joins its neighbour; a longer one than MAX_PIECE is cut into even pieces */
 const MIN_SHOT = 0.4, MAX_PIECE = 5;
 /** the sound is measured mono at RATE: its level every ENV seconds (onsets), its spectrum every STEP */
-const RATE = 16384, ENV = 1 / 16;
+const RATE = 16384;
 /** the analysis gives way to playback and editing */
 const NICE = 10;
 
