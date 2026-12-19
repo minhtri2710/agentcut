@@ -60,6 +60,20 @@ async function expectError(f: () => Promise<unknown>) {
   check("sheet covers the magnetic story above a free background regardless of track names", !r.uncovered.length
     && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
 }
+{
+  const dir = join(tmp, "sheet-reveal");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 2.4 },
+    { op: "add_clip", track: "text", id: "reveal", at: 1, duration: 1, style: "reveal", font_size: 32,
+      words: [{ text: "One", start: 0, end: 0.2 }, { text: "Two", start: 0.2, end: 0.9 }] },
+  ]);
+  const r = await api.sheet(dir), tile = r.tiles.find((x) => x.reason.includes("text") && x.clips.includes("reveal"));
+  const frame = async (t: number) => (await api.frameImage(dir, t, { scale: 1, format: "png" })).data;
+  const partial = await frame(36 / 30), full = await frame(37 / 30);
+  check("stable caption tile actually shows both words when the shot midpoint is just before the local reveal", !partial.equals(full)
+    && tile && full.equals(await frame(tile.t)) && !r.uncovered.length, r);
+}
 
 const m = join(tmp, "media");
 mkdirSync(m);
