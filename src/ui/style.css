@@ -196,7 +196,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #side>.ihead{padding:12px 12px 0;font-size:12px;color:var(--color-text-primary);font-weight:600}
 #sidebody{flex:1;overflow:auto;padding:4px 12px 12px;display:flex;flex-direction:column;gap:12px}
 #sidebody>*{flex:none}
-.prop{display:grid;grid-template-columns:72px minmax(0,1fr) 22px;gap:8px;align-items:center;min-height:28px}
+.prop{display:grid;grid-template-columns:72px minmax(0,1fr) 22px;gap:4px;align-items:center;min-height:28px}
 .prop>label{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prop .pval{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:8px;align-items:center}
 .prop .pval.one{grid-template-columns:minmax(0,1fr)}

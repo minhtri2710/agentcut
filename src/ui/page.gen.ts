@@ -4,7 +4,7 @@ export const PAGE = [
   "<!doctype html>",
   "<html lang=\"en\"><head><meta charset=\"utf-8\"><title>AgentCut</title>",
   "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-  "<link rel=\"stylesheet\" href=\"/assets/app.87059438493d.css\">",
+  "<link rel=\"stylesheet\" href=\"/assets/app.579136bf8606.css\">",
   "<script defer src=\"/assets/app.371383012ee3.js\"></script></head>",
   "<body>",
   "<div id=\"app\"></div>",
@@ -12,7 +12,7 @@ export const PAGE = [
   "",
 ].join("\n");
 export const ASSETS: Record<string, string> = {
-  "app.87059438493d.css": [
+  "app.579136bf8606.css": [
   "/* Copyright (c) Meta Platforms, Inc. and affiliates. */",
   "",
   "/**",
@@ -3200,7 +3200,7 @@ export const ASSETS: Record<string, string> = {
   "#side>.ihead{padding:12px 12px 0;font-size:12px;color:var(--color-text-primary);font-weight:600}",
   "#sidebody{flex:1;overflow:auto;padding:4px 12px 12px;display:flex;flex-direction:column;gap:12px}",
   "#sidebody>*{flex:none}",
-  ".prop{display:grid;grid-template-columns:72px minmax(0,1fr) 22px;gap:8px;align-items:center;min-height:28px}",
+  ".prop{display:grid;grid-template-columns:72px minmax(0,1fr) 22px;gap:4px;align-items:center;min-height:28px}",
   ".prop>label{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
   ".prop .pval{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:8px;align-items:center}",
   ".prop .pval.one{grid-template-columns:minmax(0,1fr)}",

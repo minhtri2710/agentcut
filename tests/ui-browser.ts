@@ -2712,6 +2712,8 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     // CapCut's Basic tab: a labelled number per property and a keyframe diamond beside each animatable one
     await untilPage("basic tab", `$("selinfo").textContent.indexOf("blink on ") === 0 && !!document.querySelector('#sidebody [data-prop="opacity"] .pnum')`);
     await viewport(700, 768);
+    // Reserve a classic scrollbar’s 15 px on hosts where scrollbars overlay the controls.
+    await js(`(() => { const body = $("sidebody"); body.style.marginRight = Math.max(0, 15 - (body.offsetWidth - body.clientWidth)) + "px"; })()`);
     check("the opacity slider has dragging room at 700 px", await js(`(() => {
       const row = document.querySelector('[data-prop="opacity"]');
       return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
@@ -2732,6 +2734,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       return previewFits && inspectorFits;
     })()`), await js(`(() => { const r = (n) => n && [Math.round(n.getBoundingClientRect().left * 10) / 10, Math.round(n.getBoundingClientRect().width * 10) / 10];
       return { viewer: r($("viewer")), main: r($("main")), track: r(document.querySelector('[data-prop="opacity"] .astryx-slider-track')), w: innerWidth, full: !!document.fullscreenElement, cols: getComputedStyle($("main")).gridTemplateColumns, ls: localStorage.getItem("agentcut.layout") }; })()`));
+    await js(`$("sidebody").style.marginRight = ""`);
     await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)
