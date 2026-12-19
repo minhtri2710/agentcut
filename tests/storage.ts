@@ -2,7 +2,8 @@
 // scratch), which generated files the timeline uses now and which are stale, a preview of what a cleanup frees, the cleanup itself, and the files a live
 // reader holds (this process or another) that no cleanup removes. Isolated fixtures only (a tmp AGENTCUT_CACHE and project).
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fakePath, writeFake } from "./fake-bin.ts";
@@ -18,8 +19,10 @@ const { playName } = await import("../src/preview-names.ts");
 const { closeFrameCache } = await import("../src/frame-cache.ts");
 const { VERSION } = await import("../src/version.ts");
 const t0 = performance.now();
-const rel = (P: string, f: string) => f.slice(P.length + 1);
-const tree = (d: string) => spawnSync("sh", ["-c", `cd '${d}' && find . -type f ! -name lock -print0 | LC_ALL=C sort -z | xargs -0 shasum`], { encoding: "utf8" }).stdout;
+const rel = (P: string, f: string) => f.slice(P.length + 1).replaceAll("\\", "/");
+const tree = (d: string) => JSON.stringify(readdirSync(d, { recursive: true, withFileTypes: true })
+  .filter((e) => e.isFile() && e.name !== "lock").map((e) => join(e.parentPath, e.name)).sort()
+  .map((f) => [f, createHash("sha256").update(readFileSync(f)).digest("hex")]));
 
 const fake = fakePath(join(tmp, "fake-uv"));
 writeFake(fake, `import { spawnSync } from "node:child_process";
@@ -87,7 +90,7 @@ console.log("preview and cleanup");
 const before = tree(P), ucBefore = tree(UC);
 const prev: any = api.cache.prune(P, { maxMb: 0, dryRun: true });
 check("a dry run lists what would go (stale first) and removes nothing", prev.dry_run === true && prev.removed.files > 0 && tree(P) === before && tree(UC) === ucBefore
-  && prev.files.indexOf(rel(P, playOld)) < prev.files.indexOf(rel(P, playNow)), prev);
+  && prev.files.includes(rel(P, playOld)) && prev.files.indexOf(rel(P, playOld)) < prev.files.indexOf(rel(P, playNow)), prev);
 const frames0 = await Promise.all([0.5, 2.5].map(async (t) => (await api.frameImage(P, t, { format: "png", reuse: true })).data as Buffer));
 const heldRun: any = api.cache.prune(P, { maxMb: 0 });
 check("a cleanup leaves the matte a cached picture reader holds (and says so)", existsSync(join(cache, matte)) && heldRun.held.includes(rel(P, join(cache, matte))), heldRun);
