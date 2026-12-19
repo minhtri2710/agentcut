@@ -1,7 +1,7 @@
 // Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
 import { animationDuration, REVEAL_DEFAULTS } from "./anim.ts";
 import { captionPages, captionWords, PAGE_POP, pageSpans, WORD_POP } from "./captions.ts";
-import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, transitionOf, visualPlan } from "./model.ts";
+import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf, visualPlan } from "./model.ts";
 import { transitionSpan } from "./pair.ts";
 import { revealCount } from "./text.ts";
 
@@ -42,8 +42,10 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
   const visible: Window[] = [], items: Item[] = [];
-  const main = tl.tracks.find((tr) => tr.magnetic && !tr.hidden && tr.kind !== "audio")
-    ?? tl.tracks.find((tr) => !visualPlan(tr).next().done);
+  // As in editorial review, prefer the first visible magnetic track, but skip tracks without shots.
+  // Text has its own coverage on every track; free edits use the first track with pictures.
+  const hasShots = (tr: Track) => !visualPlan(tr, true).next().done;
+  const main = tl.tracks.find((tr) => tr.magnetic && hasShots(tr)) ?? tl.tracks.find(hasShots);
   for (const tr of tl.tracks) {
     const layers = [...visualPlan(tr)], blends = new Map<Clip, Span[]>();
     for (const { clip, prev, start: a, duration } of layers) {

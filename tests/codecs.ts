@@ -61,6 +61,17 @@ async function expectError(f: () => Promise<unknown>) {
     && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
 }
 {
+  const dir = join(tmp, "sheet-empty-main"), ids = ["a", "b", "c", "d"];
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_track", id: "story", magnetic: true },
+    ...ids.map((id) => ({ op: "add_clip", track: "story", type: "color", id, color: "red", duration: 1 })),
+  ]);
+  const r = await api.sheet(dir);
+  check("an empty default main does not hide the populated magnetic story", !r.uncovered.length
+    && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
+}
+{
   const dir = join(tmp, "sheet-reveal");
   api.create(dir, { width: W, height: H, fps: 30 });
   await applyLatest(dir, [
