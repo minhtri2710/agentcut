@@ -1612,6 +1612,12 @@ console.log("an interactive read of a large source reads its proxy once it is bu
     await building; // a wrong build would leave a file for the rows after this one to count
     check("  a ProRes 4444 with alpha is read from the source: no proxy used or built", f.alpha === true && key === null && !building, { alpha: f.alpha, key, building: !!building });
   }
+  const proxyDiff = async (path: string) => {
+    const read = async (interactive: boolean) => { const s = await src(path, { interactive }); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
+    const [a, b] = [await read(false), await read(true)];
+    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
+    return a.length === b.length ? d / (a.length * 0.75) : Infinity;
+  };
   {
     const pf = await api.probe(pq);
     if ((await keyOf(pq, { interactive: true })) === null) await proxyBuilding();
@@ -1619,22 +1625,33 @@ console.log("an interactive read of a large source reads its proxy once it is bu
     const hlg = { facts: { ...pf, color_transfer: "arib-std-b67" } };
     if ((await keyOf(pq, { ...hlg, interactive: true })) === null) await proxyBuilding();
     const hlgKey = await keyOf(pq, { ...hlg, interactive: true });
-    const read = async (q: Record<string, unknown>) => { const s = await src(pq, q); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
-    const [a, b] = [await read({}), await read({ interactive: true })];
-    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
-    const row = { transfer: pf.color_transfer, pqKey, hlgKey, exactKey: await keyOf(pq), diff: a.length === b.length ? d / (a.length * 0.75) : Infinity };
+    const row = { transfer: pf.color_transfer, pqKey, hlgKey, exactKey: await keyOf(pq), diff: await proxyDiff(pq) };
     check("  a real PQ HEVC: an interactive read draws from a proxy converted to BT.709 (mean difference to the exact read under 4 of 255), another conversion is another proxy, the exact read opens none",
       row.transfer === "smpte2084" && row.pqKey !== null && row.hlgKey !== null && row.pqKey !== row.hlgKey && row.exactKey === null && row.diff < 4, row);
   }
-  { // a coloured 1080p PQ HEVC (smaller than an SDR source is proxied at, the size HEVC is hardware-decoded from): proxied, its colours within 4 of 255 of the exact read's
+  {
+    const pr = join(m, "hd-hlg.mov");
+    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=0.5,format=yuv422p10le", "-c:v", "prores_ks", "-profile:v", "3", "-bsf:v", "prores_metadata=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc", pr);
+    const f = await api.probe(pr);
+    if ((await keyOf(pr, { interactive: true })) === null) await proxyBuilding();
+    const key = await keyOf(pr, { interactive: true });
+    const row = { codec: f.codec, transfer: f.color_transfer, primaries: f.color_primaries, tags: key && tagsOf(key), exactKey: await keyOf(pr), diff: await proxyDiff(pr) };
+    check("  a 1080p HLG ProRes reads its BT.709 proxy as SDR (mean difference to the exact read under 4 of 255); the exact read opens none",
+      row.codec === "prores" && row.transfer === "arib-std-b67" && row.primaries === "bt2020" && row.tags === BT709 && row.exactKey === null && row.diff < 4, row);
+    const wide = join(m, "hd-wide.mov");
+    ff("-i", pr, "-c", "copy", "-color_trc", "bt709", "-bsf:v", "prores_metadata=color_trc=bt709", wide);
+    const wf = await api.probe(wide), wideKey = await keyOf(wide, { interactive: true }), building = proxyBuilding();
+    await building;
+    check("  a 1080p ProRes with BT.2020 primaries but SDR transfer uses no LUT: no proxy used or built",
+      wf.color_primaries === "bt2020" && wf.color_transfer === "bt709" && wideKey === null && !building,
+      { primaries: wf.color_primaries, transfer: wf.color_transfer, wideKey, building: !!building });
+  }
+  {
     const hd = join(m, "hd-pq.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=0.5", "-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le", hd);
     if ((await keyOf(hd, { interactive: true })) === null) await proxyBuilding();
-    const read = async (q: Record<string, unknown>) => { const s = await src(hd, q); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
-    const [a, b] = [await read({}), await read({ interactive: true })];
-    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
-    const row = { key: await keyOf(hd, { interactive: true }), h264: await keyOf(hd, { interactive: true, codec: "h264" }), diff: a.length === b.length ? d / (a.length * 0.75) : Infinity };
-    check("  a coloured 1080p PQ HEVC is read from its converted proxy (colours within 4 of 255 of the exact read); a 1080p converted source of another codec is not proxied",
+    const row = { key: await keyOf(hd, { interactive: true }), h264: await keyOf(hd, { interactive: true, codec: "h264" }), diff: await proxyDiff(hd) };
+    check("  a coloured 1080p PQ HEVC is read from its converted proxy (colours within 4 of 255 of the exact read); a 1080p converted H.264 is not proxied",
       row.key !== null && row.h264 === null && row.diff < 4, row);
   }
 
