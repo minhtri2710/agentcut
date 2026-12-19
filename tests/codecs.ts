@@ -74,6 +74,18 @@ async function expectError(f: () => Promise<unknown>) {
   check("stable caption tile actually shows both words when the shot midpoint is just before the local reveal", !partial.equals(full)
     && tile && full.equals(await frame(tile.t)) && !r.uncovered.length, r);
 }
+{
+  const dir = join(tmp, "sheet-midpoint");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: "crossfade" },
+  ]);
+  const manual = await api.sheet(dir, { times: [0.875, 1.75, 2.625] }), grid = await api.sheet(dir, { count: 1 });
+  check("an explicit off-grid crossfade midpoint counts on both manual and count sheets", [manual, grid].every((r) =>
+    r.tiles.some((x) => x.t === 1.75 && x.clips.join() === "a,b" && x.reason.includes("transition"))
+    && !r.uncovered.some((x) => x.reason === "transition")), { manual, grid });
+}
 
 const m = join(tmp, "media");
 mkdirSync(m);
