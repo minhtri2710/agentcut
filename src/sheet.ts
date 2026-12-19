@@ -93,17 +93,14 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     }
     return best;
   }
-  const picks = new Set([0]);
-  // Include transition midpoints and shot interiors first; a stable title can share one of these.
-  for (const item of items) {
-    if (item.reason === "text") continue;
-    const i = middle(item);
-    if (i < 0) continue;
-    if (item.reason === "transition") item.spans = [[time(i) - EPS, time(i) + EPS]];
-    picks.add(i);
-  }
   let times = samples;
   if (!times) {
+    // Aim for the midpoint, but audit the actual blend span, including off-grid explicit samples.
+    const picks = new Set([0]);
+    for (const item of items) if (item.reason !== "text") {
+      const i = middle(item);
+      if (i >= 0) picks.add(i);
+    }
     const base = [...picks].sort((a, b) => a - b).map(time);
     const shared = ({ origin, spans }: Item) => spans.some(([a, b]) => {
       let l = 0, h = base.length;
