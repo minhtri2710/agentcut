@@ -1365,9 +1365,11 @@ console.log("chat scope");
   const relinkProt = await tryApply(relinkOps, { clips: ["im"] }), relinkOut = await tryApply(relinkOps, { range: [0, 1] }), relinkIn = await tryApply(relinkOps, { range: [11.5, 13.5] }, true);
   check("  relinking an asset changes each clip that uses it: refused when one is protected or plays outside the range, allowed when they all play inside it",
     im.ok && refused(relinkProt, /protected clip 'im'/) && refused(relinkOut, /'im'/) && relinkIn.ok, { relinkProt, relinkOut, relinkIn });
-  const relinked = structuredClone(disk()); relinked.assets[imAsset] = { ...relinked.assets[imAsset], path: "elsewhere.jpg" };
-  const relinkDiff = diffTimelines(disk(), relinked).changes.find((c) => c.what === "assets");
-  check("  ...and the activity diff names a relinked asset with its old and new file", !!relinkDiff?.fields?.some((f) => f.key === imAsset && f.before === JSON.stringify(disk().assets[imAsset].path).slice(0, 79) + "…" && /elsewhere/.test(f.after ?? "")), relinkDiff);
+  const original = disk(), longPath = "media/".repeat(14) + "p.jpg";
+  original.assets[imAsset].path = longPath;
+  const relinked = structuredClone(original); relinked.assets[imAsset].path = "elsewhere.jpg";
+  const relinkDiff = diffTimelines(original, relinked).changes.find((c) => c.what === "assets");
+  check("  ...and the activity diff names a relinked asset with its old and new file", !!relinkDiff?.fields?.some((f) => f.key === imAsset && f.before === JSON.stringify(longPath).slice(0, 79) + "…" && f.after === JSON.stringify("elsewhere.jpg")), relinkDiff);
   // a track's place in the list is its draw order: moving it changes how its clips composite, though no field changes
   const trackIds = disk().tracks.map((t: any) => t.id), moveText = [{ op: "move_track", id: "text", index: trackIds.indexOf("overlay") }];
   const reorder = await tryApply(moveText, { range: [4, 6.5] }), reorderProt = await tryApply(moveText, { tracks: ["text"] });
