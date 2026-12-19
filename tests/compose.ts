@@ -19,10 +19,11 @@ const t0 = performance.now();
 const calls = join(tmp, "calls.log");
 writeFake(fakePath(join(tmp, "fake-uv")), `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
+import { basename } from "node:path";
 const job = JSON.parse(process.argv.at(-1));
 appendFileSync(${JSON.stringify(calls)}, job.cmd + "\\n");
 const n = job.fps ? Math.max(2, Math.round((job.duration ?? 4) * job.fps)) : 1;
-const name = job.path.split("/").pop();
+const name = basename(job.path);
 const face = (x, y, w, h, score = 0.95) => ({ kind: "face", x, y, w, h, score, faces: 1 });
 const at = (i) => name.startsWith("face_mid") ? face(0.5, 0.5, 0.4, 0.25) : name.startsWith("face_top") ? face(0.5, 0.22, 0.4, 0.2)
   : name.startsWith("moving") ? face(0.5, 0.45 + (0.3 * i) / Math.max(1, n - 1), 0.4, 0.2) : name.startsWith("full") ? face(0.5, 0.5, 1, 1)
