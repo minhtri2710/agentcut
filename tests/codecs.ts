@@ -1638,6 +1638,19 @@ console.log("an interactive read of a large source reads its proxy once it is bu
       row.key !== null && row.h264 === null && row.diff < 4, row);
   }
 
+  { // 1080p SDR: a long-GOP H.264 or HEVC source is proxied (its seeks decode from a keyframe up to seconds back) and shows the exact read's frame at every slot; an intra-only ProRes is not
+    const hd = (name: string, args: string[]) => { const f = join(m, name); ff("-f", "lavfi", "-i", "nullsrc=s=64x36:r=30:d=1.2", "-vf", "geq=lum='20+6*N':cb=128:cr=128,scale=1920:1080", ...args, f); return f; };
+    const rows: Record<string, unknown>[] = [];
+    for (const [name, path] of [["h264", hd("hd-h264.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "30", "-crf", "18"])], ["hevc", hd("hd-hevc.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", "-tag:v", "hvc1"])]] as const) {
+      if ((await keyOf(path, { interactive: true })) === null) await proxyBuilding();
+      rows.push({ name, proxied: (await keyOf(path, { interactive: true })) !== null, exact: await frames(path, us, {}), quick: await frames(path, us, { interactive: true }) });
+    }
+    const pr = hd("hd-prores.mov", ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"]), prKey = await keyOf(pr, { interactive: true }), prBuilding = proxyBuilding();
+    await prBuilding;
+    check("  a 1080p SDR H.264 and HEVC are proxied and show the exact read's frame at every slot; a 1080p ProRes is read from the source",
+      rows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(r.quick)) && prKey === null && !prBuilding, { rows, prKey, prBuilding: !!prBuilding });
+  }
+
   // a source rewritten in place (its path, size, mtime and inode kept): the proxy of its old bytes is not read for it, and a new one shows its new frames
   const swapped = big("big-swap.mp4"), next = readFileSync(big("big-swap-next.mp4", [], ",negate")), sec = Math.floor(Date.now() / 1000) - 60;
   const size = Math.max(statSync(swapped).size, next.length), padded = (b: Buffer) => Buffer.concat([b, Buffer.alloc(size - b.length)]); // zeros after the last box: one size for both

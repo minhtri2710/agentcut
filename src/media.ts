@@ -401,6 +401,10 @@ export const HW_DECODE_MIN = 2560 * 1440;
 export const HW_DECODE_MIN_HEVC = 1920 * 1080;
 /** Whether a source of this codec and picture size is decoded with hwaccel (when it is available at all). */
 export const hwDecodes = (codec: string | undefined, w: number, h: number): boolean => w * h >= (codec === "hevc" ? HW_DECODE_MIN_HEVC : HW_DECODE_MIN);
+/** Long-GOP codecs whose interactive seek pays for decoding from a keyframe up to seconds back: a 1080p H.264 or HEVC seek drops from ~150-250 ms to ~60-90 ms on a proxy (measured),
+ *  so their SDR proxy starts at 1080p; an intra-only or other codec keeps HW_DECODE_MIN. */
+const LONG_GOP = new Set(["h264", "hevc"]), PROXY_MIN_LONG_GOP = 1920 * 1080;
+const sdrProxied = (codec: string | undefined, w: number, h: number): boolean => w * h >= (LONG_GOP.has(codec ?? "") ? PROXY_MIN_LONG_GOP : HW_DECODE_MIN);
 
 /** The seconds a VideoToolbox try may take (see videoToolbox). */
 export const VT_PROBE_MS = 5000;
@@ -562,7 +566,7 @@ export class FrameSource {
     // its conversion to BT.709 (made after the resize, as an interactive read of the source converts), from the size its codec is hardware-decoded at: its GOP is the seek's cost
     const [pw, ph] = proxySize(o.srcW, o.srcH);
     this.proxy = o.interactive && o.kind === "video" && matrix && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS
-      && (convert ? hwDecodes(o.codec, o.srcW, o.srcH) : o.srcW * o.srcH >= HW_DECODE_MIN)
+      && (convert ? hwDecodes(o.codec, o.srcW, o.srcH) : sdrProxied(o.codec, o.srcW, o.srcH))
       && fb.w <= (cw * pw) / o.srcW + 1 && fb.h <= (ch * ph) / o.srcH + 1
       ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}) }) : null;
     if (this.proxy && convert) { vf[0] = "setparams=colorspace=bt709"; convert = undefined; conversion = []; } // the proxy is BT.709: read as an SDR source
