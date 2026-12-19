@@ -111,6 +111,9 @@ export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H:
   }
 }
 
+export const OPACITY_EPS = 0.001;
+export const transitionProgress = (curve: string | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
+
 /** Modify incoming B and outgoing A at eased progress p. Returns a solid overlay [rgb, alpha] or null. */
 export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
   const q = 1 - p, mn = Math.min(W, H);

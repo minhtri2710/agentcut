@@ -485,11 +485,11 @@ export class Renderer {
     return [cx, cy];
   }
 
-  private trans(L: Layer): [Transition, number, string] | null {
+  private trans(L: Layer): [Transition, number, string | undefined] | null {
     const spec = transitionOf(L.c);
     if (!spec || !L.prev) return null;
     const d = transitionSpan(spec.duration, L.dur, L.prev.dur);
-    return d > 0 ? [spec.type as Transition, d, spec.ease || "ease_in_out"] : null;
+    return d > 0 ? [spec.type as Transition, d, spec.ease] : null;
   }
 
   async frame(t: number, guides = false): Promise<Canvas> {
@@ -507,7 +507,7 @@ export class Renderer {
     for (const L of active) {
       const c = L.c, tl = t - L.start, { m, overlay, P } = this.mods(L, t);
       let opacity = P("opacity", 1) * m.opacity;
-      if (opacity <= 0.001) { if (overlay) this.overlay(overlay); continue; }
+      if (opacity <= A.OPACITY_EPS) { if (overlay) this.overlay(overlay); continue; }
       const fr = await L.frame(tl, m);
       if (!fr) { if (overlay) this.overlay(overlay); continue; }
       const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P);
@@ -516,7 +516,7 @@ export class Renderer {
       const fx = [...(c.effects || []), ...m.fx.map((f) => ({ type: f.type, intensity: f.p, p: f.p }))];
       const simple = Math.abs(rot) < 1e-3 && Math.abs(sx - 1) < 1e-3 && Math.abs(sy - 1) < 1e-3;
       // fast path: opaque full-canvas frame, nothing fancy -> raw copy
-      if (fr.buf && L.opaque && simple && opacity >= 0.999 && blend === "normal" && !m.masks.length && !fx.length && !c.mask
+      if (fr.buf && L.opaque && simple && opacity >= 1 - A.OPACITY_EPS && blend === "normal" && !m.masks.length && !fx.length && !c.mask
         && !c.radius && !c.shadow && !c.border && blur < 0.5 && fr.w === W && fr.h === H && Math.abs(cx - W / 2) < 0.5 && Math.abs(cy - H / 2) < 0.5) {
         ctx.putImageData(new ImageData(new Uint8ClampedArray(fr.buf.buffer, fr.buf.byteOffset, W * H * 4), W, H), 0, 0);
         if (overlay) this.overlay(overlay);
@@ -556,10 +556,10 @@ export class Renderer {
     A.enterExit(c, tl, L.dur, m, W, H);
     let overlay: ReturnType<typeof A.transitionMods> = null;
     const tr = this.trans(L);
-    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], ease(tr[2], tl / tr[1]), m, null, W, H);
+    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H);
     for (const N of L.next) {
       const tn = this.trans(N);
-      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], ease(tn[2], (t - N.start) / tn[1]), new A.Mods(), m, W, H);
+      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H);
     }
     return { m, overlay, P };
   }
@@ -591,7 +591,7 @@ export class Renderer {
     for (const L of this.live(t).reverse()) {
       // as frame() draws it: animated, rotated, mirrored; not one drawn fully transparent. Its box (not the drawn pixels inside it) is what counts
       const tl = t - L.start, { m, P } = this.mods(L, t);
-      if (P("opacity", 1) * m.opacity <= 0.001) continue;
+      if (P("opacity", 1) * m.opacity <= A.OPACITY_EPS) continue;
       const fr = await L.frame(tl, m);
       if (!fr) continue;
       const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
@@ -617,7 +617,7 @@ export class Renderer {
   }
 
   private overlay([col, a]: [[number, number, number], number]) {
-    if (a <= 0.001) return;
+    if (a <= A.OPACITY_EPS) return;
     const ctx = this.ctx;
     ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
     ctx.fillStyle = `rgba(${col[0]},${col[1]},${col[2]},${a})`; ctx.fillRect(0, 0, this.W, this.H);
@@ -794,9 +794,9 @@ export async function draftSheet(tl: Timeline, out: string, times: number[], sta
     "-vf", `select='${pick}',scale=${W}:${H}`, "-frames:v", String(unique.length), "-fps_mode", "passthrough",
     "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], { signal, binary: true, maxBuffer: bytes * unique.length + (1 << 20) });
   if (r.status !== 0 || r.stdout.length !== bytes * unique.length) throw new EditError("could not read contact sheet frames from the draft", "decode_failed");
-  const tiles = indices.map((i, n) => {
+  const tiles = indices.map((i) => {
     const k = unique.indexOf(i), tile = toCanvas(r.stdout.subarray(k * bytes, (k + 1) * bytes), W, H);
-    labelTile(tile.getContext("2d"), times[n]);
+    labelTile(tile.getContext("2d"), start + i / fps);
     return tile;
   });
   return assembleSheet(tiles, 4, "jpeg");
