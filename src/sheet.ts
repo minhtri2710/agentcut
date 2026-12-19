@@ -1,5 +1,5 @@
 // Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
-import { animationDuration, REVEAL_DEFAULTS } from "./anim.ts";
+import { animationDuration, Mods, OPACITY_EPS, REVEAL_DEFAULTS, transitionMods, transitionProgress } from "./anim.ts";
 import { captionPages, captionWords, PAGE_POP, pageSpans, WORD_POP } from "./captions.ts";
 import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf, visualPlan } from "./model.ts";
 import { transitionSpan } from "./pair.ts";
@@ -7,9 +7,10 @@ import { revealCount } from "./text.ts";
 
 type Span = [number, number]; // half open, seconds relative to origin
 interface Window { id: string; origin: number; spans: Span[] }
-interface Item extends Window { reason: "shot" | "text" | "transition" }
+interface Item extends Window { reason: "shot" | "text" | "transition"; inProgress?: (t: number) => boolean }
 const EPS = 1e-9; // render.ts layerQuery
 const contains = ({ origin, spans }: Window, t: number) => spans.some(([a, b]) => a <= t - origin && t - origin < b);
+const covers = (item: Item, t: number) => contains(item, t) && (!item.inProgress || item.inProgress(t));
 
 export const sheetFrameIndex = (t: number, start: number, frames: number, fps: number) =>
   Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
@@ -51,13 +52,24 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     for (const { clip, prev, start: a, duration } of layers) {
       const spec = transitionOf(clip);
       if (!prev || !spec) continue;
-      const b = a + transitionSpan(spec.duration, duration, clipDur(prev));
+      const length = transitionSpan(spec.duration, duration, clipDur(prev)), b = a + length;
       if (b <= start || a >= end || b <= a) continue;
       for (const c of [prev, clip]) {
         if (!blends.has(c)) blends.set(c, []);
         blends.get(c)!.push([a, b]);
       }
-      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]] });
+      // A frame can be inside the span but still show only the outgoing shot (e.g. hold easing).
+      const inProgress = (t: number) => {
+        const p = transitionProgress(spec.ease, t - a, length);
+        if (t <= a || p <= 0 || p >= 1) return false;
+        if (spec.type === "crossfade") return p > OPACITY_EPS && p < 1 - OPACITY_EPS;
+        if (spec.type === "dip_black" || spec.type === "dip_white" || spec.type === "flash") {
+          const overlay = transitionMods(spec.type, p, new Mods(), null, tl.settings.width, tl.settings.height);
+          return !!overlay && overlay[1] > OPACITY_EPS;
+        }
+        return true;
+      };
+      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], inProgress });
     }
     for (const { clip: c, start: s, duration: d } of layers) {
       const e = s + d, id = c.id;
@@ -101,7 +113,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     const picks = new Set([0]);
     for (const item of items) if (item.reason !== "text") {
       const i = middle(item);
-      if (i >= 0) picks.add(i);
+      if (i >= 0 && covers(item, time(i))) picks.add(i);
     }
     const base = [...picks].sort((a, b) => a - b).map(time);
     const shared = ({ origin, spans }: Item) => spans.some(([a, b]) => {
@@ -121,7 +133,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     const clips = visible.filter((c) => contains(c, t)).map((c) => c.id);
     const reasons = new Set<string>();
     if (t === start) reasons.add("hook");
-    for (const item of items) if (contains(item, t)) { covered.add(item); reasons.add(item.reason); }
+    for (const item of items) if (covers(item, t)) { covered.add(item); reasons.add(item.reason); }
     return { t, clips, reason: [...reasons].join("+") || "sample" };
   });
   const uncovered = items.filter((x) => !covered.has(x)).map(({ id, reason }) => ({ id, reason }));

@@ -98,6 +98,25 @@ async function expectError(f: () => Promise<unknown>) {
     && !r.uncovered.some((x) => x.reason === "transition")), { manual, grid });
 }
 {
+  const dir = join(tmp, "sheet-crossfade-start");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    ...Array.from({ length: 64 }, (_, i) => ({ op: "add_clip", track: "main", id: "shot" + i, type: "color", color: "black", duration: 1 })),
+    { op: "add_clip", track: "overlay", id: "red", type: "color", color: "red", at: 0, duration: 15 },
+    { op: "add_clip", track: "overlay", id: "blue", type: "color", color: "blue", at: 15, duration: 2 },
+    { op: "add_transition", to: "blue", type: "crossfade", duration: 0.5 },
+  ]);
+  const sheet = await api.sheet(dir), early = await api.sheet(dir, { times: [14.51] });
+  for (const [r, t] of [[sheet, 14.5], [early, 14.51]] as const) {
+    const i = r.times.indexOf(t), tile = r.tiles[i];
+    const x = (i % 4) * (W + 4) + W / 2, y = Math.floor(i / 4) * (H + 4) + H / 2;
+    const pixel = spawnSync("ffmpeg", ["-v", "error", "-i", r.image, "-vf", `format=rgb24,crop=1:1:${x}:${y}`, "-f", "rawvideo", "-"]).stdout;
+    check("a red-only tile at " + t + "s cannot cover the crossfade into blue", pixel[0] > 200 && pixel[2] < 40
+      && tile && !tile.reason.includes("transition") && r.uncovered.some((u) => u.id === "blue" && u.reason === "transition"),
+      { tile, pixel: [...pixel], uncovered: r.uncovered });
+  }
+}
+{
   const dir = join(tmp, "sheet-range");
   api.create(dir, { width: W, height: H, fps: 30 });
   await applyLatest(dir, [
@@ -403,6 +422,9 @@ console.log("timeline without an audible clip: no audio track");
     const rs: any = await api.render(SP, { out, draft: true, start, end: start + 1 / 24, workers: 1 });
     const times = Array.from({ length: 8 }, (_, i) => +(start + (rs.duration * (i + 0.5)) / 8).toFixed(3));
     const expected = await draftSheet(openProject(SP).load(), out, times, start, 1, 24);
+    const labelled = await draftSheet(openProject(SP).load(), out, Array(8).fill(start), start, 1, 24);
+    check("draft labels match the mapped frame start even for repeated frames", rs.tiles.length === 8
+      && rs.tiles.every((x: any) => x.t === start) && readFileSync(rs.contact_sheet).equals(labelled), rs.tiles);
     check("draft keeps output QA and a labelled eight-tile sheet from the encoded range, even when all tiles sample one frame",
       rs.frames === 1 && rs.qa?.ok === true && typeof rs.contact_sheet === "string" && readFileSync(rs.contact_sheet).equals(expected), rs);
   }
