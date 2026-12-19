@@ -4,6 +4,7 @@ import { type Dict, EditError, parseTime } from "./model.ts";
 
 // ------------------------------------------------------------------ captions
 export interface CWord { text: string; start: number; end: number }
+export const WORD_POP = 0.12, PAGE_POP = 0.1;
 
 const VTT_ENTITY: Record<string, string> = { amp: "&", lt: "<", gt: ">", nbsp: "\u00a0", lrm: "\u200e", rlm: "\u200f" };
 

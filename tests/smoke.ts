@@ -285,6 +285,47 @@ check("frame jpg", existsSync(cli(["frame", "1.5", "--guides"], C).image));
   check("ui -p / $AGENTCUT_PROJECT naming a folder that is not a project: no_project, no dashboard", byFlag.error?.code === "no_project" && byEnv.error?.code === "no_project", [byFlag, byEnv]);
 }
 check("contact sheet", existsSync(cli(["sheet", "--every", "1"], C).image));
+{
+  const cwd = join(tmp, "coverage"), sheet = (...args: (string | number)[]) => cli(["sheet", "--tile-width", 80, ...args], { cwd });
+  cli(["init", cwd, "--fps", 30]);
+  const shot = (id: string, duration: number) => ({ op: "add_clip", track: "main", type: "color", color: "#223344", id, duration });
+  cliLatest(["apply", "--ops", JSON.stringify([
+    shot("first", 15), shot("short1", 1.2), shot("between", 1.2), shot("short2", 1.2),
+    { ...shot("last", 8.8), transition: { type: "crossfade", duration: 0.4 } },
+    { op: "add_clip", track: "text", text: "Hello", id: "title", attach_to: "short1", match_duration: true, enter: "typewriter" },
+    { op: "add_clip", track: "text", text: "Hidden", id: "off", at: 3, duration: 1, enabled: false },
+    { op: "add_captions", id: "speech", words: [{ text: "Hi", start: 2, end: 3 }, { text: "Bye", start: 10, end: 11 }] },
+  ])], { cwd });
+  const { times, tiles, uncovered, duration } = sheet();
+  const spans: [string, number, number][] = [["first", 0, 15], ["short1", 15, 16.2], ["between", 16.2, 17.4], ["short2", 17.4, 18.2], ["last", 18.6, 27]];
+  check("default sheet shows every shot including both 1.2s shots missed by the grid", duration === 27 && spans.every(([id, a, b]) =>
+    times.some((t: number, i: number) => t > a && t < b && tiles?.[i].clips.includes(id))), times);
+  check("one chronological tile per frame, hook and crossfade midpoint included", times[0] === 0 && times.every((t: number, i: number) =>
+    (!i || t > times[i - 1]) && Math.abs(t * 30 - Math.round(t * 30)) < 1e-8 && tiles?.[i].t === t)
+    && tiles.some((x: any) => x.t === 18.4 && x.reason.includes("transition") && x.clips.includes("last") && x.clips.includes("short2")), tiles);
+  check("title shares a shot after typewriter finishes; caption sample isn't in a pause", uncovered?.length === 0
+    && tiles.some((x: any) => x.t >= 15.72 && x.t < 16.2 && x.clips.includes("title") && x.reason.includes("text"))
+    && tiles.some((x: any) => x.clips.includes("speech") && ((x.t > 2.1 && x.t < 3.6) || (x.t > 10.1 && x.t < 11.3)))
+    && tiles.every((x: any) => !x.clips.includes("off")), { tiles, uncovered });
+  check("sheet refuses a range flag rather than silently sampling the whole edit", cli(["sheet", "--start", 2], { cwd, ok: false }).error?.code === "usage");
+  const grid = sheet("--count", 12), manual = sheet("--times", "19,1,1");
+  check("explicit grids keep their spacing and identify missed shots", grid.times.length === 12 && grid.times[0] === 1.125
+    && ["short1", "short2"].every((id) => grid.uncovered?.some((x: any) => x.id === id && x.reason === "shot")) && sheet("--every", 10).times.join() === "0,10,20", grid);
+  check("explicit timestamps match image order including duplicates", manual.times.join() === "1,1,19" && manual.tiles?.[2].clips.includes("last")
+    && manual.uncovered.some((x: any) => x.id === "last" && x.reason === "transition"), manual);
+  cliLatest(["apply", "--ops", JSON.stringify([shot("tail", 0.06),
+    { op: "add_clip", track: "text", text: "End", id: "end", at: 27.03, duration: 0.03 },
+    { op: "add_clip", track: "text", text: "Between frames", id: "blink", at: 27.01, duration: 0.01 },
+  ])], { cwd });
+  const tail = sheet();
+  check("one last fractional frame carries both shot and title, not a title between ticks", tail.times.length === times.length + 1
+    && tail.tiles.at(-1).t === 811 / 30 && tail.tiles.at(-1).clips.join() === "tail,end" && tail.uncovered.some((x: any) => x.id === "blink"), tail);
+  const more = Array.from({ length: 70 }, (_, i) => shot("extra" + i, 1));
+  cliLatest(["apply", "--ops", JSON.stringify([...more, { op: "add_clip", track: "text", id: "rush", text: "Too fast", at: 4, duration: 0.2, enter: "fade" }])], { cwd });
+  const over = sheet();
+  check("64 tiles, no silent overflow or unshowable title", over.tiles?.length === 64 && over.uncovered.some((x: any) => x.id === "rush" && x.reason === "text")
+    && more.every(({ id }) => over.tiles.some((x: any) => x.clips.includes(id)) !== over.uncovered.some((x: any) => x.id === id)), over.uncovered);
+}
 
 console.log("frame time and caption file format");
 {

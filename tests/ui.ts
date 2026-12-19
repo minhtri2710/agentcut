@@ -95,6 +95,13 @@ const gz = await raw(assetUrls[0], { headers: { "accept-encoding": "gzip, br" } 
 check("  gzipped when the browser accepts it, and the same text unzipped", gz.headers["content-encoding"] === "gzip" && gunzipSync(gz.body).equals(assetUrls[0].endsWith(".js") ? pageJs.body : pageCss.body) && gz.body.length < pageJs.body.length / 2);
 check("  not gzipped when the browser refuses it (gzip;q=0)", (await raw(assetUrls[0], { headers: { "accept-encoding": "gzip;q=0, br" } })).headers["content-encoding"] === undefined);
 check("  an asset of no build is 404, an Object property name too", (await raw("/assets/app.000000000000.js")).status === 404 && (await raw("/assets/constructor")).status === 404);
+{
+  const sheet = async (body: unknown) => (await jget("/api/sheet", { method: "POST", body })).j;
+  const grid = await sheet({}), cli = await cliAsync(["-p", dir, "sheet"]);
+  check("UI and CLI return the same coverage grid", grid.url && grid.tiles?.[0].t === 0 && grid.uncovered?.length === 0
+    && JSON.stringify(grid.tiles) === JSON.stringify(cli.tiles), grid);
+  check("UI honors explicit times and rejects unknown sheet options", (await sheet({ times: [1] })).tiles?.length === 1 && !(await sheet({ cout: 1 })).ok);
+}
 const st0 = await raw("/api/state");
 const st = await jget("/api/state");
 check("state has timeline + revision + history", st.j.ok && st.j.revision === r0 + N && st.j.timeline.tracks.length > 0 && Array.isArray(st.j.history.undo), st.j);

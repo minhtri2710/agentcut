@@ -752,6 +752,11 @@ try {
   check("contact sheet lands in previews/ui/", await untilPage("sheet", `document.querySelector("#out img") && document.querySelector("#out img").src.indexOf("/files/previews/ui/") > 0`, 30_000));
   check("sheet image loads", await untilPage("sheet img", `document.querySelector("#out img").naturalWidth > 0`));
 
+  const mapLabel = 'document.querySelector("#out details summary")?.textContent';
+  check("the sheet includes a tile map", await js(`${mapLabel} === "Clips by tile" && document.querySelectorAll("#out details div").length > 0`));
+  await lang("vi");
+  check("the sheet map follows the language switch", await untilPage("sheet map vi", `${mapLabel} === "Clip trong từng ô"`));
+  await lang("en");
   console.log("keyboard");
   await js(`document.activeElement.blur()`);
   // a render is under way while the Render button is disabled; a play while the Play button no longer reads "Play"

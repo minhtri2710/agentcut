@@ -93,14 +93,18 @@ export const ENTER_EXIT_SECONDS = 0.5;
 /** The enter or exit animation of `c`, its length defaulted, or null. */
 export const enterExitOf = (c: Clip, key: "enter" | "exit") => normAnim(c[key], ENTER_EXIT_SECONDS);
 
+export function animationDuration(c: Clip, key: "enter" | "exit", D: number, spec = enterExitOf(c, key)) {
+  if (!spec) return 0;
+  const auto = (spec.type === "typewriter" || spec.type === "words") && !(typeof c[key] === "object" && "duration" in c[key]);
+  return Math.max(1e-3, Math.min(auto ? Math.min(1.5, D * 0.6) : spec.duration, D));
+}
+
 export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H: number) {
   for (const key of ["enter", "exit"] as const) {
     const spec = enterExitOf(c, key);
     if (!spec) continue;
     const kind = spec.type as EnterExit;
-    let d = spec.duration;
-    if ((kind === "typewriter" || kind === "words") && !(typeof c[key] === "object" && "duration" in c[key])) d = Math.min(1.5, D * 0.6);
-    d = Math.max(1e-3, Math.min(d, D));
+    const d = animationDuration(c, key, D, spec);
     const e = spec.ease || own(DEFAULT_EASE, kind) || "ease_out";
     if (key === "enter" && tl < d) applyAnim(kind, ease(e, tl / d), m, W, H);
     else if (key === "exit" && tl > D - d) applyAnim(kind, ease(["back_out", "bounce_out", "elastic_out"].includes(e) ? "ease_in_out" : e, (D - tl) / d), m, W, H);

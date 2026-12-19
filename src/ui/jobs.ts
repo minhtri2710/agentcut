@@ -179,7 +179,7 @@ export function startRender(opts: Dict = { draft: st.draft }): boolean {
 
 export function startSheet() {
   st.sheeting = true; changed();
-  api("/api/sheet", { count: 12 }).then((r) => { st.out = { sheet: r.url }; }, fail).then(() => { st.sheeting = false; changed(); });
+  api("/api/sheet").then((r) => { st.out = { sheet: r.url, coverage: r }; }, fail).then(() => { st.sheeting = false; changed(); });
 }
 
 /** the job news another module owns (the Media tab's import, batch.ts): true when it took it */

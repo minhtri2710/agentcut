@@ -24,7 +24,7 @@ import { libraryStill } from "./library.ts";
 import { playSessions } from "./play-session.ts";
 import { chatFrameName, transcriptName } from "./preview-names.ts";
 import { alphaDecoder, MEDIA_EXT, seekArgs } from "./media.ts";
-import { type Asset, EditError, PRESETS, resolve as resolveTimeline, totalDuration, type Dict, type Timeline, type VideoFacts } from "./model.ts";
+import { type Asset, EditError, PRESETS, refuseUnknown, resolve as resolveTimeline, totalDuration, type Dict, type Timeline, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
 import { makeLimiter, run } from "./proc.ts";
 import { Project, requireRevision, UI_AUTHOR } from "./project.ts";
@@ -233,7 +233,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         return json(res, 200, { ok: true, ...r, ...(r.previews && { previews: r.previews.map((x) => ({ ...x, url: fileUrl(x.image) })) }) });
       }
       if (path === "/api/sheet") {
-        const r = await api.sheet(root, { count: Number(body.count ?? 12), cols: 4, tileWidth: 320, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
+        refuseUnknown(Object.keys(body), ["count", "times", "every", "cols", "guides"], "sheet");
+        const r = await api.sheet(root, { ...body, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
         return json(res, 200, { ok: true, ...r, url: fileUrl(r.image) });
       }
       const cancel = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
