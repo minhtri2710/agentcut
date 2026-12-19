@@ -1541,7 +1541,7 @@ console.log("an interactive read of a large source reads its proxy once it is bu
   const keyOf = async (path: string, o: Record<string, unknown> = {}) => { const s = await src(path, o); try { return JSON.parse(s.pixelKey).at(-1) as string | null; } finally { await s.close(); } };
   /** the source frame a read shows, from its grey (full-range RGB of TV-range luma) */
   const frameOf = (b: Buffer) => { let s = 0; for (let i = 0; i < b.length; i += 4) s += b[i + 1]; return Math.round(((s / (b.length / 4)) * 219 / 255 + 16 - 20) / 6); };
-  const frames = async (path: string, us: number[], o: Record<string, unknown>) => { const s = await src(path, o); try { const out: number[] = []; for (const u of us) out.push(frameOf(await s.readAt(u))); return out; } finally { await s.close(); } };
+  const frames = async (path: string, us: number[], o: Record<string, unknown>, identify = frameOf) => { const s = await src(path, o); try { const out: number[] = []; for (const u of us) out.push(identify(await s.readAt(u))); return out; } finally { await s.close(); } };
   const first = await keyOf(files.cfr, { interactive: true }), building = proxyBuilding();
   check("a first interactive read of a large source reads the source and starts its proxy's build; an exact read starts none", first === null && !!building && (await keyOf(files.cfr)) === null, first);
   await building;
@@ -1658,16 +1658,23 @@ console.log("an interactive read of a large source reads its proxy once it is bu
   }
 
   { // 1080p SDR: a long-GOP H.264 or HEVC source is proxied (its seeks decode from a keyframe up to seconds back) and shows the exact read's frame at every slot; an intra-only ProRes is not
-    const hd = (name: string, args: string[]) => { const f = join(m, name); ff("-f", "lavfi", "-i", "nullsrc=s=64x36:r=30:d=1.2", "-vf", "geq=lum='20+6*N':cb=128:cr=128,scale=1920:1080", ...args, f); return f; };
+    // Six black/white bars spell the frame number. A few levels of YUV-to-RGB rounding can change a grey ramp's ID, not a bit.
+    const hd = (name: string, args: string[]) => { const f = join(m, name); ff("-f", "lavfi", "-i", "nullsrc=s=60x36:r=30:d=1.2", "-vf", "geq=lum='32+180*mod(floor(N/pow(2,floor(X/10))),2)':cb=128:cr=128,scale=1920:1080", ...args, f); return f; };
+    const id = (b: Buffer) => {
+      let n = 0;
+      for (let bit = 0; bit < 6; bit++) if (b[(135 * 480 + bit * 80 + 40) * 4 + 1] > 128) n |= 1 << bit;
+      return n;
+    };
+    const expected = us.map((t) => Math.min(35, Math.round(t * 30)));
     const rows: Record<string, unknown>[] = [];
     for (const [name, path] of [["h264", hd("hd-h264.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "30", "-crf", "18"])], ["hevc", hd("hd-hevc.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", "-tag:v", "hvc1"])]] as const) {
       if ((await keyOf(path, { interactive: true })) === null) await proxyBuilding();
-      rows.push({ name, proxied: (await keyOf(path, { interactive: true })) !== null, exact: await frames(path, us, {}), quick: await frames(path, us, { interactive: true }) });
+      rows.push({ name, proxied: (await keyOf(path, { interactive: true })) !== null, exact: await frames(path, us, {}, id), quick: await frames(path, us, { interactive: true }, id) });
     }
     const pr = hd("hd-prores.mov", ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"]), prKey = await keyOf(pr, { interactive: true }), prBuilding = proxyBuilding();
     await prBuilding;
     check("  a 1080p SDR H.264 and HEVC are proxied and show the exact read's frame at every slot; a 1080p ProRes is read from the source",
-      rows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(r.quick)) && prKey === null && !prBuilding, { rows, prKey, prBuilding: !!prBuilding });
+      rows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(expected) && JSON.stringify(r.exact) === JSON.stringify(r.quick)) && prKey === null && !prBuilding, { rows, prKey, prBuilding: !!prBuilding });
   }
 
   // a source rewritten in place (its path, size, mtime and inode kept): the proxy of its old bytes is not read for it, and a new one shows its new frames
