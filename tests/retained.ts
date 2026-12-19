@@ -10,7 +10,7 @@ process.env.AGENTCUT_HOME = join(tmp, "home");
 process.env.AGENTCUT_CACHE = join(tmp, "cache");
 const api = await import("./author-api.ts");
 const { FrameSource, clearReadCost } = await import("../src/media.ts");
-const { frameStore } = await import("../src/frame-store.ts");
+const { frameStore, stillStore } = await import("../src/frame-store.ts");
 const t0 = performance.now();
 const W = 160, H = 120;
 
@@ -55,6 +55,35 @@ const W = 160, H = 120;
   } finally { await r.close(); }
 }
 
+{
+  const photo = join(tmp, "still.jpg");
+  const mk = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x480", "-frames:v", "1", photo], { encoding: "utf8" });
+  if (mk.status) { console.error(mk.stderr); process.exit(1); }
+  const { Renderer } = await import("../src/render.ts"), { newTimeline } = await import("../src/schema.ts"), { resolve } = await import("../src/model.ts");
+  const d = join(tmp, "stillseek");
+  api.create(d, { width: W, height: H });
+  const { applyLatest } = await import("./harness.ts");
+  await applyLatest(d, [{ op: "add_clip", track: "main", src: photo, duration: 2 }, { op: "add_clip", track: "main", type: "color", color: "red", duration: 6 }]);
+  const { Project } = await import("../src/project.ts");
+  const tl = resolve(new Project(d).load());
+  let decodes = 0;
+  const ds = (FrameSource.prototype as any).decodeStill;
+  (FrameSource.prototype as any).decodeStill = function (this: any, ...a: unknown[]) { decodes++; return ds.apply(this, a); };
+  frameStore.clear(); stillStore.clear();
+  const r = new Renderer(tl, 1, false, true, true);
+  try {
+    const first = Buffer.from((await r.frame(0.5)).data());
+    await r.frame(6);
+    const back = Buffer.from((await r.frame(0.5)).data());
+    check("a seek away from a still and back decodes the picture once (the editor keeps it)", decodes === 1, { decodes });
+    check("the still read again is the same picture", first.equals(back));
+    for (let n = 0; n < 64; n++) frameStore.put("video churn " + n, n, Buffer.alloc(1 << 20)); // the video frames read between two visits fill the frame store
+    await r.frame(6);
+    await r.frame(0.5);
+    check("the frames of videos read in between do not push the still out", decodes === 1, { decodes });
+  } finally { (FrameSource.prototype as any).decodeStill = ds; await r.close(); frameStore.clear(); stillStore.clear(); }
+}
+
 const clip = join(tmp, "noisy.mp4");
 const mk = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=2,noise=alls=40:allf=t+u:all_seed=7`, "-pix_fmt", "yuv420p", "-g", "15", clip], { encoding: "utf8" });
 if (mk.status) { console.error(mk.stderr); process.exit(1); }
@@ -75,6 +104,20 @@ try {
     const f = open(filters, false), fresh = Buffer.from(await f.readAt(5 / 30)); f.close();
     check("the in-place edit changes the picture", !same(before, fresh));
     check("a retained read after the edit equals a fresh decode", same(got, fresh));
+    // a still through the same LUT: the cached picture names the LUT's version too
+    writeFileSync(lut, cube(false));
+    const png = join(tmp, "red.png");
+    const mk = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x48", "-frames:v", "1", png], { encoding: "utf8" });
+    if (mk.status) { console.error(mk.stderr); process.exit(1); }
+    const still = (retain: boolean) => new FrameSource({ path: png, kind: "image", srcW: 64, srcH: 48, rate: 30, fit: "fill", box: [64, 48], filters, retain } as any);
+    stillStore.clear();
+    const s1 = still(true), sBefore = Buffer.from(await s1.readAt(0)); s1.close();
+    writeFileSync(lut, cube(true));
+    const s2 = still(true), sGot = Buffer.from(await s2.readAt(0)); s2.close();
+    const s3 = still(false), sFresh = Buffer.from(await s3.readAt(0)); s3.close();
+    check("a still: the in-place LUT edit changes the picture", !same(sBefore, sFresh));
+    check("a still: a retained read after the LUT edit equals a fresh decode", same(sGot, sFresh));
+    stillStore.clear();
   }
 
   console.log("temporal filters (denoise, stabilize) read the same frame retained or fresh");

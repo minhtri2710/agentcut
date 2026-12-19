@@ -50,3 +50,5 @@ class FrameStore {
 }
 
 export const frameStore = new FrameStore();
+/** Decoded stills (an image clip's one picture), apart: the frames a video scrub keeps would push them out of the store above long before the playhead is back on the photo. */
+export const stillStore = new FrameStore();

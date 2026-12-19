@@ -6,7 +6,7 @@ import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { run, spawnChild } from "./proc.ts";
 import { fileStamp } from "./file-stamp.ts";
-import { frameStore } from "./frame-store.ts";
+import { frameStore, stillStore } from "./frame-store.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
 import { lutFile } from "./hdr-lut.ts";
@@ -591,9 +591,12 @@ export class FrameSource {
     this.input = [...(dec ? ["-c:v", dec] : []), ...inp(this.proxy ?? o.path), ...VIDEO_MAP];
     // a reverse, loop or frozen clip reads by passes and from its end: the slot does not name a frame of the stream alone, so those keep their own reads
     // denoise and stabilize carry their state from frame to frame: the picture at a slot depends on where the stream started, so it is never kept
-    if (o.retain && o.kind === "video" && !o.reverse && !o.loop && !o.freeze && !o.filters?.some((f) => TEMPORAL.has(f.type))) {
-      const st = fileStamp(o.path), luts = (o.filters ?? []).filter((f) => f.type === "lut").map((f) => fileStamp(String(f.path)));
-      if (st && luts.every(Boolean)) this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts, o.srcIn ?? 0, o.facts!.container_start, o.facts!.video_start]);
+    // the key names the version of the file and of every external file a filter reads (a LUT edited in place is another picture); without a version there is no key
+    const st = o.retain ? fileStamp(o.path) : null, luts = (o.filters ?? []).filter((f) => f.type === "lut").map((f) => fileStamp(String(f.path)));
+    if (st && luts.every(Boolean)) {
+      if (o.kind === "image") this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts]);
+      else if (o.kind === "video" && !o.reverse && !o.loop && !o.freeze && !o.filters?.some((f) => TEMPORAL.has(f.type)))
+        this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts, o.srcIn ?? 0, o.facts!.container_start, o.facts!.video_start]);
     }
   }
 
@@ -804,7 +807,14 @@ export class FrameSource {
   /** u: source seconds since the in-point (>= 0). */
   async readAt(u: number): Promise<Buffer> {
     const o = this.o;
-    if (o.kind === "image") return (this.still ??= (await this.decodeStill())!);
+    if (o.kind === "image") {
+      if (this.still) return this.still;
+      const kept = this.storeKey ? stillStore.get(this.storeKey, 0) : undefined; // a still a closed layer decoded (a seek away and back)
+      if (kept) return (this.still = kept);
+      this.still = (await this.decodeStill())!;
+      if (this.storeKey) stillStore.put(this.storeKey, 0, this.still);
+      return this.still;
+    }
     if (o.freeze) return (this.still ??= await this.frozenFrame());
     const frame = await this.readFrame(u);
     await this.lengthCheck; // started beside the first spawn: no frame of a loop source is handed out before its length is known to hold

@@ -639,7 +639,7 @@ console.log("what the chat's frame note names: the clips a region covers as draw
 
 console.log("retained frames: random access reuses decoded slots without a new decoder, within a byte cap");
 {
-  const { frameStore } = await import("../src/frame-store.ts");
+  const { frameStore, stillStore } = await import("../src/frame-store.ts");
   const starts = { n: 0 }, orig = (FrameSource.prototype as any).spawnAt;
   (FrameSource.prototype as any).spawnAt = function (this: unknown, ...a: unknown[]) { starts.n++; return orig.apply(this, a); };
   const keep = (file: string, r: number, srcIn: number, o: Opts & { box?: [number, number] } = {}) => source(file, r, srcIn, { retain: true, ...o } as Opts);
@@ -706,8 +706,10 @@ console.log("retained frames: random access reuses decoded slots without a new d
     const a2 = await keep(rep, 30, 0), after = await read(a2, 20, 30); a2.close();
     check("a file replaced at its path is not answered from the frames of the one before", before === rule(v24.plain, 0, 30, 20) && after === rule(v25.plain, 0, 30, 20) && before !== after, { before, after });
     // teardown
+    stillStore.put("a still", 0, Buffer.alloc(16));
+    check("  the still store holds a still before the close", stillStore.size === 1 && stillStore.bytes === 16);
     await api.closeFrameCache();
-    check("closing the frame cache releases every retained frame", frameStore.bytes === 0 && frameStore.size === 0, { bytes: frameStore.bytes });
+    check("closing the frame cache releases every retained frame", frameStore.bytes === 0 && frameStore.size === 0 && stillStore.size === 0 && stillStore.bytes === 0, { bytes: frameStore.bytes, stills: stillStore.size });
   } finally { (FrameSource.prototype as any).spawnAt = orig; frameStore.clear(); }
 }
 

@@ -1,7 +1,7 @@
 // Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale, light or exact),
 // evicts on a timeline change or a changed file (file-stamp.ts), caps active Renderers at 2, and closes idle ones after 30 s.
 import { fileStamps, timelineStamps } from "./file-stamp.ts";
-import { frameStore } from "./frame-store.ts";
+import { frameStore, stillStore } from "./frame-store.ts";
 import { clearReadCost } from "./media.ts";
 import { frameTime, resolve, totalDuration } from "./layout.ts";
 import { allClips, clone } from "./schema.ts";
@@ -148,7 +148,7 @@ export async function closeFrameCache(root?: string): Promise<void> {
     closing.push(closeFrameEntry(entry));
   }
   await Promise.all(closing);
-  if (root === undefined || frameCache.size === 0) { frameStore.clear(); clearReadCost(); } // a project's close leaves other projects' frames to the cap
+  if (root === undefined || frameCache.size === 0) { frameStore.clear(); stillStore.clear(); clearReadCost(); } // a project's close leaves other projects' frames to the cap
 }
 
 export const frameCacheSize = (root?: string) => [...frameCache.values()].filter((entry) => root === undefined || entry.root === root).length;
