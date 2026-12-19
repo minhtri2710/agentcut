@@ -12,14 +12,16 @@ export type Timeline = {
   assets: Record<string, Asset>;
   markers?: { t: number | string; label?: string }[];
 };
-export type HistoryEntry = { label?: string; author?: string };
+export type HistoryEntry = { label?: string; author?: string; movedBy?: string; revision: number; time?: number };
+export type Issue = { level: "error" | "warning"; path: string; message: string; hint?: string };
 export type State = {
   revision: number;
   duration: number;
   errors?: number;
   warnings?: number;
+  issues?: Issue[]; // the first errors, then warnings (at most 15)
   timeline: Timeline;
-  history: { undo: HistoryEntry[]; redo: HistoryEntry[] };
+  history: { undo: HistoryEntry[]; redo: HistoryEntry[]; total: { undo: number; redo: number }; cap: number };
 };
 export type ApiError = {
   code?: string;
@@ -35,8 +37,12 @@ export type Job = {
   status: string;
   progress: number;
   url?: string;
+  stream?: string; // a quick Play's video while it renders (/api/play/<id>)
   sheet_url?: string;
   error?: ApiError;
   download?: Download;
   result?: Dict;
+  started?: number;
+  finished?: number;
+  joined?: boolean; // the request that answered with it joined a job another request started (a shared Play, a running prepare)
 };

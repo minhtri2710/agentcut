@@ -22,19 +22,19 @@ For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>`
 
 ## Fastest path: templates
 {"op":"apply_template","name":"promo","media":["/abs/a.mp4","/abs/b.jpg","/abs/c.mp4"],"hook":"Ra mắt sản phẩm","points":["Nhẹ hơn 30%","Pin 2 ngày"],"cta":"Mua ngay","music":"/abs/song.mp3"}
-Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.templates`). Expand into normal clips; on a non-empty timeline they append a new section after main. `capabilities.engines` lists usable transcription, TTS and vision engines.
+Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.templates`). Directions restyle a cut you already have: `{"op":"apply_direction","name":"tender|playful|cinematic"}` (look, motion, shot lengths from the best-measured window of the moment catalog, transitions, title/caption type, music gain and ducking, cuts on the music's beats; ids stay; one undo step; `capabilities.directions`). Expand into normal clips; on a non-empty timeline they append a new section after main. `capabilities.engines` lists usable transcription, TTS and vision engines.
 
 ## Workflow that works
 1. `create_project` (CLI: `agentcut init DIR --preset reels`) -> returns `revision: 0`. Pass your last-read revision on every write (`apply_ops`, `undo`, `redo`; CLI also requires `--author NAME` or `$AGENTCUT_AUTHOR`). Stale revision -> `conflict` naming who changed what; reload and resend.
-2. Inspect inputs first: `probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence` (`analyze_subject` when framing faces).
+2. Many files or a folder: `import_files` with `plan_only=true` first (each file: new / in_project / duplicate / unsupported + reason), then with `revision` (+ `select`) = one batch, one undo step. A public Google Drive folder: `drive=<link>` + `allow_network=true` (refused when locked). Inspect inputs first: `probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence` (`analyze_subject` when framing faces).
 3. Build in ONE `apply_ops` batch (atomic: any new validation error rejects the whole batch with hints).
 4. LOOK before rendering (previews are JPEG, ~0.1 s/frame):
    - `contact_sheet` (whole video) + `preview_frame` (`guides=true` for 9:16) at the hook, every text and every transition.
    - `scopes` t (luma avg ~0.4-0.6, p90 < 0.95, cast u/v ~0) for exposure/colour.
-   - `review` (editorial lint: safe area, reading speed, shot length, off-beat cuts, black frames, `text_over_face` from cached subject analysis), `audio_check` (waveforms + mix + clipping/silences/ducking), `motion_strip` (10 frames/transition).
+   - `review` (editorial lint: safe area, reading speed, shot length, off-beat cuts, black frames, `text_over_face` from cached subject analysis; after `index_moments` also repetitive shots, monotone pacing, light jumps across cuts, unreadable text, muted original sound, each with confidence, basis, limits and `fix.ops`), `audio_check` (waveforms + mix + clipping/silences/ducking), `motion_strip` (10 frames/transition).
 5. `render` with `draft=true` first, then final. Check `has_audio`, `contact_sheet`, `loudness` (~ -14 LUFS), `qa` (size/fps/duration/audio match + `frozen_picture`), and `warnings`.
    - Formats by extension: .mp4 (H.264; codec=hevc for H.265), .m4v (H.264), .mov (ProRes 422; codec=prores_4444 keeps alpha with a transparent background), .webm (VP9, alpha ok), .mkv, `.gif`, audio-only `.wav/.mp3/.m4a/.aac/.flac`, or still frame `.png/.webp` at `start`.
-   - Human hand-off: `export_timeline` (.fcpxml or .otio); pass `skipped` and `approximated` to the editor.
+   - Human hand-off: `export_timeline` (.fcpxml or .otio); pass `skipped` and `approximated` to the editor. Moving the project: `package_project output=<new dir>` (every file, relative paths, revision 0, no history; read `omitted`).
 6. Fix with `update_clip` / `trim_clip` / `undo`. Moved/replaced media: `relink_asset` (same kind only; returns `changed` + `recheck`). Looping is refused on non-seek-before formats (remux `.ts/.m2ts/.mpg` to mp4/mkv) and cannot be combined with `reverse`.
 
 ## Ops cheat-sheet

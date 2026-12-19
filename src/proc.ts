@@ -7,7 +7,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import type { Writable } from "node:stream";
 import { accessSync, closeSync, constants, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { setPriority, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -235,6 +235,14 @@ export function terminate(ch: ChildProcess, graceMs = 1500) {
   if (g) whenEmpty(ch, () => clearTimeout(t)); else ch.once("close", () => clearTimeout(t));
 }
 
+/** End a pipe to a child (its stdio fd 3 or above) and close its descriptor once the end is flushed. Bun can leave the descriptor of such a pipe open after
+ *  `end()` has finished (measured on macOS: about 1 in 1000 on a 12.8 KB write, none on stdin), and a child reading it (ffmpeg's audio input) then never sees EOF. */
+export async function endPipe(w: Writable) {
+  if (w.destroyed) return;
+  await new Promise<void>((ok) => w.end(() => ok()).once("close", ok).once("error", ok)); // an error or a close first: the child is gone, so nothing is left to flush
+  w.destroy();
+}
+
 /** An async semaphore: at most `max` of the functions it is given run at once, the rest wait in order (bounds bursts of tool processes). */
 export function makeLimiter(max: number) {
   let active = 0;
@@ -256,7 +264,8 @@ export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal) {
   ch.once("close", () => signal.removeEventListener("abort", stop));
 }
 
-interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv }
+/** priority: the child's nice value (a background analysis gives way to playback); where it may not be set the child runs at the normal priority */
+interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv; priority?: number }
 interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
 /** spawnSync without blocking the event loop; `input` is written to stdin, and `env` (default: the process's) is the child's environment. Output past `maxBuffer` bytes on either stream (spawnSync's default, 1 MiB) stops the child (SIGKILL after the grace period, as an abort does) and gives
  *  status null with the output kept so far, as does a spawn that fails to start (the message goes to stderr); a child spawnChild refuses to start
@@ -264,9 +273,10 @@ interface RunResult<O = string> { status: number | null; stdout: O; stderr: stri
  *  `binary`: stdout is the raw Buffer, not text. */
 export function run(cmd: string, args: string[], o: RunOpts & { binary: true }): Promise<RunResult<Buffer>>;
 export function run(cmd: string, args: string[], o?: RunOpts): Promise<RunResult>;
-export async function run(cmd: string, args: string[], { signal, maxBuffer = 1 << 20, input, env, binary }: RunOpts & { binary?: boolean } = {}): Promise<RunResult<string | Buffer>> {
+export async function run(cmd: string, args: string[], { signal, maxBuffer = 1 << 20, input, env, binary, priority }: RunOpts & { binary?: boolean } = {}): Promise<RunResult<string | Buffer>> {
   signal?.throwIfAborted();
   const ch = spawnChild(cmd, args, { stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], env });
+  if (priority && ch.pid !== undefined) try { setPriority(ch.pid, priority); } catch { /* not allowed here */ }
   if (input) { ch.stdin!.on("error", () => { /* the child exited before reading it all: its status says why */ }); ch.stdin!.end(input); }
   const out: Buffer[][] = [[], []], size = [0, 0];
   let over = false;

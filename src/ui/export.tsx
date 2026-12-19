@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
@@ -7,12 +7,13 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Download, ExternalLink } from "lucide-react";
 import { t } from "./i18n.ts";
-import { startRender } from "./jobs.ts";
+import { startPackage, startRender } from "./jobs.ts";
 import { ico, Num, numOf } from "./kit.tsx";
-import { changed, st } from "./state.ts";
+import { changed, st, useChannel } from "./state.ts";
 import { OUT } from "./tables.ts";
 import type { Dict } from "./types.ts";
-import { seek, stopPlay } from "./viewer.tsx";
+import { seek } from "./viewer.tsx";
+import { stopPlay } from "./jobs.ts";
 
 
 export function openExport() { st.exporting = true; changed(); }
@@ -31,6 +32,14 @@ function request(f: { format: string; codec: string; quality: string; from: numb
 export function ExportDialog() {
   const [format, setFormat] = useState(".mp4"), [codec, setCodec] = useState(OUT.mp4Codecs[0]), [quality, setQuality] = useState("standard");
   const [from, setFrom] = useState<number | null>(null), [to, setTo] = useState<number | null>(null), [subs, setSubs] = useState(false);
+  // opened with an in or out mark set (I, O): the range is the marks' (an unset one is the timeline's start or end); opened after the marks were cleared, a range
+  // taken from them goes too, and one typed here stays
+  const [marked, setMarked] = useState(false);
+  useEffect(() => {
+    if (!st.exporting) return;
+    const { a, b } = st.range, has = a !== null || b !== null;
+    if (has || marked) { setFrom(a); setTo(b); setMarked(has); }
+  }, [st.exporting]);
   return (
     <Dialog id="export" isOpen={st.exporting} onOpenChange={(o) => { if (!o) close(); }} purpose="form" width={460}>
       <DialogHeader title={t("exportTitle")} onOpenChange={(o) => { if (!o) close(); }} />
@@ -46,6 +55,8 @@ export function ExportDialog() {
         </div>
         <CheckboxInput id="esubs" label={t("subtitles")} value={subs} isDisabled={!OUT.subtitled.includes(format)} onChange={setSubs} />
         <div className="dactions">
+          <Button id="epkg" label={t("pkgBtn")} tooltip={t("pkgTitle")} onClick={() => { close(); startPackage(); }} />
+          <span className="grow" />
           <Button label={t("cancel")} onClick={close} />
           <Button id="ego" type="submit" variant="primary" icon={ico(Download)} label={t("exportGo")} />
         </div>
@@ -56,6 +67,7 @@ export function ExportDialog() {
 
 /** a render's result: the file, its facts, the QA of the written file (issues with a time seek there) and the contact sheet */
 export function Out() {
+  useChannel("jobs"); // the progress bar follows the render
   const o = st.out, r = o && o.result, qa = r && r.qa;
   const [viewing, setViewing] = useState(false);
   if (!o) return <div id="out" />;

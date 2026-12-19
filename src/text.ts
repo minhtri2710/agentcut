@@ -120,7 +120,14 @@ export function layout(text: string, style: TextStyle, maxWidth: number) {
   return { lines, width: Math.max(1, ...lines.map((l) => l.w)), lh, asc, glyphH: asc + desc, count: idx };
 }
 
-interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
+/** One unit of a staggered reveal: opacity and lift in px at the drawing scale. */
+export interface RevealUnit { a: number; dy: number }
+/** How many units a reveal of `text` has: graphemes without the white space between words (so a letter with its marks is one unit, composed or decomposed), or words. */
+export const revealCount = (text: string, unit: "grapheme" | "word", uppercase = false) => {
+  const t = uppercase ? text.toUpperCase() : text;
+  return unit === "word" ? splitWords(t).length : splitWords(t).reduce((n, w) => n + graphemes(w).length, 0);
+};
+interface TextOpts { room?: number; units?: { unit: "grapheme" | "word"; states: RevealUnit[] }; visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
 
 
 /** canvas px of the widest word of `text` (as renderText cases it) that layout keeps whole: a wrap width below it breaks that word (CJK breaks anyway) */
@@ -132,7 +139,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   const L = layout(text, style, maxWidth);
   const bg = style.bg, bpad = bgPad(style);
   const sh = style.shadow, gl = style.glow;
-  const margin = textMargin(style, o.highlightBg);
+  const margin = textMargin(style, o.highlightBg) + Math.ceil(o.room ?? 0); // room: the lift of a reveal, so a unit below its place is not cut off
   const textH = L.lh * (L.lines.length - 1) + L.glyphH;
   const W = Math.ceil(L.width + 2 * margin + 2), H = Math.ceil(textH + 2 * margin + 2);
   const cv = createCanvas(W, H);
@@ -160,7 +167,8 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   const hlC = o.highlightColor ? css(o.highlightColor) : null;
   const hlBg = o.highlightBg ? css(o.highlightBg) : null;
   // collect glyph runs once, then draw passes (shadow/glow -> stroke -> fill)
-  const runs: { s: string; x: number; y: number; color: any; word: Word }[] = [];
+  const runs: { s: string; x: number; y: number; color: any; word: Word; a?: number; dy?: number }[] = [];
+  let unitAt = 0;
   let charsLeft = o.visibleChars ?? null;
   L.lines.forEach((line, li) => {
     const ox = style.align === "left" ? margin : style.align === "right" ? margin + L.width - line.w : margin + (L.width - line.w) / 2;
@@ -185,17 +193,28 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
         }
         if (hlC) color = hlC;
       }
-      runs.push({ s, x: ox + w.x, y, color, word: w });
+      if (o.units?.unit === "grapheme") { // one run per grapheme, placed by the width of what precedes it so kerning and marks stay as in the whole word
+        const gs = graphemes(s);
+        gs.forEach((g, j) => {
+          const st = o.units!.states[unitAt++] ?? { a: 1, dy: 0 };
+          runs.push({ s: g, x: ox + w.x + (j ? measure(style, gs.slice(0, j).join("")) + style.letterSpacing : 0), y, color, word: w, a: st.a, dy: st.dy });
+        });
+      } else if (o.units) { const st = o.units.states[w.i] ?? { a: 1, dy: 0 }; runs.push({ s, x: ox + w.x, y, color, word: w, a: st.a, dy: st.dy }); }
+      else runs.push({ s, x: ox + w.x, y, color, word: w });
     }
   });
   const drawRuns = (mode: "fill" | "stroke", colorOverride?: string) => {
     for (const r of runs) {
+      if (r.a === 0) continue;
+      ctx.globalAlpha = r.a ?? 1;
       if (mode === "fill") ctx.fillStyle = colorOverride ?? r.color; else ctx.strokeStyle = colorOverride ?? style.strokeC!;
-      if (style.letterSpacing) {
+      const ry = r.y + (r.dy ?? 0);
+      if (style.letterSpacing && [...r.s].length > 1) { // a word of a reveal is spaced like any other word: its letters one by one
         let x = r.x;
-        for (const ch of r.s) { mode === "fill" ? ctx.fillText(ch, x, r.y) : ctx.strokeText(ch, x, r.y); x += ctx.measureText(ch).width + style.letterSpacing; }
-      } else mode === "fill" ? ctx.fillText(r.s, r.x, r.y) : ctx.strokeText(r.s, r.x, r.y);
+        for (const ch of r.s) { mode === "fill" ? ctx.fillText(ch, x, ry) : ctx.strokeText(ch, x, ry); x += ctx.measureText(ch).width + style.letterSpacing; }
+      } else mode === "fill" ? ctx.fillText(r.s, r.x, ry) : ctx.strokeText(r.s, r.x, ry);
     }
+    ctx.globalAlpha = 1;
   };
   ctx.lineWidth = style.strokeW * 2;
   if (gl) {

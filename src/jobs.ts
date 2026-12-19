@@ -44,6 +44,8 @@ export class JobRunner {
 
   get(id: string): ManagedJob | undefined { return this.items.get(id); }
   hasRunning(): boolean { for (const j of this.items.values()) if (j.record.status === "running") return true; return false; }
+  /** every job kept, oldest first: what a page that reconnects reads to catch up */
+  list(): JobRecord[] { return [...this.items.values()].map((m) => m.record); }
   runningPromises(): Promise<void>[] { return [...this.items.values()].filter((j) => j.record.status === "running").map((j) => j.promise); }
 
   /** Record an already-finished job (e.g. a cached play draft) with the same retention policy. */

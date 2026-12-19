@@ -61,7 +61,7 @@ type Template = { doc: string; args: Record<string, TemplateArg>; build: (a: Dic
 /** Placement fields for text set in `preset`: its own position, with a margin that keeps the box inside the safe area of a W x H canvas (never less than the preset's own margin).
  * A preset with no position stays where it is, centred, except on a canvas with UI zones, where a wide centred box would cover the side buttons: it goes to the top.
  * Text anchored on the left also gets the widest `max_width` that ends before the side zones, its box ring (outline, padding, shadow or glow) counted as review measures it. */
-function placed(preset: string, text: string, W: number, H: number): Dict {
+export function placed(preset: string, text: string, W: number, H: number): Dict {
   const base = own(TEXT_PRESETS, preset)?.make(text) ?? {}, mn = Math.min(W, H);
   const position: string | undefined = base.position ?? (safeZones(W, H).ui.length ? "top" : undefined);
   if (!position) return {};

@@ -11,7 +11,8 @@ import { inputSeek } from "./media.ts";
 import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
 import { commit, createFile, ensureDir, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFile } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
-import { HELPER_BAD_SHA, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
+import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
+import { lutSha, lutText } from "./hdr-lut.ts";
 import { own } from "./own.ts";
 
 // pinned so cached results and mattes stay reproducible; opencv 4.12 ships the YuNet face detector (cv2.FaceDetectorYN), whose model is a separate download (FACE_MODEL)
@@ -275,6 +276,7 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
   try {
     const script = join(dir, "helper.py");
     createFile(script, VISION_PY, 0o600);
+    if (typeof d.job.convert === "string" && lutSha(d.job.convert)) createFile(join(dir, HELPER_LUT), lutText(d.job.convert), 0o600);
     return await spawnHelper(uv, dir, script, d, job, allowDownload, onFrames, signal);
   } finally { await removeTemp(dir); }
 }
@@ -350,6 +352,8 @@ function checkJob(params: Dict) {
     if (typeof v !== "number" || !Number.isFinite(v) || (["fps", "w", "h"].includes(k) && v <= 0))
       throw new EditError(`vision job: ${k} must be a ${["fps", "w", "h"].includes(k) ? "number > 0" : "finite number"}, got ${JSON.stringify(v)}`, "bad_media", "check the asset record (fps, width, height, container_start) in project.json");
   }
+  if (params.group !== undefined && !(Number.isInteger(params.group) && params.group >= 0))
+    throw new EditError(`vision job: group must be an integer >= 0, got ${JSON.stringify(params.group)}`, "bad_media", "relink_asset with the file's path probes it again");
   // a read at a frame rate puts the picture on the clip clock, which starts at the file's container start
   if (typeof params.fps === "number" && typeof params.container_start !== "number")
     throw new EditError("vision job: container_start must be a finite number", "bad_media", "relink_asset with the file's path records it");
@@ -368,10 +372,10 @@ const derived = (kind: Kind, path: string, job: Dict, root: string | undefined, 
 
 /** Subject centre over time (the largest face YuNet finds, with its score, else the saliency centroid); x/y are 0..1 of the full source frame.
  *  The job carries the face model's path; the cache key carries only the model's hash and the score threshold. */
-export function subjectJob(path: string, o: { still?: boolean; start?: number; duration?: number; fps?: number; container_start?: number; pre?: number; video_start?: number; srcW: number; srcH: number; root?: string }) {
+export function subjectJob(path: string, o: { still?: boolean; start?: number; duration?: number; fps?: number; container_start?: number; pre?: number; video_start?: number; srcW: number; srcH: number; group?: number; root?: string }) {
   const fps = o.still ? null : o.fps ?? 6, w = even(Math.min(480, o.srcW)), h = even((w * o.srcH) / o.srcW);
   // a still is one frame: no seek, no fps resampling (either would yield zero frames)
-  const params = { start: o.still ? null : o.start ?? 0, duration: o.still ? null : o.duration ?? null, fps, ...(o.still ? {} : { container_start: o.container_start, seek: seekOf(o.start ?? 0, o) }), w, h, face: FACE_MODEL.sha256.slice(0, 12), face_min: FACE_MIN };
+  const params = { start: o.still ? null : o.start ?? 0, duration: o.still ? null : o.duration ?? null, fps, ...(o.still ? {} : { container_start: o.container_start, seek: seekOf(o.start ?? 0, o) }), ...(o.still && o.group !== undefined ? { group: o.group } : {}), w, h, face: FACE_MODEL.sha256.slice(0, 12), face_min: FACE_MIN };
   const d = derived("subject", path, params, o.root, fps ? (o.duration ?? 1) * fps : 1);
   d.job.face_model = modelFile(FACE_MODEL.name);
   d.job.model_sha256 = FACE_MODEL.sha256; // the helper hashes the file it loads; neither field is part of the cache key
@@ -412,7 +416,7 @@ export function trackJob(path: string, o: { start: number; duration: number; at:
 }
 
 /** Alpha version of a video (ProRes 4444 .mov, source audio kept) or image (.png), cached by content hash + model. */
-export function matteJob(path: string, o: { kind: string; fps?: number | null; duration?: number; container_start?: number; srcW: number; srcH: number; pixFmt?: string; colorSpace?: string; colorPrimaries?: string; colorTransfer?: string; model?: string; root?: string }) {
+export function matteJob(path: string, o: { kind: string; fps?: number | null; duration?: number; container_start?: number; srcW: number; srcH: number; group?: number; pixFmt?: string; colorSpace?: string; colorPrimaries?: string; colorTransfer?: string; model?: string; root?: string }) {
   const model = o.model ?? "u2netp";
   if (!MATTE_MODELS.includes(model)) throw new EditError(`unknown matte model '${model}'`, "bad_value", `models: ${MATTE_MODELS.join(", ")}`);
   const s = Math.min(1, 1920 / Math.max(o.srcW, o.srcH)), w = even(o.srcW * s), h = even(o.srcH * s);
@@ -421,7 +425,9 @@ export function matteJob(path: string, o: { kind: string; fps?: number | null; d
   // the job carries each only when there is one, and a video with no color_space, color_primaries or color_transfer is refused
   if (o.kind === "video" && (o.colorSpace === undefined || o.colorPrimaries === undefined || o.colorTransfer === undefined)) throw new EditError("a video matte job needs the asset's color_space, color_primaries and color_transfer", "bad_media", "relink_asset with the file's path records them");
   const convert = o.kind === "video" ? conversionFor(o.colorPrimaries!, o.colorTransfer!) : undefined, matrix = o.kind === "video" ? matrixFor(o.colorSpace!, o.srcW, o.srcH, convert, o.pixFmt) : undefined;
-  const params = { kind: o.kind, fps, ...(fps ? { container_start: o.container_start } : {}), w, h, model, ...(matrix ? { matrix } : {}), ...(convert ? { convert } : {}) };
+  // a PQ or HLG conversion's LUT is named by its hash, so a changed curve is another cache file
+  const lut = convert ? lutSha(convert) : null;
+  const params = { kind: o.kind, fps, ...(fps ? { container_start: o.container_start } : {}), ...(o.kind === "image" && o.group !== undefined ? { group: o.group } : {}), w, h, model, ...(matrix ? { matrix } : {}), ...(convert ? { convert } : {}), ...(lut ? { convert_lut: lut.slice(0, 16) } : {}) };
   const d = derived("matte", path, params, o.root, fps ? (o.duration ?? 1) * fps : 1, { w, h });
   d.job.model_file = modelFile(model);
   d.job.model_sha256 = MATTE_PINS[model].sha256; // the helper hashes the file it loads

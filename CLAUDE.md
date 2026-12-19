@@ -14,7 +14,8 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   running them, when a model there is missing or differs, and runs them with downloads off, a Python download by uv included: the host then needs a Python 3.12 or 3.13
   (`uv python install 3.12`). Unset, it prints no skipped line: the real rows then download the models they need.
 - Build: `bun run build` -> `dist/` (Node >= 22 bundles); `bun run build -- --compile` -> `bin/agentcut` (single binary; on Windows `bin/agentcut.exe` with `bin/icudtl.dat` beside it, the ICU data Skia's text layout reads, which the binary cannot carry: ship both). `bun run ui` writes src/ui/page.gen.ts (the page as one string the server serves); `bun run ui --check` exits 1 when that file differs from a fresh build (launchers runs it; the committed file is the build of the pinned Bun).
-- Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>` (both build their renderer in scripts/profile-renderer.ts).
+- Perf tools: `bun scripts/profile-frames.ts <project>`, `bun scripts/profile-layers.ts <project>` (both build their renderer in scripts/profile-renderer.ts);
+  `bun scripts/profile-ui.ts [--only small,medium,large,audio60,fx4k] [--out DIR]` measures the editor page in contained Chrome over projects it generates (selection, seek, scrub, zoom, scroll, play, memory, two tabs); lab numbers of one machine, not a gate: run it alone, as the suites.
 - Deciding what to improve: start from `agentcut feedback summary --md` (ranked backlog from agent notes + auto-logged
   errors, guessed names, rejected batches, latency, render speed). Guessed names usually mean "rename" or a clearer hint and docs (no aliases: one name per op and field);
   mark notes done with `agentcut feedback resolve <id>`. Tests use an isolated AGENTCUT_HOME - keep it that way.

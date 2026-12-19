@@ -65,11 +65,14 @@ function canvasToSrc(tl: Timeline, c: Clip, L: ReturnType<typeof layout>, t: num
   return [(X - ox) / (x1 - ox), (Y - oy) / (y1 - oy)];
 }
 
-type FaceBox = [number, number, number, number];
-/** The largest face (canvas px [x, y, w, h]) of a picture clip at timeline time T, read from a subject analysis that is already cached
- *  (auto_reframe's, track_to's or analyze_subject's of the whole file); never computes. `step` is the analysis sample spacing in seconds.
- *  `unchecked` says why there is nothing to read: no cached analysis, or a layout the vision ops cannot map. Paths must be absolute. */
-export function cachedFaces(root: string, tl: Timeline, c: Clip): { at: (T: number) => FaceBox | null; step: number } | { unchecked: string } {
+type Box = [number, number, number, number];
+/** What a cached subject analysis saw at one time, in canvas px: the largest face YuNet found (a human-face detector: on an animal it may fire with a low
+ *  score, or not at all) with its box and score, or the saliency centroid, a point with no extent. */
+export type SubjectAt = { kind: "face"; box: Box; score: number } | { kind: "saliency"; point: [number, number]; score: number };
+/** The subject of a picture clip at timeline time T, read from a subject analysis that is already cached (auto_reframe's, track_to's or
+ *  analyze_subject's of the whole file); never computes. step is the analysis sample spacing in seconds. unchecked says why there is nothing to
+ *  read: no cached analysis, or a layout the vision ops cannot map. Paths must be absolute. */
+export function cachedSubject(root: string, tl: Timeline, c: Clip): { at: (T: number) => SubjectAt | null; step: number } | { unchecked: string } {
   let d: V.Derived | undefined, a: VAsset;
   try {
     a = asset(tl, c);
@@ -84,9 +87,12 @@ export function cachedFaces(root: string, tl: Timeline, c: Clip): { at: (T: numb
   catch (e) { if (e instanceof EditError || e instanceof SyntaxError) return { unchecked: `the cached subject analysis of ${c.id} cannot be read: ${e.message}` }; throw e; }
   const L = layout(tl, c), s0 = clipStart(c), { in0, speed } = srcRange(c), fps = Number(d.job.fps) || 0;
   const samples = raw.map((s) => ({ T: s0 + (s.t - in0) / speed, s }));
-  const box = (T: number, s: V.Sample): FaceBox => {
+  const at = (T: number, s: V.Sample): SubjectAt | null => {
+    const score = s.score ?? 0;
+    if (s.kind === "saliency") return { kind: "saliency", point: srcToCanvas(tl, c, L, T - s0, s.x!, s.y!), score };
+    if (s.kind !== "face") return null;
     const [x0, y0] = srcToCanvas(tl, c, L, T - s0, s.x! - s.w! / 2, s.y! - s.h! / 2), [x1, y1] = srcToCanvas(tl, c, L, T - s0, s.x! + s.w! / 2, s.y! + s.h! / 2);
-    return [x0, y0, x1 - x0, y1 - y0];
+    return { kind: "face", box: [x0, y0, x1 - x0, y1 - y0], score };
   };
   const step = fps ? 1 / fps : 0.5;
   return {
@@ -94,7 +100,7 @@ export function cachedFaces(root: string, tl: Timeline, c: Clip): { at: (T: numb
     at: (T) => {
       // a still has one sample for all of the clip; a video the nearest sample, at most one sample step away
       const q = a.kind === "image" ? samples[0] : samples.reduce((b, x) => (Math.abs(x.T - T) < Math.abs(b.T - T) ? x : b), samples[0]);
-      return q && q.s.kind === "face" && (a.kind === "image" || Math.abs(q.T - T) <= step) ? box(T, q.s) : null;
+      return q && (a.kind === "image" || Math.abs(q.T - T) <= step) ? at(T, q.s) : null;
     },
   };
 }
@@ -123,7 +129,7 @@ function preOf(a: VAsset) { // how far before its in-point a read of this video 
 /** Subject analysis job for a clip's source range. */
 function subjectJob(p: Project | null, tl: Timeline, c: Clip, fps: number, dir = root(p)) {
   const a = asset(tl, c), { in0, len } = srcRange(c);
-  return V.subjectJob(absPath(p, a.path), a.kind === "image" ? { still: true, srcW: a.width, srcH: a.height, root: dir }
+  return V.subjectJob(absPath(p, a.path), a.kind === "image" ? { still: true, srcW: a.width, srcH: a.height, group: a.stream_group, root: dir }
     : { start: in0, duration: len, fps, container_start: a.container_start, pre: preOf(a), video_start: a.video_start, srcW: a.width, srcH: a.height, root: dir });
 }
 /** Cached subject samples as [clip-local t, source fraction x, y | undefined]. `within` = [from, to] clip-local seconds keeps only the samples
@@ -291,7 +297,7 @@ export function registerVisionOps(h: OpHelpers) {
 /** Matte job for a clip with remove_background (path: the asset's absolute path). */
 export function matteFor(root: string | undefined, tl: Timeline, c: Clip, path: string) {
   const a = asset(tl, c), rb = c.remove_background;
-  return V.matteJob(path, { kind: a.kind, fps: a.fps, duration: a.duration, container_start: a.container_start, srcW: a.width, srcH: a.height, pixFmt: a.pix_fmt, colorSpace: a.color_space, colorPrimaries: a.color_primaries, colorTransfer: a.color_transfer, model: typeof rb === "object" ? rb.model : undefined, root });
+  return V.matteJob(path, { kind: a.kind, fps: a.fps, duration: a.duration, container_start: a.container_start, srcW: a.width, srcH: a.height, group: a.stream_group, pixFmt: a.pix_fmt, colorSpace: a.color_space, colorPrimaries: a.color_primaries, colorTransfer: a.color_transfer, model: typeof rb === "object" ? rb.model : undefined, root });
 }
 
 /** Matte jobs of every enabled remove_background clip (compounds included) of an absolutized timeline. */

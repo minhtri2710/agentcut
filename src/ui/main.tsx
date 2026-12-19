@@ -1,5 +1,6 @@
 // The page's entry point: draws the page with React and the Astryx design system from st, and follows the server's event stream.
 import { useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
@@ -11,21 +12,29 @@ import { getLang, setLang, t, type Key, type Lang } from "./i18n.ts";
 import type { LibraryKind } from "../library-kinds.ts";
 import { Frame, ico, LangSwitch } from "./kit.tsx";
 import { Side } from "./inspector.tsx";
-import { onJobEvent, startPrepare, startRender, startSheet } from "./jobs.ts";
-import { Chat, onChatEvent } from "./chat.tsx";
+import { startPrepare, startRender, startSheet } from "./jobs.ts";
+import { Chat } from "./chat.tsx";
 import { Dashboard } from "./dashboard.tsx";
 import { ExportDialog, openExport } from "./export.tsx";
 import { TemplateDialog } from "./templates.tsx";
+import { MotionDialog } from "./motion.tsx";
 import { Library } from "./library.tsx";
 import { Media } from "./media.tsx";
-import { History, Review } from "./review.tsx";
+import { Review } from "./review.tsx";
+import { History } from "./activity.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
 import { fail } from "./messages.ts";
-import { $, changed, onChange, st } from "./state.ts";
-import { setState } from "./sync.ts";
+import { $, changed, layoutChanged, onChange, st } from "./state.ts";
+import { connect } from "./stream.ts";
 import { Timeline } from "./timeline.tsx";
+import { applyLayout, isOpen, toggle } from "./layout.ts";
+import { Divider, StatusLine } from "./workspace.tsx";
+import { TaskCenter } from "./taskcenter.tsx";
+import { Commands, CommandsButton, KeyHelp } from "./commands.tsx";
 import { requestFrame } from "./frame.ts";
+import { onUnconfirmedWrite } from "./api.ts";
+import { reloadState } from "./sync.ts";
 import { Viewer } from "./viewer.tsx";
 
 function switchLang(l: Lang) { setLang(l); document.documentElement.lang = l; changed(); }
@@ -44,14 +53,17 @@ function Header() {
         <IconButton id="redo" size="sm" variant="ghost" label={t("redo")} tooltip={t("redoTitle", S ? last(S.history.redo) : "Shift+Cmd/Ctrl+Z")} icon={ico(Redo2)}
           isDisabled={!!S && !S.history.redo.length} onClick={() => hist("redo")} />
       </span>
-      <span className="grow" />
+      <span className="sep" />
+      <StatusLine />
       <span id="issues" className="mut" title={t("issues", errors, warnings)}>{S && <><span className="dot" style={{ background: errors ? "#ff6b6b" : warnings ? "#ffd166" : "#3ddc97" }} />{t("issues", errors, warnings)}</>}</span>
+      <TaskCenter />
+      <CommandsButton />
       <LangSwitch onPick={switchLang} />
       <span className="sep" />
       <IconButton id="sheet" size="sm" variant="ghost" label={t("sheet")} tooltip={t("sheet")} icon={ico(LayoutGrid)} isDisabled={st.sheeting} onClick={startSheet} />
       <CheckboxInput id="draft" size="sm" label={t("draft")} value={st.draft} onChange={(v) => { st.draft = v; changed(); }} />
-      <Button id="render" size="sm" icon={ico(Film)} label={t("render")} isDisabled={st.rendering} onClick={() => startRender()} />
-      <Button id="exportb" size="sm" variant="primary" icon={ico(Download)} label={t("exportBtn")} isDisabled={st.rendering} onClick={openExport} />
+      <Button id="render" size="sm" icon={ico(Film)} label={t("render")} tooltip={t("renderTitle")} isDisabled={st.rendering} onClick={() => startRender()} />
+      <Button id="exportb" size="sm" variant="primary" icon={ico(Download)} label={t("exportBtn")} tooltip={t("exportTitleTip")} isDisabled={st.rendering} onClick={openExport} />
     </header>
   );
 }
@@ -64,7 +76,7 @@ function Consent() {
     if (open || !st.consent) return;
     const e = st.consent, go = consentGo;
     st.consent = null; consentGo = false; changed();
-    if (go) startPrepare(true); else fail(e);
+    if (go) startPrepare((e.models || []).map((m) => m.model)); else fail(e);
   };
   return (
     <Dialog id="consent" isOpen={!!err} onOpenChange={closed} width={440}>
@@ -82,7 +94,7 @@ function Consent() {
  *  (Text, Effects, Transitions, Filters, Captions); `lib` is the library kind the panel shows. */
 const LIB_TABS: Record<LibraryKind, { label: Key; icon: typeof Type }> = {
   text: { label: "railText", icon: Type }, effect: { label: "railEffects", icon: Sparkles }, transition: { label: "railTransitions", icon: ArrowLeftRight },
-  look: { label: "railFilters", icon: SwatchBook }, caption: { label: "railCaptions", icon: Captions },
+  look: { label: "railFilters", icon: SwatchBook }, caption: { label: "railCaptions", icon: Captions }, motion: { label: "railMotion", icon: Clapperboard },
 };
 const TABS = [
   { id: "media", label: () => t("media"), icon: Images, body: Media },
@@ -107,7 +119,7 @@ function railKeys(e: React.KeyboardEvent) {
 function Left() {
   const tab = TABS.find((x) => x.id === st.tab) || TABS[0];
   const [open, setOpen] = useState(false);
-  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); };
+  const showTab = (id: string) => { st.tab = id; changed(); setOpen(true); if (!isOpen("lw")) toggle("lw"); }; // a hidden tools panel opens on a pick
   return (
     <aside id="left" data-open={open} onKeyDown={(e) => {
       if (e.key === "Escape" && !e.defaultPrevented && open && matchMedia("(max-width:1100px)").matches) {
@@ -115,7 +127,7 @@ function Left() {
       }
     }}>
       <button id="panel-toggle" type="button" aria-controls="lpanel" aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "closePanels" : "openPanels")}</button>
-      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) setOpen(true); }}>
+      <nav id="rail" role="tablist" aria-orientation="vertical" onKeyDown={(e) => { railKeys(e); if (e.defaultPrevented) { setOpen(true); if (!isOpen("lw")) toggle("lw"); } }}>
         {TABS.map((x) => (
           <button key={x.id} id={"tab-" + x.id} type="button" role="tab" className="rbtn" aria-controls="lpanel" aria-selected={x === tab} tabIndex={x === tab ? 0 : -1} title={x.label()} onClick={() => showTab(x.id)}>
             {ico(x.icon)}<span>{x.label()}</span>
@@ -136,11 +148,15 @@ function App() {
   return (
     <Frame>
       <Header />
-      <div id="main"><Left /><Viewer /><Side /></div>
+      <div id="main"><Left /><Divider k="lw" /><Viewer /><Divider k="rw" /><Side /></div>
+      <Divider k="th" />
       <Timeline />
       <Consent />
       <ExportDialog />
       <TemplateDialog />
+      <MotionDialog />
+      <Commands />
+      <KeyHelp />
       <div id="msg" role="status" aria-live="polite" onClick={(e) => { e.currentTarget.className = ""; }} />
     </Frame>
   );
@@ -152,12 +168,10 @@ if ($("app").dataset.dashboard !== undefined) root.render(<Dashboard />); // a f
 else startEditor();
 
 function startEditor() {
-  root.render(<App />);
+  flushSync(() => root.render(<App />)); // drawn before the stream opens: its first error writes into the message box the page draws
   initKeyboard();
-  window.addEventListener("resize", () => { changed(); requestFrame(); });
-  const events = new EventSource("/api/events");
-  events.addEventListener("state", (e) => { setState(JSON.parse((e as MessageEvent).data)); });
-  events.addEventListener("job", (e) => { onJobEvent(JSON.parse((e as MessageEvent).data)); });
-  events.addEventListener("chat", (e) => { onChatEvent(JSON.parse((e as MessageEvent).data)); });
-  events.addEventListener("error", (e) => { const d = (e as MessageEvent).data; if (d) fail(JSON.parse(d), true); }); // the stream's error means the server could not build the state
+  applyLayout();
+  onUnconfirmedWrite(() => { reloadState().catch(() => { /* the server is away: the stream's reconnect sends the state */ }); });
+  window.addEventListener("resize", () => { applyLayout(); layoutChanged(); changed(); requestFrame(); });
+  connect();
 }

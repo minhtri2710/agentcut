@@ -138,16 +138,73 @@ export function conversionFor(primaries: string, transfer: string): string | und
   return primaries === "bt2020" && SDR_CURVES.includes(transfer) ? "sdr+2020" : undefined;
 }
 
-/** FFmpeg filter chain converting PQ, HLG, or BT.2020 SDR to BT.709 in 16-bit planar RGB (shared by FrameSource and the vision helper). */
-export function conversionChain(key: string): string[] {
-  const [curve, wide] = key.split("+"), e = "(val/maxval)", lut = (x: string) => `lutrgb=r='${x}':g='${x}':b='${x}'`, luma = "rr=0.2627:rg=0.678:rb=0.0593:gr=0.2627:gg=0.678:gb=0.0593:br=0.2627:bg=0.678:bb=0.0593";
-  const f = ["format=gbrp16le"];
-  if (curve === "pq") { const p = `pow(${e},0.012683313515625)`; f.push(lut(`pow(max(${p}-0.8359375,0)/(18.8515625-18.6875*${p}),6.277394636015326)*10*maxval`)); }
-  else if (curve === "hlg") f.push(lut(`if(lte(${e},0.5),${e}*${e}/3,(exp((${e}-0.55991073)/0.17883277)+0.28466892)/12)*maxval`), `split[a][b];[b]colorchannelmixer=${luma},${lut("pow(val/maxval,0.2)*maxval")}[g];[a][g]blend=all_mode=multiply`);
-  else f.push(lut(`pow(${e},2.4)*maxval`));
-  if (wide) f.push("colorchannelmixer=rr=1.660491:rg=-0.587641:rb=-0.072850:gr=-0.124550:gg=1.132900:gb=-0.008349:br=-0.018151:bg=-0.100579:bb=1.118730");
-  f.push(lut(`pow(min(${e}/${curve === "sdr" ? 1 : 0.203},1),0.4166666667)*maxval`));
-  return f;
+const TO709: Rgb[] = [[1.660491, -0.587641, -0.07285], [-0.12455, 1.1329, -0.008349], [-0.018151, -0.100579, 1.11873]]; // linear BT.2020 to BT.709 (BT.2087)
+const Y2020: Rgb = [0.2627, 0.678, 0.0593], Y709: Rgb = [0.2126, 0.7152, 0.0722];
+const dot = (a: Rgb, b: Rgb) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const hlgInverse = (e: number) => (e <= 0.5 ? (e * e) / 3 : (Math.exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12);
+const pqNits = (e: number) => { const p = Math.max(e, 0) ** (1 / 78.84375); return 10000 * (Math.max(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p)) ** (1 / 0.1593017578125); };
+const pqSignal = (nit: number) => { const y = (Math.max(nit, 0) / 10000) ** 0.1593017578125; return ((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375; };
+/** The SDR display HDR is shown on: BT.2408 reference white, 203 nit. GAMMA is BT.2100's HLG system gamma for a display of that peak, 1.2 + 0.42 log10(Lw / 1000). */
+export const HDR_DISPLAY_NITS = 203;
+const GAMMA = 1.2 + 0.42 * Math.log10(HDR_DISPLAY_NITS / 1000);
+/** BT.2390 EETF in PQ signal space: a PQ picture's highlights roll off into the 1000 nit an HLG picture holds (BT.2408 PQ-to-HLG transcoding; source peak 10000 nit). */
+const KNEE_TOP = pqSignal(1000), KNEE = 1.5 * KNEE_TOP - 0.5;
+function eetf(nit: number) {
+  const e = pqSignal(nit);
+  if (e <= KNEE) return nit;
+  const t = (e - KNEE) / (1 - KNEE), t2 = t * t, t3 = t2 * t;
+  return pqNits((2 * t3 - 3 * t2 + 1) * KNEE + (t3 - 2 * t2 + t) * (1 - KNEE) + (-2 * t3 + 3 * t2) * KNEE_TOP);
+}
+/** A colour outside BT.709 (its distance from the grey of its luma, as a fraction of that luma: 1 is the gamut's edge) is pulled toward that grey on a smooth
+ *  curve (the power form of ACES reference gamut compression): nothing below 0.9 moves, and 2.3 (past the farthest a BT.2020 colour reaches, 2.23) lands on the edge.
+ *  A hard clip there instead bends the conversion so sharply that a 33-point LUT misses it by up to 30 of 255; this curve keeps the LUT within 10. */
+const GC_FROM = 0.9, GC_EDGE = 2.3, GC_POWER = 1.2;
+const GC_SCALE = (GC_EDGE - GC_FROM) / ((((1 - GC_FROM) / (GC_EDGE - GC_FROM)) ** -GC_POWER - 1) ** (1 / GC_POWER));
+const compress = (d: number) => (d <= GC_FROM ? d : GC_FROM + (d - GC_FROM) / (1 + ((d - GC_FROM) / GC_SCALE) ** GC_POWER) ** (1 / GC_POWER));
+
+/** One HDR signal (R'G'B' 0..1; BT.2020 primaries when the key ends in +2020) as SDR BT.709 R'G'B' (0..1, gamma 2.4) for a 203-nit display.
+ *  HLG goes through BT.2100's display-adaptive OOTF at that peak (the luminance is scaled, so the hue holds). PQ is first rolled into 1000 nit (eetf), then
+ *  takes the same mapping as 1000-nit HLG, so a PQ and an HLG camera on one timeline match. Then BT.709 primaries, compress, and a colour still above white scaled down whole. */
+export function hdrToSdr(key: string, rgb: Rgb): Rgb {
+  const [curve, wide] = key.split("+"), weights = wide ? Y2020 : Y709;
+  let lin: Rgb;
+  if (curve === "hlg") { const s = rgb.map(hlgInverse) as Rgb, ys = dot(weights, s); lin = s.map((v) => (ys > 0 ? ys ** (GAMMA - 1) * v : 0)) as Rgb; }
+  else if (curve === "pq") {
+    let f = rgb.map(pqNits) as Rgb; const peak = Math.max(...f);
+    if (peak > 0) { const k = eetf(peak) / peak; f = f.map((v) => v * k) as Rgb; }
+    const y = dot(weights, f) / 1000;
+    lin = f.map((v) => (y > 0 ? (v / 1000) * y ** ((GAMMA - 1.2) / 1.2) : 0)) as Rgb;
+  } else throw new EditError(`no HDR curve '${curve}'`, "bad_value");
+  let o = wide ? (TO709.map((r) => dot(r, lin)) as Rgb) : lin;
+  const y = dot(Y709, o);
+  if (y <= 0) o = [0, 0, 0];
+  else { const d = (y - Math.min(...o)) / y; if (d > GC_FROM) { const k = compress(d) / d; o = o.map((v) => y + (v - y) * k) as Rgb; } }
+  const top = Math.max(...o);
+  if (top > 1) o = o.map((v) => v / top) as Rgb;
+  return o.map((v) => Math.min(Math.max(v, 0), 1) ** (1 / 2.4)) as Rgb;
+}
+
+/** Grid points per side of a conversion's 3D LUT. 33 keeps the measured error at 1-4 of 255 on real HLG footage and loads as fast as the filter chain it replaced; 65 costs 0.3 s per ffmpeg spawn. */
+export const LUT_SIZE = 33;
+/** The .cube text of a PQ or HLG key's conversion: hdrToSdr sampled on the LUT_SIZE grid, red fastest. It is deterministic, so its hash names it. */
+export function conversionCube(key: string): string {
+  const n = LUT_SIZE, out = [`LUT_3D_SIZE ${n}`];
+  for (let b = 0; b < n; b++) for (let g = 0; g < n; g++) for (let r = 0; r < n; r++)
+    out.push(hdrToSdr(key, [r / (n - 1), g / (n - 1), b / (n - 1)]).map((v) => v.toFixed(5)).join(" "));
+  return out.join("\n") + "\n";
+}
+/** Whether a conversion key runs through a generated LUT (PQ and HLG) rather than an exact filter chain (BT.2020 primaries with an SDR curve). */
+export const usesLut = (key: string) => !key.startsWith("sdr");
+
+/** FFmpeg filters converting PQ, HLG, or BT.2020 SDR to BT.709 in 16-bit planar RGB (shared by FrameSource and the vision helper). PQ and HLG go through
+ *  the LUT of conversionCube, whose path (escaped for a filter graph) is lut. BT.2020 with an SDR curve is exact: its curve, the BT.2087 matrix and the curve back. */
+export function conversionChain(key: string, lut?: string): string[] {
+  if (usesLut(key)) {
+    if (!lut) throw new EditError(`conversion '${key}' needs its LUT file`, "bad_value");
+    return ["format=gbrp16le", `lut3d=file=${lut}:interp=tetrahedral`];
+  }
+  const e = "(val/maxval)", curve = (x: string) => `lutrgb=r='${x}':g='${x}':b='${x}'`;
+  return ["format=gbrp16le", curve(`pow(${e},2.4)*maxval`), `colorchannelmixer=${TO709.flatMap((r, i) => r.map((v, j) => `${"rgb"[i]}${"rgb"[j]}=${v}`)).join(":")}`, curve(`pow(min(${e},1),0.4166666667)*maxval`)];
 }
 
 const UNCONVERTED_TRANSFERS = ["linear", "log100", "log316", "smpte428", "vlog"];

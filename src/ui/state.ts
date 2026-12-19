@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import type { DragMode } from "./edits.ts";
 import type { ApiError, Clip, Dict, Job, State, Track } from "./types.ts";
 import { findIn, viewOf, type View } from "./view.ts";
@@ -27,9 +28,16 @@ export const st = {
   needPrepare: false, // the viewer answered not_prepared: offer Prepare
   play: null as { pct: number | null } | null, // a play draft being made (pct null: not started yet)
   playing: false, // the play draft is shown in <video>
+  rate: 1, // the forward Play's speed (L again: 2, 4)
+  reverse: 0, // the speed the playhead walks backwards at (J: 1, 2, 4), 0 when it does not
+  range: { a: null as number | null, b: null as number | null }, // the in and out marks (I, O): what Play plays and the export dialog's range
+  palette: false, // the command palette is open
+  help: false, // the keyboard shortcut list is open
+  starved: false, // the playing video waits for frames the render has not written yet
   rendering: false,
   exporting: false, // the export dialog is open
   template: null as string | null, // the template whose dialog is open
+  motion: null as { name: string; id?: string } | null, // the motion composition whose dialog is open: to add it, or (id) to edit that clip's params
   sheeting: false,
   out: null as Out | null,
   consent: null as ApiError | null, // the model download the dialog asks about
@@ -38,10 +46,15 @@ export const st = {
   tab: "media", // the left panel's tab
   inspTab: "basic", // the inspector's tab (props.tsx PROP_TABS, or "more": every field, the JSON and the keyframe list)
   review: null as { busy: boolean; result?: Dict } | null, // the review panel's last run
+  actOpen: null as string | null, // the History entry opened (activity.tsx: stack, revision, neighbour)
+  actT: null as number | null, // the time the opened entry's before/after pictures show
+  flash: null as { id: string; kind: string; track: string; t: number; end: number } | null, // a change the History jumped to, marked on the timeline
   mediaQuery: "",
-  uploading: null as string | null, // the dropped file being sent to media/
+  mediaKind: "" as "" | "video" | "image" | "audio" | "moments", // the Media tab's type filter (empty: every kind), or its moment search
   tx: {} as Record<string, { busy?: boolean; words?: { text: string; start: number; end: number }[] }>, // transcripts by asset id and file path
-  chat: { log: [] as Dict[], busy: false, engine: null as Dict | null, cli: null as string | null }, // the chat panel: the events of this page's view of the conversation, an agent run going on, what CLI drives it
+  chat: { log: [] as Dict[], busy: false, engine: null as Dict | null, cli: null as string | null, review: false, modeSeq: -1, proposal: null as Dict | null, proposalSeq: -1, answering: false,
+    limits: { range: false, clips: [] as string[], tracks: [] as string[] }, // what the next runs may change (sent with each message; the server enforces it)
+    point: null as { revision: number; t: number; region: [number, number, number, number] } | null, pointing: false, consent: false }, // the frame a message points at, and the person's consent to share it // the chat panel: the events of this page's view of the conversation, an agent run going on, what CLI drives it
   txSel: null as { id: string; a: number; b: number } | null, // the transcript words picked in clip id: anchor and end
 };
 
@@ -50,6 +63,32 @@ let redraw = () => {};
 export const onChange = (f: () => void) => { redraw = f; };
 /** st changed: draw the page again */
 export const changed = () => redraw();
+
+// What changes many times a second is drawn by the components that show it, not by the page: the playhead (st.t: a drag, a playing video) and
+// the progress of a job (st.play, st.prep, st.out while it runs), a waveform that arrived, the timeline's drawn range, a divider's drag (layout.ts),
+// the workspace status (status.ts) and the import queue (uploads.ts). A change of either calls its channel; a component reads it through useChannel.
+type Channel = "t" | "jobs" | "waves" | "pan" | "layout" | "status" | "queue" | "frame";
+const subs: Record<Channel, Set<() => void>> = { t: new Set(), jobs: new Set(), waves: new Set(), pan: new Set(), layout: new Set(), status: new Set(), queue: new Set(), frame: new Set() };
+const ver: Record<Channel, number> = { t: 0, jobs: 0, waves: 0, pan: 0, layout: 0, status: 0, queue: 0, frame: 0 };
+const ping = (ch: Channel) => { ver[ch]++; subs[ch].forEach((f) => f()); };
+/** st.t changed, and nothing else */
+export const moved = () => ping("t");
+/** a running job's progress changed, and nothing else */
+export const progressed = () => ping("jobs");
+/** an audio asset's waveform peaks arrived */
+export const wavesLoaded = () => ping("waves");
+/** the timeline scrolled into another drawn range */
+export const panned = () => ping("pan");
+/** the workspace's arrangement changed (a divider moves) */
+export const layoutChanged = () => ping("layout");
+/** the workspace status changed */
+export const statusChanged = () => ping("status");
+/** the Media tab's import queue changed (a file's bytes, its state) */
+export const queueChanged = () => ping("queue");
+/** the viewer's picture settled or was replaced (frame.ts): what the pointed box is drawn over */
+export const framed = () => ping("frame");
+/** redraw this component when the channel changes */
+export const useChannel = (ch: Channel) => useSyncExternalStore((f) => { subs[ch].add(f); return () => { subs[ch].delete(f); }; }, () => ver[ch]);
 
 export const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 

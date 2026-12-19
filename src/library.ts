@@ -8,13 +8,14 @@ import { LOOKS } from "./color.ts";
 import { type Dict, EditError, EFFECTS, TRANSITIONS } from "./model.ts";
 import { isLibraryKind, type LibraryKind } from "./library-kinds.ts";
 import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
+import { COMPOSITIONS, sampleParams } from "./motion.ts";
 import { makeLimiter, run } from "./proc.ts";
 import type { Project } from "./project.ts";
 import { ensureDir, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
-import { VERSION } from "./version.ts";
+import { libraryName } from "./preview-names.ts";
 
 export const LIBRARY: Record<LibraryKind, string[]> = {
-  look: Object.keys(LOOKS), effect: Object.keys(EFFECTS), transition: [...TRANSITIONS], text: Object.keys(TEXT_PRESETS), caption: Object.keys(CAPTION_PRESETS),
+  look: Object.keys(LOOKS), effect: Object.keys(EFFECTS), transition: [...TRANSITIONS], text: Object.keys(TEXT_PRESETS), caption: Object.keys(CAPTION_PRESETS), motion: Object.keys(COMPOSITIONS),
 };
 
 /** Generate the two reference PNGs once per process so opening the Library tab does not run 120 redundant ffmpeg test-pattern renders. */
@@ -54,6 +55,7 @@ function scene(kind: LibraryKind, name: string, a: string, b: string): { ops: Di
     case "transition": return { ops: [pic(a), pic(b, { transition: { type: name, duration: 1 } })], t: 1.5 };
     case "text": return { ops: [calm, { op: "add_clip", track: "text", text: "Title", at: 0, duration: 2, preset: name }], t: 1.5 };
     case "caption": return { ops: [calm, { op: "add_captions", preset: name, words: ["One", "two", "three", "four"].map((text, i) => ({ text, start: i * 0.5, end: i * 0.5 + 0.45 })) }], t: 1.2 };
+    case "motion": return { ops: [calm, { op: "add_composition", name, id: "m", at: 0, duration: 3, params: sampleParams(name, a) }], t: 1.8 };
     default: return kind satisfies never;
   }
 }
@@ -76,7 +78,7 @@ const making = new Map<string, Promise<string>>();
 /** The file of a library item's still in previews/ui/library, made once per AgentCut version (the renderer it shows); concurrent requests share one making. */
 export function libraryStill(p: Project, kind: string, name: string): Promise<string> {
   if (!isLibraryKind(kind) || !LIBRARY[kind].includes(name)) throw new EditError(`no library item ${kind}/${name}`, "not_found", "kinds: " + Object.keys(LIBRARY).join(", "));
-  const file = join(p.root, "previews", "ui", "library", `${kind}-${name}-${VERSION}.jpg`);
+  const file = join(p.root, "previews", "ui", "library", libraryName(kind, name));
   if (existsSync(file)) return Promise.resolve(file);
   if (!making.has(file)) making.set(file, libraryPreview(p.root, kind, name).then((jpg) => {
     ensureDir(p.root, join(p.root, "previews", "ui", "library"));

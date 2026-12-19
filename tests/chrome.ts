@@ -13,6 +13,10 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 // SBPL regexes have no case-insensitive flag, so each letter that varies is a class
 export const EXEC_DENY = ["[Gg]oogle[Uu]pdater", "[Kk]eystone", "[Kk]sadmin", "launchctl"];
 const MACH_DENY = "^com\\.google\\.([Gg]oogle[Uu]pdater|[Kk]eystone)";
+// Chrome's UI thread asks the login's LocalAuthentication agent (biometry, for passkeys) on each new tab, synchronously: a freshly respawned agent
+// was observed to hang 132 s in its biometry query on a loaded host, and the browser answered nothing meanwhile (Target.createTarget timed out).
+// The suite never authenticates, so the lookup is refused and Chrome's query fails at once (observed: LAContext error 4099, tabs open as before).
+const AUTH_DENY = "^com\\.apple\\.CoreAuthentication\\.";
 
 const MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const LINUX_CHROME = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
@@ -44,7 +48,7 @@ export const accountHome = (): string => {
 export const profileText = (home = accountHome()): string => `(version 1)
 (allow default)
 (deny process-exec ${EXEC_DENY.map((r) => `(regex #"${r}")`).join(" ")})
-(deny mach-lookup (global-name-regex #"${MACH_DENY}"))
+(deny mach-lookup (global-name-regex #"${MACH_DENY}") (global-name-regex #"${AUTH_DENY}"))
 (deny lsopen)
 (deny file-write* (subpath ${q(posix.join(home, "Library/Google"))}) (subpath ${q(posix.join(home, "Library/Application Support/Google/GoogleUpdater"))}) (subpath ${q(posix.join(home, "Library/LaunchAgents"))}) (subpath "/Library/Google") (subpath "/Library/LaunchAgents") (subpath "/Library/LaunchDaemons"))
 (deny network*)

@@ -1,7 +1,7 @@
 // MCP end-to-end: spawns the server over stdio, exercises the main tools like an agent would.
 // Run: bun tests/mcp.ts
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { delimiter, join, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -34,6 +34,9 @@ check("guide topic returns topic text and refuses unknown topic",
   String((await call("guide", { topic: "pro-edit" })).json).includes("detach_audio")
   && String((await call("guide", { topic: "all" })).json).includes("AI vision")
   && (await call("guide", { topic: "no-such-topic" })).json?.error?.code === "bad_value");
+// the fake agent writes its arguments (then its message) with writeFileSync: the file exists a moment before it is whole, so a reader waits for the whole of it
+const argsWritten = (f: string) => { try { JSON.parse(readFileSync(f, "utf8")); return true; } catch { return false; } };
+const msgWritten = (f: string) => existsSync(f) && readFileSync(f, "utf8").length > 0;
 const created = await call("create_project", { path: join(tmp, "p"), preset: "youtube" });
 check("create_project", created.json.ok);
 const ap = await call("apply_ops", { revision: created.json.revision, ops: [
@@ -47,6 +50,10 @@ const bad = await call("apply_ops", { revision: ap.json.revision, ops: [{ op: "a
 check("bad batch rejected + hint", !bad.json.ok && bad.json.error.code === "validation_failed", bad.json);
 const fr = await call("preview_frame", { t: 1 });
 check("preview_frame returns image (jpeg)", fr.images.length === 1 && fr.images[0].data.length > 1000 && fr.images[0].mimeType === "image/jpeg");
+const lay = await call("suggest_layout", { protect: [{ region: [0, 0, 1, 1] }] }), layBad = await call("suggest_layout", { protect: [{ region: [0, 0, 2, 1] }] });
+check("suggest_layout returns each text's status and reason, and ops without writing (revision unchanged); a region outside the frame is refused",
+  lay.json.ok && lay.json.clips.length === 1 && lay.json.clips[0].status === "no_fit" && /protected/.test(lay.json.clips[0].reason) && Array.isArray(lay.json.ops) && lay.json.revision === ap.json.revision
+    && !layBad.json.ok, { lay: lay.json, bad: layBad.json });
 const sh = await call("contact_sheet", { count: 6 });
 check("contact_sheet returns image", sh.images.length === 1);
 const rd = await call("render", { draft: true, wait_seconds: 60 });
@@ -90,6 +97,27 @@ const sum = await call("feedback_summary", {});
 check("summary has auto-logged guess 'fly_in'", sum.json.naming_misses?.some((m: any) => m.guess === "fly_in"), sum.json.naming_misses);
 check("summary ranks the note", sum.json.recommendations?.[0]?.text.includes("detach audio"), sum.json.recommendations);
 check("markdown report", String((await call("feedback_summary", { markdown: true })).json).includes("# AgentCut improvement backlog"));
+{ // import_files: the plan, then the import as a job at the revision read; the Drive link is read only with allow_network
+  const IP = join(tmp, "imp"), dir = join(tmp, "imp-src");
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(join(tmp, "p.png"), join(dir, "p.png")); copyFileSync(join(tmp, "a.mp4"), join(dir, "a.mp4"));
+  await call("create_project", { path: IP, preset: "square" });
+  const pl = await call("import_files", { project: IP, paths: [dir], plan_only: true });
+  const nd = await call("import_files", { project: IP, drive: "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND", plan_only: true });
+  const nr = await call("import_files", { project: IP, paths: [dir] });
+  const im = await call("import_files", { project: IP, paths: [dir], revision: pl.json.revision, wait_seconds: 60 });
+  check("import_files plans a folder, needs a revision, refuses Drive without allow_network, and imports as a job",
+    pl.json.ok && pl.json.counts.new === 2 && nd.json.error?.code === "network_not_allowed" && nr.json.error?.code === "missing_revision"
+    && im.json.status === "done" && im.json.result.imported === 2 && im.json.result.revision === pl.json.revision + 1, { pl: pl.json, nd: nd.json, nr: nr.json, im: im.json });
+  const pk = await call("package_project", { project: IP, output: join(tmp, "imp-portable"), revision: im.json.result.revision });
+  const pkNo = await call("package_project", { project: IP, output: join(tmp, "imp-portable-2") });
+  check("package_project writes a portable copy (assets no clip uses are left out and named); without a revision it is missing_revision", pk.json.ok && existsSync(join(tmp, "imp-portable", "project.json"))
+    && pk.json.omitted.filter((o: any) => o.kind === "asset").length === 2 && pkNo.json.error?.code === "missing_revision", { pk: pk.json, pkNo: pkNo.json });
+  const ix = await call("index_moments", { project: IP, wait_seconds: 60 }), fm = await call("find_moments", { project: IP, include_excluded: true });
+  check("index_moments indexes the media as a job; find_moments returns their moments with what measured them and the add_clip to insert one",
+    ix.json.status === "done" && ix.json.result.indexed.length === 2 && fm.json.ok && fm.json.total >= 2 && fm.json.results.every((m: any) => m.provenance.measures && m.insert?.op === "add_clip") && /no visual concept model/.test(fm.json.searched),
+    { ix: ix.json, fm: fm.json });
+}
 const gone = await call("render_status", { job_id: "nope", wait_seconds: 0 });
 check("render_status of an unknown job: not_found with a hint to re-run prepare/render", !gone.json.ok && gone.json.error.code === "not_found" && /prepare|render/.test(gone.json.error.hint ?? ""), gone.json);
 const V = (await call("timeline_schema")).json.timeline.version;
@@ -392,6 +420,24 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const r = await call(tool, { project: RQ, ...args });
     check(`${tool} with no revision is missing_revision with a hint, and nothing changes`, r.json.ok === false && r.json.error.code === "missing_revision" && /project_info/.test(r.json.error.hint) && file() === before, r.json);
   }
+  // motion compositions: found in capabilities and the ops list, added and edited with a revision, one undo each, refused on a locked track, stale revision is a conflict
+  {
+    const caps: any = (await call("capabilities")).json, comp = caps.compositions;
+    check("capabilities lists the compositions with their params, and add_composition / update_composition are ops",
+      ["kinetic_title", "photo_reveal", "lower_third"].every((n) => comp[n]?.params && comp[n].doc) && comp.kinetic_title.params.text.required === true && caps.ops.includes("add_composition") && caps.ops.includes("update_composition"), Object.keys(comp));
+    const MP = join(tmp, "motion-mcp"), mk: any = await call("create_project", { path: MP, preset: "reels" });
+    const add = await call("apply_ops", { project: MP, revision: mk.json.revision, ops: [{ op: "add_composition", name: "lower_third", id: "lt", at: 1, params: { name: "Nguyễn Thị Hương", role: "Huấn luyện viên" } }] });
+    check("add_composition through apply_ops adds one compound with its layers", add.json.ok === true && add.json.revision === mk.json.revision + 1, add.json);
+    const edit = await call("apply_ops", { project: MP, revision: add.json.revision, ops: [{ op: "update_composition", id: "lt", params: { role: "Đạo diễn" } }] });
+    const stale = await call("apply_ops", { project: MP, revision: add.json.revision, ops: [{ op: "update_composition", id: "lt", params: { role: "Khác" } }] });
+    check("  a second edit at the revision before the first is a conflict and changes nothing", edit.json.ok === true && stale.json.error?.code === "conflict" && !readFileSync(join(MP, "project.json"), "utf8").includes("Khác"), stale.json);
+    await call("apply_ops", { project: MP, revision: edit.json.revision, ops: [{ op: "update_track", id: "text", set: { locked: true } }] });
+    const lock = await writeLatest(call, "apply_ops", { project: MP, ops: [{ op: "update_composition", id: "lt", params: { role: "Locked" } }] });
+    check("  a locked track refuses the edit", lock.json.error?.code === "locked", lock.json);
+    await writeLatest(call, "apply_ops", { project: MP, ops: [{ op: "update_track", id: "text", set: { locked: false } }] });
+    const un = await writeLatest(call, "undo", { project: MP, steps: 2 });
+    check("  undo takes the edit back, then the unlock; the composition stays with the first role", un.json.ok !== false && readFileSync(join(MP, "project.json"), "utf8").includes("Đạo diễn") === true, un.json);
+  }
   const dry = await call("apply_ops", { project: RQ, ops: [{ op: "add_marker", t: 2 }], dry_run: true });
   check("a dry run needs no revision", dry.json.ok === true && dry.json.dry_run === true && file() === before, dry.json);
   const stale = await call("apply_ops", { project: RQ, ops: [{ op: "add_marker", t: 2 }], revision: made.json.revision });
@@ -415,6 +461,14 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
+  const ld = await callL("import_files", { drive: "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND", allow_network: true, plan_only: true });
+  const lf = await callL("import_files", { paths: [join(tmp, "p.png")], plan_only: true });
+  check("locked MCP import_files refuses Google Drive (even a plan, even with allow_network) and paths outside the project", ld.json.error?.code === "forbidden" && lf.json.error?.code === "forbidden", { ld: ld.json, lf: lf.json });
+  const lrev = (await callL("project_info", {})).json.revision;
+  const lpo = await callL("package_project", { output: join(tmp, "locked-pkg"), revision: lrev });
+  const lpi = await callL("package_project", { output: join(LP, "renders", "pkg"), revision: lrev });
+  check("locked MCP package_project refuses a folder outside the project and writes one under its renders/", lpo.json.error?.code === "forbidden" && !existsSync(join(tmp, "locked-pkg"))
+    && lpi.json.ok && existsSync(join(LP, "renders", "pkg", "project.json")), { lpo: lpo.json, lpi: lpi.json });
   if (process.platform !== "win32") { // the path the lock checks is the path read or written: a link inside the project that leads out, then "..", or a dangling link
     const OUT = join(tmp, "locked-outside");
     mkdirSync(join(OUT, "deep"), { recursive: true });
@@ -493,6 +547,435 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       check(`AGENTCUT_LOCK_PROJECT=1 with no project and stderr full at startup: ${how} waits for the reason to be read, then exits 2`, !early && code === 2 && /AGENTCUT_PROJECT/.test(text), { early, code, err: text.replace(/x+/g, "").slice(-300) });
     }
   }
+}
+{ // review mode (the UI chat's opt-in): a locked session's apply_ops waits for the person in the editor; nothing is written until they approve
+  const { startUi } = await import("../src/ui.ts");
+  const RP = join(tmp, "review-proj"), bin = join(tmp, "review-bin"), argsAt = join(tmp, "review.args"), pidAt = join(tmp, "review.pid");
+  const made = await call("create_project", { path: RP, preset: "square" });
+  await call("apply_ops", { project: RP, revision: made.json.revision, ops: [{ op: "add_clip", track: "main", type: "color", color: "#222222", duration: 2, id: "c1" }] });
+  const ed = await startUi(RP, { port: 0 }), post = async (path: string, body: unknown) => { const r = await fetch(ed.url + path.slice(1), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, j: await r.json() as any }; };
+  const chat = async () => (await (await fetch(ed.url + "api/chat")).json()) as any;
+  const disk = () => JSON.parse(readFileSync(join(RP, "project.json"), "utf8"));
+  const undoCount = () => readdirSync(join(RP, ".agentcut", "history", "undo")).length;
+  // the stand-in agent CLI only records how it was launched and stays running: this test is the agent, through the MCP server it was given
+  fakeBin(bin, "claude", `${ARGS}fs.writeFileSync(${JSON.stringify(argsAt)}, JSON.stringify(args)); await hold(${JSON.stringify(pidAt)});`);
+  const PATH = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
+  const launch = async (review = false) => {
+    rmSync(argsAt, { force: true });
+    const s = await post("/api/chat", { message: "edit", cli: "claude", review });
+    await until(() => argsWritten(argsAt), 20_000);
+    const a: string[] = JSON.parse(readFileSync(argsAt, "utf8"));
+    return { started: s.j.ok === true, server: JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut, prompt: a[a.indexOf("--append-system-prompt") + 1] };
+  };
+  const stop = async () => { await post("/api/chat/stop", {}); await until(async () => !(await chat()).busy, 10_000); };
+  const after: (() => void)[] = [];
+  try {
+    const off = await chat(), plain = await launch();
+    check("review mode is off by default: the chat's MCP server gets no review address and the agent is not told about review",
+      off.review === false && plain.started && plain.server.env.AGENTCUT_REVIEW_URL === undefined && plain.server.env.AGENTCUT_LOCK_PROJECT === "1" && !/reviews each apply_ops/.test(plain.prompt), { off, env: plain.server.env });
+    const busyToggle = await post("/api/chat/review", { on: true });
+    check("  the mode does not change under a running chat (busy); the run keeps the mode it started with", busyToggle.status === 409 && busyToggle.j.error.code === "busy" && (await chat()).review === false, busyToggle.j);
+    await stop();
+    const on = await post("/api/chat/review", { on: true }), run = await launch(true), env = run.server.env;
+    check("turned on, the next run's locked MCP server gets the editor's review address and a token of its own, and the agent is told",
+      on.j.review === true && (await chat()).review === true && /^http:\/\/127\.0\.0\.1:\d+\/api\/chat\/proposal$/.test(env.AGENTCUT_REVIEW_URL) && /^[0-9a-f]{48}$/.test(env.AGENTCUT_REVIEW_TOKEN) && /reviews each apply_ops/.test(run.prompt), env);
+    // an OpenAI-compatible speech server stand-in (no network): it counts the requests, each one a provider charge
+    const ttsWav = join(tmp, "review-tts.wav");
+    spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.7", "-ar", "48000", ttsWav]);
+    let ttsHits = 0;
+    const ttsSrv = (await import("node:http")).createServer((q, s) => { q.resume(); q.on("end", () => { ttsHits++; s.writeHead(200, { "content-type": "audio/wav" }); s.end(readFileSync(ttsWav)); }); });
+    await new Promise<void>((ok) => ttsSrv.listen(0, "127.0.0.1", ok));
+    after.push(() => ttsSrv.close());
+    process.env.AGENTCUT_TTS_URL = `http://127.0.0.1:${(ttsSrv.address() as any).port}/v1`;
+    const agent = new Client({ name: "chat-agent", version: "1" });
+    await agent.connect(new StdioClientTransport({ command: run.server.command, args: run.server.args, env: { ...process.env as Record<string, string>, ...env } }));
+    const callA = callOn(agent);
+    const rev = async () => (await callA("project_info")).json.revision as number;
+    const r0 = await rev(), u0 = undoCount();
+    const bypass = [await callA("undo", { revision: r0 }), await callA("redo", { revision: r0 }), await callA("prepare", {})];
+    const forged = await post("/api/chat/proposal", { token: "0".repeat(48), ops: [{ op: "remove_clip", id: "c1" }], revision: r0, author: "x" });
+    check("a review-mode session cannot write another way: undo, redo and prepare are forbidden, and a proposal without the run's token is refused",
+      bypass.every((b) => b.json.error?.code === "forbidden") && forged.status === 403 && disk().revision === r0, { bypass: bypass.map((b) => b.json.error?.code), forged: forged.j });
+    // every other tool that writes a file, fetches or deletes is the person's too: refused, and files already there keep their bytes
+    const keep = [join(RP, "renders", "keep.mp4"), join(RP, "keep.otio"), join(RP, "keep.srt"), join(RP, "keep.wav"), join(RP, "previews", "old.jpg")];
+    for (const f of keep) { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, `original bytes of ${f}`); }
+    const bytes = () => keep.map((f) => (existsSync(f) ? readFileSync(f, "utf8") : "gone")).join("|"), b0 = bytes(), renders0 = readdirSync(join(RP, "renders")).join();
+    const denied = {
+      render: await callA("render", { output: keep[0], wait_seconds: 30 }), draft: await callA("render", { draft: true, wait_seconds: 30 }),
+      timeline: await callA("export_timeline", { output: keep[1] }), captions: await callA("export_captions", { output: keep[2] }),
+      tts: await callA("tts", { text: "hello", output: keep[3] }), prune: await callA("cache", { action: "prune", max_mb: 0 }),
+      subject: await callA("analyze_subject", { path: join(tmp, "p.png"), allow_download: true }),
+    };
+    const reads = [await callA("cache", {}), await callA("project_info"), await callA("prepare", { status_only: true }), await callA("cache", { action: "prune", max_mb: 0, dry_run: true })];
+    check("review mode refuses render, export_timeline, export_captions, tts, cache prune and a subject download (forbidden); no file is written or deleted, reads (a prune's dry run too) still answer",
+      Object.values(denied).every((d) => d.json.error?.code === "forbidden") && bytes() === b0 && readdirSync(join(RP, "renders")).join() === renders0 && disk().revision === r0 && reads.every((x) => x.json.ok === true),
+      { denied: Object.fromEntries(Object.entries(denied).map(([k, d]) => [k, d.json.error?.code ?? d.json.status])), same: bytes() === b0, renders: readdirSync(join(RP, "renders")) });
+    const dry = await callA("apply_ops", { dry_run: true, ops: [{ op: "update_clip", id: "c1", set: { color: "#ff0000" } }] });
+    check("  a dry run still answers at once and writes nothing", dry.json.ok === true && dry.json.dry_run === true && disk().revision === r0 && (await chat()).proposal === null, dry.json);
+
+    // reject: the call answers 'rejected', nothing changed; the same id answered again is a conflict
+    const ask = (ops: unknown[], revision: number) => agent.callTool({ name: "apply_ops", arguments: { ops, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+    const shown = async () => { await until(async () => (await chat()).proposal, 20_000); return (await chat()).proposal; };
+    let wait = ask([{ op: "update_clip", id: "c1", set: { color: "#ff0000" } }], r0);
+    let v = await shown();
+    { // a page that connects (or reconnects) while it waits is told the mode and the waiting edit with the state, not only on the next change
+      const ctl = new AbortController(), rd = (await fetch(ed.url + "api/events", { signal: ctl.signal })).body!.getReader(), t0 = Date.now();
+      let s = "";
+      while (!/event: proposal\ndata: .*\n/.test(s) && Date.now() - t0 < 5000) { const { value, done } = await rd.read(); if (done) break; s += new TextDecoder().decode(value); }
+      ctl.abort();
+      const ev = (name: string) => { const m = new RegExp(`event: ${name}\ndata: (.*)\n`).exec(s); return m ? JSON.parse(m[1]) : undefined; };
+      check("  a page that connects while an edit waits gets, after the state, the chat mode (review on, a run going) and the waiting edit",
+        ev("chatmode")?.review === true && ev("chatmode")?.busy === true && typeof ev("chatmode")?.seq === "number" && ev("proposal")?.proposal?.id === v.id && typeof ev("proposal")?.seq === "number", s.slice(-600));
+    }
+    check("a batch waits as a proposal: the ops as sent, its validation, and what it changes (the activity diff) on the revision it read; project.json is untouched meanwhile",
+      v.author === "chat-agent" && v.revision === r0 && v.alternatives.length === 1 && ((a) => a.ops[0].op === "update_clip" && a.before.revision === r0 && a.errors === 0 && a.changes.length === 1 && a.changes[0].kind === "changed" && a.changes[0].id === "c1"
+      && a.changes[0].fields.some((f: any) => f.key === "color" && /ff0000/i.test(f.after)) && a.expect === undefined && a.states === undefined)(v.alternatives[0]) && disk().revision === r0 && undoCount() === u0, v);
+    const rej = await post("/api/chat/reject", { id: v.id }), rejected = await wait, again = await post("/api/chat/reject", { id: v.id }), late = await post("/api/chat/approve", { id: v.id });
+    check("  rejected: the agent's call fails with 'rejected', nothing is written, and the id cannot be answered again (conflict)",
+      rej.j.ok && rejected.ok === false && rejected.error.code === "rejected" && again.status === 409 && late.status === 409 && disk().revision === r0 && undoCount() === u0 && (await chat()).proposal === null, { rejected, again: again.j, late: late.j });
+
+    // approve: applied once, on the revision it was reviewed against, as the agent, one undo step
+    wait = ask([{ op: "update_clip", id: "c1", set: { color: "#00ff00" } }, { op: "add_clip", track: "text", text: "HI", at: 0, duration: 1 }], r0);
+    v = await shown();
+    const ap = await post("/api/chat/approve", { id: v.id }), applied = await wait, twice = await post("/api/chat/approve", { id: v.id });
+    const h = (await (await fetch(ed.url + "api/state")).json() as any).history.undo.at(-1); // oldest first
+    check("approved: the exact batch applies once as one undo step by the agent, and both the page and the agent get the new revision; a second approve is a conflict",
+      ap.j.ok && ap.j.revision === r0 + 1 && applied.ok === true && applied.revision === r0 + 1 && disk().revision === r0 + 1 && undoCount() === u0 + 1 && h.author === "chat-agent" && h.label === "update_clip, add_clip"
+      && /00ff00/i.test(JSON.stringify(disk().tracks)) && twice.status === 409 && disk().revision === r0 + 1, { ap: ap.j, applied, h, twice: twice.j });
+
+    // stale: the person edits while a proposal waits (no lock is held); it expires and cannot be approved
+    const r1 = await rev();
+    wait = ask([{ op: "update_clip", id: "c1", set: { color: "#0000ff" } }], r1);
+    v = await shown();
+    const mine = await post("/api/ops", { ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.5 } }], revision: r1 });
+    const stale = await wait, staleOk = await post("/api/chat/approve", { id: v.id });
+    check("a waiting proposal holds no lock: the person's own edit saves, the proposal expires as a conflict, and its approval is refused; only the person's edit is on disk",
+      mine.j.ok && mine.j.revision === r1 + 1 && stale.ok === false && stale.error.code === "conflict" && staleOk.status === 409 && disk().revision === r1 + 1 && !/0000ff/i.test(JSON.stringify(disk().tracks)), { mine: mine.j, stale, staleOk: staleOk.j });
+    const old = ask([{ op: "remove_clip", id: "c1" }], r1);
+    const oldR = await old;
+    check("  a proposal on a revision that is already gone is a conflict at once, never shown", oldR.ok === false && oldR.error.code === "conflict" && (await chat()).proposal === null, oldR);
+
+    // a batch whose input changes after review does not apply: the approval is bound to the timeline shown
+    const r2 = await rev(), src = join(tmp, "review-src.mp4");
+    spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2", "-pix_fmt", "yuv420p", src]);
+    wait = ask([{ op: "import_media", path: src, id: "rv", copy: true }], r2);
+    v = await shown();
+    const copied = readdirSync(join(RP, "media")).filter((f) => f.startsWith("review-src"));
+    spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-pix_fmt", "yuv420p", src]);
+    const drift = await post("/api/chat/approve", { id: v.id }), drifted = await wait;
+    check("a proposal leaves no file behind while it waits (its media copy is discarded), and approved after its input changed it is a conflict: nothing saved, no copy kept",
+      copied.length === 0 && drift.status === 409 && drifted.ok === false && drifted.error.code === "conflict" && disk().revision === r2 && !readdirSync(join(RP, "media")).some((f) => f.startsWith("review-src")),
+      { copied, drift: drift.j, drifted });
+
+    // the same metadata, other bytes: the review is bound to what was copied, not to what the probe says of it
+    const same = join(tmp, "review-same.mp4"), lav = (c: string) => spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `color=c=${c}:size=320x240:rate=30:duration=2`, "-pix_fmt", "yuv420p", same]);
+    lav("red");
+    wait = ask([{ op: "import_media", path: same, id: "sm", copy: true }], r2);
+    v = await shown();
+    const probed = JSON.stringify(await callA("probe_media", { path: same }).then((x) => ({ ...x.json, path: 0 })));
+    lav("blue");
+    const sameMeta = JSON.stringify(await callA("probe_media", { path: same }).then((x) => ({ ...x.json, path: 0 }))) === probed;
+    const swap = await post("/api/chat/approve", { id: v.id }), swapped = await wait;
+    check("approved after the copied file's bytes changed with the same metadata: a conflict, nothing saved, no copy left in media/",
+      sameMeta && swap.status === 409 && swapped.ok === false && swapped.error.code === "conflict" && disk().revision === r2 && !readdirSync(join(RP, "media")).some((f) => f.startsWith("review-same")),
+      { sameMeta, swap: swap.j, swapped, media: readdirSync(join(RP, "media")) });
+
+    // speech: a dry run and a proposal speak nothing (no request to the provider: no charge, no download); only the approved batch calls it, once
+    const vos = () => readdirSync(join(RP, "media")).filter((f) => f.startsWith("vo-"));
+    const say = [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy" }];
+    const dryVo = await callA("apply_ops", { dry_run: true, ops: say });
+    check("a dry run of add_voiceover: no request to the speech provider, the result says the length is estimated, nothing written",
+      dryVo.json.ok === true && dryVo.json.speech_estimated === true && ttsHits === 0 && vos().length === 0 && disk().revision === r2, { dryVo: dryVo.json, ttsHits });
+    wait = ask(say, r2);
+    v = await shown();
+    const hitsShown = ttsHits;
+    await post("/api/chat/reject", { id: v.id });
+    const sayNo = await wait;
+    check("  proposed and rejected: the provider got no request, nothing written", hitsShown === 0 && ttsHits === 0 && sayNo.error?.code === "rejected" && vos().length === 0 && disk().revision === r2, { hitsShown, ttsHits, sayNo });
+    wait = ask(say, r2);
+    v = await shown();
+    const hitsBefore = ttsHits, sayOk = await post("/api/chat/approve", { id: v.id }), said = await wait;
+    check("  proposed and approved: the provider gets exactly one request, at approval, and the voiceover is saved",
+      hitsBefore === 0 && ttsHits === 1 && sayOk.j.ok === true && said.ok === true && said.revision === r2 + 1 && disk().revision === r2 + 1 && vos().length === 1, { hitsBefore, ttsHits, sayOk: sayOk.j, said, vos: vos() });
+
+    // alternatives: 2-4 labelled batches on one revision; the person compares their pictures and changes, chooses one (one undo step), the others are dropped
+    {
+      const choose = (alts: unknown, revision: number) => agent.callTool({ name: "propose_alternatives", arguments: { alternatives: alts, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+      const ra = await rev(), ua = undoCount(), media0 = readdirSync(join(RP, "media")).join();
+      const asrc = join(tmp, "alt-src.mp4");
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=yellow:size=320x240:rate=30:duration=2", "-pix_fmt", "yuv420p", asrc]);
+      const three = [
+        { label: "red", ops: [{ op: "update_clip", id: "c1", set: { color: "#ff0000" } }] },
+        { label: "blue + title", ops: [{ op: "update_clip", id: "c1", set: { color: "#0000ff" } }, { op: "add_clip", track: "text", text: "ALT", at: 0, duration: 1 }] },
+        { label: "imported", ops: [{ op: "import_media", path: asrc, id: "alt", copy: true }] },
+      ];
+      let wait = choose(three, ra);
+      let v = await shown();
+      const pics = await Promise.all([-1, 0, 1].map(async (k) => { const r = await fetch(ed.url + `api/chat/preview?id=${v.id}&alt=${k}&t=0.5`); return { status: r.status, type: r.headers.get("content-type"), bytes: Buffer.from(await r.arrayBuffer()) }; }));
+      const fresh = await callA("preview_frame", { t: 0.5, scale: 0.25 });
+      const past = await fetch(ed.url + `api/chat/preview?id=${v.id}&alt=0&t=${v.alternatives[0].after.duration}`);
+      check("  a picture at or past a version's end is refused with the reason, not its last frame shown as that time", past.status === 422 && /no frame at/.test(((await past.json()) as any).error?.message ?? ""), past.status);
+      const badAlt = await post("/api/chat/approve", { id: v.id }), outOf = await post("/api/chat/approve", { id: v.id, alt: 3 });
+      check("alternatives wait as one proposal on one revision: each with its label, ops, change and validation; the pictures of each (and of now) are drawn from the unsaved states; nothing is written",
+        v.alternatives.length === 3 && v.revision === ra && v.alternatives.map((a: any) => a.label).join() === "red,blue + title,imported" && v.alternatives[1].changes.length === 2
+        && v.alternatives.every((a: any) => a.errors === 0 && a.before.revision === ra && a.expect === undefined && a.states === undefined)
+        && pics.every((p) => p.status === 200 && p.type === "image/jpeg") && pics[0].bytes.equals(Buffer.from(fresh.images[0].data, "base64")) && !pics[1].bytes.equals(pics[0].bytes) && !pics[2].bytes.equals(pics[1].bytes)
+        && disk().revision === ra && undoCount() === ua && readdirSync(join(RP, "media")).join() === media0,
+        { v, pics: pics.map((p) => [p.status, p.bytes.length]) });
+      check("  approving needs a choice: no alt, or one past the list, is bad_request and the proposal still waits", badAlt.status === 400 && outOf.status === 400 && (await chat()).proposal?.id === v.id, { badAlt: badAlt.j, outOf: outOf.j });
+      const ap = await post("/api/chat/approve", { id: v.id, alt: 1 }), got = await wait, again = await post("/api/chat/approve", { id: v.id, alt: 0 });
+      const h = (await (await fetch(ed.url + "api/state")).json() as any).history.undo.at(-1), after = disk();
+      const late = await fetch(ed.url + `api/chat/preview?id=${v.id}&alt=0&t=0.5`);
+      check("  chosen: exactly that batch applies, as one undo step by the agent; the agent's call returns it with the choice; the siblings are gone (a second approval and their pictures are refused)",
+        ap.j.ok && got.ok === true && got.revision === ra + 1 && got.chosen?.alternative === 1 && got.chosen?.label === "blue + title" && after.revision === ra + 1 && undoCount() === ua + 1
+        && h.author === "chat-agent" && h.label === "update_clip, add_clip" && /0000ff/i.test(JSON.stringify(after.tracks)) && !/ff0000/i.test(JSON.stringify(after.tracks.find((t: any) => t.id === "main")))
+        && again.status === 409 && late.status === 404 && readdirSync(join(RP, "media")).join() === media0, { ap: ap.j, got, h, again: again.j, late: late.status });
+      const u1 = await callA("undo", { revision: ra + 1 });
+      check("  ...and the chosen batch is undoable as one step (here by the person: the agent's undo is refused in review mode)", u1.json.error?.code === "forbidden" && (await post("/api/undo", { revision: ra + 1 })).j.ok && disk().revision === ra + 2 && !/ALT/.test(JSON.stringify(disk().tracks)));
+      const rb = await rev();
+      wait = choose(three.slice(0, 2), rb);
+      v = await shown();
+      const rejAll = await post("/api/chat/reject", { id: v.id }), rejected = await wait;
+      check("  Reject all: the call fails as rejected, nothing is written", rejAll.j.ok && rejected.ok === false && rejected.error.code === "rejected" && /all its alternatives/.test(rejected.error.message) && disk().revision === rb, rejected);
+      // replay: the same alternatives again on the same revision are a fresh proposal; a person's edit meanwhile expires it (no lock), and no choice applies
+      wait = choose(three.slice(0, 2), rb);
+      v = await shown();
+      const mine = await post("/api/ops", { ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.7 } }], revision: rb });
+      const stale = await wait, staleOk = await post("/api/chat/approve", { id: v.id, alt: 0 });
+      check("  replayed on the same revision it shows again; the person's own edit expires it as a conflict and no alternative applies", mine.j.ok && stale.ok === false && stale.error.code === "conflict" && staleOk.status === 409 && disk().revision === rb + 1, { stale, staleOk: staleOk.j });
+      // stale media: an alternative's copied input changes before the choice: conflict, no copy left
+      const rc = await rev();
+      wait = choose([three[0], three[2]], rc);
+      v = await shown();
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=purple:size=320x240:rate=30:duration=3", "-pix_fmt", "yuv420p", asrc]);
+      const drift = await post("/api/chat/approve", { id: v.id, alt: 1 }), drifted = await wait;
+      check("  an alternative whose input file changed after it was shown is a conflict when chosen: nothing saved, no copy left in media/", drift.status === 409 && drifted.ok === false && drifted.error.code === "conflict" && disk().revision === rc && readdirSync(join(RP, "media")).join() === media0, { drift: drift.j, drifted });
+      // a race: two pages choose different alternatives at once; exactly one applies, the other is a conflict
+      const rd = await rev();
+      wait = choose(three.slice(0, 2), rd);
+      v = await shown();
+      const [x, y] = await Promise.all([post("/api/chat/approve", { id: v.id, alt: 0 }), post("/api/chat/approve", { id: v.id, alt: 1 })]), raced = await wait;
+      check("  two choices sent at once: exactly one applies (one revision, one undo step), the other is a conflict", [x, y].filter((q) => q.j.ok).length === 1 && [x, y].filter((q) => q.status === 409).length === 1
+        && raced.ok === true && disk().revision === rd + 1 && raced.chosen.alternative === (x.j.ok ? 0 : 1), { x: x.j, y: y.j, raced });
+      // malformed and invalid: refused before they are shown, naming the alternative
+      const re = await rev(), teal = { label: "teal", ops: [{ op: "update_clip", id: "c1", set: { color: "#008080" } }] }; // c1 is red by now: "red" would change nothing
+      const one = await choose([teal], re), invalid = await choose([teal, { label: "bad", ops: [{ op: "update_clip", id: "nope", set: { opacity: 1 } }] }], re);
+      check("  one alternative is bad_request; an alternative that fails its check fails the call naming it, and none is shown", one.error?.code === "bad_request" && /alternative 2 \(bad\)/.test(invalid.error?.message) && (await chat()).proposal === null && disk().revision === re, { one, invalid });
+      const empty = await choose([{ label: "nothing", ops: [] }, teal], re), noop = await choose([{ label: "same", ops: [{ op: "update_clip", id: "c1", set: { color: disk().tracks[0].clips[0].color } }] }, teal], re);
+      check("  an alternative that changes nothing (no ops, or ops that leave the timeline as it is) is refused before it is shown: choosing it would apply no undo step",
+        empty.error?.code === "bad_request" && /alternative 1 \(nothing\)/.test(empty.error?.message) && noop.error?.code === "bad_request" && /alternative 1 \(same\)/.test(noop.error?.message) && (await chat()).proposal === null && disk().revision === re, { empty, noop });
+    }
+    { // whole versions to watch and hear: each option (and the project as it is) as a preview .mp4 with its own length, sound, loudness and QA; nothing is written
+      const choose = (alts: unknown, revision: number) => agent.callTool({ name: "propose_alternatives", arguments: { alternatives: alts, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+      const getJob = async (id: string) => (await (await fetch(ed.url + "api/jobs/" + id)).json()) as any;
+      const finished = async (id: string) => { let j = await getJob(id); for (let n = 0; n < 600 && j.status === "running"; n++) { await new Promise((r) => setTimeout(r, 100)); j = await getJob(id); } return j; };
+      const audition = (id: string, alt: number, more: Record<string, unknown> = {}) => post("/api/chat/audition", { id, alt, ...more });
+      const tone = join(tmp, "audition-tone.wav"), rw = await rev(), uw = undoCount();
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=3", "-ar", "48000", tone]);
+      const dur0 = disk().tracks.find((t: any) => t.id === "main").clips.reduce((n: number, c: any) => n + c.duration, 0);
+      const versions = [
+        { label: "shorter", ops: [{ op: "update_clip", id: "c1", set: { duration: 1 } }] },
+        { label: "longer with sound", ops: [{ op: "update_clip", id: "c1", set: { duration: 3 } }, { op: "add_clip", track: "music", src: tone, at: 0, duration: 3 }] },
+        { label: "very long", ops: [{ op: "update_clip", id: "c1", set: { duration: 900 } }] },
+      ];
+      const files = () => readdirSync(join(RP, "previews", "chat")).filter((f) => /^audition-.*\.mp4$/.test(f)).length;
+      let wait = choose(versions, rw);
+      let v = await shown();
+      const a0 = await audition(v.id, 0), j0 = await finished(a0.j.id), a1 = await audition(v.id, 1), j1 = await finished(a1.j.id), now = await audition(v.id, -1), jn = await finished(now.j.id);
+      const [m0, m1] = await Promise.all([j0, j1].map(async (j) => { const r = await fetch(ed.url + j.url.slice(1)); return { status: r.status, type: r.headers.get("content-type"), bytes: (await r.arrayBuffer()).byteLength }; }));
+      check("a version is drawn whole as a preview video: each option has its own length, sound, loudness and output QA, and the project as it is is one too; the file plays from /files",
+        [a0, a1, now].every((a) => a.status === 200 && a.j.ok === true && a.j.kind === "audition") && [j0, j1, jn].every((j) => j.status === "done" && j.result.qa.ok === true) && j0.result.duration === 1 && j1.result.duration === 3 && Math.abs(jn.result.duration - dur0) < 0.05
+        && j0.result.has_audio === true && j1.result.has_audio === true && j0.result.loudness.integrated_lufs !== j1.result.loudness.integrated_lufs && typeof j1.result.loudness.integrated_lufs === "number" && m0.status === 200 && m0.type === "video/mp4" && m0.bytes > 1000 && m1.bytes > 1000,
+        { j0, j1, jn, dur0, m0, m1 });
+      check("  looking writes nothing of the project: no revision, no undo step, the edit still waits", disk().revision === rw && undoCount() === uw && (await chat()).proposal?.id === v.id && files() === 3, { rev: disk().revision, rw, files: files() });
+      const again = await audition(v.id, 1), jAgain = await getJob(again.j.id);
+      check("  watching a version again is served from its kept take: done at once, the same file", again.status === 200 && jAgain.status === "done" && jAgain.url === j1.url, { again: again.j, jAgain });
+      const part = await audition(v.id, 1, { start: 0.5, end: 1.5 }), jp = await finished(part.j.id);
+      check("  a stretch of one version is drawn by the version's own time, in whole frames; a stretch outside it has no frames, and says so", part.status === 200 && jp.status === "done" && jp.result.duration === 1 && jp.result.range[0] === 0.5
+        && (await audition(v.id, 0, { start: 1, end: 2 })).status === 422 && (await audition(v.id, 0, { start: 5 })).status === 422 && (await audition(v.id, 1, { start: -1 })).status === 422, { jp });
+      const bad = [await audition(v.id, 7), await audition(v.id, 0.5), await audition("nope", 0), await post("/api/chat/audition", { id: v.id })];
+      check("  an option that is not offered, a fraction, an edit that is not waiting and no choice are refused with their reasons", bad[0].status === 400 && bad[1].status === 400 && bad[2].status === 404 && bad[3].status === 400, bad.map((b) => [b.status, b.j.error?.code]));
+      // one at a time: a version asked for while another is drawn cancels the first; its take is not kept
+      const long = await audition(v.id, 2), jl = await getJob(long.j.id);
+      const quick = await audition(v.id, 0, { start: 0, end: 0.5 }), jl2 = await finished(long.j.id), jq = await finished(quick.j.id);
+      check("  a new version asked for while one is drawn cancels the running one (one draw at a time); the new one completes", jl.status === "running" && jl2.status === "cancelled" && jq.status === "done", { jl: jl.status, jl2: jl2.status, jq: jq.status });
+      // replaying a kept version while another is drawn abandons the drawn one: it is cancelled, not left to run for nobody
+      const long2 = await audition(v.id, 2), jl3 = await getJob(long2.j.id), replay = await audition(v.id, 1), jl4 = await finished(long2.j.id);
+      check("  replaying a kept version while a long one is drawn cancels the long one at once (the kept take answers done)", jl3.status === "running" && replay.status === 200 && replay.j.status === "done" && jl4.status === "cancelled", { jl3: jl3.status, replay: replay.j.status, jl4: jl4.status });
+      // the edit is answered while a version is drawn: the draw stops, files go, the choice is one revision and one undo step
+      const slow = await audition(v.id, 2), js = await getJob(slow.j.id);
+      const ap = await post("/api/chat/approve", { id: v.id, alt: 1 }), got = await wait, js2 = await finished(slow.j.id);
+      const gone = await fetch(ed.url + j1.url.slice(1)), late = await audition(v.id, 1);
+      check("  choosing while a version is drawn: the draw is cancelled, every take's file is removed, the choice is one revision, one undo step; a version of the answered edit cannot be asked for",
+        js.status === "running" && ap.j.ok && got.ok === true && got.revision === rw + 1 && js2.status === "cancelled" && gone.status === 404 && late.status === 404 && files() === 0 && disk().revision === rw + 1 && undoCount() === uw + 1,
+        { js: js.status, js2: js2.status, gone: gone.status, late: late.status, files: files(), rev: disk().revision });
+      await post("/api/undo", { revision: rw + 1 });
+      // a file the version plays changes after the options were shown: that version is not drawn (a conflict); the one with no such file is
+      const rx = await rev();
+      wait = choose([versions[1], versions[0]], rx);
+      v = await shown();
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=3", "-ar", "48000", tone]);
+      const drifted = await audition(v.id, 0), calm = await audition(v.id, 1);
+      await finished(calm.j.id);
+      const none = await post("/api/chat/reject", { id: v.id }); await wait;
+      check("  a version whose file changed after the options were shown is not drawn (conflict, nothing rendered); the one with no such file is", drifted.status === 409 && drifted.j.error.code === "conflict" && calm.status === 200 && none.j.ok && files() === 0, { drifted: drifted.j, calm: calm.status, files: files() });
+      // an edit of the person's own expires the waiting one: nothing of it is kept
+      const ry = await rev();
+      wait = choose(versions.slice(0, 2), ry);
+      v = await shown();
+      const k = await finished((await audition(v.id, 0)).j.id), had = files();
+      const mine2 = await post("/api/ops", { ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.9 } }], revision: ry });
+      const expired = await wait;
+      check("  the person's own edit expires the waiting one: its takes are removed and no version of it can be asked for", k.status === "done" && had === 1 && mine2.j.ok && expired.ok === false && files() === 0 && (await audition(v.id, 0)).status === 404, { had, files: files(), expired: expired.error });
+    }
+    { // a kept version that cannot be removed after the answer: the approval stands for both sides, the leftover is reported on its own
+      const choose = (alts: unknown, revision: number) => agent.callTool({ name: "propose_alternatives", arguments: { alternatives: alts, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+      const rq = await rev(), uq = undoCount();
+      const wait = choose([{ label: "dim", ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.8 } }] }, { label: "dimmer", ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.6 } }] }], rq);
+      const v = await shown(), d = await post("/api/chat/audition", { id: v.id, alt: 0 });
+      let jd = (await (await fetch(ed.url + "api/jobs/" + d.j.id)).json()) as any;
+      for (let n = 0; n < 600 && jd.status === "running"; n++) { await new Promise((r) => setTimeout(r, 100)); jd = (await (await fetch(ed.url + "api/jobs/" + d.j.id)).json()) as any; }
+      const take = jd.result.output as string;
+      rmSync(take, { force: true }); mkdirSync(take); writeFileSync(join(take, "keep"), "x"); // a directory where the file was: rm without recursion refuses it
+      const ap = await post("/api/chat/approve", { id: v.id, alt: 1 }), got = await wait;
+      rmSync(take, { recursive: true, force: true });
+      check("  an approved edit whose kept version cannot be removed is still approved for the person and the agent: one revision, one undo step, the same revision on both sides", ap.status === 200 && ap.j.ok === true && got.ok === true && got.revision === rq + 1 && ap.j.revision === rq + 1 && disk().revision === rq + 1 && undoCount() === uq + 1 && (await chat()).proposal === null, { ap: ap.j, got });
+      await post("/api/undo", { revision: rq + 1 });
+    }
+    { // media used by reference (no copy): the reviewed bytes bind the approval, though the file's probe (size in pixels, codec) is the same
+      const refImg = join(tmp, "ref-img.png"), rr = await rev(), ur = undoCount();
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:size=160x120", "-frames:v", "1", refImg]);
+      const wait = ask([{ op: "add_clip", track: "overlay", src: refImg, at: 0, duration: 1 }], rr);
+      const v = await shown();
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:size=160x120", "-frames:v", "1", refImg]);
+      const ap = await post("/api/chat/approve", { id: v.id }), got = await wait;
+      check("a proposal's file used by reference that changes before approval (same probe, other picture) is a conflict: nothing saved, no undo step",
+        ap.status === 409 && got.ok === false && got.error.code === "conflict" && disk().revision === rr && undoCount() === ur, { ap: ap.j, got });
+    }
+    const r3 = await rev();
+
+    // the agent gives up (its call is cancelled): the proposal expires
+    const ac = new AbortController();
+    const gone = agent.callTool({ name: "apply_ops", arguments: { ops: [{ op: "remove_clip", id: "c1" }], revision: r3 } }, undefined, { signal: ac.signal }).then(() => null, (e) => e);
+    v = await shown();
+    ac.abort();
+    await gone;
+    const left = await until(async () => (await chat()).proposal === null, 10_000), leftOk = await post("/api/chat/approve", { id: v.id });
+    check("a proposal whose call the agent cancelled expires: it cannot be approved, and nothing is written", left && leftOk.status === 409 && disk().revision === r3, leftOk.j);
+
+    // stop: the waiting call fails closed, and the stopped run's token proposes nothing more
+    wait = ask([{ op: "remove_clip", id: "c1" }], r3);
+    v = await shown();
+    await stop();
+    const stopped = await wait, afterStop = await ask([{ op: "remove_clip", id: "c1" }], r3);
+    check("stopping the chat expires its waiting proposal (aborted) and the stopped run's server can propose nothing more (forbidden); nothing written",
+      stopped.ok === false && stopped.error.code === "aborted" && afterStop.ok === false && afterStop.error.code === "forbidden" && disk().revision === r3 && (await chat()).proposal === null, { stopped, afterStop });
+    await agent.close();
+    // two pages: one turned review off while the other still shows it on; the other's send names the mode it shows and is refused, no run starts
+    const seqOn = (await chat()).seq, offAgain = await post("/api/chat/review", { on: false }), bad = await post("/api/chat/review", { on: "yes" });
+    rmSync(argsAt, { force: true });
+    const staleMode = await post("/api/chat", { message: "edit", cli: "claude", review: true }), noMode = await post("/api/chat", { message: "edit", cli: "claude" });
+    await new Promise((r) => setTimeout(r, 500));
+    check("a send that names a review mode other than the current one is a conflict (one with none is bad_request): no run starts, nothing written",
+      staleMode.status === 409 && staleMode.j.error.code === "conflict" && noMode.status === 400 && !existsSync(argsAt) && (await chat()).busy === false && offAgain.j.seq === seqOn + 1, { staleMode: staleMode.j, noMode: noMode.j, seqOn, off: offAgain.j });
+    check("review mode turns off again; a mode that is not true/false is bad_request", offAgain.j.review === false && (await chat()).review === false && bad.status === 400, bad.j);
+  } finally { process.env.PATH = PATH; delete process.env.AGENTCUT_TTS_URL; for (const f of after) f(); ed.server.close(); }
+  const noLock = spawnSync(cmd[0], cmd.slice(1), { env: { ...env, AGENTCUT_PROJECT: RP, AGENTCUT_REVIEW_URL: "http://127.0.0.1:9/api/chat/proposal" }, input: "", encoding: "utf8", timeout: 30_000 });
+  check("a review address without the project lock refuses to start (exit 2): review is only for the editor's locked session", noLock.status === 2 && /AGENTCUT_LOCK_PROJECT/.test(noLock.stderr), { status: noLock.status, err: noLock.stderr.slice(-300) });
+}
+{ // the UI chat's limits and frame (opt-in): a scoped run's locked MCP server refuses edits outside them, and a pointed frame is shared only with consent
+  const { startUi } = await import("../src/ui.ts");
+  const SP = join(tmp, "scope-proj"), bin = join(tmp, "scope-bin"), argsAt = join(tmp, "scope.args"), pidAt = join(tmp, "scope.pid");
+  const made = await call("create_project", { path: SP, preset: "square" });
+  await call("apply_ops", { project: SP, revision: made.json.revision, ops: [
+    { op: "add_clip", track: "main", type: "color", color: "#222222", duration: 2, id: "s1" }, { op: "add_clip", track: "main", src: join(tmp, "a.mp4"), in: 1, duration: 2, speed: 2, id: "s2" },
+    { op: "add_clip", track: "overlay", type: "color", color: "#ff0000", at: 2.5, duration: 1, id: "box", size: [200, 200], position: "top_left" },
+  ] });
+  const ed = await startUi(SP, { port: 0 }), post = async (path: string, body: unknown) => { const r = await fetch(ed.url + path.slice(1), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, j: await r.json() as any }; };
+  const chat = async () => (await (await fetch(ed.url + "api/chat")).json()) as any;
+  const disk = () => JSON.parse(readFileSync(join(SP, "project.json"), "utf8"));
+  fakeBin(bin, "claude", `${ARGS}fs.writeFileSync(${JSON.stringify(argsAt)}, JSON.stringify(args)); fs.writeFileSync(${JSON.stringify(argsAt + ".msg")}, fs.readFileSync(0)); await hold(${JSON.stringify(pidAt)});`);
+  const PATH = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
+  const stop = async () => { await post("/api/chat/stop", {}); await until(async () => !(await chat()).busy, 10_000); };
+  try {
+    const plain = await post("/api/chat", { message: "edit", cli: "claude", review: false });
+    await until(() => argsWritten(argsAt), 20_000);
+    const a0: string[] = JSON.parse(readFileSync(argsAt, "utf8")), env0 = JSON.parse(a0[a0.indexOf("--mcp-config") + 1]).mcpServers.agentcut.env;
+    check("chat limits are off by default: no scope reaches the run's server or the agent", plain.j.ok && env0.AGENTCUT_SCOPE === undefined && !/limited this conversation/.test(a0[a0.indexOf("--append-system-prompt") + 1]), env0);
+    await stop(); rmSync(argsAt, { force: true });
+    const scope = { range: [2, 4], clips: ["box"] };
+    const run = await post("/api/chat", { message: "edit within limits", cli: "claude", review: false, scope });
+    await until(() => argsWritten(argsAt), 20_000);
+    const a: string[] = JSON.parse(readFileSync(argsAt, "utf8")), server = JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
+    check("a message with limits: the run's locked server gets them (AGENTCUT_SCOPE) and the agent is told", run.j.ok && JSON.parse(server.env.AGENTCUT_SCOPE).range.join() === "2,4"
+      && server.env.AGENTCUT_LOCK_PROJECT === "1" && /limited this conversation's edits: only clips that play within 2-4 s/.test(a[a.indexOf("--append-system-prompt") + 1]), server.env);
+    const agent = new Client({ name: "chat-agent", version: "1" });
+    await agent.connect(new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env as Record<string, string>, ...server.env } }));
+    const callA = callOn(agent), rev = async () => (await callA("project_info")).json.revision as number;
+    const r0 = await rev();
+    const outRange = await callA("apply_ops", { revision: r0, ops: [{ op: "update_clip", id: "s1", set: { color: "#00ff00" } }] });
+    const ripple = await callA("apply_ops", { revision: r0, ops: [{ op: "trim_clip", id: "s1", trim_end: 0.5 }] });
+    const protectedClip = await callA("apply_ops", { revision: r0, ops: [{ op: "update_clip", id: "box", set: { opacity: 0.5 } }] });
+    const bypass = [await callA("undo", { revision: r0 }), await callA("redo", { revision: r0 }), await callA("prepare", {})];
+    check("the scoped run's server refuses a change outside the range, a ripple from inside it that moves a later clip, and the protected clip (out_of_scope); undo, redo and prepare are forbidden; nothing written",
+      [outRange, ripple, protectedClip].every((x) => x.json.error?.code === "out_of_scope") && /'s2'/.test(ripple.json.error?.message) && bypass.every((b) => b.json.error?.code === "forbidden") && disk().revision === r0,
+      { outRange: outRange.json.error, ripple: ripple.json.error, protectedClip: protectedClip.json.error, bypass: bypass.map((b) => b.json.error?.code) });
+    const altsOff = await callA("propose_alternatives", { revision: r0, alternatives: [{ label: "a", ops: [] }, { label: "b", ops: [] }] });
+    check("  outside review mode propose_alternatives is forbidden: there is no person choosing", altsOff.json.error?.code === "forbidden" && disk().revision === r0, altsOff.json);
+    const okEdit = await callA("apply_ops", { revision: r0, ops: [{ op: "update_clip", id: "s2", set: { opacity: 0.9 } }] });
+    check("  an edit inside the limits applies, once", okEdit.json.ok && okEdit.json.revision === r0 + 1 && disk().revision === r0 + 1, okEdit.json);
+    { // a voiceover outside the limits: refused before any request to the speech provider (a stand-in counts them: each would be a charge)
+      let hits = 0;
+      const srv = (await import("node:http")).createServer((q, s) => { q.resume(); q.on("end", () => { hits++; s.writeHead(500); s.end(); }); });
+      await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", ok));
+      const ttsAgent = new Client({ name: "chat-agent", version: "1" });
+      await ttsAgent.connect(new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env as Record<string, string>, ...server.env, AGENTCUT_TTS_URL: `http://127.0.0.1:${(srv.address() as any).port}/v1` } }));
+      const vo = await callOn(ttsAgent)("apply_ops", { revision: r0 + 1, ops: [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy", at: 5 }] });
+      await ttsAgent.close(); srv.close();
+      const media = existsSync(join(SP, "media")) ? readdirSync(join(SP, "media")).filter((f) => f.startsWith("vo-")) : [];
+      check("  a voiceover outside the limits is out_of_scope with no request to the speech provider and no file written", vo.json.error?.code === "out_of_scope" && hits === 0 && media.length === 0 && disk().revision === r0 + 1, { vo: vo.json.error ?? vo.json, hits, media });
+    }
+    await agent.close(); await stop(); rmSync(argsAt, { force: true });
+    // review mode with limits: an out-of-scope proposal is refused before the person sees it
+    await post("/api/chat/review", { on: true });
+    await post("/api/chat", { message: "review", cli: "claude", review: true, scope: { clips: ["box"] } });
+    await until(() => argsWritten(argsAt), 20_000);
+    const ar: string[] = JSON.parse(readFileSync(argsAt, "utf8")), rs = JSON.parse(ar[ar.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
+    const reviewer = new Client({ name: "chat-agent", version: "1" });
+    await reviewer.connect(new StdioClientTransport({ command: rs.command, args: rs.args, env: { ...process.env as Record<string, string>, ...rs.env } }));
+    const r1 = disk().revision, prop = await callOn(reviewer)("apply_ops", { revision: r1, ops: [{ op: "remove_clip", id: "box" }] });
+    check("  in review mode the limits hold too: a proposal that touches a protected clip is out_of_scope and never shown", prop.json.error?.code === "out_of_scope" && (await chat()).proposal === null && disk().revision === r1, prop.json);
+    await reviewer.close(); await stop(); rmSync(argsAt, { force: true }); rmSync(argsAt + ".msg", { force: true });
+    await post("/api/chat/review", { on: false });
+    const badScope = await post("/api/chat", { message: "x", cli: "claude", review: false, scope: { range: [3, 1] } });
+    check("a malformed scope is bad_request and starts no run", badScope.status === 400 && !existsSync(argsAt) && !(await chat()).busy, badScope.j);
+
+    // frame feedback: the frame the person points at, its region, the clips drawn there with clip and source time; shared only with consent
+    const r2 = disk().revision, region = [0, 0, 0.3, 0.3];
+    const noConsent = await post("/api/chat", { message: "look", cli: "claude", review: false, frame: { revision: r2, t: 2.8, region } });
+    const stale = await post("/api/chat", { message: "look", cli: "claude", review: false, frame: { revision: r2 - 1, t: 2.8, region, consent: true } });
+    const badRegion = await post("/api/chat", { message: "look", cli: "claude", review: false, frame: { revision: r2, t: 2.8, region: [0.9, 0, 0.3, 0.3], consent: true } });
+    const previews = () => (existsSync(join(SP, "previews", "chat")) ? readdirSync(join(SP, "previews", "chat")) : []);
+    check("a frame without consent is bad_request; one of a revision that is not the project's is a conflict; a region past the frame is bad_request; no run starts and no picture is written",
+      noConsent.status === 400 && /consent/.test(noConsent.j.error.message) && stale.status === 409 && stale.j.error.code === "conflict" && badRegion.status === 400 && !existsSync(argsAt) && previews().length === 0,
+      { noConsent: noConsent.j, stale: stale.j, badRegion: badRegion.j });
+    const pointed = await post("/api/chat", { message: "what is this red box?", cli: "claude", review: false, frame: { revision: r2, t: 2.8, region, consent: true } });
+    await until(() => msgWritten(argsAt + ".msg"), 20_000);
+    const f = pointed.j.frame, msg = readFileSync(argsAt + ".msg", "utf8"), img = f && readFileSync(f.image);
+    const fresh = await call("preview_frame", { project: SP, t: 2.8, scale: 0.5 });
+    check("a frame with consent: the exact picture of that revision and time is written to previews/chat and sent with the message, with the region and the clips there (top first) with their clip and source times",
+      pointed.j.ok && f.revision === r2 && f.t === 2.8 && f.region.join() === region.join() && f.clips[0]?.id === "box" && f.clips[0].clip_t === 0.3 && f.clips[0].source_t === null
+      && f.clips[1]?.id === "s2" && f.clips[1].clip_t === 0.8 && f.clips[1].source_t === 2.6 && img[0] === 0xff && img[1] === 0xd8 && f.image.startsWith(join(SP, "previews", "chat"))
+      && Buffer.from(fresh.images[0].data, "base64").equals(img) && msg.startsWith("what is this red box?") && msg.includes(f.image) && /box \(color on overlay, clip time 0\.3 s\)/.test(msg) && /source time 2\.6 s/.test(msg),
+      { f, msg });
+    await stop();
+  } finally { process.env.PATH = PATH; ed.server.close(); }
+  const scopeNoLock = spawnSync(cmd[0], cmd.slice(1), { env: { ...env, AGENTCUT_PROJECT: SP, AGENTCUT_SCOPE: JSON.stringify({ clips: ["x"] }) }, input: "", encoding: "utf8", timeout: 30_000 });
+  const scopeBad = spawnSync(cmd[0], cmd.slice(1), { env: { ...env, AGENTCUT_PROJECT: SP, AGENTCUT_LOCK_PROJECT: "1", AGENTCUT_SCOPE: "{not json" }, input: "", encoding: "utf8", timeout: 30_000 });
+  check("a scope without the project lock, or one that is not a scope, refuses to start (exit 2)", scopeNoLock.status === 2 && /AGENTCUT_LOCK_PROJECT/.test(scopeNoLock.stderr) && scopeBad.status === 2 && /AGENTCUT_SCOPE/.test(scopeBad.stderr),
+    { noLock: [scopeNoLock.status, scopeNoLock.stderr.slice(0, 300)], bad: [scopeBad.status, scopeBad.stderr.slice(0, 300)] });
 }
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);

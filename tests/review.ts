@@ -18,6 +18,7 @@ const AN = await import("../src/analyze.ts");
 const { gradeChain } = await import("../src/color.ts");
 const { kfValue } = await import("../src/anim.ts");
 const { startUi } = await import("../src/ui.ts");
+const { playName } = await import("../src/preview-names.ts");
 
 const code = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e.code ?? e.message; } };
 const caught = async (f: () => unknown): Promise<any> => { try { await f(); return null; } catch (e) { return e; } };
@@ -456,8 +457,8 @@ console.log("ui: concurrent play renders share one job, the cache never sees a p
     const post = (body: unknown) => fetch(`${ui.url}api/render`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json() as any);
     const T = Math.min(4, (await api.info(P)).duration as number); // a long range keeps the draft alive while it is polled and pruned
     const [a, b] = await Promise.all([post({ play: true, start: 0, end: T }), post({ play: true, start: 0, end: T })]);
-    const rev = (await api.info(P)).revision;
-    const final = join(P, "previews", "ui", `play-r${rev}-f0-${Math.round(T * (await tl()).settings.fps)}.mp4`);
+    const pP = api.openProject(P), saved = pP.load();
+    const final = join(P, "previews", "ui", playName(pP, saved, 0, Math.round(T * saved.settings.fps), false));
     check("second request joins the running job", a.id === b.id, [a.id, b.id]);
     check("final path absent while rendering", a.status !== "running" || !existsSync(final));
     const uiDir = join(P, "previews", "ui"), parts = () => existsSync(uiDir) ? readdirSync(uiDir).filter((f) => f.includes(".part")) : [];

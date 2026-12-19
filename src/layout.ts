@@ -1,6 +1,7 @@
 // Timeline layout resolution: magnetic tracks, connected clips (attach_to), computed lengths (match_duration, until_end, end_at),
 // free-track draw order, and played-cut mapping for transcription.
-import { pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
+import { drawn } from "./clip-types.ts";
+import { playsFrom, pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { type Anim, EditError, normAnim, parseTime } from "./parse.ts";
 import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track } from "./schema.ts";
@@ -8,6 +9,13 @@ import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimel
 export const clipStart = (c: Clip) => parseTime(c.start ?? 0);
 export const clipDur = (c: Clip) => parseTime(c.duration ?? 0);
 export const clipEnd = (c: Clip) => clipStart(c) + clipDur(c);
+/** The clips whose beats the cut follows: audio or video clips on music-role tracks that are heard (a muted track or a disabled clip is not). */
+export const musicClips = (tl: Timeline): Clip[] => tl.tracks.filter((t) => t.role === "music" && !t.muted).flatMap((t) => t.clips).filter((c) => c.enabled !== false && !!tl.assets[c.asset] && (c.type === "audio" || c.type === "video"));
+/** Where a music clip's source beats (seconds in its file) fall on the timeline: through its start, in-point and speed, only those it plays. */
+export function beatsOnTimeline(c: Clip, source: number[]): number[] {
+  const cin = parseTime(c.in ?? 0), sp = Number(c.speed ?? 1) || 1, s = clipStart(c), e = clipEnd(c);
+  return source.map((x) => s + (x - cin) / sp).filter((t) => t >= s - 1e-6 && t <= e + 1e-6);
+}
 export const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
 /** The transition into `c`, its length defaulted (TRANSITION_SECONDS), or null. */
 export const transitionOf = (c: Clip | undefined): Anim | null => (c ? normAnim(c.transition, TRANSITION_SECONDS) : null);
@@ -164,6 +172,17 @@ export function unfollow(clips: Iterable<Clip>, gone: (id: string) => boolean): 
 /** pair.ts with resolved clip times */
 export const PAIR = pairOps<Clip>(clipStart, clipDur);
 
+/** Draw order and actual transition edges of a resolved track. Resources belong to the consumer. */
+export function* visualPlan(tr: Track, skipText = false) {
+  if (tr.hidden || tr.kind === "audio") return;
+  const at = skipText ? { ...PAIR, drawn: (c: Clip) => drawn(c, true) } : PAIR;
+  for (const [i, clip] of tr.clips.entries()) {
+    if (!at.drawn(clip)) continue;
+    const prev = clip.transition ? playsFrom(tr, i, at) : null;
+    yield { clip, start: clipStart(clip), duration: clipDur(clip), prev: prev && at.drawn(prev) ? prev : null } as const;
+  }
+}
+
 export function reposition(tr: Track, c: Clip) {
   if (tr.magnetic) return;
   const i = tr.clips.indexOf(c), s = clipStart(c), prev = tr.clips[i - 1], next = tr.clips[i + 1];
@@ -206,9 +225,9 @@ export const emptyTimeline = (what: string) => new EditError(`the timeline is em
 export const outsideTimeline = (tl: Timeline, T: number, message: string, name: string) => new EditError(message, "bad_value",
   `a frame is one point in time: use 0 <= ${name} < ${+T.toFixed(3)} (the duration); the last frame starts at ${+Math.max(0, T - 1 / tl.settings.fps).toFixed(3)}`);
 
-/** The time of a single frame (a preview, scopes or a still): 0 <= t < duration. `name` is the argument the caller gave it as. */
-export function frameTime(tl: Timeline, t: number | string, name: string) {
-  const tt = parseTime(t), T = totalDuration(resolve(clone(tl)));
+/** The time of a single frame (a preview, scopes or a still): 0 <= t < duration. `name` is the argument the caller gave it as; `T`: the duration, when the caller knows it for this timeline. */
+export function frameTime(tl: Timeline, t: number | string, name: string, T = totalDuration(resolve(clone(tl)))) {
+  const tt = parseTime(t);
   if (!(T > 0)) throw emptyTimeline("there is no frame to show");
   if (!(tt >= 0 && tt < T)) throw outsideTimeline(tl, T, `${name} ${tt}s is outside the timeline`, name);
   return tt;
