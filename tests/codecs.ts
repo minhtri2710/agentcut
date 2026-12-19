@@ -1630,8 +1630,10 @@ console.log("an interactive read of a large source reads its proxy once it is bu
       row.transfer === "smpte2084" && row.pqKey !== null && row.hlgKey !== null && row.pqKey !== row.hlgKey && row.exactKey === null && row.diff < 4, row);
   }
   {
+    // Set tags before encoding: a bitstream filter alone leaves the MOV without a colr atom for FFmpeg 8 to probe.
+    const prores = (file: string, trc: string) => ff("-f", "lavfi", "-i", `testsrc2=s=1920x1080:r=30:d=0.5,format=yuv422p10le,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=${trc}`, "-c:v", "prores_ks", "-profile:v", "3", file);
     const pr = join(m, "hd-hlg.mov");
-    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=0.5,format=yuv422p10le", "-c:v", "prores_ks", "-profile:v", "3", "-bsf:v", "prores_metadata=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc", pr);
+    prores(pr, "arib-std-b67");
     const f = await api.probe(pr);
     if ((await keyOf(pr, { interactive: true })) === null) await proxyBuilding();
     const key = await keyOf(pr, { interactive: true });
@@ -1639,7 +1641,7 @@ console.log("an interactive read of a large source reads its proxy once it is bu
     check("  a 1080p HLG ProRes reads its BT.709 proxy as SDR (mean difference to the exact read under 4 of 255); the exact read opens none",
       row.codec === "prores" && row.transfer === "arib-std-b67" && row.primaries === "bt2020" && row.tags === BT709 && row.exactKey === null && row.diff < 4, row);
     const wide = join(m, "hd-wide.mov");
-    ff("-i", pr, "-c", "copy", "-color_trc", "bt709", "-bsf:v", "prores_metadata=color_trc=bt709", wide);
+    prores(wide, "bt709");
     const wf = await api.probe(wide), wideKey = await keyOf(wide, { interactive: true }), building = proxyBuilding();
     await building;
     check("  a 1080p ProRes with BT.2020 primaries but SDR transfer uses no LUT: no proxy used or built",
