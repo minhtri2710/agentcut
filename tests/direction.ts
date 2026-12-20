@@ -179,6 +179,19 @@ console.log("detached sound and a sound that outlasts the picture");
   const t = (await api.info(dp, "json")).timeline as any, pic = one(t, "v1"), snd = clips(t).find((c: any) => c.type === "audio" && c.attach_to === "v1");
   check("a shot retimed onto the beats takes its detached sound with it: same in-point and length", /cuts on every/.test(r.results[0].beats) && snd && Math.abs(snd.duration - pic.duration) < 1e-6 && Math.abs((snd.in ?? 0) - (pic.in ?? 0)) < 1e-6,
     { beats: r.results[0].beats, pic: [pic.in, pic.duration], snd: snd && [snd.in, snd.duration] });
+  // Detach only after snapping: the source starts at zero, with no stored in-point.
+  const repeat = join(tmp, "repeat"), playful = { op: "apply_direction", name: "playful" };
+  api.create(repeat, { preset: "square" });
+  await applyLatest(repeat, [...["v1", "v2"].map((id) => ({ op: "add_clip", track: "main", src: join(dm, "v.mp4"), duration: 1.55, id })),
+    { op: "add_clip", track: "music", src: join(dm, "m.wav"), duration: 15, id: "bed" }, playful, { op: "detach_audio", id: "v1" }]);
+  const dialogue = async () => (await api.info(repeat, "json")).timeline.tracks.find((tr: any) => tr.id === "dialogue").clips;
+  for (const mode of ["protected", "locked", "split"]) {
+    if (mode === "locked") await applyLatest(repeat, [{ op: "update_track", id: "dialogue", set: { locked: true } }]);
+    if (mode === "split") await applyLatest(repeat, [{ op: "update_track", id: "dialogue", set: { locked: false } }, { op: "split_clip", id: (await dialogue())[0].id, at: 0.4 }]);
+    const before = await dialogue(), scope = mode === "protected" ? { tracks: ["dialogue"] } : undefined;
+    const result = await api.apply(repeat, [playful], { revision: (await api.info(repeat)).revision, scope }).catch((e: any) => e);
+    check("  reapplying playful leaves " + mode + " dialogue untouched", result.ok && before.length === (mode === "split" ? 2 : 1) && JSON.stringify(before) === JSON.stringify(await dialogue()), result.code);
+  }
   const tp = join(tmp, "tail"), tm = join(tp, "media");
   api.create(tp, { preset: "square" });
   ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2", "-f", "lavfi", "-i", "sine=d=5", "-pix_fmt", "yuv420p", join(tm, "v.mp4"));
@@ -216,15 +229,39 @@ console.log("beats with length rules on the storyline");
   await applyLatest(b, [{ op: "apply_direction", name: "playful" }]);
   { const t = await state(b), pic = one(t, "q2"), snd = clips(t).find((c: any) => c.type === "audio" && c.attach_to === "q2");
     check("  a stretched shot's detached sound keeps its picture's length after the beats", !!snd && Math.abs(snd.duration - (pic.duration ?? NaN)) < 1e-6 && Math.abs((snd.in ?? 0) - (pic.in ?? 0)) < 1e-6, { pic: [pic.in, pic.duration, pic.until_end], snd: snd && [snd.in, snd.duration] }); }
+  for (const [first, lead] of [[1.55, 0], [1.55, 0.3], [2.2, 0]]) {
+    const q = proj("stretch-" + first + "-" + lead);
+    await applyLatest(q, media(q));
+    await applyLatest(q, [{ op: "add_clip", track: "main", asset: "v", duration: first, id: "q1" }, { op: "add_clip", track: "main", asset: "v", in: 2, until_end: true, id: "q2" },
+      { op: "add_clip", track: "main", asset: "v", in: 4, duration: 1.55, id: "q3" }, { op: "add_clip", track: "music", asset: "m", duration: 4, id: "bed" },
+      lead ? { op: "j_cut", id: "q2", seconds: lead } : { op: "detach_audio", id: "q2" }]);
+    const r = await applyLatest(q, [{ op: "apply_direction", name: "playful" }]);
+    const t = await state(q), pic = one(t, "q2"), snd = clips(t).find((x: any) => x.attach_to === "q2");
+    check("  new transition after " + first + " s: stretched picture and sound keep their " + lead + " s lead through snapping",
+      /cuts on every/.test(r.results[0].beats) && !!snd && snd.offset === -lead && Math.abs(snd.duration - pic.duration - lead) < 1e-6 && Math.abs(snd.in - pic.in + lead) < 1e-6,
+      { pic: [pic.in, pic.duration], snd: snd && [snd.in, snd.duration, snd.offset] });
+  }
   // a shot whose length follows another shot is left to follow it
   const c = proj("rules-c");
   await applyLatest(c, media(c));
   await applyLatest(c, [...["k1", "k2", "k3"].map((id, i) => ({ op: "add_clip", track: "main", asset: "v", in: i * 2, duration: 1.55, id })), { op: "add_clip", track: "music", asset: "m", at: 0, duration: 6, id: "bed" }]);
-  await applyLatest(c, [{ op: "update_clip", id: "k1", set: { match_duration: "k2" } }]);
+  await applyLatest(c, [{ op: "update_clip", id: "k1", set: { match_duration: "k2" } }, { op: "detach_audio", id: "k1" }]);
   const mk = await api.apply(c, [{ op: "apply_direction", name: "playful" }], { revision: (await api.info(c)).revision }).then((x: any) => x, (e: any) => e);
   const kt = await state(c);
   check("  a shot whose length follows another (match_duration) is not trimmed by the beats: the direction applies and it still follows", mk.ok && one(kt, "k1").match_duration === "k2" && Math.abs(one(kt, "k1").duration - one(kt, "k2").duration) < 1e-6,
     { code: mk.code, message: mk.message, k1: one(kt, "k1"), k2: one(kt, "k2") });
+  const sound = clips(kt).find((x: any) => x.attach_to === "k1");
+  check("  detached sound follows the computed shot", !!sound && sound.duration === one(kt, "k1").duration && sound.in === one(kt, "k1").in, { sound, picture: one(kt, "k1").duration });
+  check("  a computed cut is not a shortage of beats", mk.ok && /k1/.test(mk.results[0].beats) && !/beats end/.test(mk.results[0].beats), mk.results?.[0].beats);
+  // A duration can also follow the sound itself, outside the chosen shots.
+  await applyLatest(c, [{ op: "remove_clip", id: "bed" }, { op: "update_clip", id: "k3", set: { match_duration: sound.id } }, { op: "detach_audio", id: "k3" }]);
+  await applyLatest(c, [{ op: "apply_direction", name: "tender", ids: ["k2"] }]);
+  const chain = await state(c), last = clips(chain).find((x: any) => x.attach_to === "k3");
+  check("  a trim propagates through picture and sound followers outside the selection", last.duration === one(chain, "k2").duration && last.duration === one(chain, "k3").duration && last.duration > 3, last);
+  await applyLatest(c, [{ op: "update_clip", id: sound.id, set: { duration: 0.5 } }, { op: "update_clip", id: "k3", set: { match_duration: "k2" } }, { op: "update_clip", id: last.id, set: { match_duration: sound.id } }]);
+  const skipped = await applyLatest(c, [{ op: "apply_direction", name: "playful", ids: ["k2"] }]);
+  check("  reports and preserves a detached sound that would become empty", skipped.results[0].warnings?.some((w: string) => w.includes(sound.id)) && one(await state(c), sound.id).duration === 0.5, skipped.results[0]);
+  check("  reports computed sound it cannot trim and keeps the rule", skipped.results[0].warnings?.some((w: string) => w.includes(last.id)) && one(await state(c), last.id).match_duration === sound.id, skipped.results[0]);
 }
 
 console.log("no catalog, no bed, a subset");

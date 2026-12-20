@@ -1,8 +1,7 @@
-// apply_direction: one named creative direction (directions.ts) written onto the timeline as ordinary edits. Every change goes through the op that owns it
-// (trim_clip, update_clip, add_transition, update_track, snap_to_beats), so detached audio, attached titles and the rules of each op hold, ids stay and the batch is one undo step.
+// apply_direction writes ordinary edits onto the timeline, keeping ids and one undo step.
 import { bestWindow, readCatalog } from "./catalog.ts";
 import * as AN from "./analyze.ts";
-import { beatsOnTimeline, type Clip, clipDur, clipStart, type Dict, EditError, musicClips, parseTime, resolve, sourceLen, suggest, TEXTY, type Timeline } from "./model.ts";
+import { beatsOnTimeline, type Clip, clipDur, clipStart, computedDuration, type Dict, EditError, lengthRuled, linkedAudio, musicClips, parseTime, resolve, round6, soleAudio, sourceLen, suggest, TEXTY, type Timeline } from "./model.ts";
 import { DIRECTIONS, SHOT_PATTERN } from "./directions.ts";
 import { own } from "./own.ts";
 import { placed } from "./presets.ts";
@@ -25,6 +24,55 @@ function titleNeed(tl: { tracks: { clips: Clip[] }[] }, shot: Clip): number {
   return Math.ceil(need * 1000 - 1e-6) / 1000; // up to the millisecond: review compares the exact reading time
 }
 
+// Picture edits never touch audio. Measure before even the first trim: adding a transition can change an until_end shot,
+// and a shot outside the selection can follow one inside it. Keep offsets (including J/L cuts) and both speeds untouched.
+function detachedSound(tl: Timeline, clips: Clip[]) {
+  resolve(tl);
+  const pairs = clips.flatMap((picture) => {
+    const pieces = linkedAudio(tl, picture);
+    if (!pieces.length) return [];
+    const audio = pieces.length === 1 ? pieces[0][1] : undefined;
+    const sound = audio && { audio, from: parseTime(audio.in ?? 0), length: clipDur(audio), original: audio.duration,
+      ratio: (Number(audio.speed ?? 1) || 1) / (Number(picture.speed ?? 1) || 1) };
+    return [{ picture, from: parseTime(picture.in ?? 0), length: clipDur(picture), sound }];
+  });
+  return () => {
+    // An audio duration can itself drive another picture's match_duration or the timeline end. Propagate one link
+    // per pass, always from the original pair, and refuse a circular dependency rather than save drift.
+    for (let pass = 0; pass <= pairs.length; pass++) {
+      resolve(tl);
+      const warnings: string[] = [];
+      let changed = false;
+      const split: Clip[] = [];
+      for (const { picture, from, length, sound } of pairs) {
+        const shift = parseTime(picture.in ?? 0) - from, delta = clipDur(picture) - length;
+        if (picture.reverse) {
+          if (shift || delta) warnings.push("detached audio of reversed shot '" + picture.id + "' was not trimmed; trim it yourself");
+          continue;
+        }
+        if (!sound) { if (shift || delta) split.push(picture); continue; }
+        const { audio } = sound, start = shift ? round6(sound.from + shift * sound.ratio) : sound.from;
+        const duration = delta ? round6(sound.length + delta) : sound.length;
+        if (start === parseTime(audio.in ?? 0) && duration === clipDur(audio)) continue;
+        if (lengthRuled(audio)) {
+          if (shift || delta) warnings.push("detached audio '" + audio.id + "' was not trimmed (its length is computed); trim it yourself");
+          continue;
+        }
+        const empty = duration <= 0.04 || start < 0;
+        if (empty) warnings.push("detached audio '" + audio.id + "' was not trimmed (it would become empty); trim it yourself");
+        const target = empty || !delta ? sound.original : duration;
+        if (audio.duration !== target) { audio.duration = target; changed = true; }
+        if (!empty && start !== parseTime(audio.in ?? 0)) audio.in = start;
+      }
+      if (!changed) {
+        if (split.length) soleAudio(tl, split[0], "apply_direction"); // same refusal as trim_clip, only for a net change
+        return warnings;
+      }
+    }
+    throw new EditError("detached audio and picture lengths depend on each other", "computed_duration", "give the shots their own lengths before applying a direction");
+  };
+}
+
 export function registerDirectionOps(h: OpHelpers) {
   h.op("apply_direction", "Give the cut a creative direction: " + Object.entries(DIRECTIONS).map(([k, d]) => k + " (" + d.doc + ")").join("; ") + ". Rewrites the fields of the clips already there (nothing is added, ids stay): " +
     "shot lengths (a shot outside the direction's range keeps its best-measured window from the moment catalog when indexed, else its head), look, motion, transitions, title and caption presets, music gain and ducking, " +
@@ -37,6 +85,7 @@ export function registerDirectionOps(h: OpHelpers) {
       if (a.ids !== undefined && (!Array.isArray(a.ids) || !a.ids.every((x: unknown) => typeof x === "string"))) throw new EditError("ids must be a list of clip ids", "bad_value");
       const want = a.ids ? new Set<string>(a.ids) : null;
       if (want) for (const id of want) if (!main.clips.some((c) => c.id === id)) throw new EditError("'" + id + "' is not a clip of '" + main.id + "'", "not_found", "shots on the primary storyline: " + main.clips.map((c) => c.id).join(", "));
+      const syncSound = detachedSound(tl, main.clips);
       const shots = main.clips.filter((c) => c.enabled !== false && (c.type === "video" || c.type === "image"));
       const chosen = shots.filter((c) => !want || want.has(c.id)), rows: Dict[] = [], unindexed = new Set<string>();
       const [lo, hi] = d.shot;
@@ -54,12 +103,12 @@ export function registerDirectionOps(h: OpHelpers) {
           if (c.type === "image") { await h.call("update_clip", p, tl, { id: c.id, set: { duration: target } }); row.length = "set " + target + " s (a still)"; }
           else if (target >= cur) {
             const room = asset?.duration ? (Number(sourceLen(asset, c.type)) - parseTime(c.in ?? 0)) / sp : target, to = r3(Math.min(target, room));
-            if (to > cur + 1e-6) { await h.call("trim_clip", p, tl, { id: c.id, duration: to }); row.length = "held to " + to + " s" + (to < target ? " (the source ends)" : ""); } else row.length = "kept: the source ends at " + r3(cur) + " s";
+            if (to > cur + 1e-6) { await h.call("update_clip", p, tl, { id: c.id, set: { duration: to } }); row.length = "held to " + to + " s" + (to < target ? " (the source ends)" : ""); } else row.length = "kept: the source ends at " + r3(cur) + " s";
           } else {
             const cat = asset?.kind === "video" ? readCatalog(p.root, p.abs(asset.path)) : null, from = parseTime(c.in ?? 0);
             const at = cat ? bestWindow(cat, from, from + cur * sp, target * sp) : null;
             if (!cat) unindexed.add(c.asset);
-            await h.call("trim_clip", p, tl, { id: c.id, in: at ?? from, duration: target });
+            await h.call("update_clip", p, tl, { id: c.id, set: { in: round6(at ?? from), duration: target } });
             row.length = "cut to " + target + " s" + (at !== null ? ", the best-measured window at source " + at + " s" : " from its start (not indexed: index_moments to choose the window)");
             if (at !== null) row.window = at;
           }
@@ -98,7 +147,6 @@ export function registerDirectionOps(h: OpHelpers) {
         beats = "not snapped";
         for (const every of [1, 2, 4, 8].map((m) => m * d.beats)) {
           let used = 0, expected = 0, failed = "";
-          const retimed = new Set<string>();
           const left: string[] = [];
           for (const run of runs) {
             resolve(tl);
@@ -108,21 +156,15 @@ export function registerDirectionOps(h: OpHelpers) {
             if (origin > 1e-6) rel.unshift(0);
             let snap: Dict;
             try { snap = await h.call("snap_to_beats", p, tl, { track: main.id, beats: rel, every, from: run[0].id, to: (next ?? run[run.length - 1]).id }); } catch (e) { if (!(e instanceof EditError)) throw e; failed = e.message; break; }
-            for (const x of (snap.retimed as { id: string }[] | undefined) ?? []) retimed.add(x.id);
-            used += Number(snap.beats_used); expected += run.length - (next ? 0 : 1); left.push(...((snap.kept_computed as string[] | undefined) ?? []));
+            used += Number(snap.beats_used);
+            for (const c of next ? run : run.slice(0, -1)) {
+              if (computedDuration(c)) left.push(c.id); else expected++;
+            }
           }
           if (failed) { for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: " + failed; break; }
           // a spacing is refused when a title would be too short to read, or a shot would be held past the end of its file (the picture would freeze: validation only warns)
           const short = chosen.filter((c) => clipDur(c) < titleNeed(tl, c) - 1e-6), over = chosen.filter((c) => overrun(tl, c) > 0.05);
           if (!short.length && !over.length) {
-            // snap_to_beats chose the lengths of the shots it retimed; trim_clip applies them, so each shot's detached sound follows its picture (a split edit keeps
-            // its offset). The others (not chosen, or computed) are left to their rules. First each retimed shot is fixed at its length as it was, while its sound
-            // still matches it, so a length that follows the timeline's end does not move under the trims before it
-            const snapped = main.clips.filter((c) => retimed.has(c.id)).map((c) => [c, c.duration] as const);
-            for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; }
-            resolve(tl);
-            for (const [c] of snapped) await h.call("trim_clip", p, tl, { id: c.id, duration: clipDur(c) });
-            for (const [c, dur] of snapped) if (dur !== c.duration) await h.call("trim_clip", p, tl, { id: c.id, duration: dur });
             beats = "cuts on every " + every + " beat(s) of " + bed.map((c) => c.id).join(", ") + (every > d.beats ? " (wider than the direction's " + d.beats + ": a title needs time to be read)" : "")
               + (left.length ? "; off the beat, their length is computed: " + left.join(", ") : "")
               + (used < expected ? "; the bed's beats end after " + used + " cut(s): the last " + (expected - used) + " shot(s) keep their lengths, off the beat" : "");
@@ -135,7 +177,8 @@ export function registerDirectionOps(h: OpHelpers) {
           beats = "not snapped: at every " + tried.join("; ") + " a title would be too short to read";
         }
       }
-      return { direction: a.name, shots: rows, titles: texts, music: music.map((t) => t.id), beats, ...(unindexed.size && { unindexed: [...unindexed], hint: "index_moments first to cut each shot to its best-measured window" }) };
+      const warnings = syncSound();
+      return { direction: a.name, shots: rows, titles: texts, music: music.map((t) => t.id), beats, ...(warnings.length && { warnings }), ...(unindexed.size && { unindexed: [...unindexed], hint: "index_moments first to cut each shot to its best-measured window" }) };
     });
 }
 
