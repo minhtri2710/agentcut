@@ -78,7 +78,7 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
     const view = [...(matrix ? [`setparams=colorspace=${matrix}`] : []), `scale=${w}:${h}:flags=area`,
       ...(convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : []), "format=gray"].join(",");
     graph.push(still ? `${pick}${view}[v]`
-      : `${pick}${view},split[c][s];[c]scdet=threshold=${CUT_SCORE},nullsink;[s]fps=fps=${1 / STEP}:start_time=${Number(a.container_start ?? 0)}[v]`);
+      : `${pick}${view},split[c][s];[c]scdet=threshold=${CUT_SCORE},nullsink;[s]fps=fps=${1 / STEP}:start_time=0[v]`);
   }
   // the first audio stream (an extra one, e.g. Apple's spatial APAC track, is what the editor does not play either): the samples as stored, every channel, for
   // clipping and loudness; mono at RATE for the level every ENV seconds and the spectrum every STEP
@@ -95,7 +95,7 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
   const s: Samples = { luma: [], contrast: [], sharp: [], motion: [], hash: [] }, cuts: [number, number][] = [], tail: string[] = [];
   const env: number[] = [], envPeak: number[] = [], centroid: number[] = [], flatness: number[] = [], native: number[] = [], at = new Map<string, number>();
   let lufs: number | null = null;
-  const n = w * h, start0 = Number(a.container_start ?? 0);
+  const n = w * h; // ffmpeg starts the decoded clock at 0 (the container start is already taken off), so every time here is in media seconds
   let pend: Buffer = Buffer.alloc(0), prev: Uint8Array | null = null, line = "";
   ch.stdout!.on("data", (d: Buffer) => {
     pend = pend.length ? Buffer.concat([pend, d]) : d;
@@ -110,10 +110,10 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
     line = lines.pop()!;
     for (const l of lines) {
       let m;
-      if ((m = /lavfi\.scd\.score: ([\d.]+), lavfi\.scd\.time: ([\d.]+)/.exec(l))) cuts.push([r3(+m[2] - start0), r3(+m[1])]); // media seconds count from the container start
+      if ((m = /lavfi\.scd\.score: ([\d.]+), lavfi\.scd\.time: ([\d.]+)/.exec(l))) cuts.push([r3(+m[2]), r3(+m[1])]);
       else if ((m = /^\[(Parsed_ametadata_\d+) @ \S+\] frame:\d+\s+pts:\S+\s+pts_time:(\S+)/.exec(l))) at.set(m[1], Number(m[2]));
       else if ((m = /^\[(Parsed_ametadata_\d+) @ \S+\] lavfi\.astats\.Overall\.(Max|Min)_level=(\S+)/.exec(l))) {
-        const q = Math.max(0, Math.floor(((at.get(m[1]) ?? 0) - start0) / STEP + 1e-6)), v = Math.abs(Number(m[3]));
+        const q = Math.max(0, Math.floor((at.get(m[1]) ?? 0) / STEP + 1e-6)), v = Math.abs(Number(m[3]));
         while (native.length <= q) native.push(0);
         if (v > native[q]) native[q] = v;
       }

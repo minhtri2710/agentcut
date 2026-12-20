@@ -96,6 +96,17 @@ for (let i = 0; i < 100; i++) { const s = performance.now(); api.moments.find(P,
 lat.sort((x, y) => x - y);
 check(`a search reads no media: p50 ${lat[50].toFixed(2)} ms, p95 ${lat[95].toFixed(2)} ms (n=100) under 20 ms`, lat[95] < 20, lat.slice(90));
 
+console.log("a container that starts late");
+{
+  // an MPEG-TS whose timestamps start at 5 s: the moments are in media seconds from its first frame, like every other read of the file
+  ff("-f", "lavfi", "-i", `testsrc2=${S}:duration=1.5`, "-f", "lavfi", "-i", `color=c=0xc02020:${S}:d=1.5`, "-filter_complex", "[0][1]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]",
+    "-output_ts_offset", "5", "-c:v", "mpeg2video", "-q:v", "2", join(M, "late.ts"));
+  await applyLatest(P, [{ op: "import_media", path: join(M, "late.ts"), id: "late" }]);
+  const late = api.openProject(P).load().assets.late as any, r = await api.moments.index(P, { assets: ["late"] }), L = of("late");
+  check("a file whose container starts late (" + late.container_start + " s) is indexed from its first frame: its shots start at 0 and at its cut (1.5 s)", late.container_start > 4 && JSON.stringify(r.indexed) === '["late"]'
+    && L.length === 2 && Math.abs(L[0].start) < 1e-6 && Math.abs(L[1].start - 1.5) <= 1 / 24 + 1e-3, { r, shots: L.map((m: any) => [m.start, m.end]) });
+}
+
 console.log("cli");
 const cli = runCli(["-p", P, "moments", "find", "chó", "--limit", "3"], { author: "cli" });
 check("CLI moments find searches the catalog", cli.status === 0 && cli.json.ok && cli.json.results[0]?.asset === "a", cli.json);

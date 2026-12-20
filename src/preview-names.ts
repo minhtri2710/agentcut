@@ -86,6 +86,6 @@ export const chatFrameStale = (name: string, revision: number) => Number(/^frame
 export const UI_PREVIEWS = (root: string) => join(root, "previews", "ui");
 
 /** What a moment catalog holds and how it is measured: part of its name, so a catalog made by other rules is never read. */
-export const CATALOG_VERSION = 1;
+export const CATALOG_VERSION = 2; // 2: a file whose container starts late is measured from its first frame
 /** The moment catalog of the file at `abs` (as it is now) in .agentcut/cache: a file replaced in place is another name. */
 export const catalogName = (abs: string) => "moments-" + createHash("sha1").update(`${abs}|${fileStamp(abs)}|${CATALOG_VERSION}|${STEP}|${ENV}`).digest("hex").slice(0, 20) + ".json";
