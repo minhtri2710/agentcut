@@ -17,8 +17,7 @@ import {
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords, WORD_POP } from "./captions.ts";
 import { revealIssues } from "./schema.ts";
-import { sheetFrameIndex } from "./sheet.ts";
-export { planSheet } from "./sheet.ts";
+import { sheetCoverage, sheetFrameIndex } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
 
 setCanvas(Skia);
@@ -176,6 +175,44 @@ export class Layer {
     return this.style;
   }
 
+  /** Geometry for region and sheet queries. Read fitted media dimensions, never decode a candidate frame. */
+  boundsFrame(tl: number, m: A.Mods): Frame | null {
+    const c = this.c;
+    switch (this.type) {
+      case "video": case "image": {
+        if (c.fit === "blur") return this.scaledBox();
+        const [w, h] = this.media().view;
+        return { w, h };
+      }
+      case "lottie": return this.scaledBox();
+      case "compound": {
+        const ch = this.sub();
+        return ch.live(this.subT(tl)).length ? { w: ch.W, h: ch.H } : null;
+      }
+      case "color": return this.colorSize();
+      case "shape": {
+        const { width, height } = this.shapeSize();
+        return { w: width, h: height };
+      }
+      case "text": {
+        const st = this.textStyle();
+        const text = String(c.text ?? "");
+        const mw = this.wrapWidth(text, 0);
+        const n = [...(st.uppercase ? text.toUpperCase() : text)].length;
+        if (c.reveal) return this.revealFrame(tl, text, st);
+        const vc = m.chars === null ? null : Math.floor(m.chars * n + 1e-6);
+        const nw = splitWords(text).length;
+        const vw = m.words === null ? null : Math.ceil(m.words * nw - 1e-6);
+        const cv = this.cache.getOr(`t${vc}|${vw}`, () => renderText(text, st, mw, { visibleChars: vc, visibleWords: vw }));
+        return { canvas: cv, w: cv.width, h: cv.height };
+      }
+      case "captions": { const cv = this.captionFrame(tl, m); return cv ? { canvas: cv, w: cv.width, h: cv.height } : null; }
+    }
+    return null;
+  }
+
+  private scaledBox() { return { w: Math.round(this.box[0] * this.q), h: Math.round(this.box[1] * this.q) }; }
+
   async frame(tl: number, m: A.Mods): Promise<Frame | null> {
     const c = this.c, r = this.r;
     switch (this.type) {
@@ -197,8 +234,7 @@ export class Layer {
       }
       case "lottie": {
         this.lottie ??= LottieAnimation.loadFromFile(this.asset!.path);
-        const an = this.lottie;
-        const bw = Math.round(this.box[0] * this.q), bh = Math.round(this.box[1] * this.q);
+        const an = this.lottie, { w: bw, h: bh } = this.scaledBox();
         const cv = (this.canvasBuf ??= createCanvas(bw, bh));
         const ctx = cv.getContext("2d");
         ctx.clearRect(0, 0, bw, bh);
@@ -209,19 +245,7 @@ export class Layer {
         an.render(ctx as any, { x: (bw - an.width * s) / 2, y: (bh - an.height * s) / 2, width: an.width * s, height: an.height * s });
         return { canvas: cv, w: bw, h: bh };
       }
-      case "text": {
-        const st = this.textStyle();
-        const text = String(c.text ?? "");
-        const mw = this.wrapWidth(text, 0);
-        const n = [...(st.uppercase ? text.toUpperCase() : text)].length;
-        if (c.reveal) return this.revealFrame(tl, text, st);
-        const vc = m.chars === null ? null : Math.floor(m.chars * n + 1e-6);
-        const nw = splitWords(text).length;
-        const vw = m.words === null ? null : Math.ceil(m.words * nw - 1e-6);
-        const cv = this.cache.getOr(`t${vc}|${vw}`, () => renderText(text, st, mw, { visibleChars: vc, visibleWords: vw }));
-        return { canvas: cv, w: cv.width, h: cv.height };
-      }
-      case "captions": { const cv = this.captionFrame(tl, m); return cv ? { canvas: cv, w: cv.width, h: cv.height } : null; }
+      case "text": case "captions": return this.boundsFrame(tl, m);
       case "shape": { const cv = this.cache.getOr("shape", () => this.drawShape()); return { canvas: cv, w: cv.width, h: cv.height }; }
       case "color": { const cv = this.cache.getOr("color", () => this.drawColor()); return { canvas: cv, w: cv.width, h: cv.height }; }
       case "compound": { // the child's canvas is reused every frame: never static/mutable, so effects copy it
@@ -246,7 +270,7 @@ export class Layer {
 
   /** fit "blur": the contained frame + a tiny blurred cover copy that draw() stretches underneath (no full-res temp). */
   private blurFill(buf: Buffer, w: number, h: number, fresh = false): Frame {
-    const bw = Math.round(this.box[0] * this.q), bh = Math.round(this.box[1] * this.q);
+    const { w: bw, h: bh } = this.scaledBox();
     const fg = fresh ? createCanvas(w, h) : (this.canvasBuf ??= createCanvas(w, h));
     fg.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf.buffer, buf.byteOffset, w * h * 4), w, h), 0, 0);
     const tw = Math.max(8, Math.round(bw / 16)), th = Math.max(8, Math.round(bh / 16));
@@ -298,12 +322,17 @@ export class Layer {
     return this.cache.getOr(`k${cur}|${active}`, () => renderText(text, st, mw, { activeWord: active, highlightColor: c.highlight_color ?? "#FFD60A", highlightBg: c.highlight_bg }));
   }
 
-  private drawShape(): Canvas {
+  private shapeSize() {
     const c = this.c, r = this.r, k = r.k;
     const size = c.size ?? [200, 200];
     const w = Math.max(1, Math.round(parseLen(size[0], r.W0) * k)), h = Math.max(1, Math.round(parseLen(size[1], r.H0) * k));
     const sw = c.stroke ? Number(c.stroke.width ?? 0) * k : 0;
-    const cv = createCanvas(Math.ceil(w + 2 * sw), Math.ceil(h + 2 * sw));
+    return { w, h, sw, width: Math.ceil(w + 2 * sw), height: Math.ceil(h + 2 * sw) };
+  }
+
+  private drawShape(): Canvas {
+    const c = this.c, k = this.r.k, { w, h, sw, width, height } = this.shapeSize();
+    const cv = createCanvas(width, height);
     const ctx = cv.getContext("2d");
     const shape: Shape = c.shape ?? "rect";
     if (shape === "arrow") {
@@ -318,9 +347,14 @@ export class Layer {
     return cv;
   }
 
-  private drawColor(): Canvas {
+  private colorSize() {
     const c = this.c, r = this.r, k = r.k;
     const w = c.size ? Math.round(parseLen(c.size[0], r.W0) * k) : r.W, h = c.size ? Math.round(parseLen(c.size[1], r.H0) * k) : r.H;
+    return { w, h };
+  }
+
+  private drawColor(): Canvas {
+    const c = this.c, { w, h } = this.colorSize();
     const cv = createCanvas(w, h);
     const ctx = cv.getContext("2d");
     ctx.fillStyle = c.gradient ? gradient(ctx, c.gradient, w, h) : css(c.color ?? "black");
@@ -549,15 +583,16 @@ export class Renderer {
   }
 
   /** what animates layer L at timeline time t: its motion, entrance/exit and transitions (in, and out into the next clips), the transition's solid overlay, and its keyframed fields */
-  private mods(L: Layer, t: number) {
+  private mods(L: Layer, t: number, omit?: Layer) {
     const { W, H } = this, c = L.c, tl = t - L.start, m = new A.Mods(), kf = c.keyframes || {};
     const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
     A.motionMods(c, tl, L.dur, m, W, H);
     A.enterExit(c, tl, L.dur, m, W, H);
     let overlay: ReturnType<typeof A.transitionMods> = null;
-    const tr = this.trans(L);
+    const tr = L === omit ? null : this.trans(L);
     if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H);
     for (const N of L.next) {
+      if (N === omit) continue;
       const tn = this.trans(N);
       if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H);
     }
@@ -584,19 +619,38 @@ export class Renderer {
     return [cx, cy, w, h];
   }
 
-  /** The clips drawn at timeline time t whose layout box (as placed, before animation) meets the region [x, y, w, h] (0..1 of the frame), top first:
+  private regionHit(L: Layer, t: number, X0: number, Y0: number, X1: number, Y1: number, omit?: Layer) {
+    const tl = t - L.start, { m, P } = this.mods(L, t, omit), opacity = P("opacity", 1) * m.opacity;
+    if (opacity <= A.OPACITY_EPS) return null;
+    const fr = L.boundsFrame(tl, m);
+    if (!fr) return null;
+    const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180;
+    const hw = fr.w * Math.abs(sx) / 2, hh = fr.h * Math.abs(sy) / 2;
+    if (!(hw > 0 && hh > 0) || !boxMeetsRect(cx, cy, hw, hh, Math.cos(a), Math.sin(a), X0, Y0, X1, Y1)) return null;
+    return { fr, cx, cy, sx, sy, rot, opacity, masks: m.masks };
+  }
+
+  /** Sheet planning owns a separate renderer. Check both transformed boxes; for text, only
+   *  the transparent padding may have entered the frame, so draw it alone and check for ink. */
+  onCanvas(L: Layer, t: number, omit?: Layer) {
+    const hit = this.regionHit(L, t, 0, 0, this.W, this.H, omit);
+    if (!hit) return false;
+    const { fr, cx, cy, sx, sy, rot, opacity, masks } = hit;
+    if (!fr.canvas) return true;
+    this.ctx.clearRect(0, 0, this.W, this.H);
+    this.draw(fr.canvas, L.c, cx, cy, sx, sy, rot, opacity, "normal", 0, masks, L.q);
+    const data = this.canvas.data();
+    for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+    return false;
+  }
+
+  /** The clips drawn at timeline time t whose layout box after animation meets the region [x, y, w, h] (0..1 of the frame), top first:
    *  each with its clip time and, for a video, the source second its picture comes from (render's own mapping: speed or ramp, reverse, freeze, loop). */
   async clipsAt(t: number, region: [number, number, number, number]): Promise<{ id: string; type: string; track: string; clip_t: number; source_t: number | null }[]> {
     const [rx, ry, rw, rh] = region, X0 = rx * this.W, Y0 = ry * this.H, X1 = (rx + rw) * this.W, Y1 = (ry + rh) * this.H, out = [];
     for (const L of this.live(t).reverse()) {
-      // as frame() draws it: animated, rotated, mirrored; not one drawn fully transparent. Its box (not the drawn pixels inside it) is what counts
-      const tl = t - L.start, { m, P } = this.mods(L, t);
-      if (P("opacity", 1) * m.opacity <= A.OPACITY_EPS) continue;
-      const fr = await L.frame(tl, m);
-      if (!fr) continue;
-      const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
-      const hw = ((fr.under ? fr.under.w : fr.w) * Math.abs(sx)) / 2, hh = ((fr.under ? fr.under.h : fr.h) * Math.abs(sy)) / 2;
-      if (!(hw > 0 && hh > 0) || !boxMeetsRect(cx, cy, hw, hh, cos, sin, X0, Y0, X1, Y1)) continue;
+      if (!this.regionHit(L, t, X0, Y0, X1, Y1)) continue;
+      const tl = t - L.start;
       out.push({ id: L.c.id, type: L.type, track: L.track.id, clip_t: +tl.toFixed(3), source_t: L.type === "video" ? +L.sourceAt(tl).toFixed(3) : null });
     }
     return out;
@@ -744,6 +798,13 @@ function labelTile(ctx: SKRSContext2D, t: number) {
   ctx.font = "600 14px Menlo, Consolas, monospace";
   ctx.fillStyle = "rgba(0,0,0,0.75)"; ctx.fillRect(0, 0, ctx.measureText(label).width + 12, 22);
   ctx.fillStyle = "#fff"; ctx.fillText(label, 6, 16);
+}
+
+/** Plan at the scale that draws the frames, before any sheet assembly or draft downsampling. */
+export async function planSheet(tl: Timeline, tileW: number, limit: number, samples?: number[], range?: { start: number; end: number; frames: number; scale?: number }) {
+  const r = new Renderer(tl, range?.scale ?? tileScale(tl, tileW));
+  try { return sheetCoverage(r, limit, samples, range); }
+  finally { await r.close(); }
 }
 
 /** One time-labelled tile per time (same order as `times`). */

@@ -125,7 +125,7 @@ async function expectError(f: () => Promise<unknown>) {
   }
 }
 // One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
-for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30]] as const) {
+for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
   const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";
   const cut = type === "crossfade" ? 15 - 1 / fps : 14.99;
   api.create(dir, { width: W, height: H, fps });
@@ -140,14 +140,16 @@ for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["
   ] : [
     { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
     { op: "add_clip", track: "text", id: "a", at: 0, text: "Hello", font_size: 32, duration: 2 },
-    { op: "add_clip", track: "text", id: "b", at: 2, words: [{ text: "Blue", start: 0.3, end: 1.5 }], font_size: 32, duration: 2 },
-    { op: "add_transition", to: "b", type: "crossfade", duration: 0.5 },
+    { op: "add_clip", track: "text", id: "b", at: 2, font_size: type === "slide-padding" ? 40 : 32, duration: 2,
+      ...(type === "slide-title" || type === "slide-padding" ? { text: "Blue", position: "bottom" } : { words: [{ text: "Blue", start: 0.3, end: 1.5 }] }) },
+    { op: "add_transition", to: "b", type: type === "captions" ? "crossfade" : "slide_up", duration: 0.5 },
   ]);
   const r = await api.sheet(dir), missed = r.uncovered.some((x) => x.id === "b" && x.reason === "transition");
   const credited = r.tiles.filter((x) => x.reason.includes("transition"));
-  // If the default omits the inactive glitch, audit that same instant explicitly too.
-  const sample = !credited.length && !overflow ? await api.sheet(dir, { times: [53 / 30] }) : r;
-  const tile = credited[0] ?? sample.tiles.find((x) => x.t === (overflow ? 14.5 : 53 / 30));
+  // When there is no usable frame, audit the inactive instant explicitly too.
+  const probe = overflow ? 14.5 : type === "slide-caption" || type === "slide-padding" ? 1.8 : 53 / 30;
+  const sample = !credited.length && !overflow ? await api.sheet(dir, { times: [probe] }) : r;
+  const tile = credited[0] ?? sample.tiles.find((x) => x.t === probe);
   if (!tile) throw new Error("missing comparison tile");
   const i = sample.tiles.indexOf(tile);
   const pixels = (image: string) => {
@@ -160,7 +162,7 @@ for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["
   await applyLatest(dir, type === "glitch" ? [
     { op: "update_clip", id: "a", set: { duration: 1.75 } },
     { op: "update_clip", id: "b", set: { transition: null, duration: 1.75 } },
-  ] : [{ op: "update_clip", id: "b", set: { transition: null, ...(overflow ? { start: cut } : {}) } }]);
+  ] : [{ op: "update_clip", id: "b", set: { transition: null, ...(overflow ? { start: cut } : type === "captions" ? {} : { start: 2 }) } }]);
   const control = await api.sheet(dir, { times: sample.times }), changed = !before.equals(pixels(control.image));
   const expectBlend = fps === 24 || type === "captions";
   check(`${type} at ${fps} fps: only a visible transition earns coverage`, expectBlend

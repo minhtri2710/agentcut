@@ -413,9 +413,9 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
     ts = Array.from({ length: n }, (_, i) => millis(T * (i + 0.5) / n));
   }
   const { contactSheet, planSheet } = await renderMod();
-  const draw = drawable(p, tl), plan = planSheet(draw, MAX_SHEET_TILES, ts);
+  const draw = drawable(p, tl), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
-  const png = await contactSheet(draw, plan.times, o.cols ?? 4, o.tileWidth ?? 320, !!o.guides, stillFmt(out));
+  const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
   writeOut(p, out, png);
   return { image: out, duration: T, ...plan };
 }
@@ -608,7 +608,8 @@ export async function render(project: string | undefined, o: {
     const { contactSheet, draftSheet, planSheet } = await renderMod();
     const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
-    const res: M.Dict = await renderVideo(FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
+    const draw = FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl);
+    const res: M.Dict = await renderVideo(draw, p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
       preview: o.preview, onPart: o.onPart,
@@ -641,9 +642,9 @@ export async function render(project: string | undefined, o: {
       try {
         o.signal?.throwIfAborted();
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
-        const draft = !!o.draft && !res.alpha, draw = draft ? p.absolutized(tl) : drawable(p, tl);
+        const draft = !!o.draft && !res.alpha;
         // Draft decoding and the tile map both snap these requests to encoded frame starts.
-        const plan = planSheet(draw, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames });
+        const plan = await planSheet(draw, 300, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames, scale: draft ? scale : undefined });
         const png = draft
           ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
           : await contactSheet(draw, plan.times, 4, 300);

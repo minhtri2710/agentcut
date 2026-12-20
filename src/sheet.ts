@@ -1,8 +1,9 @@
 // Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
 import { animationDuration, Mods, REVEAL_DEFAULTS, transitionMods, transitionProgress } from "./anim.ts";
 import { glitchRng } from "./effects.ts";
-import { captionPages, captionWords, PAGE_POP, pageSpans, WORD_POP } from "./captions.ts";
-import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf, visualPlan } from "./model.ts";
+import { PAGE_POP, WORD_POP } from "./captions.ts";
+import { type Clip, TEXTY, type Track, transitionOf } from "./model.ts";
+import type { Layer, Renderer } from "./render.ts";
 import { transitionSpan } from "./pair.ts";
 import { revealCount } from "./text.ts";
 
@@ -17,9 +18,8 @@ export const sheetFrameIndex = (t: number, start: number, frames: number, fps: n
   Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
 
 /** A captions clip can be active for seconds without any page on screen. */
-function captionWindows(c: Clip) {
-  const words = captionWords(c), pages = captionPages(words, c.max_words);
-  const visible = pageSpans(words, pages), stable: Span[] = [];
+function captionWindows({ c, words, pages, spans: visible }: Layer) {
+  const stable: Span[] = [];
   visible.forEach(([a, b], i) => {
     const pg = pages[i];
     if (c.style === "word") {
@@ -38,27 +38,28 @@ function outside(spans: Span[], blends: Span[]): Span[] {
   return spans;
 }
 
-/** tl has absolute media paths (including .srt). Explicit samples keep their spacing and repeats. */
-export function planSheet(tl: Timeline, limit: number, samples?: number[], range?: { start: number; end: number; frames: number }) {
-  const T = totalDuration(resolve(tl)), fps = tl.settings.fps, start = range?.start ?? 0, end = range?.end ?? T;
+/** Explicit samples keep their spacing and repeats. Group in draw order for stable tile reasons. */
+export function sheetCoverage(r: Renderer, limit: number, samples?: number[], range?: { start: number; end: number; frames: number }) {
+  const { duration: T, fps } = r, start = range?.start ?? 0, end = range?.end ?? T;
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
   const visible = new Map<Clip, Window>(), items: Item[] = [];
-  // As in editorial review, prefer the first visible magnetic track, but skip tracks without shots.
-  // Text has its own coverage on every track; free edits use the first track with pictures.
-  const hasShots = (tr: Track) => {
-    for (const layer of visualPlan(tr, true)) if (layer.start < T) return true;
-    return false;
-  };
-  const main = tl.tracks.find((tr) => tr.magnetic && hasShots(tr)) ?? tl.tracks.find(hasShots);
-  for (const tr of tl.tracks) {
-    const layers = [...visualPlan(tr)], blends = new Map<Clip, Span[]>();
-    for (const { clip, prev, start: a, duration } of layers) {
+  const shots = r.layers.filter((l) => l.start < T && !TEXTY.has(l.type));
+  const main = (shots.find((l) => l.track.magnetic) ?? shots[0])?.track;
+  const tracks = new Map<Track, Layer[]>();
+  for (const layer of r.layers) {
+    if (!tracks.has(layer.track)) tracks.set(layer.track, []);
+    tracks.get(layer.track)!.push(layer);
+  }
+  for (const [tr, layers] of tracks) {
+    const blends = new Map<Clip, Span[]>();
+    for (const layer of layers) {
+      const { c: clip, prev, start: a, dur: duration } = layer;
       const spec = transitionOf(clip);
       if (!prev || !spec) continue;
-      const length = transitionSpan(spec.duration, duration, clipDur(prev)), b = a + length;
+      const length = transitionSpan(spec.duration, duration, prev.dur), b = a + length;
       if (b <= start || a >= end || b <= a) continue;
-      for (const c of [prev, clip]) {
+      for (const c of [prev.c, clip]) {
         if (!blends.has(c)) blends.set(c, []);
         blends.get(c)!.push([a, b]);
       }
@@ -66,22 +67,26 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
       const inProgress = (t: number) => {
         const p = transitionProgress(spec.ease, t - a, length);
         if (p < 0.25 || p > 0.75) return false; // near a boundary even nonzero progress can round to a cut
-        const from = visible.get(prev), to = visible.get(clip);
+        const from = visible.get(prev.c), to = visible.get(clip);
         if (!from || !to || !contains(from, t) || !contains(to, t)) return false;
+        // These effects deliberately hide one side, but do not move either box.
+        const cut = ["glitch", "dip_black", "dip_white", "flash"].includes(spec.type) ? layer : undefined;
+        if (!r.onCanvas(layer, t, cut) || !r.onCanvas(prev, t, cut)) return false;
         if (spec.type !== "glitch") return true;
         // Only one side is drawn. Use its local clock and the intensity assigned by the renderer.
         const incoming = new Mods(), outgoing = new Mods();
-        transitionMods(spec.type, p, incoming, outgoing, tl.settings.width, tl.settings.height);
+        transitionMods(spec.type, p, incoming, outgoing, r.W, r.H);
         const [side, mods] = incoming.opacity ? [to, incoming] : [from, outgoing];
         return !!glitchRng(t - side.origin, fps, mods.fx[0].p);
       };
       items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], inProgress });
     }
-    for (const { clip: c, start: s, duration: d } of layers) {
+    for (const layer of layers) {
+      const { c, start: s, dur: d } = layer;
       const e = s + d, id = c.id;
       if (e <= start || s >= end) continue;
       // Like Layer.captionFrame, subtract the clip start before comparing a word or page boundary.
-      const captions = c.type === "captions" ? captionWindows(c) : undefined;
+      const captions = c.type === "captions" ? captionWindows(layer) : undefined;
       visible.set(c, { id, origin: s, spans: captions ? captions.visible.map(([a, b]) => [a, Math.min(d - EPS, b)]) : [[-EPS, d - EPS]] });
       const text = TEXTY.has(c.type);
       if (!text && tr !== main) continue;
@@ -90,8 +95,8 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
         a = Math.max(a, animationDuration(c, "enter", d));
         b = Math.min(b, d - animationDuration(c, "exit", d) + EPS);
         if (c.reveal) {
-          const r = { ...REVEAL_DEFAULTS, ...c.reveal };
-          a = Math.max(a, r.duration + (revealCount(c.text, r.unit, c.uppercase) - 1) * r.stagger);
+          const reveal = { ...REVEAL_DEFAULTS, ...c.reveal };
+          a = Math.max(a, reveal.duration + (revealCount(c.text, reveal.unit, c.uppercase) - 1) * reveal.stagger);
         }
       }
       const spans: Span[] = captions ? captions.stable.map(([l, h]) => [Math.max(a, l), Math.min(b, h)]) : [[a, b]];
