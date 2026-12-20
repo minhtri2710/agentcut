@@ -70,6 +70,14 @@ async function expectError(f: () => Promise<unknown>) {
   const r = await api.sheet(dir);
   check("an empty default main does not hide the populated magnetic story", !r.uncovered.length
     && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
+  await applyLatest(dir, [
+    { op: "set_settings", duration: 4 },
+    { op: "add_clip", track: "main", type: "gap", duration: 5 },
+    { op: "add_clip", track: "main", type: "color", color: "blue", duration: 1 },
+  ]);
+  const trimmed = await api.sheet(dir);
+  check("a picture beyond the project duration does not take over the story", trimmed.duration === 4
+    && !trimmed.uncovered.length && ids.every((id) => trimmed.tiles.some((x) => x.clips.includes(id) && x.reason.includes("shot"))), trimmed);
 }
 {
   const dir = join(tmp, "sheet-reveal");
