@@ -2,7 +2,7 @@
 // (trim_clip, update_clip, add_transition, update_track, snap_to_beats), so detached audio, attached titles and the rules of each op hold, ids stay and the batch is one undo step.
 import { bestWindow, readCatalog } from "./catalog.ts";
 import * as AN from "./analyze.ts";
-import { beatsOnTimeline, type Clip, clipDur, clipStart, type Dict, EditError, musicClips, parseTime, resolve, suggest, TEXTY, type Timeline } from "./model.ts";
+import { beatsOnTimeline, type Clip, clipDur, clipStart, type Dict, EditError, musicClips, parseTime, resolve, sourceLen, suggest, TEXTY, type Timeline } from "./model.ts";
 import { DIRECTIONS, SHOT_PATTERN } from "./directions.ts";
 import { own } from "./own.ts";
 import { placed } from "./presets.ts";
@@ -53,7 +53,7 @@ export function registerDirectionOps(h: OpHelpers) {
           if (titleNeed(tl, c) > lo + (hi - lo) * SHOT_PATTERN[(k - 1) % SHOT_PATTERN.length]) row.title_need = titleNeed(tl, c);
           if (c.type === "image") { await h.call("update_clip", p, tl, { id: c.id, set: { duration: target } }); row.length = "set " + target + " s (a still)"; }
           else if (target >= cur) {
-            const room = asset?.duration ? (Number(asset.duration) - parseTime(c.in ?? 0)) / sp : target, to = r3(Math.min(target, room));
+            const room = asset?.duration ? (Number(sourceLen(asset, c.type)) - parseTime(c.in ?? 0)) / sp : target, to = r3(Math.min(target, room));
             if (to > cur + 1e-6) { await h.call("trim_clip", p, tl, { id: c.id, duration: to }); row.length = "held to " + to + " s" + (to < target ? " (the source ends)" : ""); } else row.length = "kept: the source ends at " + r3(cur) + " s";
           } else {
             const cat = asset?.kind === "video" ? readCatalog(p.root, p.abs(asset.path)) : null, from = parseTime(c.in ?? 0);
@@ -133,5 +133,5 @@ export function registerDirectionOps(h: OpHelpers) {
 function overrun(tl: Timeline, c: Clip): number {
   const a = tl.assets[c.asset];
   if (c.type !== "video" || a?.kind !== "video" || !(Number(a.duration) > 0) || c.loop || c.freeze || c.reverse || c.keyframes?.speed) return 0;
-  return Math.max(0, parseTime(c.in ?? 0) + clipDur(c) * (Number(c.speed ?? 1) || 1) - Number(a.duration)) / (Number(c.speed ?? 1) || 1);
+  return Math.max(0, parseTime(c.in ?? 0) + clipDur(c) * (Number(c.speed ?? 1) || 1) - Number(sourceLen(a, "video"))) / (Number(c.speed ?? 1) || 1); // the picture's end, not a longer sound's
 }
