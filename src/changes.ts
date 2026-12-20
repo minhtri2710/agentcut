@@ -177,7 +177,7 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   const nestedAssets = (tl: Timeline, c: Clip) => {
     const ids: string[] = [], walk = (ts: Track[]) => { for (const t of ts) for (const x of t.clips || []) { if (typeof x.asset === "string") ids.push(x.asset); if (Array.isArray(x.tracks)) walk(x.tracks); } };
     if (Array.isArray(c.tracks)) walk(c.tracks);
-    return ids.map((k) => tl.assets?.[k]);
+    return ids.map((k) => { const a = tl.assets?.[k]; if (!a) return a; const { moments: _labels, ...plays } = a; return plays; }); // labels (annotate_moment) are for search: they change no picture or sound
   };
   const insideChanged = (a: Placed, b: Placed) => (a.c.type === "compound" || b.c.type === "compound") && (!same(a.c.tracks, b.c.tracks) || !same(nestedAssets(before, a.c), nestedAssets(after, b.c)));
   for (const id of new Set([...A.keys(), ...B.keys()])) {

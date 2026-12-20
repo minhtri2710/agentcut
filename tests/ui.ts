@@ -1368,6 +1368,13 @@ console.log("chat scope");
     };
     check("scopeViolations: a protected compound refuses a change to what plays inside it (a child, a nested track's visibility, draw order or tracks, an added child)",
       Object.values(nested).every((v) => v.some((m) => /protected clip 'cmp'/.test(m))), nested);
+    const media = structuredClone(base), mc = media.tracks.find((t: any) => t.id === "overlay").clips.find((c: any) => c.id === "cmp");
+    mc.tracks[0].clips.push({ id: "kv", type: "video", asset: "va", start: 0, duration: 2 });
+    media.assets = { ...media.assets, va: { path: "/m/va.mp4", kind: "video", duration: 8 } };
+    const note = structuredClone(media); note.assets.va.moments = [{ start: 5, end: 6, label: "test", by: "x" }];
+    const relink = structuredClone(media); relink.assets.va.path = "/m/other.mp4";
+    const notes = scopeViolations(media, note, { clips: ["cmp"] }), relinks = scopeViolations(media, relink, { clips: ["cmp"] });
+    check("  ...but a label on the media it plays (annotate_moment) is not a change to its picture or sound; a relink is", notes.length === 0 && relinks.some((m) => /protected clip 'cmp'/.test(m)), { notes, relinks });
   }
   const untilEnd = await tryApply([{ op: "add_clip", track: "music", src: join(media, "a.mp4"), until_end: true, id: "bed", fade_out: 0.5 }], null);
   const longer = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#00ffff", at: 9.5, duration: 1.5 }], { range: [9, 11.5] });
