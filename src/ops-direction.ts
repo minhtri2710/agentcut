@@ -113,6 +113,11 @@ export function registerDirectionOps(h: OpHelpers) {
           // a spacing is refused when a title would be too short to read, or a shot would be held past the end of its file (the picture would freeze: validation only warns)
           const short = chosen.filter((c) => clipDur(c) < titleNeed(tl, c) - 1e-6), over = chosen.filter((c) => overrun(tl, c) > 0.05);
           if (!short.length && !over.length) {
+            // snap_to_beats sets the lengths; trim_clip applies them, so each shot's detached sound follows its picture (a split edit keeps its offset)
+            const snapped = main.clips.map((c) => [c, c.duration] as const);
+            for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; }
+            resolve(tl);
+            for (const [c, dur] of snapped) if (dur !== c.duration) await h.call("trim_clip", p, tl, { id: c.id, duration: dur });
             beats = "cuts on every " + every + " beat(s) of " + bed.map((c) => c.id).join(", ") + (every > d.beats ? " (wider than the direction's " + d.beats + ": a title needs time to be read)" : "")
               + (left.length ? "; off the beat, their length is computed: " + left.join(", ") : "")
               + (used < expected ? "; the bed's beats end after " + used + " cut(s): the last " + (expected - used) + " shot(s) keep their lengths, off the beat" : "");

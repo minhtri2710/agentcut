@@ -167,6 +167,29 @@ console.log("beats: a cut never holds a shot past the end of its file");
   check("  and review finds no frozen tail in the result", !rv.findings.some((f: any) => /frozen|past the end/.test(f.type + f.message)), rv.findings.map((f: any) => f.type));
 }
 
+console.log("detached sound and a sound that outlasts the picture");
+{
+  const dp = join(tmp, "detached"), dm = join(dp, "media");
+  api.create(dp, { preset: "square" });
+  ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2", "-f", "lavfi", "-i", "sine=d=5", "-pix_fmt", "yuv420p", join(dm, "v.mp4")); // 2 s of picture, 5 s of sound
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d=30", "-ac", "2", join(dm, "m.wav"));
+  await applyLatest(dp, [{ op: "import_media", path: join(dm, "v.mp4"), id: "v" }, { op: "import_media", path: join(dm, "m.wav"), id: "m" }]);
+  await applyLatest(dp, [...["v1", "v2"].map((id) => ({ op: "add_clip", track: "main", asset: "v", duration: 1.55, id })), { op: "detach_audio", id: "v1" }, { op: "add_clip", track: "music", asset: "m", duration: 15, id: "bed" }]);
+  const r = await applyLatest(dp, [{ op: "apply_direction", name: "playful" }]);
+  const t = (await api.info(dp, "json")).timeline as any, pic = one(t, "v1"), snd = clips(t).find((c: any) => c.type === "audio" && c.attach_to === "v1");
+  check("a shot retimed onto the beats takes its detached sound with it: same in-point and length", /cuts on every/.test(r.results[0].beats) && snd && Math.abs(snd.duration - pic.duration) < 1e-6 && Math.abs((snd.in ?? 0) - (pic.in ?? 0)) < 1e-6,
+    { beats: r.results[0].beats, pic: [pic.in, pic.duration], snd: snd && [snd.in, snd.duration] });
+  const tp = join(tmp, "tail"), tm = join(tp, "media");
+  api.create(tp, { preset: "square" });
+  ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2", "-f", "lavfi", "-i", "sine=d=5", "-pix_fmt", "yuv420p", join(tm, "v.mp4"));
+  await applyLatest(tp, [{ op: "import_media", path: join(tm, "v.mp4"), id: "v" }]);
+  await applyLatest(tp, ["w1", "w2"].map((id) => ({ op: "add_clip", track: "main", asset: "v", duration: 1, id })));
+  const h = await applyLatest(tp, [{ op: "apply_direction", name: "tender" }]);
+  const w = main((await api.info(tp, "json")).timeline as any);
+  check("  a shot is never held past the end of its picture, even when its sound runs on (2 s of picture, 5 s of sound): it stops where the picture ends and says so",
+    w.every((c: any) => (c.in ?? 0) + c.duration <= 2 + 0.05) && /source ends/.test(h.results[0].shots[0].length), { shots: h.results[0].shots, lengths: w.map((c: any) => [c.in, c.duration]) });
+}
+
 console.log("no catalog, no bed, a subset");
 const bare = join(tmp, "bare"), BM = join(bare, "media");
 api.create(bare, { preset: "reels" });
