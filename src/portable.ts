@@ -121,10 +121,18 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
     ...Object.entries(tl.assets).map(([id, a]) => ({ role: "asset" as const, id, clip: undefined as string | undefined, stored: a.path, dir: "media", set: (v: string) => { a.path = v; } })),
     ...clipFileRefs(tl.tracks).map((r) => ({ role: r.kind, id: undefined as string | undefined, clip: r.clip, stored: r.get(), dir: r.kind === "font" ? "fonts" : "media", set: r.set })),
   ].map((x) => ({ ...x, f: fileOf(p, x.stored) }));
+  // the project's fonts/: the families its text may name
+  const fontsDir = join(p.root, "fonts"), houseFonts: Src[] = [];
+  for (const n of (() => { try { return readdirSync(fontsDir); } catch { return []; } })()) {
+    const why = fontRefusal(fontsDir, n), f = why ? null : fileOf(p, join(fontsDir, n));
+    if (f) houseFonts.push(f); else omitted.push({ kind: "fonts_dir", name: n, reason: why ?? "not a regular file in fonts/" });
+  }
   const sizes = new Map<number, number>();
-  for (const x of refs) if (x.f) sizes.set(x.f.size, (sizes.get(x.f.size) ?? 0) + 1);
+  for (const f of [...refs.flatMap((x) => (x.f ? [x.f] : [])), ...houseFonts]) sizes.set(f.size, (sizes.get(f.size) ?? 0) + 1);
   const layout = new Layout(p.root, sizes), inside = (x: (typeof refs)[number]) => !!x.f && !outside(relative(p.root, x.f.abs));
   let shared = 0;
+  // placed before any clip's font, so a font from elsewhere with the same file name takes another name instead of this family's file
+  for (const f of houseFonts) { const { to, fresh } = layout.place(f, "fonts"); if (fresh) copies.push({ from: f.abs, to, bytes: f.size, role: "fonts_dir" }); }
   // the project's own files first (they keep their names), then the other present ones, then the missing: a file that is not there is given a name no present file has
   for (const x of [...refs.filter(inside), ...refs.filter((x) => !!x.f && !inside(x)), ...refs.filter((x) => !x.f)]) {
     if (!x.f) {
@@ -137,13 +145,6 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
     x.set(to);
     if (fresh) copies.push({ from: x.f.abs, to, bytes: x.f.size, role: x.role }); else shared++;
     if (x.role === "asset" && tl.assets[x.id!].kind === "lottie") for (const img of lottieOutside(x.f.abs)) warnings.push(`lottie asset '${x.id}' loads an image from outside its file (${basename(img)}), which is not copied`);
-  }
-  // the project's fonts/: the families its text may name
-  const fontsDir = join(p.root, "fonts");
-  for (const n of (() => { try { return readdirSync(fontsDir); } catch { return []; } })()) {
-    const to = `fonts/${n}`, why = fontRefusal(fontsDir, n), f = why ? null : fileOf(p, join(fontsDir, n));
-    if (!f) { omitted.push({ kind: "fonts_dir", name: n, reason: why ?? "not a regular file in fonts/" }); continue; }
-    if (!copies.some((c) => c.to.toLowerCase() === to.toLowerCase())) copies.push({ from: f.abs, to, bytes: f.size, role: "fonts_dir" });
   }
   // the cached mattes and stems the clips use: keyed by the bytes of their source, not its path, so they hold in the copy
   let derived: string[] = [];

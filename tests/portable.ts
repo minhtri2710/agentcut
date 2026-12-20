@@ -45,7 +45,7 @@ writeFileSync(join(ext, "subs.srt"), "1\n00:00:00,200 --> 00:00:01,400\nportable
 writeFileSync(join(ext, "warm.cube"), ["LUT_3D_SIZE 2", ...[0, 1].flatMap((b) => [0, 1].flatMap((g) => [0, 1].map((r) => `${Math.min(1, r * 1.0)} ${g * 0.8} ${b * 0.6}`)))].join("\n") + "\n");
 const FONT = ["/System/Library/Fonts/Supplemental/Andale Mono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:\\Windows\\Fonts\\arial.ttf"].find(existsSync);
 const font = FONT ? join(ext, "Brand.ttf") : undefined;
-if (FONT) copyFileSync(FONT, font!);
+if (FONT) writeFileSync(font!, Buffer.concat([readFileSync(FONT), Buffer.from([0])])); // its own bytes: the same bytes as fonts/House.ttf would be copied once
 
 const P = join(tmp, "proj");
 api.create(P, { width: 320, height: 180, fps: 24 });
@@ -192,6 +192,20 @@ if (FONT) {
     const pj = JSON.parse(readFileSync(join(mo, "project.json"), "utf8")), got = [pj.assets.lost.path, pj.assets.here.path];
     check("a missing file and a present one with the same base name (" + order + "): each gets its own name; the present one is the copy's file, the missing one is named in omitted and does not resolve to it", got[0] !== got[1] && existsSync(join(mo, got[1])) && !existsSync(join(mo, got[0])) && mr.omitted.some((o: any) => o.id === "lost" && o.reason.includes(got[0])), { got, omitted: mr.omitted });
   }
+}
+
+if (FONT) { // a font a clip names from outside and a font of the project's fonts/ with the same file name: both come along, the project's keeps its name
+  const F = join(tmp, "fproj"), dl = join(tmp, "downloads");
+  mkdirSync(dl, { recursive: true });
+  api.create(F, { width: 320, height: 180, fps: 24 });
+  copyFileSync(FONT, join(F, "fonts", "Regular.ttf"));
+  writeFileSync(join(dl, "Regular.ttf"), Buffer.concat([readFileSync(FONT), Buffer.from([0])])); // another font file: other bytes
+  await applyLatest(F, [{ op: "add_clip", track: "text", text: "from downloads", id: "ft", at: 0, duration: 1, font: join(dl, "Regular.ttf") }]);
+  const fo = join(tmp, "fcopy"), fr: any = await api.packageProject(F, { out: fo });
+  const ft = JSON.parse(readFileSync(join(fo, "project.json"), "utf8")).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "ft").font;
+  check("a clip's font from outside named like a font of the project's fonts/: the project's keeps fonts/<name>, the clip's gets its own file",
+    readFileSync(join(fo, "fonts", "Regular.ttf")).equals(readFileSync(join(F, "fonts", "Regular.ttf"))) && ft !== "fonts/Regular.ttf" && readFileSync(join(fo, ft)).equals(readFileSync(join(dl, "Regular.ttf"))),
+    { font: ft, fonts: readdirSync(join(fo, "fonts")), omitted: fr.omitted });
 }
 
 // ---------------------------------------------------------------- CLI
