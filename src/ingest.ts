@@ -81,13 +81,14 @@ function markDuplicates(items: PlanItem[], assets: { id: string; abs: string; by
 export function planLocal(p: Project, paths: string[]): Plan {
   if (!Array.isArray(paths) || !paths.length || paths.some((x) => typeof x !== "string" || !x.trim())) throw new EditError("paths must be a non-empty list of file or folder paths", "bad_value");
   const items: PlanItem[] = [], assets = projectMedia(p), seenSrc = new Set<string>();
-  const add = (abs: string, name: string, bytes: number) => {
+  /** named: a path given on its own, which the probe judges; a file found by walking a folder is taken by its extension */
+  const add = (abs: string, name: string, bytes: number, named = false) => {
     if (seenSrc.has(abs)) return;
     seenSrc.add(abs);
     if (items.length >= PLAN_MAX_FILES) throw new EditError(`more than ${PLAN_MAX_FILES} files under ${paths.join(", ")}`, "too_large", "import a smaller folder, or the subfolders one at a time");
     const base = basename(abs);
     if (base.startsWith(".")) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: "a hidden file" });
-    if (!extOk(base) && !(paths.length === 1 && extname(base).toLowerCase() === ".json" && presolve(paths[0]) === abs)) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: why(base) });
+    if (!named && !extOk(base)) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: why(base) });
     const had = assets.find((a) => sameFile(a.abs, abs));
     items.push(had ? { source: abs, name, bytes, status: "in_project", asset: had.id, reason: `already imported as asset ${had.id}` } : { source: abs, name, bytes, status: "new" });
   };
@@ -121,7 +122,7 @@ export function planLocal(p: Project, paths: string[]): Plan {
     const st = statSync(abs, { throwIfNoEntry: false });
     if (!st) throw new EditError(`not found: ${raw}`, "not_found", "use an absolute path, or one relative to the current directory");
     if (st.isDirectory()) walk(abs, abs, 0);
-    else add(abs, basename(abs), st.size);
+    else add(abs, basename(abs), st.size, true);
   }
   markDuplicates(items, assets);
   return { items, counts: counts(items) };

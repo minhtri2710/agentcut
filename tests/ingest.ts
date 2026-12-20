@@ -72,6 +72,19 @@ await applyLatest(P, [{ op: "import_media", path: join(src, "b.png"), id: "bee" 
   })());
 }
 
+{ // a file named on its own is probed, whatever its extension: only a folder walk filters by name
+  const named = join(tmp, "named"); mkdirSync(named);
+  const ts = join(named, "interview.ts"), lot = join(named, "anim.lottie");
+  ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1", "-c:v", "mpeg2video", "-f", "mpegts", ts);
+  writeFileSync(lot, JSON.stringify({ v: "5.7.0", fr: 30, ip: 0, op: 30, w: 100, h: 100, layers: [] }));
+  const N = join(tmp, "nproj"); api.create(N, { width: 320, height: 180, fps: 24 });
+  const walked: any = await api.importPlan(N, { paths: [named] }), named2: any = await api.importPlan(N, { paths: [ts, lot] });
+  check("a .ts and a .lottie found by walking a folder are unsupported; named on their own they are new", walked.items.every((i: any) => i.status === "unsupported") && named2.items.every((i: any) => i.status === "new"),
+    { walked: walked.items.map((i: any) => [i.name, i.status]), named: named2.items.map((i: any) => [i.name, i.status, i.reason]) });
+  const im: any = await api.importFiles(N, { paths: [ts, lot], revision: 0, author: "test" });
+  check("  and the import probes and imports them", im.imported === 2, im.items.map((i: any) => [i.name, i.status, i.reason]));
+}
+
 // ---------------------------------------------------------------- Google Drive, mocked
 const ROOT = "1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND", SUB = "10oIkKMCxrhwXJFB_QyNMnhL7IFTRC_He", BAD = "1BadFolderXXXXXXXXXXXXXXXXXXXXXXX";
 const FOLDER = "application/vnd.google-apps.folder";
