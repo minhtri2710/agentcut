@@ -63,6 +63,8 @@ const graphemes = (s: string) => [...segmenter.segment(s)].map((g) => g.segment)
 // brackets, commas, full stops, colons, ?!, and the middle dot of the CJK punctuation blocks), so a mark stays with the character it follows/precedes.
 const CJK = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}\u3000-\u303f\uff00-\uffef]/u;
 const NO_LINE_START = new Set([..."、。，．・：；？！）］｝」』】〕〉》〗〙〛"]);
+/** a word drawn right to left: its first strong letter is of a right-to-left script */
+const RTL_WORD = /^[^\p{L}]*[\p{scx=Arab}\p{scx=Hebr}\p{scx=Syrc}\p{scx=Thaa}\p{scx=Nkoo}\p{scx=Samr}\p{scx=Mand}\p{scx=Adlm}]/u;
 const NO_LINE_END = new Set([..."（［｛「『【〔〈《〖〘〚"]);
 
 /** Greedy pieces of one word that each fit maxWidth (a single glyph wider than that stands alone). The first piece may only use `room` (what is left on the
@@ -167,7 +169,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   const hlC = o.highlightColor ? css(o.highlightColor) : null;
   const hlBg = o.highlightBg ? css(o.highlightBg) : null;
   // collect glyph runs once, then draw passes (shadow/glow -> stroke -> fill)
-  const runs: { s: string; x: number; y: number; color: any; word: Word; a?: number; dy?: number }[] = [];
+  const runs: { s: string; x: number; y: number; color: any; word: Word; a?: number; dy?: number; clip?: [number, number] }[] = [];
   let unitAt = 0;
   let charsLeft = o.visibleChars ?? null;
   L.lines.forEach((line, li) => {
@@ -193,12 +195,19 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
         }
         if (hlC) color = hlC;
       }
-      if (o.units?.unit === "grapheme") { // one run per grapheme, placed by the width of what precedes it so kerning and marks stay as in the whole word
-        const gs = graphemes(s);
-        gs.forEach((g, j) => {
-          const st = o.units!.states[unitAt++] ?? { a: 1, dy: 0 };
-          runs.push({ s: g, x: ox + w.x + (j ? measure(style, gs.slice(0, j).join("")) + style.letterSpacing : 0), y, color, word: w, a: st.a, dy: st.dy });
-        });
+      if (o.units?.unit === "grapheme") {
+        // the word is shaped whole (joined letters, marks, kerning, its direction) and each grapheme shows the part of it between the widths of what precedes it;
+        // a word whose graphemes are all in one state is drawn as the plain word
+        const gs = graphemes(s), sts = gs.map(() => o.units!.states[unitAt++] ?? { a: 1, dy: 0 });
+        if (sts.every((u) => u.a === sts[0].a && u.dy === sts[0].dy)) runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[0] });
+        else {
+          const rtl = RTL_WORD.test(s) && !style.letterSpacing, ww = measure(style, s); // letter spacing draws a word's letters one by one, left to right
+          const edge = (j: number) => (j === 0 ? -Infinity : j === gs.length ? Infinity : measure(style, gs.slice(0, j).join("")) + style.letterSpacing / 2);
+          gs.forEach((_, j) => {
+            const [a, b] = rtl ? [ww - edge(j + 1), ww - edge(j)] : [edge(j), edge(j + 1)];
+            runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[j], clip: [ox + w.x + a, ox + w.x + b] });
+          });
+        }
       } else if (o.units) { const st = o.units.states[w.i] ?? { a: 1, dy: 0 }; runs.push({ s, x: ox + w.x, y, color, word: w, a: st.a, dy: st.dy }); }
       else runs.push({ s, x: ox + w.x, y, color, word: w });
     }
@@ -209,10 +218,12 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
       ctx.globalAlpha = r.a ?? 1;
       if (mode === "fill") ctx.fillStyle = colorOverride ?? r.color; else ctx.strokeStyle = colorOverride ?? style.strokeC!;
       const ry = r.y + (r.dy ?? 0);
+      if (r.clip) { ctx.save(); ctx.beginPath(); ctx.rect(Math.max(0, r.clip[0]), 0, Math.min(W, r.clip[1]) - Math.max(0, r.clip[0]), H); ctx.clip(); }
       if (style.letterSpacing && [...r.s].length > 1) { // a word of a reveal is spaced like any other word: its letters one by one
         let x = r.x;
         for (const ch of r.s) { mode === "fill" ? ctx.fillText(ch, x, ry) : ctx.strokeText(ch, x, ry); x += ctx.measureText(ch).width + style.letterSpacing; }
       } else mode === "fill" ? ctx.fillText(r.s, r.x, ry) : ctx.strokeText(r.s, r.x, ry);
+      if (r.clip) ctx.restore();
     }
     ctx.globalAlpha = 1;
   };

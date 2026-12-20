@@ -187,6 +187,21 @@ console.log("a settled reveal draws the same picture as the static text, letter 
   check("grapheme reveal, settled = static", await one("g", { reveal: { unit: "grapheme" } }) === still);
 }
 
+console.log("a grapheme reveal of a joined or right-to-left word: shaped as the whole word, revealed from its reading start");
+{
+  const { renderText, revealCount, TextStyle } = await import("../src/text.ts");
+  const st = new TextStyle({ font_size: 120 }, 1, 1080);
+  const px = (cv: any) => cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data as Uint8ClampedArray;
+  const ink = (cv: any) => { const d = px(cv); let lo = Infinity, hi = -Infinity; for (let i = 3; i < d.length; i += 4) if (d[i]) { const x = ((i - 3) / 4) % cv.width; lo = Math.min(lo, x); hi = Math.max(hi, x); } return [lo, hi]; };
+  for (const [text, rtl] of [["سلام", true], ["שלום", true], ["Abc", false]] as const) {
+    const n = revealCount(text, "grapheme"), still = renderText(text, st, 2000);
+    const at = (shown: number) => renderText(text, st, 2000, { units: { unit: "grapheme", states: Array.from({ length: n }, (_, i) => ({ a: i < shown ? 1 : 0, dy: 0 })) } });
+    const done = at(n), first = at(1), [s0, s1] = ink(still), [f0, f1] = ink(first);
+    check(text + ": settled = static (letters joined, in reading order)", done.width === still.width && Buffer.from(px(done)).equals(Buffer.from(px(still))));
+    check("  " + text + ": its first letter shows at the " + (rtl ? "right" : "left") + " end, alone", rtl ? Math.abs(f1 - s1) <= 2 && f0 > s0 + 5 : Math.abs(f0 - s0) <= 2 && f1 < s1 - 5, { still: [s0, s1], first: [f0, f1] });
+  }
+}
+
 console.log("lower_third: a wrapped or multi-line role grows its box; the name never overlaps it; all stays in the safe area");
 {
   const { layout, TextStyle } = await import("../src/text.ts");
