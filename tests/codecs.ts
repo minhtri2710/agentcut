@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { basename, delimiter, join } from "node:path";
 import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS } from "./video-facts.ts";
-import { applyLatest, check, CLI_TS, failures, ff, makeTmp, probeJson, probeValue, removeTmp, sleep, SRC_CLI } from "./harness.ts";
+import { applyLatest, check, CLI_TS, failures, ff, makeTmp, probeJson, probeValue, removeTmp, rewriteInPlace, sleep, SRC_CLI } from "./harness.ts";
 
 const tmp = makeTmp("codecs");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -1682,8 +1682,7 @@ console.log("an interactive read of a large source reads its proxy once it is bu
   const size = Math.max(statSync(swapped).size, next.length), padded = (b: Buffer) => Buffer.concat([b, Buffer.alloc(size - b.length)]); // zeros after the last box: one size for both
   writeFileSync(swapped, padded(readFileSync(swapped))); utimesSync(swapped, sec, sec);
   if ((await keyOf(swapped, { interactive: true })) === null) await proxyBuilding();
-  const oldProxy = await keyOf(swapped, { interactive: true }), oldFrame = (await frames(swapped, [0.5], { interactive: true }))[0], was = statSync(swapped);
-  writeFileSync(swapped, padded(next)); utimesSync(swapped, sec, sec);
+  const oldProxy = await keyOf(swapped, { interactive: true }), oldFrame = (await frames(swapped, [0.5], { interactive: true }))[0], was = await rewriteInPlace(swapped, () => writeFileSync(swapped, padded(next)), sec);
   const now0 = statSync(swapped), same = now0.size === was.size && now0.mtimeMs === was.mtimeMs && now0.ino === was.ino;
   const fresh0 = await keyOf(swapped, { interactive: true }); await proxyBuilding();
   const newProxy = await keyOf(swapped, { interactive: true }), swapRow = { same, oldProxy, fresh0, newProxy, oldFrame, exact: (await frames(swapped, [0.5], {}))[0], quick: (await frames(swapped, [0.5], { interactive: true }))[0] };

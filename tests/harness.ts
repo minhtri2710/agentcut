@@ -2,7 +2,7 @@
 // points and the CLI's environment, the suite's tmp dir, applyLatest / undoLatest / clipOf, sleep / until, and whether a process is alive.
 // A suite still owns its summary line and its exit (`process.exit(failures() ? 1 : 0)`).
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type * as Api from "./author-api.ts";
@@ -73,6 +73,19 @@ export async function settled<T>(f: () => T): Promise<T> {
   for (let i = 0; ; i++) {
     try { return f(); }
     catch (e: any) { if (i >= 40 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(e.code)) throw e; await sleep(50); }
+  }
+}
+
+/** rewrites the file where it is through write, sets its mtime back to sec, and repeats until its change time differs from what it was: the system
+ *  sets it from a clock that ticks (about 16 ms on NTFS), and a rewrite inside the tick of the last change cannot be told by stat alone (see
+ *  src/file-stamp.ts). Throws when it has not moved after 2 s. Resolves to the file's stat before the rewrite */
+export async function rewriteInPlace(file: string, write: () => void, sec: number) {
+  const was = statSync(file), ctime = statSync(file, { bigint: true }).ctimeNs, t = performance.now();
+  for (;;) {
+    write(); utimesSync(file, sec, sec);
+    if (statSync(file, { bigint: true }).ctimeNs !== ctime) return was;
+    if (performance.now() - t > 2000) throw new Error('the change time of ' + file + ' did not move in 2 s (' + ctime + ')');
+    await sleep(5);
   }
 }
 

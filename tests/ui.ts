@@ -8,7 +8,7 @@ import { request } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { basename, delimiter, join, resolve } from "node:path";
 import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
-import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, settled, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, rewriteInPlace, settled, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
 
 const cliAsync = (args: (string | number)[]) => new Promise<any>((ok) => {
   const ch = spawn(SRC_CLI[0], [...SRC_CLI.slice(1), ...args.map(String)], { env: cliEnv("ui-test") });
@@ -143,8 +143,7 @@ check("reused /api/frame bytes match fresh renderers across ascending, descendin
   let made = 0;
   const renderMod: any = async () => ({ encodeStill: (b: Buffer) => b, Renderer: class { layers = []; n = ++made; close() {} async frame() { return Buffer.from(String(this.n)); } } });
   const ask = async () => String((await renderCachedFrame({ p, tl, scale: 0.25, light: false, t: 0.5, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod })).data);
-  const first = await ask(), same = await ask(), was = statSync(file);
-  writeFileSync(file, "bbbb"); utimesSync(file, sec, sec);
+  const first = await ask(), same = await ask(), was = await rewriteInPlace(file, () => writeFileSync(file, "bbbb"), sec);
   const now = statSync(file), kept = now.size === was.size && now.mtimeMs === was.mtimeMs && now.ino === was.ino, swapped = await ask();
   await closeFrameCache(p.root);
   check("a cached frame Renderer: the same one while its files are unchanged, a new one once a source is rewritten in place with its size, mtime and inode kept",
@@ -692,12 +691,12 @@ check("SSE reported the job", await waitJob(job.id));
   const av = (out: string, color: string, tone: boolean) => ff("-f", "lavfi", "-i", `color=c=${color}:s=160x120:r=30:d=1`, "-f", "lavfi", "-i", sound(tone), "-t", "1", "-ac", "1", "-c:v", "rawvideo", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", out);
   const wav = (out: string, tone: boolean) => ff("-f", "lavfi", "-i", sound(tone), "-t", "1", "-ac", "1", "-c:a", "pcm_s16le", out);
   av(vid, "red", true); av(inner, "green", false); wav(voice, false);
-  /** the file's bytes rewritten where it is (its inode kept) and its mtime set back: only its change time tells */
-  const swap = (file: string, make: (out: string) => void) => {
+  /** the file's bytes rewritten where it is (its inode kept) and its mtime set back: only its change time tells, once it has moved */
+  const swap = async (file: string, make: (out: string) => void) => {
     const sec = Math.floor(Date.now() / 1000) - 60; utimesSync(file, sec, sec);
-    const was = statSync(file), next = file.replace(/(\.\w+)$/, "-next$1");
-    make(next); writeFileSync(file, readFileSync(next)); rmSync(next); utimesSync(file, sec, sec);
-    const now = statSync(file);
+    const next = file.replace(/(\.\w+)$/, "-next$1");
+    make(next); const bytes = readFileSync(next); rmSync(next);
+    const was = await rewriteInPlace(file, () => writeFileSync(file, bytes), sec), now = statSync(file);
     return now.size === was.size && now.mtimeMs === was.mtimeMs && now.ino === was.ino;
   };
   const rgb = (file: string, t: number) => [...spawnSync("ffmpeg", ["-v", "error", "-ss", String(t), "-i", file, "-frames:v", "1", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout] as number[];
@@ -714,7 +713,7 @@ check("SSE reported the job", await waitJob(job.id));
     const seen = (r: { out?: string }) => (r.out ? { picture: hue(rgb(r.out, 0.5)), peak: +peak(r.out).toFixed(3) } : null);
     const frame = async () => { const f = join(tmp, "play-source-frame.jpg"); writeFileSync(f, (await raw("/api/frame?t=0.5&scale=0.25", { port: uc.port })).body); return hue(rgb(f, 0)); };
     const before = await play(0, 1), quickBefore = await play(0, 1, true), frameBefore = await frame();
-    const kept = swap(vid, (o) => av(o, "blue", false));
+    const kept = await swap(vid, (o) => av(o, "blue", false));
     const after = await play(0, 1), quickAfter = await play(0, 1, true), frameAfter = await frame();
     const looks = [seen(before), seen(after), seen(quickBefore), seen(quickAfter)];
     check("a Play of the same range and revision after its video source is replaced in place (same size, mtime and inode) shows the new picture and sound; a quick Play and a scrubbed frame too",
@@ -724,12 +723,12 @@ check("SSE reported the job", await waitJob(job.id));
       { kept, before, after, quickBefore, quickAfter, looks, frameBefore, frameAfter });
     const again = await play(0, 1), quickAgain = await play(0, 1, true);
     check("  asked again with nothing changed: the cached file, at once", again.asked === "done" && again.out === after.out && quickAgain.asked === "done" && quickAgain.out === quickAfter.out, { again, quickAgain });
-    const racing = await ask(0, 1 - 1 / 30), joined = await ask(0, 1 - 1 / 30), keptVoice = swap(voice, (o) => wav(o, true)), raced = await ask(0, 1 - 1 / 30), voiced = await ended(raced);
+    const racing = await ask(0, 1 - 1 / 30), joined = await ask(0, 1 - 1 / 30), keptVoice = await swap(voice, (o) => wav(o, true)), raced = await ask(0, 1 - 1 / 30), voiced = await ended(raced);
     check("  an audio track's source replaced while a Play of its range renders: the same Play asked before joins, the one asked after neither joins nor reuses it, and has the new sound",
       keptVoice && joined.id === racing.id && joined.joined === true && raced.id !== racing.id && !raced.joined && voiced.status === "done" && peak(voiced.result.output) > 0.05,
       { keptVoice, racing: racing.id, joined, raced, voiced: voiced.status });
     await ended(racing);
-    const nestedBefore = await play(1, 2), keptInner = swap(inner, (o) => av(o, "yellow", false)), nestedAfter = await play(1, 2);
+    const nestedBefore = await play(1, 2), keptInner = await swap(inner, (o) => av(o, "yellow", false)), nestedAfter = await play(1, 2);
     check("  a source inside a compound replaced in place: the new picture", keptInner && seen(nestedBefore)?.picture === "green" && nestedAfter.asked === "running" && seen(nestedAfter)?.picture === "yellow",
       { nestedBefore, nestedAfter, looks: [seen(nestedBefore), seen(nestedAfter)] });
     rmSync(inner);

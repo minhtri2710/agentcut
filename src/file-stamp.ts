@@ -1,6 +1,9 @@
 // A file's version from its metadata alone: device, inode, size, and the modification and change times in nanoseconds. A file rewritten in place
-// whose mtime was set back still has a new change time (the system sets it on every write and on every utimes), so a cache keyed by this does
-// not serve what it made from the file before. A stat per file, never a read of its bytes. Imports node: and types only, so any module may use it.
+// whose mtime was set back is told by its change time, which the system sets from its own clock when the file is written. That clock has a
+// granularity (a tick of about 16 ms on NTFS), so a rewrite that keeps the size, the mtime and the inode and lands in the same tick as the last
+// change to the file has the same stamp: stat alone cannot see it. Accepted: the stamp keys caches of media files, whose rewriters change the size
+// or the mtime, and telling such a rewrite would take a read of the bytes on every stamp. A stat per file, never a read of its bytes. Imports node:
+// and types only, so any module may use it.
 import { type BigIntStats, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type * as M from "./model.ts";
