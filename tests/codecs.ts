@@ -131,6 +131,41 @@ function tilePixels(image: string, i: number) {
   return p.stdout;
 }
 
+for (const type of ["dip_black", "dip_white", "flash"]) for (const fps of [24, 30]) {
+  const dir = join(tmp, "sheet-overlay-" + type + fps);
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: { type, duration: 1 } },
+  ]);
+  const r = await api.sheet(dir), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const mid = await api.sheet(dir, { times: [1.5] });
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const chosen = centre(tilePixels(r.image, i)), opaque = centre(tilePixels(mid.image, 0));
+  await applyLatest(dir, [
+    { op: "update_clip", id: "a", set: { duration: 1.5 } },
+    { op: "update_clip", id: "b", set: { transition: null, duration: 1.5 } },
+  ]);
+  const cut = centre(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  const differs = (p: number[]) => chosen.some((v, j) => Math.abs(v - p[j]) > 10);
+  check(`${type} at ${fps} fps shows picture and overlay, not the solid midpoint or a cut`, !r.uncovered.length && differs(opaque) && differs(cut)
+    && !mid.tiles[0].reason.includes("transition") && mid.uncovered.some((x) => x.id === "b" && x.reason === "transition"),
+    { tile: r.tiles[i], chosen, opaque, cut, mid: mid.tiles[0] });
+}
+{
+  const dir = join(tmp, "sheet-spin");
+  api.create(dir, { width: W, height: H, fps: 24 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "green", duration: 2, transition: "spin" },
+  ]);
+  const r = await api.sheet(dir, { out: join(dir, "spin.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const chosen = tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "update_clip", id: "a", set: { opacity: 0 } }]);
+  const incoming = tilePixels((await api.sheet(dir, { times: r.times, out: join(dir, "incoming.png") })).image, i);
+  check("spin leaves some of the outgoing shot visible", !r.uncovered.length && !chosen.equals(incoming), r.tiles[i]);
+}
+
 // One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
 for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
   const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";

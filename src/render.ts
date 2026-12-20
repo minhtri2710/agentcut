@@ -226,8 +226,9 @@ export class Layer {
     if (this.type === "color" || this.type === "shape") return this.artwork(tl, m);
     const fr = this.boundsFrame(tl, m);
     if (!fr || fr.canvas) return fr;
-    const canvas = scratch(fr.w, fr.h);
-    canvas.getContext("2d").fillRect(0, 0, fr.w, fr.h);
+    const canvas = scratch(fr.w, fr.h), ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#808080"; // unknown picture, distinct from both black and white overlays
+    ctx.fillRect(0, 0, fr.w, fr.h);
     return { ...fr, canvas };
   }
 
@@ -604,17 +605,17 @@ export class Renderer {
   }
 
   /** what animates layer L at timeline time t: its motion, entrance/exit and transitions (in, and out into the next clips), the transition's solid overlay, and its keyframed fields */
-  private mods(L: Layer, t: number, probe?: Layer) {
+  private mods(L: Layer, t: number) {
     const { W, H } = this, c = L.c, tl = t - L.start, m = new A.Mods(), kf = c.keyframes || {};
     const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
     A.motionMods(c, tl, L.dur, m, W, H);
     A.enterExit(c, tl, L.dur, m, W, H);
     let overlay: ReturnType<typeof A.transitionMods> = null;
     const tr = this.trans(L);
-    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H, probe === L);
+    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H);
     for (const N of L.next) {
       const tn = this.trans(N);
-      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H, probe === N);
+      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H);
     }
     return { m, overlay, P, opacity: P("opacity", 1) * m.opacity };
   }
@@ -650,17 +651,42 @@ export class Renderer {
     return true;
   }
 
-  /** Sheet planning owns this renderer. Paint one layer without the background or transition overlay. */
-  onCanvas(L: Layer, t: number, transition?: Layer) {
-    const tl = t - L.start, state = this.mods(L, t, transition);
-    if (state.opacity <= A.OPACITY_EPS) return false;
-    if (state.m.fx.some((f) => f.type === "glitch" && !glitchRng(tl, this.fps, f.p))) return false;
+  /** Sheet planning owns this renderer. Paint only the layer being checked, without a background. */
+  private probePixels(L: Layer, t: number, state = this.mods(L, t)) {
+    const tl = t - L.start;
+    if (state.opacity <= A.OPACITY_EPS) return null;
+    if (state.m.fx.some((f) => f.type === "glitch" && !glitchRng(tl, this.fps, f.p))) return null;
     const fr = L.probeFrame(tl, state.m);
-    if (!fr) return false;
+    if (!fr) return null;
     this.ctx.clearRect(0, 0, this.W, this.H);
     this.paint(L, tl, fr, state);
-    const data = this.canvas.data();
-    for (let i = 3; i < data.length; i += 4) if (data[i] > 2) return true;
+    return this.canvas.data();
+  }
+
+  onCanvas(L: Layer, t: number, prev?: Layer) {
+    const state = this.mods(L, t), { overlay, m } = state;
+    // A cut shows just one side. Leave at least 1/8 of the picture through a solid wash.
+    if (overlay && overlay[1] > 7 / 8) return false;
+    const ink = prev && m.cut === "from" ? this.probePixels(prev, t) : this.probePixels(L, t, state);
+    if (!ink) return false;
+    if (overlay) {
+      this.overlay(overlay);
+      const data = this.canvas.data(), [colour] = overlay;
+      // Premultiplied RGBA: transparent space and ink matching the wash both contribute no contrast.
+      for (let i = 0; i < data.length; i += 4) {
+        const a = data[i + 3] / 255;
+        for (let j = 0; j < 3; j++) if (Math.abs(data[i + j] - colour[j] * a) > 2) return true;
+      }
+      return false;
+    }
+    let i = 3;
+    while (i < ink.length && ink[i] <= 2) i += 4;
+    if (i >= ink.length) return false;
+    if (!prev || m.cut) return true;
+    // Under source-over, opaque incoming pixels can entirely cover the outgoing layer.
+    const from = this.probePixels(prev, t), normal = (L.c.blend ?? "normal") === "normal";
+    if (!from) return false;
+    for (let j = 3; j < from.length; j += 4) if (from[j] * (normal ? 1 - ink[j] / 255 : 1) > 2) return true;
     return false;
   }
 
