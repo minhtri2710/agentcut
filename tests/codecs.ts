@@ -116,6 +116,49 @@ async function expectError(f: () => Promise<unknown>) {
       { tile, pixel: [...pixel], uncovered: r.uncovered });
   }
 }
+// One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
+for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30]] as const) {
+  const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";
+  const cut = type === "crossfade" ? 15 - 1 / fps : 14.99;
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, overflow ? [
+    ...Array.from({ length: 64 }, (_, i) => ({ op: "add_clip", track: "main", id: "shot" + i, type: "color", color: "black", duration: 1 })),
+    { op: "add_clip", track: "overlay", id: "a", at: 0, type: "color", color: "red", duration: cut },
+    { op: "add_clip", track: "overlay", id: "b", at: cut, type: "color", color: "blue", duration: 2 },
+    { op: "add_transition", to: "b", type, duration: 0.5 },
+  ] : type === "glitch" ? [
+    { op: "add_clip", track: "main", id: "a", type: "color", gradient: { colors: ["red", "yellow"], angle: 45 }, duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", gradient: { colors: ["blue", "green"], angle: 135 }, duration: 2, transition: type },
+  ] : [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "text", id: "a", at: 0, text: "Hello", font_size: 32, duration: 2 },
+    { op: "add_clip", track: "text", id: "b", at: 2, words: [{ text: "Blue", start: 0.3, end: 1.5 }], font_size: 32, duration: 2 },
+    { op: "add_transition", to: "b", type: "crossfade", duration: 0.5 },
+  ]);
+  const r = await api.sheet(dir), missed = r.uncovered.some((x) => x.id === "b" && x.reason === "transition");
+  const credited = r.tiles.filter((x) => x.reason.includes("transition"));
+  // If the default omits the inactive glitch, audit that same instant explicitly too.
+  const sample = !credited.length && !overflow ? await api.sheet(dir, { times: [53 / 30] }) : r;
+  const tile = credited[0] ?? sample.tiles.find((x) => x.t === (overflow ? 14.5 : 53 / 30));
+  if (!tile) throw new Error("missing comparison tile");
+  const i = sample.tiles.indexOf(tile);
+  const pixels = (image: string) => {
+    const crop = `crop=${W}:${H}:${(i % 4) * (W + 4)}:${Math.floor(i / 4) * (H + 4)}`;
+    const p = spawnSync("ffmpeg", ["-v", "error", "-i", image, "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+    if (p.status || p.stdout.length !== W * H * 3) throw new Error(`tile decode failed: ${p.stderr}`);
+    return p.stdout;
+  };
+  const before = pixels(sample.image);
+  await applyLatest(dir, type === "glitch" ? [
+    { op: "update_clip", id: "a", set: { duration: 1.75 } },
+    { op: "update_clip", id: "b", set: { transition: null, duration: 1.75 } },
+  ] : [{ op: "update_clip", id: "b", set: { transition: null, ...(overflow ? { start: cut } : {}) } }]);
+  const control = await api.sheet(dir, { times: sample.times }), changed = !before.equals(pixels(control.image));
+  const expectBlend = fps === 24 || type === "captions";
+  check(`${type} at ${fps} fps: only a visible transition earns coverage`, expectBlend
+    ? changed && !missed && credited.length === 1 && tile.clips.includes("b")
+    : !changed && missed && !credited.length && !tile.reason.includes("transition"), { tile, missed, changed });
+}
 {
   const dir = join(tmp, "sheet-range");
   api.create(dir, { width: W, height: H, fps: 30 });
