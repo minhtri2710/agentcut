@@ -98,6 +98,7 @@ export function registerDirectionOps(h: OpHelpers) {
         beats = "not snapped";
         for (const every of [1, 2, 4, 8].map((m) => m * d.beats)) {
           let used = 0, expected = 0, failed = "";
+          const retimed = new Set<string>();
           const left: string[] = [];
           for (const run of runs) {
             resolve(tl);
@@ -107,23 +108,27 @@ export function registerDirectionOps(h: OpHelpers) {
             if (origin > 1e-6) rel.unshift(0);
             let snap: Dict;
             try { snap = await h.call("snap_to_beats", p, tl, { track: main.id, beats: rel, every, from: run[0].id, to: (next ?? run[run.length - 1]).id }); } catch (e) { if (!(e instanceof EditError)) throw e; failed = e.message; break; }
+            for (const x of (snap.retimed as { id: string }[] | undefined) ?? []) retimed.add(x.id);
             used += Number(snap.beats_used); expected += run.length - (next ? 0 : 1); left.push(...((snap.kept_computed as string[] | undefined) ?? []));
           }
           if (failed) { for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: " + failed; break; }
           // a spacing is refused when a title would be too short to read, or a shot would be held past the end of its file (the picture would freeze: validation only warns)
           const short = chosen.filter((c) => clipDur(c) < titleNeed(tl, c) - 1e-6), over = chosen.filter((c) => overrun(tl, c) > 0.05);
           if (!short.length && !over.length) {
-            // snap_to_beats sets the lengths; trim_clip applies them, so each shot's detached sound follows its picture (a split edit keeps its offset)
-            const snapped = main.clips.map((c) => [c, c.duration] as const);
+            // snap_to_beats chose the lengths of the shots it retimed; trim_clip applies them, so each shot's detached sound follows its picture (a split edit keeps
+            // its offset). The others (not chosen, or computed) are left to their rules. First each retimed shot is fixed at its length as it was, while its sound
+            // still matches it, so a length that follows the timeline's end does not move under the trims before it
+            const snapped = main.clips.filter((c) => retimed.has(c.id)).map((c) => [c, c.duration] as const);
             for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; }
             resolve(tl);
+            for (const [c] of snapped) await h.call("trim_clip", p, tl, { id: c.id, duration: clipDur(c) });
             for (const [c, dur] of snapped) if (dur !== c.duration) await h.call("trim_clip", p, tl, { id: c.id, duration: dur });
             beats = "cuts on every " + every + " beat(s) of " + bed.map((c) => c.id).join(", ") + (every > d.beats ? " (wider than the direction's " + d.beats + ": a title needs time to be read)" : "")
               + (left.length ? "; off the beat, their length is computed: " + left.join(", ") : "")
               + (used < expected ? "; the bed's beats end after " + used + " cut(s): the last " + (expected - used) + " shot(s) keep their lengths, off the beat" : "");
             break;
           }
-          if (over.length) { for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: on the beats every " + every + " beat(s) " + over.map((c) => c.id + " would be held " + overrun(tl, c).toFixed(2) + " s past the end of its file (a frozen picture)").join(", ") + "; the shots keep their lengths"; break; }
+          if (over.length) { const held = over.map((c) => c.id + " would be held " + overrun(tl, c).toFixed(2) + " s"); for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: on the beats every " + every + " beat(s) " + held.map((x) => x + " past the end of its file (a frozen picture)").join(", ") + "; the shots keep their lengths"; break; }
           tried.push(every + ": " + short.map((c) => c.id).join(","));
           for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; }
           resolve(tl);
