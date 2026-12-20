@@ -166,6 +166,42 @@ for (const type of ["dip_black", "dip_white", "flash"]) for (const fps of [24, 3
   check("spin leaves some of the outgoing shot visible", !r.uncovered.length && !chosen.equals(incoming), r.tiles[i]);
 }
 
+// A wash that is almost opaque can still show a side; media, blends and embedded alpha are not judged by the probe's stand-in colour.
+{
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const far = (p: number[], q: number[]) => p.some((v, j) => Math.abs(v - q[j]) > 10);
+  const media = join(tmp, "sheet-wash-media");
+  mkdirSync(media, { recursive: true });
+  const png = (name: string, colour: string, alpha = 1) => { const f = join(media, name); ff("-f", "lavfi", "-i", `color=c=${colour}:s=${W}x${H},format=rgba,colorchannelmixer=aa=${alpha}`, "-frames:v", "1", f); return f; };
+  const cases: [string, number, object[], (p: number[]) => boolean][] = [
+    ["a short dip_white off the frame grid", 24, [
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2.02 },
+      { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: { type: "dip_white", duration: 0.3 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["brightened media under dip_white", 30, [
+      { op: "add_clip", track: "main", id: "a", src: png("red.png", "red"), duration: 2, effects: [{ type: "brightness", amount: 2 }] },
+      { op: "add_clip", track: "main", id: "b", src: png("blue.png", "blue"), duration: 2, effects: [{ type: "brightness", amount: 2 }], transition: { type: "dip_white", duration: 0.5 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["a difference blend over a yellow canvas under dip_white", 30, [
+      { op: "set_settings", background: "#ffff00" },
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "white", duration: 2 },
+      { op: "add_clip", track: "main", id: "b", type: "color", color: "white", duration: 2, blend: "difference", transition: { type: "dip_white", duration: 0.5 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["half-transparent media over a small shot in a circle reveal", 24, [
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "red", size: [80, 80], duration: 2 },
+      { op: "add_clip", track: "main", id: "b", src: png("half.png", "blue", 0.5), duration: 2, transition: { type: "circle", duration: 0.5 } },
+    ], (p) => p[0] > 40 && p[2] > 40],
+  ];
+  for (const [name, fps, ops, shows] of cases) {
+    const dir = join(tmp, "sheet-wash-" + name.replace(/\W+/g, "-"));
+    api.create(dir, { width: W, height: H, fps });
+    await applyLatest(dir, ops);
+    const r = await api.sheet(dir, { out: join(dir, "sheet.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+    const p = i < 0 ? [] : centre(tilePixels(r.image, i));
+    check(`${name}: credited on a tile that shows it`, i >= 0 && !r.uncovered.length && shows(p), { tile: r.tiles[i], p, uncovered: r.uncovered });
+  }
+}
+
 // One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
 for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
   const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";

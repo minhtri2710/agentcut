@@ -27,6 +27,9 @@ const BLEND: Record<Blend, SKRSContext2D["globalCompositeOperation"]> = {
   lighten: "lighten", color_dodge: "color-dodge", soft_light: "soft-light", difference: "difference",
 };
 
+/** Layers the sheet probe paints as a mid-grey stand-in instead of decoding them. */
+const STAND_IN: ReadonlySet<string> = new Set(["video", "image", "lottie", "compound"]);
+
 const even = (v: number) => Math.max(2, 2 * Math.round(v / 2));
 
 interface Frame { canvas?: Canvas; buf?: Buffer; w: number; h: number; under?: { img: Canvas; w: number; h: number }; static?: boolean }
@@ -221,7 +224,7 @@ export class Layer {
     return null;
   }
 
-  /** No candidate decoding: substitute opaque pixels for fitted media and nested content. */
+  /** No candidate decoding: substitute opaque pixels for fitted media and nested content (STAND_IN). */
   probeFrame(tl: number, m: A.Mods): Frame | null {
     if (this.type === "color" || this.type === "shape") return this.artwork(tl, m);
     const fr = this.boundsFrame(tl, m);
@@ -663,31 +666,38 @@ export class Renderer {
     return this.canvas.data();
   }
 
-  onCanvas(L: Layer, t: number, prev?: Layer) {
+  /** How plainly L shows at t: 0 not at all, 1 faintly through a transition's wash, 2 plainly. */
+  onCanvas(L: Layer, t: number, prev?: Layer): 0 | 1 | 2 {
     const state = this.mods(L, t), { overlay, m } = state;
-    // A cut shows just one side. Leave at least 1/8 of the picture through a solid wash.
-    if (overlay && overlay[1] > 7 / 8) return false;
-    const ink = prev && m.cut === "from" ? this.probePixels(prev, t) : this.probePixels(L, t, state);
-    if (!ink) return false;
+    // A cut shows just one side.
+    const side = prev && m.cut === "from" ? prev : L;
+    const ink = this.probePixels(side, t, side === L ? state : undefined);
+    if (!ink) return 0;
     if (overlay) {
-      this.overlay(overlay);
-      const data = this.canvas.data(), [colour] = overlay;
-      // Premultiplied RGBA: transparent space and ink matching the wash both contribute no contrast.
-      for (let i = 0; i < data.length; i += 4) {
-        const a = data[i + 3] / 255;
-        for (let j = 0; j < 3; j++) if (Math.abs(data[i + j] - colour[j] * a) > 2) return true;
+      // Premultiplied RGBA. A stand-in's colour, or a blend's over what lies below, is unknown: assume mid grey against the wash.
+      const [colour, a] = overlay, known = !STAND_IN.has(side.type) && (side.c.blend ?? "normal") === "normal";
+      let contrast = 0;
+      for (let i = 0; i < ink.length; i += 4) {
+        const al = ink[i + 3];
+        if (al <= 2) continue;
+        let d = 128;
+        if (known) { d = 0; for (let j = 0; j < 3; j++) d = Math.max(d, Math.abs(ink[i + j] * 255 / al - colour[j])); }
+        contrast = Math.max(contrast, al / 255 * d);
       }
-      return false;
+      const through = contrast * (1 - a); // levels of picture left through the wash
+      return through >= 16 ? 2 : through > 10 ? 1 : 0;
     }
     let i = 3;
     while (i < ink.length && ink[i] <= 2) i += 4;
-    if (i >= ink.length) return false;
-    if (!prev || m.cut) return true;
-    // Under source-over, opaque incoming pixels can entirely cover the outgoing layer.
-    const from = this.probePixels(prev, t), normal = (L.c.blend ?? "normal") === "normal";
-    if (!from) return false;
-    for (let j = 3; j < from.length; j += 4) if (from[j] * (normal ? 1 - ink[j] / 255 : 1) > 2) return true;
-    return false;
+    if (i >= ink.length) return 0;
+    if (!prev || m.cut) return 2;
+    // Under source-over, incoming pixels whose alpha is known to be opaque can entirely cover the outgoing layer.
+    const from = this.probePixels(prev, t);
+    if (!from) return 0;
+    const covers = (L.c.blend ?? "normal") === "normal"
+      && (!STAND_IN.has(L.type) || ((L.type === "video" || L.type === "image") && isOpaqueClip(this.tl, { ...L.c, fit: "cover" })));
+    for (let j = 3; j < from.length; j += 4) if (from[j] * (covers ? 1 - ink[j] / 255 : 1) > 2) return 2;
+    return 0;
   }
 
   /** The clips drawn at timeline time t whose layout box after animation meets the region [x, y, w, h] (0..1 of the frame), top first:
