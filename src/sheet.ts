@@ -46,7 +46,10 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
   const visible = new Map<Clip, Window>(), items: Item[] = [];
   // As in editorial review, prefer the first visible magnetic track, but skip tracks without shots.
   // Text has its own coverage on every track; free edits use the first track with pictures.
-  const hasShots = (tr: Track) => !visualPlan(tr, true).next().done;
+  const hasShots = (tr: Track) => {
+    for (const layer of visualPlan(tr, true)) if (layer.start < T) return true;
+    return false;
+  };
   const main = tl.tracks.find((tr) => tr.magnetic && hasShots(tr)) ?? tl.tracks.find(hasShots);
   for (const tr of tl.tracks) {
     const layers = [...visualPlan(tr)], blends = new Map<Clip, Span[]>();
