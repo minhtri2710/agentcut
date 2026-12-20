@@ -5,7 +5,7 @@ import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
 import {
-  allClips, ANIMATABLE, type Asset, CLIP_PREFIX, CLIP_TYPES, type Clip, DEFAULT_TRACKS, dropLengthRules, lengthRuled, placeRuled, retarget, SETTINGS_FIELDS, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
+  allClips, ANIMATABLE, type Asset, CLIP_PREFIX, CLIP_TYPES, type Clip, DEFAULT_TRACKS, dropLengthRules, lengthRuled, placeRuled, retarget, SETTINGS_FIELDS, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, stretchedSounds, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
   normAnim, PAIR, transitionOf, parseTime, PRESETS, reposition, presetSize, playedCut, resolve, ROLES, round6, SCHEMA_VERSION, soleAudio, sourceLen, suggest, type Timeline, totalDuration, lengthTarget, type Track, TRANSITIONS, unfollow, computedDuration, ownDuration, hasSourceTime, wordsOnTimeline,
 } from "./model.ts";
 import { CAPTION_DEFAULT, CAPTION_PRESETS, expandPreset, TEMPLATES } from "./presets.ts";
@@ -1063,12 +1063,14 @@ registerVisionOps(helpers);
 registerMotionOps(helpers);
 
 // ---------------------------------------------------------------- runner
-/** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip). */
+/** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip).
+ *  `stretch`: the ids of the sounds that stretch with an until_end picture both before and after the op: each keeps its lead (its length minus the picture's) instead of its length, as resolve keeps that difference. */
 /** `magnetic`: the tracks' magnetic flags before the op, so a track the op turns magnetic or not compares its clips by the same rule on both sides. */
-function lockedClips(tl: Timeline, all = false, magnetic?: Map<string, boolean>): Map<string, string> {
+function lockedClips(tl: Timeline, all = false, magnetic?: Map<string, boolean>, stretch = new Set<string>()): Map<string, string> {
+  const stretched = new Map([...stretchedSounds(tl)].filter(([a]) => stretch.has(a.id)));
   return new Map(tl.tracks.filter((tr) => all || tr.locked === true).map((tr) => [tr.id, JSON.stringify(tr.clips.map((c) => {
     const { start, duration, ...rest } = c;
-    return { ...rest, ...((magnetic?.get(tr.id) ?? tr.magnetic) || placeRuled(c) ? {} : { start }), ...(lengthRuled(c) ? {} : { duration }) };
+    return { ...rest, ...((magnetic?.get(tr.id) ?? tr.magnetic) || placeRuled(c) ? {} : { start }), ...(lengthRuled(c) ? {} : stretched.has(c) ? { lead: round6(clipDur(c) - clipDur(stretched.get(c)!)) } : { duration }) };
   }))]));
 }
 
@@ -1099,10 +1101,13 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
       const { op: _n, ...args } = o;
       refuseProtoKeys(args);
       if (!("..." in def.args)) refuseUnknown(Object.keys(args), argNames(name), name);
-      const before = lockedClips(work), magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])), prior = before.size ? structuredClone(work) : null;
+      const magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])), prior = work.tracks.some((tr) => tr.locked === true) ? structuredClone(work) : null;
       results.push({ op: name, ...yield def.fn(p, work, args) });
-      keepLocked(before, lockedClips(work, true, magnetic));
-      if (prior) keepPlaced(prior, work);
+      if (prior) {
+        const was = new Set([...stretchedSounds(prior).keys()].map((a) => a.id)), stretch = new Set([...stretchedSounds(work).keys()].map((a) => a.id).filter((id) => was.has(id)));
+        keepLocked(lockedClips(prior, false, undefined, stretch), lockedClips(work, true, magnetic, stretch));
+        keepPlaced(prior, work);
+      }
     } catch (e: any) {
       if (e instanceof EditError) { e.path = e.path ? `ops[${i}](${name})${e.path.startsWith(".") ? "" : " "}${e.path}` : `ops[${i}](${name})`; throw e; }
       if (e instanceof TypeError && /undefined|null/.test(e.message)) throw new EditError(`ops[${i}](${name}): missing or invalid argument`, "missing_arg", `${name} takes: ${Object.keys(def.args).join(", ")}`, `ops[${i}]`);

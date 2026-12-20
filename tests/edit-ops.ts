@@ -202,6 +202,14 @@ console.log("explicit length edits, trim_start by clip type, edits at timeline 0
     const snd = d1.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.attach_to === "e2"), again = resolve(structuredClone(d1));
     check("until_end shot with detached sound: a longer shot before it shrinks both, and the timeline keeps the bed's 3 s", near(totalDuration(d1), 3) && near(at(d1, "e2").duration, 2) && near(snd?.duration, 2) && near(snd?.start, 1)
       && JSON.stringify(again) === JSON.stringify(d1), { total: totalDuration(d1), e2: at(d1, "e2"), snd });
+    // that sound's length is computed like its picture's, so a locked sound track does not refuse an edit elsewhere that stretches both
+    const [lk] = (await run(d0, [{ op: "update_track", id: "dialogue", set: { locked: true } }]));
+    const sid = lk.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.attach_to === "e2").id;
+    const passes = async (ops: any[]) => { try { await run(structuredClone(lk), ops); return true; } catch (e: any) { return e.code; } };
+    const moved = [await passes([{ op: "update_clip", id: "e1", duration: 1 }]), await passes([{ op: "update_clip", id: "eb", duration: 2.5 }]), await passes([{ op: "add_clip", track: "main", asset: "v", id: "e0", duration: 0.5, index: 0 }]),
+      await passes([{ op: "update_clip", id: "e2", duration: 1.5 }])];
+    check("  a locked sound track: a longer shot before it, a shorter bed, a new shot before it and a length given to the picture all apply", moved.every((x) => x === true), moved);
+    (await refuses("  and an edit of the locked sound itself is still refused", structuredClone(lk), [{ op: "update_clip", id: sid, duration: 1 }], "locked"));
   }
   (await refuses("trim_start past the clip's length is refused with a hint", (await bed()), [{ op: "trim_clip", id: "mv", trim_start: 12 }], "bad_trim"));
   // trim_start by clip type
