@@ -68,7 +68,7 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
         if (p < 0.25 || p > 0.75) return false; // near a boundary even nonzero progress can round to a cut
         const from = visible.get(prev.c), to = visible.get(clip);
         if (!from || !to || !contains(from, t) || !contains(to, t)) return false;
-        return r.onCanvas(layer, t, layer) && r.onCanvas(prev, t, layer);
+        return r.onCanvas(layer, t, prev);
       };
       items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], shows });
     }

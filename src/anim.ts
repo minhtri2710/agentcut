@@ -60,7 +60,8 @@ export class Mods {
   opacity = 1; dx = 0; dy = 0; scale = 1; sx = 1; sy = 1; rotation = 0; blur = 0;
   masks: any[] = [];
   chars: number | null = null; words: number | null = null;
-  fx: { type: string; p: number }[] = []; // transient transition effects (flash, glitch, zoom_blur)
+  fx: { type: string; p: number }[] = []; // transient transition effects (glitch, zoom_blur)
+  cut?: "from" | "to"; // only this side shows under the incoming transition
 }
 
 const DEFAULT_EASE: Record<string, string> = { pop: "back_out", drop: "bounce_out", bounce: "elastic_out", typewriter: "linear", words: "linear" };
@@ -114,14 +115,15 @@ export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H:
 export const OPACITY_EPS = 0.001;
 export const transitionProgress = (curve: string | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
 
-/** Modify incoming B and outgoing A at eased progress p. For a cut under an effect, probe both sides before hiding one. */
-export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number, probe = false): [[number, number, number], number] | null {
+/** Modify incoming B and outgoing A at eased progress p. */
+export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
   const q = 1 - p, mn = Math.min(W, H);
   switch (kind) {
     case "crossfade": mB.opacity *= p; break;
     case "dip_black": case "dip_white": case "flash": case "glitch": {
-      const hidden = p < 0.5 ? mB : mA, shown = p < 0.5 ? mA : mB;
-      if (hidden && !probe) hidden.opacity = 0;
+      mB.cut = p < 0.5 ? "from" : "to";
+      const hidden = mB.cut === "from" ? mB : mA, shown = mB.cut === "from" ? mA : mB;
+      if (hidden) hidden.opacity = 0;
       const distance = Math.abs(2 * p - 1);
       if (kind === "glitch") { shown?.fx.push({ type: "glitch", p: 1 - distance }); break; }
       if (kind === "flash") return [[255, 255, 255], Math.max(0, 1 - distance * 1.6)];
