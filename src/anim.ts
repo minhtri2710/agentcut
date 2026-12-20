@@ -114,17 +114,19 @@ export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H:
 export const OPACITY_EPS = 0.001;
 export const transitionProgress = (curve: string | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
 
-/** Modify incoming B and outgoing A at eased progress p. Returns a solid overlay [rgb, alpha] or null. */
-export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
+/** Modify incoming B and outgoing A at eased progress p. For a cut under an effect, probe both sides before hiding one. */
+export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number, probe = false): [[number, number, number], number] | null {
   const q = 1 - p, mn = Math.min(W, H);
   switch (kind) {
     case "crossfade": mB.opacity *= p; break;
-    case "dip_black": case "dip_white":
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - Math.abs(2 * p - 1)];
-    case "flash":
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      return [[255, 255, 255], Math.max(0, 1 - Math.abs(2 * p - 1) * 1.6)];
+    case "dip_black": case "dip_white": case "flash": case "glitch": {
+      const hidden = p < 0.5 ? mB : mA, shown = p < 0.5 ? mA : mB;
+      if (hidden && !probe) hidden.opacity = 0;
+      const distance = Math.abs(2 * p - 1);
+      if (kind === "glitch") { shown?.fx.push({ type: "glitch", p: 1 - distance }); break; }
+      if (kind === "flash") return [[255, 255, 255], Math.max(0, 1 - distance * 1.6)];
+      return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - distance];
+    }
     case "slide_left": case "slide_right": case "slide_up": case "slide_down":
     case "push_left": case "push_right": case "push_up": case "push_down": {
       const d = kind.split("_")[1];
@@ -138,12 +140,6 @@ export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods |
     case "circle": mB.masks.push({ kind: "circle", p }); break;
     case "blur": mB.blur += q * 0.04 * mn; mB.opacity *= p; if (mA) mA.blur += p * 0.04 * mn; break;
     case "spin": mB.rotation += q * 180; mB.scale *= 0.3 + 0.7 * p; mB.opacity *= Math.min(1, p * 2); if (mA) { mA.rotation -= p * 180; mA.scale *= 1 - 0.7 * p; } break;
-    case "glitch": {
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      const amt = 1 - Math.abs(2 * p - 1);
-      mB.fx.push({ type: "glitch", p: amt }); mA?.fx.push({ type: "glitch", p: amt });
-      break;
-    }
     case "zoom_blur":
       mB.opacity *= p; mB.fx.push({ type: "zoom_blur", p: q }); mB.scale *= 1 + 0.2 * q;
       if (mA) { mA.fx.push({ type: "zoom_blur", p }); mA.scale *= 1 + 0.2 * p; }

@@ -1,6 +1,5 @@
 // Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
-import { animationDuration, Mods, REVEAL_DEFAULTS, transitionMods, transitionProgress } from "./anim.ts";
-import { glitchRng } from "./effects.ts";
+import { animationDuration, REVEAL_DEFAULTS, transitionProgress } from "./anim.ts";
 import { PAGE_POP, WORD_POP } from "./captions.ts";
 import { type Clip, TEXTY, type Track, transitionOf } from "./model.ts";
 import type { Layer, Renderer } from "./render.ts";
@@ -9,10 +8,10 @@ import { revealCount } from "./text.ts";
 
 type Span = [number, number]; // half open, seconds relative to origin
 interface Window { id: string; origin: number; spans: Span[] }
-interface Item extends Window { reason: "shot" | "text" | "transition"; inProgress?: (t: number) => boolean }
+interface Item extends Window { reason: "shot" | "text" | "transition"; shows?: (t: number) => boolean }
 const EPS = 1e-9; // render.ts layerQuery
 const contains = ({ origin, spans }: Window, t: number) => spans.some(([a, b]) => a <= t - origin && t - origin < b);
-const covers = (item: Item, t: number) => contains(item, t) && (!item.inProgress || item.inProgress(t));
+const covers = (item: Item, t: number) => contains(item, t) && (!item.shows || item.shows(t));
 
 export const sheetFrameIndex = (t: number, start: number, frames: number, fps: number) =>
   Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
@@ -64,22 +63,14 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
         blends.get(c)!.push([a, b]);
       }
       // Audit the same clip-local windows as tiles[].clips, including pauses on either side.
-      const inProgress = (t: number) => {
+      const shows = (t: number) => {
         const p = transitionProgress(spec.ease, t - a, length);
         if (p < 0.25 || p > 0.75) return false; // near a boundary even nonzero progress can round to a cut
         const from = visible.get(prev.c), to = visible.get(clip);
         if (!from || !to || !contains(from, t) || !contains(to, t)) return false;
-        // These effects deliberately hide one side, but do not move either box.
-        const cut = ["glitch", "dip_black", "dip_white", "flash"].includes(spec.type) ? layer : undefined;
-        if (!r.onCanvas(layer, t, cut) || !r.onCanvas(prev, t, cut)) return false;
-        if (spec.type !== "glitch") return true;
-        // Only one side is drawn. Use its local clock and the intensity assigned by the renderer.
-        const incoming = new Mods(), outgoing = new Mods();
-        transitionMods(spec.type, p, incoming, outgoing, r.W, r.H);
-        const [side, mods] = incoming.opacity ? [to, incoming] : [from, outgoing];
-        return !!glitchRng(t - side.origin, fps, mods.fx[0].p);
+        return r.onCanvas(layer, t, layer) && r.onCanvas(prev, t, layer);
       };
-      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], inProgress });
+      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], shows });
     }
     for (const layer of layers) {
       const { c, start: s, dur: d } = layer;
@@ -100,28 +91,27 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
         }
       }
       const spans: Span[] = captions ? captions.stable.map(([l, h]) => [Math.max(a, l), Math.min(b, h)]) : [[a, b]];
-      items.push({ id, origin: s, reason: text ? "text" : "shot", spans: outside(spans, (blends.get(c) ?? []).map(([l, h]) => [l - s, h - s])) });
+      items.push({ id, origin: s, reason: text ? "text" : "shot", spans: outside(spans, (blends.get(c) ?? []).map(([l, h]) => [l - s, h - s])), ...(text ? { shows: (t: number) => r.onCanvas(layer, t) } : {}) });
     }
   }
 
-  // Find a real frame, not a rounded millisecond on the wrong side of a cut. Prefer the widest usable interval.
-  function middle({ origin, spans, inProgress }: Item) {
+  // Find a real frame, not a rounded millisecond on the wrong side of a cut. Prefer the widest interval with a frame that shows the item.
+  function middle({ origin, spans, shows }: Item) {
     let best = -1, width = -1;
     for (const [a, b] of spans) {
       let first = Math.max(0, Math.floor((origin + a - start) * fps)), last = Math.min(frames - 1, Math.ceil((origin + b - start) * fps));
       while (first <= last && time(first) - origin < a) first++;
       while (last >= first && time(last) - origin >= b) last--;
       if (last >= first && last - first > width) {
-        width = last - first;
         const mid = (origin + (a + b) / 2 - start) * fps;
-        if (inProgress) {
-          // A transition has one span. Try its frames nearest the midpoint first, later on a tie.
+        if (shows) {
+          // Try frames nearest the midpoint first, later on a tie.
           let right = Math.ceil(mid), left = right - 1;
           while (left >= first || right <= last) {
             const i = left < first || (right <= last && right - mid <= mid - left) ? right++ : left--;
-            if (inProgress(time(i))) return i;
+            if (shows(time(i))) { best = i; width = last - first; break; }
           }
-        } else best = Math.max(first, Math.min(last, Math.round(mid)));
+        } else { best = Math.max(first, Math.min(last, Math.round(mid))); width = last - first; }
       }
     }
     return best;
@@ -135,10 +125,11 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
       if (i >= 0) picks.add(i);
     }
     const base = [...picks].sort((a, b) => a - b).map(time);
-    const shared = ({ origin, spans }: Item) => spans.some(([a, b]) => {
+    const shared = (item: Item) => item.spans.some(([a, b]) => {
       let l = 0, h = base.length;
-      while (l < h) { const m = (l + h) >>> 1; if (base[m] - origin < a) l = m + 1; else h = m; }
-      return l < base.length && base[l] - origin < b;
+      while (l < h) { const m = (l + h) >>> 1; if (base[m] - item.origin < a) l = m + 1; else h = m; }
+      for (; l < base.length && base[l] - item.origin < b; l++) if (covers(item, base[l])) return true;
+      return false;
     });
     for (const item of items) if (item.reason === "text" && !shared(item)) {
       const i = middle(item);
