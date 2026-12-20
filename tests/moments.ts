@@ -107,6 +107,17 @@ console.log("a container that starts late");
     && L.length === 2 && Math.abs(L[0].start) < 1e-6 && Math.abs(L[1].start - 1.5) <= 1 / 24 + 1e-3, { r, shots: L.map((m: any) => [m.start, m.end]) });
 }
 
+{
+  // an mp4 that starts at 5 s whose sound starts 0.7 s after its picture: a tone at 3.2-3.8 s of the file is measured there, as the editor plays it
+  ff("-f", "lavfi", "-i", `testsrc2=${S}:duration=4`, "-itsoffset", "0.7", "-f", "lavfi", "-i", "aevalsrc='if(between(t,2.5,3.1),0.9*sin(2*PI*440*t),0)':s=48000:d=3.3",
+    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "aac", "-output_ts_offset", "5", join(M, "lateav.mp4"));
+  await applyLatest(P, [{ op: "import_media", path: join(M, "lateav.mp4"), id: "lateav" }]);
+  const r = await api.moments.index(P, { assets: ["lateav"] }), cat = (await import("../src/catalog.ts")).readCatalog(P, join(M, "lateav.mp4")) as any;
+  const loud = cat?.audio?.rms?.map((v: number, q: number) => [q * cat.step, v]).filter(([, v]: number[]) => v > -20).map(([t]: number[]) => t) ?? [];
+  check("  ...and its sound is on the same clock: a tone at 3.2-3.8 s is loud there and not before (a late sound keeps its lead-in)", JSON.stringify(r.indexed) === '["lateav"]'
+    && loud.length > 0 && Math.min(...loud) >= 3.2 - cat.step - 1e-6 && Math.max(...loud) <= 3.8 + 1e-6, { r: r.failed, loud, step: cat?.step });
+}
+
 console.log("cli");
 const cli = runCli(["-p", P, "moments", "find", "chó", "--limit", "3"], { author: "cli" });
 check("CLI moments find searches the catalog", cli.status === 0 && cli.json.ok && cli.json.results[0]?.asset === "a", cli.json);

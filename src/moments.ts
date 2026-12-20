@@ -83,7 +83,7 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
   // the first audio stream (an extra one, e.g. Apple's spatial APAC track, is what the editor does not play either): the samples as stored, every channel, for
   // clipping and loudness; mono at RATE for the level every ENV seconds and the spectrum every STEP
   const stat = (what: string) => `astats=metadata=1:reset=1:measure_overall=${what}:measure_perchannel=none,ametadata=print`;
-  if (sound) graph.push(`[0:a:0]asplit=3[an][am][as];[an]aformat=sample_fmts=fltp,${stat("Max_level+Min_level")},ebur128=framelog=quiet,anullsink;`
+  if (sound) graph.push(`[0:a:0]aresample=first_pts=0,asplit=3[an][am][as];[an]aformat=sample_fmts=fltp,${stat("Max_level+Min_level")},ebur128=framelog=quiet,anullsink;`
     + `[am]aformat=channel_layouts=mono,aresample=${RATE},asetnsamples=n=${RATE * ENV}:p=0,${stat("RMS_level+Peak_level")},anullsink;`
     + `[as]aformat=channel_layouts=mono,aresample=${RATE},asetnsamples=n=${RATE * STEP}:p=0,aspectralstats=win_size=${RATE * STEP}:overlap=0:measure=centroid+flatness,ametadata=print${picture ? ",anullsink" : "[o]"}`);
   const args = ["-v", "info", "-nostats", "-nostdin", ...(hw ? ["-hwaccel", "videotoolbox"] : []), ...inp(abs), "-filter_complex", graph.join(";"),
