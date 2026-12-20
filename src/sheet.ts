@@ -8,7 +8,7 @@ import { revealCount } from "./text.ts";
 
 type Span = [number, number]; // half open, seconds relative to origin
 interface Window { id: string; origin: number; spans: Span[] }
-interface Item extends Window { reason: "shot" | "text" | "transition"; shows?: (t: number) => boolean }
+interface Item extends Window { reason: "shot" | "text" | "transition"; shows?: (t: number) => number } // 0 hidden, 1 faint, 2 plain
 const EPS = 1e-9; // render.ts layerQuery
 const contains = ({ origin, spans }: Window, t: number) => spans.some(([a, b]) => a <= t - origin && t - origin < b);
 const covers = (item: Item, t: number) => contains(item, t) && (!item.shows || item.shows(t));
@@ -65,9 +65,9 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
       // Audit the same clip-local windows as tiles[].clips, including pauses on either side.
       const shows = (t: number) => {
         const p = transitionProgress(spec.ease, t - a, length);
-        if (p < 0.25 || p > 0.75) return false; // near a boundary even nonzero progress can round to a cut
+        if (p < 0.25 || p > 0.75) return 0; // near a boundary even nonzero progress can round to a cut
         const from = visible.get(prev.c), to = visible.get(clip);
-        if (!from || !to || !contains(from, t) || !contains(to, t)) return false;
+        if (!from || !to || !contains(from, t) || !contains(to, t)) return 0;
         return r.onCanvas(layer, t, prev);
       };
       items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], shows });
@@ -105,12 +105,15 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
       if (last >= first && last - first > width) {
         const mid = (origin + (a + b) / 2 - start) * fps;
         if (shows) {
-          // Try frames nearest the midpoint first, later on a tie.
-          let right = Math.ceil(mid), left = right - 1;
+          // Try frames nearest the midpoint first, later on a tie. A faint frame only stands in when no frame shows the item plainly.
+          let right = Math.ceil(mid), left = right - 1, faint = -1;
           while (left >= first || right <= last) {
             const i = left < first || (right <= last && right - mid <= mid - left) ? right++ : left--;
-            if (shows(time(i))) { best = i; width = last - first; break; }
+            const s = shows(time(i));
+            if (s === 2) { faint = i; break; }
+            if (s && faint < 0) faint = i;
           }
+          if (faint >= 0) { best = faint; width = last - first; }
         } else { best = Math.max(first, Math.min(last, Math.round(mid))); width = last - first; }
       }
     }
