@@ -202,6 +202,32 @@ for (const type of ["dip_black", "dip_white", "flash"]) for (const fps of [24, 3
   }
 }
 
+// A wash only needs to leave some picture: ranking takes the thinnest overlay and never compares colours, so white ink and short H.264 shots under a white wash stay credited.
+{
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const media = join(tmp, "sheet-thin-wash");
+  mkdirSync(media, { recursive: true });
+  const clip = (name: string, colour: string, seconds: number) => { const f = join(media, name); ff("-f", "lavfi", "-i", `color=c=${colour}:s=${W}x${H}:r=24:d=${seconds}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", f); return f; };
+  const cases: [string, number, object[], number, (p: Buffer, solid: Buffer) => boolean][] = [];
+  for (const type of ["dip_white", "flash"]) cases.push([`two white titles under ${type}`, 30, [
+    { op: "add_clip", track: "text", id: "first", text: "FIRST", at: 0, duration: 2, font_size: 60 },
+    { op: "add_clip", track: "text", id: "second", text: "SECOND", at: 2, duration: 2, font_size: 60 },
+    { op: "add_transition", to: "second", type, duration: 0.5 },
+  ], 1.75, (p, solid) => { let n = 0; for (let i = 0; i < p.length; i++) if (Math.abs(p[i] - solid[i]) > 10) n++; return n > 200; }]);
+  cases.push(["a 2.021 s H.264 shot under a 0.3 s dip_white at 24 fps", 24, [
+    { op: "add_clip", track: "main", id: "a", src: clip("red.mp4", "red", 2.021), duration: 2.021 },
+    { op: "add_clip", track: "main", id: "b", src: clip("blue.mp4", "blue", 2), duration: 2, transition: { type: "dip_white", duration: 0.3 } },
+  ], 1.871, (p) => centre(p).some((v) => Math.abs(v - 255) > 10)]);
+  for (const [name, fps, ops, solidAt, shows] of cases) {
+    const dir = join(tmp, "sheet-thin-" + name.replace(/\W+/g, "-"));
+    api.create(dir, { width: W, height: H, fps });
+    await applyLatest(dir, ops);
+    const r = await api.sheet(dir, { out: join(dir, "sheet.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+    const solid = tilePixels((await api.sheet(dir, { times: [solidAt], out: join(dir, "solid.png") })).image, 0);
+    check(`${name}: credited on a tile that is not solid wash`, i >= 0 && !r.uncovered.length && shows(tilePixels(r.image, i), solid), { tile: r.tiles[i], uncovered: r.uncovered });
+  }
+}
+
 // One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
 for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
   const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";

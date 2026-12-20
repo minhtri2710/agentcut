@@ -27,7 +27,7 @@ const BLEND: Record<Blend, SKRSContext2D["globalCompositeOperation"]> = {
   lighten: "lighten", color_dodge: "color-dodge", soft_light: "soft-light", difference: "difference",
 };
 
-/** Layers the sheet probe paints as a mid-grey stand-in instead of decoding them. */
+/** Layers the sheet probe paints as opaque stand-ins instead of decoding them. */
 const STAND_IN: ReadonlySet<string> = new Set(["video", "image", "lottie", "compound"]);
 
 const even = (v: number) => Math.max(2, 2 * Math.round(v / 2));
@@ -224,14 +224,13 @@ export class Layer {
     return null;
   }
 
-  /** No candidate decoding: substitute opaque pixels for fitted media and nested content (STAND_IN). */
+  /** No candidate decoding: substitute opaque pixels for fitted media and nested content. */
   probeFrame(tl: number, m: A.Mods): Frame | null {
     if (this.type === "color" || this.type === "shape") return this.artwork(tl, m);
     const fr = this.boundsFrame(tl, m);
     if (!fr || fr.canvas) return fr;
-    const canvas = scratch(fr.w, fr.h), ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#808080"; // unknown picture, distinct from both black and white overlays
-    ctx.fillRect(0, 0, fr.w, fr.h);
+    const canvas = scratch(fr.w, fr.h);
+    canvas.getContext("2d").fillRect(0, 0, fr.w, fr.h);
     return { ...fr, canvas };
   }
 
@@ -666,38 +665,29 @@ export class Renderer {
     return this.canvas.data();
   }
 
-  /** How plainly L shows at t: 0 not at all, 1 faintly through a transition's wash, 2 plainly. */
-  onCanvas(L: Layer, t: number, prev?: Layer): 0 | 1 | 2 {
+  /** Whether L draws at t: null when it does not, else the alpha of the transition's overlay (0 without one). An overlay too dense for any picture to show counts as not drawn. */
+  onCanvas(L: Layer, t: number, prev?: Layer): number | null {
     const state = this.mods(L, t), { overlay, m } = state;
     // A cut shows just one side.
     const side = prev && m.cut === "from" ? prev : L;
     const ink = this.probePixels(side, t, side === L ? state : undefined);
-    if (!ink) return 0;
+    if (!ink) return null;
     if (overlay) {
-      // Premultiplied RGBA. A stand-in's colour, or a blend's over what lies below, is unknown: assume mid grey against the wash.
-      const [colour, a] = overlay, known = !STAND_IN.has(side.type) && (side.c.blend ?? "normal") === "normal";
-      let contrast = 0;
-      for (let i = 0; i < ink.length; i += 4) {
-        const al = ink[i + 3];
-        if (al <= 2) continue;
-        let d = 128;
-        if (known) { d = 0; for (let j = 0; j < 3; j++) d = Math.max(d, Math.abs(ink[i + j] * 255 / al - colour[j])); }
-        contrast = Math.max(contrast, al / 255 * d);
-      }
-      const through = contrast * (1 - a); // levels of picture left through the wash
-      return through >= 16 ? 2 : through > 10 ? 1 : 0;
+      if (255 * (1 - overlay[1]) <= 10) return null;
+      for (let i = 3; i < ink.length; i += 4) if (ink[i] > 2) return overlay[1];
+      return null;
     }
     let i = 3;
     while (i < ink.length && ink[i] <= 2) i += 4;
-    if (i >= ink.length) return 0;
-    if (!prev || m.cut) return 2;
+    if (i >= ink.length) return null;
+    if (!prev || m.cut) return 0;
     // Under source-over, incoming pixels whose alpha is known to be opaque can entirely cover the outgoing layer.
     const from = this.probePixels(prev, t);
-    if (!from) return 0;
+    if (!from) return null;
     const covers = (L.c.blend ?? "normal") === "normal"
       && (!STAND_IN.has(L.type) || ((L.type === "video" || L.type === "image") && isOpaqueClip(this.tl, { ...L.c, fit: "cover" })));
-    for (let j = 3; j < from.length; j += 4) if (from[j] * (covers ? 1 - ink[j] / 255 : 1) > 2) return 2;
-    return 0;
+    for (let j = 3; j < from.length; j += 4) if (from[j] * (covers ? 1 - ink[j] / 255 : 1) > 2) return 0;
+    return null;
   }
 
   /** The clips drawn at timeline time t whose layout box after animation meets the region [x, y, w, h] (0..1 of the frame), top first:
