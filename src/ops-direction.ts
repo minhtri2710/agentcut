@@ -26,17 +26,24 @@ function titleNeed(tl: { tracks: { clips: Clip[] }[] }, shot: Clip): number {
 
 // Picture edits never touch audio. Measure before even the first trim: adding a transition can change an until_end shot,
 // and a shot outside the selection can follow one inside it. Keep offsets (including J/L cuts) and both speeds untouched.
-function detachedSound(tl: Timeline, clips: Clip[]) {
+function detachedSound(tl: Timeline) {
   resolve(tl);
-  const pairs = clips.flatMap((picture) => {
+  const pairs = tl.tracks.flatMap((t) => t.clips).flatMap((picture) => {
     const pieces = linkedAudio(tl, picture);
     if (!pieces.length) return [];
     const audio = pieces.length === 1 ? pieces[0][1] : undefined;
-    const sound = audio && { audio, from: parseTime(audio.in ?? 0), length: clipDur(audio), original: audio.duration,
+    const sound = audio && { audio, from: parseTime(audio.in ?? 0), had: "in" in audio, length: clipDur(audio), original: audio.duration,
       ratio: (Number(audio.speed ?? 1) || 1) / (Number(picture.speed ?? 1) || 1) };
     return [{ picture, from: parseTime(picture.in ?? 0), length: clipDur(picture), sound }];
   });
-  return () => {
+  /** the detached sound as it is now: a rejected beat spacing puts it back with the shots */
+  const save = () => {
+    const kept = pairs.flatMap(({ sound }) => (sound ? [[sound.audio, "in" in sound.audio, sound.audio.in, sound.audio.duration] as const] : []));
+    return () => { for (const [audio, had, from, duration] of kept) { audio.duration = duration; if (had) audio.in = from; else delete audio.in; } };
+  };
+  // Every layout the direction reads (beat origins, reading times, overruns) needs the sound in step with the pictures, since a
+  // sound can set a picture's length or the timeline end. final: the edit is done, so refuse a net change no one sound can follow.
+  const sync = (final: boolean) => {
     // An audio duration can itself drive another picture's match_duration or the timeline end. Propagate one link
     // per pass, always from the original pair, and refuse a circular dependency rather than save drift.
     for (let pass = 0; pass <= pairs.length; pass++) {
@@ -62,15 +69,16 @@ function detachedSound(tl: Timeline, clips: Clip[]) {
         if (empty) warnings.push("detached audio '" + audio.id + "' was not trimmed (it would become empty); trim it yourself");
         const target = empty || !delta ? sound.original : duration;
         if (audio.duration !== target) { audio.duration = target; changed = true; }
-        if (!empty && start !== parseTime(audio.in ?? 0)) audio.in = start;
+        if (!empty && start !== parseTime(audio.in ?? 0)) { if (start === sound.from && !sound.had) delete audio.in; else audio.in = start; }
       }
       if (!changed) {
-        if (split.length) soleAudio(tl, split[0], "apply_direction"); // same refusal as trim_clip, only for a net change
+        if (final && split.length) soleAudio(tl, split[0], "apply_direction"); // same refusal as trim_clip, only for a net change
         return warnings;
       }
     }
     throw new EditError("detached audio and picture lengths depend on each other", "computed_duration", "give the shots their own lengths before applying a direction");
   };
+  return { sync, save };
 }
 
 export function registerDirectionOps(h: OpHelpers) {
@@ -85,7 +93,7 @@ export function registerDirectionOps(h: OpHelpers) {
       if (a.ids !== undefined && (!Array.isArray(a.ids) || !a.ids.every((x: unknown) => typeof x === "string"))) throw new EditError("ids must be a list of clip ids", "bad_value");
       const want = a.ids ? new Set<string>(a.ids) : null;
       if (want) for (const id of want) if (!main.clips.some((c) => c.id === id)) throw new EditError("'" + id + "' is not a clip of '" + main.id + "'", "not_found", "shots on the primary storyline: " + main.clips.map((c) => c.id).join(", "));
-      const syncSound = detachedSound(tl, main.clips);
+      const sound = detachedSound(tl);
       const shots = main.clips.filter((c) => c.enabled !== false && (c.type === "video" || c.type === "image"));
       const chosen = shots.filter((c) => !want || want.has(c.id)), rows: Dict[] = [], unindexed = new Set<string>();
       const [lo, hi] = d.shot;
@@ -119,6 +127,7 @@ export function registerDirectionOps(h: OpHelpers) {
         const i = main.clips.indexOf(c);
         if (i > 0) await h.call("add_transition", p, tl, { to: c.id, type: d.transition.type, duration: d.transition.duration });
       }
+      sound.sync(false);
       // typography: every title and captions clip on a drawn top-level track, placed inside the safe area of the canvas
       const texts: string[] = [];
       for (const tr of tl.tracks) if ((tr.kind ?? "video") !== "audio") for (const c of tr.clips) {
@@ -142,14 +151,15 @@ export function registerDirectionOps(h: OpHelpers) {
         tb.sort((x, y) => x - y);
         const runs: Clip[][] = [];
         for (const c of chosen) { const last = runs[runs.length - 1]; if (last && main.clips.indexOf(last[last.length - 1]) + 1 === main.clips.indexOf(c)) last.push(c); else runs.push([c]); }
-        const kept = main.clips.map((c) => [c, c.duration, c.until_end] as const), tried: string[] = [];
+        const kept = main.clips.map((c) => [c, c.duration, c.until_end] as const), keptSound = sound.save(), tried: string[] = [];
+        const restore = () => { for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } keptSound(); resolve(tl); };
         // a cut on every beat can leave a title too little time to read: the spacing widens (2x, 4x, 8x) until every attached title has its reading time
         beats = "not snapped";
         for (const every of [1, 2, 4, 8].map((m) => m * d.beats)) {
           let used = 0, expected = 0, failed = "";
           const left: string[] = [];
           for (const run of runs) {
-            resolve(tl);
+            sound.sync(false);
             const origin = clipStart(run[0]), next = main.clips[main.clips.indexOf(run[run.length - 1]) + 1];
             // snap_to_beats counts the first beat it is given as the start of the run: the beat at or after the run's start, or (a run that starts later in the cut) the start itself
             const rel = tb.map((t) => t - origin).filter((t) => t >= -1e-6);
@@ -161,7 +171,8 @@ export function registerDirectionOps(h: OpHelpers) {
               if (computedDuration(c)) left.push(c.id); else expected++;
             }
           }
-          if (failed) { for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: " + failed; break; }
+          if (failed) { restore(); beats = "not snapped: " + failed; break; }
+          sound.sync(false);
           // a spacing is refused when a title would be too short to read, or a shot would be held past the end of its file (the picture would freeze: validation only warns)
           const short = chosen.filter((c) => clipDur(c) < titleNeed(tl, c) - 1e-6), over = chosen.filter((c) => overrun(tl, c) > 0.05);
           if (!short.length && !over.length) {
@@ -170,14 +181,13 @@ export function registerDirectionOps(h: OpHelpers) {
               + (used < expected ? "; the bed's beats end after " + used + " cut(s): the last " + (expected - used) + " shot(s) keep their lengths, off the beat" : "");
             break;
           }
-          if (over.length) { const held = over.map((c) => c.id + " would be held " + overrun(tl, c).toFixed(2) + " s"); for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; } resolve(tl); beats = "not snapped: on the beats every " + every + " beat(s) " + held.map((x) => x + " past the end of its file (a frozen picture)").join(", ") + "; the shots keep their lengths"; break; }
+          if (over.length) { const held = over.map((c) => c.id + " would be held " + overrun(tl, c).toFixed(2) + " s"); restore(); beats = "not snapped: on the beats every " + every + " beat(s) " + held.map((x) => x + " past the end of its file (a frozen picture)").join(", ") + "; the shots keep their lengths"; break; }
           tried.push(every + ": " + short.map((c) => c.id).join(","));
-          for (const [c, dur, ue] of kept) { c.duration = dur; if (ue === undefined) delete c.until_end; else c.until_end = ue; }
-          resolve(tl);
+          restore();
           beats = "not snapped: at every " + tried.join("; ") + " a title would be too short to read";
         }
       }
-      const warnings = syncSound();
+      const warnings = sound.sync(true);
       return { direction: a.name, shots: rows, titles: texts, music: music.map((t) => t.id), beats, ...(warnings.length && { warnings }), ...(unindexed.size && { unindexed: [...unindexed], hint: "index_moments first to cut each shot to its best-measured window" }) };
     });
 }

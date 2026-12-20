@@ -264,6 +264,71 @@ console.log("beats with length rules on the storyline");
   check("  reports computed sound it cannot trim and keeps the rule", skipped.results[0].warnings?.some((w: string) => w.includes(last.id)) && one(await state(c), last.id).match_duration === sound.id, skipped.results[0]);
 }
 
+console.log("detached sound stays in step with the shots through every layout the direction reads");
+{
+  const proj = async (name: string) => {
+    const rp = join(tmp, name), rm = join(rp, "media");
+    api.create(rp, { preset: "square" });
+    ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=8", "-f", "lavfi", "-i", "sine=d=8", "-pix_fmt", "yuv420p", join(rm, "v.mp4"));
+    ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2.5", "-f", "lavfi", "-i", "sine=d=2.5", "-pix_fmt", "yuv420p", join(rm, "w.mp4"));
+    ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.5))':s=44100:d=30", "-ac", "2", join(rm, "m.wav"));
+    await applyLatest(rp, ["v", "w"].map((id) => ({ op: "import_media", path: join(rm, id + ".mp4"), id })).concat([{ op: "import_media", path: join(rm, "m.wav"), id: "m" }]));
+    return rp;
+  };
+  const state = async (rp: string) => (await api.info(rp, "json")).timeline as any;
+  const soundOf = (t: any, id: string) => clips(t).find((c: any) => c.type === "audio" && c.attach_to === id);
+  const total = async (rp: string) => (await api.info(rp) as any).duration;
+  const near = (a: unknown, b: number) => typeof a === "number" && Math.abs(a - b) < 2e-3;
+  const v1Sound = async (rp: string, d: number) => { await applyLatest(rp, [{ op: "add_clip", track: "main", asset: "v", duration: d, id: "v1" }, { op: "detach_audio", id: "v1" }]); return soundOf(await state(rp), "v1").id as string; };
+
+  const p1 = await proj("sound-until-end");
+  await v1Sound(p1, 5);
+  await applyLatest(p1, [{ op: "add_clip", track: "main", asset: "v", until_end: true, id: "v2" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 3, id: "bed" }, { op: "detach_audio", id: "v2" }]);
+  await applyLatest(p1, [{ op: "apply_direction", name: "playful" }]);
+  { const t = await state(p1);
+    check("an until_end shot with detached sound after a cut shot with detached sound: the cut ends with the 3 s bed, the shot and its sound stretch to it together", near(await total(p1), 3) && near(one(t, "v2").duration, 2.022) && near(soundOf(t, "v2")?.duration, 2.022),
+      { total: await total(p1), v2: one(t, "v2"), sound: soundOf(t, "v2") }); }
+
+  const p2 = await proj("sound-overrun-false");
+  await v1Sound(p2, 5);
+  await applyLatest(p2, [{ op: "add_clip", track: "main", asset: "w", until_end: true, id: "v2" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 3, id: "bed" }]);
+  const r2 = await applyLatest(p2, [{ op: "apply_direction", name: "playful" }]);
+  check("  the old length of a cut shot's sound does not hold the until_end shot after it past its 2.5 s file: the cut snaps", /^cuts on every 1 beat/.test(r2.results[0].beats) && near(one(await state(p2), "v2").duration, 2.022), r2.results[0].beats);
+
+  const p3 = await proj("sound-overrun-missed");
+  const a3 = await v1Sound(p3, 1);
+  await applyLatest(p3, [{ op: "add_clip", track: "main", asset: "w", match_duration: a3, id: "v2" }, { op: "add_clip", track: "main", asset: "v", in: 3, duration: 1, id: "v3" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 20, id: "bed" }]);
+  const r3 = await applyLatest(p3, [{ op: "apply_direction", name: "tender" }]);
+  { const t = await state(p3);
+    check("  a shot whose length follows a sound the beats would lengthen past its 2.5 s file is caught: the cut is not snapped, and the picture is not frozen",
+      /past the end of its file/.test(r3.results[0].beats) && one(t, "v2").duration <= one(t, "v1").duration + 1e-6 && near(soundOf(t, "v1")?.duration, one(t, "v1").duration), { beats: r3.results[0].beats, v1: one(t, "v1").duration, v2: one(t, "v2").duration }); }
+
+  const p4 = await proj("sound-title");
+  const a4 = await v1Sound(p4, 5);
+  await applyLatest(p4, [{ op: "add_clip", track: "main", asset: "v", match_duration: a4, id: "v2" }, { op: "add_clip", track: "text", text: "Twenty eight characters here", attach_to: "v2", match_duration: true, id: "ti" },
+    { op: "add_clip", track: "main", asset: "v", in: 3, duration: 1.5, id: "v3" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 15, id: "bed" }]);
+  const r4 = await applyLatest(p4, [{ op: "apply_direction", name: "playful" }]);
+  const rv4: any = await api.review(p4, { black: false });
+  check("  a title on a shot whose length follows a sound gets its reading time: the beats widen and review finds no text_too_short",
+    /wider than the direction's/.test(r4.results[0].beats) && !rv4.findings.some((f: any) => f.type === "text_too_short"), { beats: r4.results[0].beats, short: rv4.findings.filter((f: any) => f.type === "text_too_short") });
+
+  const p5 = await proj("sound-origin");
+  const a5 = await v1Sound(p5, 5.1);
+  await applyLatest(p5, [{ op: "add_clip", track: "main", asset: "v", match_duration: a5, id: "v2" }, { op: "add_clip", track: "main", asset: "v", in: 2, duration: 1.55, id: "v3" },
+    { op: "add_clip", track: "main", asset: "v", in: 4, duration: 1.55, id: "v4" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 15, id: "bed" }]);
+  const r5 = await applyLatest(p5, [{ op: "apply_direction", name: "playful", ids: ["v1", "v3"] }]);
+  // the cut into v3 follows v2, a computed length the direction did not choose; the cut the run places, into v4, is on the beat
+  const v4at = one(await state(p5), "v4").start, off5 = ((await api.review(p5, { black: false, beats: "music" })) as any).findings.filter((f: any) => f.type === "cut_off_beat" && Math.abs(f.t - v4at) < 1e-3);
+  check("  a later run snaps from where its first shot starts once the sound before it is trimmed: it snaps, and the cut it places is on the beat", /^cuts on every/.test(r5.results[0].beats) && off5.length === 0, { beats: r5.results[0].beats, v4: v4at, off: off5 });
+
+  const p6 = await proj("sound-overlay");
+  await applyLatest(p6, [{ op: "add_clip", track: "main", asset: "v", duration: 5, id: "v1" }, { op: "add_clip", track: "overlay", asset: "v", attach_to: "v1", match_duration: true, id: "ov1" }, { op: "detach_audio", id: "ov1" }]);
+  await applyLatest(p6, [{ op: "apply_direction", name: "playful" }]);
+  { const t = await state(p6);
+    check("  an overlay video that follows a cut shot keeps its detached sound as long as its picture", one(t, "ov1").duration < 5 && near(soundOf(t, "ov1")?.duration, one(t, "ov1").duration) && near(await total(p6), one(t, "v1").duration),
+      { ov1: one(t, "ov1").duration, sound: soundOf(t, "ov1"), total: await total(p6) }); }
+}
+
 console.log("no catalog, no bed, a subset");
 const bare = join(tmp, "bare"), BM = join(bare, "media");
 api.create(bare, { preset: "reels" });
