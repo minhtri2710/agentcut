@@ -200,6 +200,25 @@ console.log("a grapheme reveal of a joined or right-to-left word: shaped as the 
     check(text + ": settled = static (letters joined, in reading order)", done.width === still.width && Buffer.from(px(done)).equals(Buffer.from(px(still))));
     check("  " + text + ": its first letter shows at the " + (rtl ? "right" : "left") + " end, alone", rtl ? Math.abs(f1 - s1) <= 2 && f0 > s0 + 5 : Math.abs(f0 - s0) <= 2 && f1 < s1 - 5, { still: [s0, s1], first: [f0, f1] });
   }
+  // a right-to-left run inside a word sits where the canvas puts it: punctuation after it on its right, digits after Arabic on its left (read left to right), Latin before it on its left
+  const left = new TextStyle({ font_size: 120, align: "left" }, 1, 1080);
+  const only = (text: string, k: number) => { const n = revealCount(text, "grapheme"); return renderText(text, left, 2000, { units: { unit: "grapheme", states: Array.from({ length: n }, (_, i) => ({ a: i === k ? 1 : 0, dy: 0 })) } }); };
+  for (const [text, run, k, side] of [["שלום!", "שלום", 0, "right"], ["سلام.", "سلام", 0, "right"], ["abcשלום", "abcשלום", 3, "right"], ["سنة2024", "سنة2024", 0, "right"], ["سنة2024", "2024", 3, "left"]] as const) {
+    const [r0, r1] = ink(renderText(run, left, 2000)), [u0, u1] = ink(only(text, k));
+    check("  " + text + ": unit " + k + " shows at the " + side + " end of " + run + ", alone", side === "right" ? Math.abs(u1 - r1) <= 2 && u0 > r0 + 5 && u0 < r1 : Math.abs(u0 - r0) <= 2 && u1 < r1 - 5, { run: [r0, r1], unit: [u0, u1] });
+  }
+}
+
+console.log("a grapheme reveal of a word that needs no shaping across letters draws each letter whole: its stroke and glow are not cut by its neighbour's place");
+{
+  const { renderText, TextStyle } = await import("../src/text.ts");
+  const st = new TextStyle({ font_size: 140, align: "left", stroke: { color: "black", width: 10 }, glow: { color: "#00e5ff", blur: 14 } }, 1, 1080);
+  const px = (cv: any) => cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data as Uint8ClampedArray;
+  const alone = renderText("T", st, 2000), first = renderText("TIDE", st, 2000, { units: { unit: "grapheme", states: [1, 0, 0, 0].map((a) => ({ a, dy: 0 })) } });
+  const a = px(alone), f = px(first);
+  let same = alone.height === first.height, extra = 0;
+  for (let y = 0; y < first.height && same; y++) for (let x = 0; x < first.width; x++) { const i = (y * first.width + x) * 4 + 3, j = (y * alone.width + x) * 4 + 3; if (x < alone.width) { if (f[i] !== a[j]) same = false; } else extra += f[i]; }
+  check("TIDE with only its T shown draws the T exactly as the T alone, outline and glow included", same && extra === 0, { same, extra });
 }
 
 console.log("lower_third: a wrapped or multi-line role grows its box; the name never overlaps it; all stays in the safe area");
