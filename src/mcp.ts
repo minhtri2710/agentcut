@@ -225,7 +225,7 @@ export function buildServer() {
     inputSchema: { t: z.number(), project: P },
   }, async (a, { signal }) => { try { const r = await api.scopes(proj(a.project), a.t, { signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("contact_sheet", {
-    description: "Timestamped frames (no full render). Default: hook, main shots, stable text/captions and transition midpoints, up to 64. Check tiles (t, clips, reason) and uncovered (id, reason). Or times=[...], every=1 or count=12 for evenly spaced midpoints.",
+    description: "Timestamped frames (no full render). Default: hook, main shots, stable text/captions and transitions sampled near their midpoint, up to 64. Check tiles (t, clips, reason) and uncovered (id, reason). Or times=[...], every=1 or count=12 for evenly spaced midpoints.",
     inputSchema: z.strictObject({ project: P, times: z.array(TIME).min(1).max(64).optional(), every: z.number().gt(0).optional(), count: z.number().int().min(1).max(64).optional(), cols: z.number().int().optional(), guides: z.boolean().default(false) }),
   }, async (a) => { try { const r = await api.sheet(proj(a.project), { times: a.times, every: a.every, count: a.count, cols: a.cols, guides: a.guides, tileWidth: 300 }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("audio_check", {

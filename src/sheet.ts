@@ -1,5 +1,6 @@
 // Contact sheets use the compositor's resolved layers, not a second interpretation of magnetic or pinned clips.
-import { animationDuration, Mods, OPACITY_EPS, REVEAL_DEFAULTS, transitionMods, transitionProgress } from "./anim.ts";
+import { animationDuration, Mods, REVEAL_DEFAULTS, transitionMods, transitionProgress } from "./anim.ts";
+import { glitchRng } from "./effects.ts";
 import { captionPages, captionWords, PAGE_POP, pageSpans, WORD_POP } from "./captions.ts";
 import { type Clip, clipDur, resolve, TEXTY, type Timeline, totalDuration, type Track, transitionOf, visualPlan } from "./model.ts";
 import { transitionSpan } from "./pair.ts";
@@ -42,7 +43,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
   const T = totalDuration(resolve(tl)), fps = tl.settings.fps, start = range?.start ?? 0, end = range?.end ?? T;
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
-  const visible: Window[] = [], items: Item[] = [];
+  const visible = new Map<Clip, Window>(), items: Item[] = [];
   // As in editorial review, prefer the first visible magnetic track, but skip tracks without shots.
   // Text has its own coverage on every track; free edits use the first track with pictures.
   const hasShots = (tr: Track) => !visualPlan(tr, true).next().done;
@@ -58,16 +59,18 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
         if (!blends.has(c)) blends.set(c, []);
         blends.get(c)!.push([a, b]);
       }
-      // A frame can be inside the span but still show only the outgoing shot (e.g. hold easing).
+      // Audit the same clip-local windows as tiles[].clips, including pauses on either side.
       const inProgress = (t: number) => {
         const p = transitionProgress(spec.ease, t - a, length);
-        if (t <= a || p <= 0 || p >= 1) return false;
-        if (spec.type === "crossfade") return p > OPACITY_EPS && p < 1 - OPACITY_EPS;
-        if (spec.type === "dip_black" || spec.type === "dip_white" || spec.type === "flash") {
-          const overlay = transitionMods(spec.type, p, new Mods(), null, tl.settings.width, tl.settings.height);
-          return !!overlay && overlay[1] > OPACITY_EPS;
-        }
-        return true;
+        if (p < 0.25 || p > 0.75) return false; // near a boundary even nonzero progress can round to a cut
+        const from = visible.get(prev), to = visible.get(clip);
+        if (!from || !to || !contains(from, t) || !contains(to, t)) return false;
+        if (spec.type !== "glitch") return true;
+        // Only one side is drawn. Use its local clock and the intensity assigned by the renderer.
+        const incoming = new Mods(), outgoing = new Mods();
+        transitionMods(spec.type, p, incoming, outgoing, tl.settings.width, tl.settings.height);
+        const [side, mods] = incoming.opacity ? [to, incoming] : [from, outgoing];
+        return !!glitchRng(t - side.origin, fps, mods.fx[0].p);
       };
       items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], inProgress });
     }
@@ -76,7 +79,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
       if (e <= start || s >= end) continue;
       // Like Layer.captionFrame, subtract the clip start before comparing a word or page boundary.
       const captions = c.type === "captions" ? captionWindows(c) : undefined;
-      visible.push({ id, origin: s, spans: captions ? captions.visible.map(([a, b]) => [a, Math.min(d - EPS, b)]) : [[-EPS, d - EPS]] });
+      visible.set(c, { id, origin: s, spans: captions ? captions.visible.map(([a, b]) => [a, Math.min(d - EPS, b)]) : [[-EPS, d - EPS]] });
       const text = TEXTY.has(c.type);
       if (!text && tr !== main) continue;
       let a = Math.max(start - s, EPS), b = Math.min(end - s, d - EPS);
@@ -94,7 +97,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
   }
 
   // Find a real frame, not a rounded millisecond on the wrong side of a cut. Prefer the widest usable interval.
-  function middle({ origin, spans }: Item) {
+  function middle({ origin, spans, inProgress }: Item) {
     let best = -1, width = -1;
     for (const [a, b] of spans) {
       let first = Math.max(0, Math.floor((origin + a - start) * fps)), last = Math.min(frames - 1, Math.ceil((origin + b - start) * fps));
@@ -102,7 +105,15 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
       while (last >= first && time(last) - origin >= b) last--;
       if (last >= first && last - first > width) {
         width = last - first;
-        best = Math.max(first, Math.min(last, Math.round((origin + (a + b) / 2 - start) * fps)));
+        const mid = (origin + (a + b) / 2 - start) * fps;
+        if (inProgress) {
+          // A transition has one span. Try its frames nearest the midpoint first, later on a tie.
+          let right = Math.ceil(mid), left = right - 1;
+          while (left >= first || right <= last) {
+            const i = left < first || (right <= last && right - mid <= mid - left) ? right++ : left--;
+            if (inProgress(time(i))) return i;
+          }
+        } else best = Math.max(first, Math.min(last, Math.round(mid)));
       }
     }
     return best;
@@ -113,7 +124,7 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     const picks = new Set([0]);
     for (const item of items) if (item.reason !== "text") {
       const i = middle(item);
-      if (i >= 0 && covers(item, time(i))) picks.add(i);
+      if (i >= 0) picks.add(i);
     }
     const base = [...picks].sort((a, b) => a - b).map(time);
     const shared = ({ origin, spans }: Item) => spans.some(([a, b]) => {
@@ -128,9 +139,9 @@ export function planSheet(tl: Timeline, limit: number, samples?: number[], range
     const grid = [...picks].sort((a, b) => a - b);
     times = (grid.length <= limit ? grid : Array.from({ length: limit }, (_, i) => grid[Math.round(i * (grid.length - 1) / (limit - 1))])).map(time);
   }
-  const covered = new Set<Item>();
+  const windows = [...visible.values()], covered = new Set<Item>();
   const tiles = times.map((t) => {
-    const clips = visible.filter((c) => contains(c, t)).map((c) => c.id);
+    const clips = windows.filter((c) => contains(c, t)).map((c) => c.id);
     const reasons = new Set<string>();
     if (t === start) reasons.add("hook");
     for (const item of items) if (covers(item, t)) { covered.add(item); reasons.add(item.reason); }
