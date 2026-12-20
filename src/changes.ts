@@ -173,8 +173,15 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   const moved = movedTracks(before, after);
   // a clip's media record (relink_asset: another file, the same id) changes the clip with no field of its own changed
   const recordChanged = (a: Placed, b: Placed) => typeof b.c.asset === "string" && !same(before.assets?.[a.c.asset as string], after.assets?.[b.c.asset as string]);
+  // a compound plays what is inside it: its nested tracks (their clips, order and settings) and the media records they read are its picture and sound
+  const nestedAssets = (tl: Timeline, c: Clip) => {
+    const ids: string[] = [], walk = (ts: Track[]) => { for (const t of ts) for (const x of t.clips || []) { if (typeof x.asset === "string") ids.push(x.asset); if (Array.isArray(x.tracks)) walk(x.tracks); } };
+    if (Array.isArray(c.tracks)) walk(c.tracks);
+    return ids.map((k) => tl.assets?.[k]);
+  };
+  const insideChanged = (a: Placed, b: Placed) => (a.c.type === "compound" || b.c.type === "compound") && (!same(a.c.tracks, b.c.tracks) || !same(nestedAssets(before, a.c), nestedAssets(after, b.c)));
   for (const id of new Set([...A.keys(), ...B.keys()])) {
-    const a = A.get(id), b = B.get(id), recorded = !!a && !!b && recordChanged(a, b);
+    const a = A.get(id), b = B.get(id), recorded = !!a && !!b && (recordChanged(a, b) || insideChanged(a, b));
     const changed = !a || !b || a.track !== b.track || a.root !== b.root || a.t !== b.t || a.end !== b.end || reordered.has(id) || moved.has(b.root) || recorded || fields(a.c, b.c, ["tracks"]).length > 0;
     if (!changed) continue;
     const what = !a ? "adds" : !b ? "removes" : "changes";

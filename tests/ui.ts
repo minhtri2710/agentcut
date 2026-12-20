@@ -1352,6 +1352,23 @@ console.log("chat scope");
   const ov = moved.tracks.find((t: any) => t.id === "overlay");
   ov.clips.reverse();
   check("scopeViolations: reordering a free track (its draw order) changes both clips", scopeViolations(tl, moved, { clips: [ov.clips[0].id] }).length > 0);
+  {
+    // a protected compound: what plays inside it is part of its picture and sound
+    const box = (id: string, color: string) => ({ id, type: "color", color, start: 0, duration: 2 });
+    const cmp = { id: "cmp", type: "compound", start: 0, duration: 2, tracks: [{ id: "nested", kind: "video", clips: [box("kid", "red"), box("kid2", "blue")] }, { id: "nested2", kind: "video", clips: [] }] };
+    const base = structuredClone(tl);
+    base.tracks.find((t: any) => t.id === "overlay").clips.push(cmp);
+    const edit = (f: (c: any) => void) => { const n = structuredClone(base); f(n.tracks.find((t: any) => t.id === "overlay").clips.find((c: any) => c.id === "cmp")); return scopeViolations(base, n, { clips: ["cmp"] }); };
+    const nested = {
+      child: edit((c) => { c.tracks[0].clips[0].color = "green"; }),
+      hidden: edit((c) => { c.tracks[0].hidden = true; }),
+      order: edit((c) => { c.tracks[0].clips.reverse(); }),
+      tracks: edit((c) => { c.tracks.reverse(); }),
+      added: edit((c) => { c.tracks[1].clips.push(box("kid3", "white")); }),
+    };
+    check("scopeViolations: a protected compound refuses a change to what plays inside it (a child, a nested track's visibility, draw order or tracks, an added child)",
+      Object.values(nested).every((v) => v.some((m) => /protected clip 'cmp'/.test(m))), nested);
+  }
   const untilEnd = await tryApply([{ op: "add_clip", track: "music", src: join(media, "a.mp4"), until_end: true, id: "bed", fade_out: 0.5 }], null);
   const longer = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#00ffff", at: 9.5, duration: 1.5 }], { range: [9, 11.5] });
   check("  an until_end bed follows the end: lengthening the timeline from inside the range changes only its tail, which plays in the range", untilEnd.ok && longer.ok, longer);
