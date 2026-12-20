@@ -65,9 +65,11 @@ export function resolve(tl: Timeline): Timeline {
     else end = Math.max(end, len.has(c) || followsEndAt(c) ? clipStart(c) + 0.1 : clipEnd(c));
   }
   if (any) {
+    const sounds = [...len].flatMap((v) => { const a = stretchedSound(tl, v); return a ? [[v, a, clipDur(a) - clipDur(v)] as const] : []; });
     resolveMagnetic(tl, end);
     resolveAttached(tl);
     for (const tr of tl.tracks) if (!tr.magnetic) for (const c of tr.clips) if (c.until_end) c.duration = round6(Math.max(0.1, end - clipStart(c)));
+    for (const [v, a, lead] of sounds) a.duration = round6(Math.max(0.1, clipDur(v) + lead));
     resolveLengths(tl);
   }
   let endAt = false;
@@ -99,9 +101,17 @@ function settleChains(tl: Timeline, dependsOn: (c: Clip) => string | undefined, 
   for (const [, , , c] of iterClips(tl)) visit(c);
 }
 
+/** The detached sound of an until_end picture that stretches with it, keeping its length difference (a J/L-cut lead): its one forward piece with no length rule of its own. */
+function stretchedSound(tl: Timeline, v: Clip): Clip | undefined {
+  if (v.type !== "video" || !v.until_end || v.reverse) return undefined;
+  const pieces = linkedAudio(tl, v), a = pieces.length === 1 ? pieces[0][1] : undefined;
+  return a && !a.reverse && !lengthRuled(a) ? a : undefined;
+}
+
 function movesWithUntilEnd(tl: Timeline): { len: Set<Clip>; pos: Set<Clip> } {
   const byId = new Map<string, Clip>(), len = new Set<Clip>(), pos = new Set<Clip>();
   for (const [, , , c] of iterClips(tl)) { byId.set(c.id, c); if (c.until_end) len.add(c); }
+  for (const c of [...len]) { const a = stretchedSound(tl, c); if (a) len.add(a); }
   for (let grew = true; grew;) {
     grew = false;
     const add = (set: Set<Clip>, c: Clip) => { if (!set.has(c)) { set.add(c); grew = true; } };

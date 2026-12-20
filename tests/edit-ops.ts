@@ -195,6 +195,14 @@ console.log("explicit length edits, trim_start by clip type, edits at timeline 0
   check("an until_end clip not edited in length keeps stretching", at(ur, "bed").until_end === true && near(at(ur, "bed").duration, 10), at(ur, "bed"));
   const [u2] = (await run((await bed()), [{ op: "add_clip", track: "music", asset: "s", type: "audio", id: "bed2", until_end: true }]));
   check("a second until_end clip with no start spans with the first and the timeline keeps its length", near(at(u2, "bed2").start, 0) && near(at(u2, "bed2").duration, 10) && near(totalDuration(u2), 10), at(u2, "bed2"));
+  { // the detached sound of an until_end shot stretches with it, so it never holds out the end the shot stretches to
+    const [d0] = (await run(mk(), [{ op: "add_clip", track: "main", asset: "v", id: "e1", duration: 0.6 }, { op: "add_clip", track: "main", asset: "v", id: "e2", in: 2, until_end: true },
+      { op: "add_clip", track: "music", asset: "s", type: "audio", id: "eb", at: 0, duration: 3 }, { op: "detach_audio", id: "e2" }]));
+    const [d1] = (await run(d0, [{ op: "update_clip", id: "e1", duration: 1 }]));
+    const snd = d1.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.attach_to === "e2"), again = resolve(structuredClone(d1));
+    check("until_end shot with detached sound: a longer shot before it shrinks both, and the timeline keeps the bed's 3 s", near(totalDuration(d1), 3) && near(at(d1, "e2").duration, 2) && near(snd?.duration, 2) && near(snd?.start, 1)
+      && JSON.stringify(again) === JSON.stringify(d1), { total: totalDuration(d1), e2: at(d1, "e2"), snd });
+  }
   (await refuses("trim_start past the clip's length is refused with a hint", (await bed()), [{ op: "trim_clip", id: "mv", trim_start: 12 }], "bad_trim"));
   // trim_start by clip type
   const kinds = (await run(mk(), [
