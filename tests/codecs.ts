@@ -124,6 +124,13 @@ async function expectError(f: () => Promise<unknown>) {
       { tile, pixel: [...pixel], uncovered: r.uncovered });
   }
 }
+function tilePixels(image: string, i: number) {
+  const crop = `crop=${W}:${H}:${(i % 4) * (W + 4)}:${Math.floor(i / 4) * (H + 4)}`;
+  const p = spawnSync("ffmpeg", ["-v", "error", "-i", image, "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+  if (p.status || p.stdout.length !== W * H * 3) throw new Error(`tile decode failed: ${p.stderr}`);
+  return p.stdout;
+}
+
 // One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
 for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
   const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";
@@ -152,22 +159,59 @@ for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["
   const tile = credited[0] ?? sample.tiles.find((x) => x.t === probe);
   if (!tile) throw new Error("missing comparison tile");
   const i = sample.tiles.indexOf(tile);
-  const pixels = (image: string) => {
-    const crop = `crop=${W}:${H}:${(i % 4) * (W + 4)}:${Math.floor(i / 4) * (H + 4)}`;
-    const p = spawnSync("ffmpeg", ["-v", "error", "-i", image, "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
-    if (p.status || p.stdout.length !== W * H * 3) throw new Error(`tile decode failed: ${p.stderr}`);
-    return p.stdout;
-  };
-  const before = pixels(sample.image);
+  const before = tilePixels(sample.image, i);
   await applyLatest(dir, type === "glitch" ? [
     { op: "update_clip", id: "a", set: { duration: 1.75 } },
     { op: "update_clip", id: "b", set: { transition: null, duration: 1.75 } },
   ] : [{ op: "update_clip", id: "b", set: { transition: null, ...(overflow ? { start: cut } : type === "captions" ? {} : { start: 2 }) } }]);
-  const control = await api.sheet(dir, { times: sample.times }), changed = !before.equals(pixels(control.image));
+  const control = await api.sheet(dir, { times: sample.times }), changed = !before.equals(tilePixels(control.image, i));
   const expectBlend = fps === 24 || type === "captions";
   check(`${type} at ${fps} fps: only a visible transition earns coverage`, expectBlend
     ? changed && !missed && credited.length === 1 && tile.clips.includes("b")
     : !changed && missed && !credited.length && !tile.reason.includes("transition"), { tile, missed, changed });
+}
+// Replay the hidden frame (and any replacement) without the incoming layer, with identical labels and tile placement.
+for (const [type, fps, hidden, incoming] of [
+  ["wipe_left", 24, 1.75, { type: "color", color: "blue", x: "100%" }],
+  ["slide_left", 30, 1.8, { text: "Blue", font_size: 32, position: "top_right", mask: "circle" }],
+  ["crossfade", 30, 53 / 30, { text: "Blue", font_size: 32, position: "top_right", effects: [{ type: "strobe", freq: 3 }] }],
+] as const) {
+  const dir = join(tmp, "sheet-hidden-" + type);
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "overlay", id: "a", at: 0, duration: 2, ...(type === "wipe_left" ? { type: "color", color: "red" } : { text: "Hello", font_size: 32 }) },
+    { op: "add_clip", track: "overlay", id: "b", at: 2, duration: 2, ...incoming },
+    { op: "add_transition", to: "b", type, duration: 0.5 },
+  ]);
+  const r = await api.sheet(dir), probe = await api.sheet(dir, { times: [hidden] });
+  const i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const missed = r.uncovered.some((x) => x.id === "b" && x.reason === "transition");
+  const before = tilePixels(probe.image, 0), chosen = i < 0 ? null : tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "remove_clip", id: "b" }]);
+  const identical = before.equals(tilePixels((await api.sheet(dir, { times: [hidden] })).image, 0));
+  const changed = chosen && !chosen.equals(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  check(type + ": a hidden incoming layer cannot cover a transition", identical && !probe.tiles[0].reason.includes("transition")
+    && probe.uncovered.some((x) => x.id === "b" && x.reason === "transition")
+    && (type === "wipe_left" ? changed && !missed && r.times[i] === 43 / 24 : missed && i < 0),
+    { probe: probe.tiles[0], identical, chosen: r.tiles[i], changed, missed });
+}
+// A stable title is credited only on a frame where its pixels are on canvas; a hidden midpoint looks like no title at all.
+for (const [label, keyframes] of [["opacity", { opacity: [[0, 0], [2.5, 0], [3, 1]] }], ["offcanvas", { x: [[0, -400], [3, -400], [3.5, 160]] }]] as const) {
+  const dir = join(tmp, "sheet-hidden-text-" + label);
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "text", id: "title", at: 0, duration: 4, text: "Title", font_size: 40, keyframes },
+  ]);
+  const r = await api.sheet(dir), probe = await api.sheet(dir, { times: [2] });
+  const i = r.tiles.findIndex((x) => x.clips.includes("title") && x.reason.includes("text"));
+  const before = tilePixels(probe.image, 0), chosen = i < 0 ? null : tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "remove_clip", id: "title" }]);
+  const hidden = before.equals(tilePixels((await api.sheet(dir, { times: [2] })).image, 0));
+  const shown = !!chosen && !chosen.equals(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  check(label + ": a title is credited only where it draws", hidden && !probe.tiles[0].reason.includes("text") && probe.uncovered.some((x) => x.id === "title")
+    && shown && !r.uncovered.length, { probe: probe.tiles[0], hidden, chosen: r.tiles[i], shown, uncovered: r.uncovered });
 }
 {
   const dir = join(tmp, "sheet-range");

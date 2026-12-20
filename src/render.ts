@@ -5,7 +5,7 @@ import { type Canvas, createCanvas, ImageData, LottieAnimation, type SKRSContext
 import { setCanvas } from "./canvas.ts";
 import * as A from "./anim.ts";
 import { ease } from "./ease.ts";
-import { applyEffects, applyMask, shapePath } from "./effects.ts";
+import { applyEffects, applyMask, glitchRng, scratch, shapePath } from "./effects.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { transitionSpan } from "./pair.ts";
@@ -194,6 +194,16 @@ export class Layer {
         const { width, height } = this.shapeSize();
         return { w: width, h: height };
       }
+      case "text": case "captions": return this.artwork(tl, m);
+    }
+    return null;
+  }
+
+  private artwork(tl: number, m: A.Mods): Frame | null {
+    const c = this.c;
+    switch (this.type) {
+      case "shape": { const cv = this.cache.getOr("shape", () => this.drawShape()); return { canvas: cv, w: cv.width, h: cv.height }; }
+      case "color": { const cv = this.cache.getOr("color", () => this.drawColor()); return { canvas: cv, w: cv.width, h: cv.height }; }
       case "text": {
         const st = this.textStyle();
         const text = String(c.text ?? "");
@@ -209,6 +219,16 @@ export class Layer {
       case "captions": { const cv = this.captionFrame(tl, m); return cv ? { canvas: cv, w: cv.width, h: cv.height } : null; }
     }
     return null;
+  }
+
+  /** No candidate decoding: substitute opaque pixels for fitted media and nested content. */
+  probeFrame(tl: number, m: A.Mods): Frame | null {
+    if (this.type === "color" || this.type === "shape") return this.artwork(tl, m);
+    const fr = this.boundsFrame(tl, m);
+    if (!fr || fr.canvas) return fr;
+    const canvas = scratch(fr.w, fr.h);
+    canvas.getContext("2d").fillRect(0, 0, fr.w, fr.h);
+    return { ...fr, canvas };
   }
 
   private scaledBox() { return { w: Math.round(this.box[0] * this.q), h: Math.round(this.box[1] * this.q) }; }
@@ -245,9 +265,7 @@ export class Layer {
         an.render(ctx as any, { x: (bw - an.width * s) / 2, y: (bh - an.height * s) / 2, width: an.width * s, height: an.height * s });
         return { canvas: cv, w: bw, h: bh };
       }
-      case "text": case "captions": return this.boundsFrame(tl, m);
-      case "shape": { const cv = this.cache.getOr("shape", () => this.drawShape()); return { canvas: cv, w: cv.width, h: cv.height }; }
-      case "color": { const cv = this.cache.getOr("color", () => this.drawColor()); return { canvas: cv, w: cv.width, h: cv.height }; }
+      case "text": case "captions": case "shape": case "color": return this.artwork(tl, m);
       case "compound": { // the child's canvas is reused every frame: never static/mutable, so effects copy it
         const ch = this.sub(), t = this.subT(tl);
         if (!ch.live(t).length) return null;
@@ -539,37 +557,12 @@ export class Renderer {
     }
     await this.warm(t, active);
     for (const L of active) {
-      const c = L.c, tl = t - L.start, { m, overlay, P } = this.mods(L, t);
-      let opacity = P("opacity", 1) * m.opacity;
-      if (opacity <= A.OPACITY_EPS) { if (overlay) this.overlay(overlay); continue; }
-      const fr = await L.frame(tl, m);
-      if (!fr) { if (overlay) this.overlay(overlay); continue; }
-      const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P);
-      const blur = P("blur", 0) * this.k + m.blur;
-      const blend = c.blend ?? "normal";
-      const fx = [...(c.effects || []), ...m.fx.map((f) => ({ type: f.type, intensity: f.p, p: f.p }))];
-      const simple = Math.abs(rot) < 1e-3 && Math.abs(sx - 1) < 1e-3 && Math.abs(sy - 1) < 1e-3;
-      // fast path: opaque full-canvas frame, nothing fancy -> raw copy
-      if (fr.buf && L.opaque && simple && opacity >= 1 - A.OPACITY_EPS && blend === "normal" && !m.masks.length && !fx.length && !c.mask
-        && !c.radius && !c.shadow && !c.border && blur < 0.5 && fr.w === W && fr.h === H && Math.abs(cx - W / 2) < 0.5 && Math.abs(cy - H / 2) < 0.5) {
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(fr.buf.buffer, fr.buf.byteOffset, W * H * 4), W, H), 0, 0);
-        if (overlay) this.overlay(overlay);
-        continue;
+      const state = this.mods(L, t);
+      if (state.opacity > A.OPACITY_EPS) {
+        const fr = await L.frame(t - L.start, state.m);
+        if (fr) this.paint(L, t - L.start, fr, state);
       }
-      let img: Canvas;
-      if (fr.canvas) img = fr.canvas;
-      else {
-        let lc = this.layerCanvases.get(L);
-        if (!lc || lc.width !== fr.w || lc.height !== fr.h) { lc = createCanvas(fr.w, fr.h); this.layerCanvases.set(L, lc); }
-        lc.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(fr.buf!.buffer, fr.buf!.byteOffset, fr.w * fr.h * 4), fr.w, fr.h), 0, 0);
-        img = lc;
-      }
-      const mutable = !fr.static && (!!fr.buf || L.type === "video"); // per-frame canvases may be modified in place
-      if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
-      if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
-      const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
-      this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
-      if (overlay) this.overlay(overlay);
+      if (state.overlay) this.overlay(state.overlay);
     }
     const gfx = this.tl.settings.effects;
     if (gfx?.length) {
@@ -582,21 +575,48 @@ export class Renderer {
     return this.canvas;
   }
 
+  private paint(L: Layer, tl: number, fr: Frame, { m, P, opacity }: ReturnType<Renderer["mods"]>) {
+    const { ctx, W, H } = this, c = L.c;
+    const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P);
+    const blur = P("blur", 0) * this.k + m.blur;
+    const blend = c.blend ?? "normal";
+    const fx = [...(c.effects || []), ...m.fx.map((f) => ({ type: f.type, intensity: f.p, p: f.p }))];
+    const simple = Math.abs(rot) < 1e-3 && Math.abs(sx - 1) < 1e-3 && Math.abs(sy - 1) < 1e-3;
+    // fast path: opaque full-canvas frame, nothing fancy -> raw copy
+    if (fr.buf && L.opaque && simple && opacity >= 1 - A.OPACITY_EPS && blend === "normal" && !m.masks.length && !fx.length && !c.mask
+      && !c.radius && !c.shadow && !c.border && blur < 0.5 && fr.w === W && fr.h === H && Math.abs(cx - W / 2) < 0.5 && Math.abs(cy - H / 2) < 0.5) {
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(fr.buf.buffer, fr.buf.byteOffset, W * H * 4), W, H), 0, 0);
+      return;
+    }
+    let img: Canvas;
+    if (fr.canvas) img = fr.canvas;
+    else {
+      let lc = this.layerCanvases.get(L);
+      if (!lc || lc.width !== fr.w || lc.height !== fr.h) { lc = createCanvas(fr.w, fr.h); this.layerCanvases.set(L, lc); }
+      lc.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(fr.buf!.buffer, fr.buf!.byteOffset, fr.w * fr.h * 4), fr.w, fr.h), 0, 0);
+      img = lc;
+    }
+    const mutable = !fr.static && (!!fr.buf || L.type === "video"); // per-frame canvases may be modified in place
+    if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
+    if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
+    const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
+    this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
+  }
+
   /** what animates layer L at timeline time t: its motion, entrance/exit and transitions (in, and out into the next clips), the transition's solid overlay, and its keyframed fields */
-  private mods(L: Layer, t: number, omit?: Layer) {
+  private mods(L: Layer, t: number, probe?: Layer) {
     const { W, H } = this, c = L.c, tl = t - L.start, m = new A.Mods(), kf = c.keyframes || {};
     const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
     A.motionMods(c, tl, L.dur, m, W, H);
     A.enterExit(c, tl, L.dur, m, W, H);
     let overlay: ReturnType<typeof A.transitionMods> = null;
-    const tr = L === omit ? null : this.trans(L);
-    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H);
+    const tr = this.trans(L);
+    if (tr && tl < tr[1]) overlay = A.transitionMods(tr[0], A.transitionProgress(tr[2], tl, tr[1]), m, null, W, H, probe === L);
     for (const N of L.next) {
-      if (N === omit) continue;
       const tn = this.trans(N);
-      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H);
+      if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H, probe === N);
     }
-    return { m, overlay, P };
+    return { m, overlay, P, opacity: P("opacity", 1) * m.opacity };
   }
 
   /** where frame() draws layer L's frame: its centre, its scale per axis (negative mirrors; per layer px) and its rotation (degrees) */
@@ -619,28 +639,28 @@ export class Renderer {
     return [cx, cy, w, h];
   }
 
-  private regionHit(L: Layer, t: number, X0: number, Y0: number, X1: number, Y1: number, omit?: Layer) {
-    const tl = t - L.start, { m, P } = this.mods(L, t, omit), opacity = P("opacity", 1) * m.opacity;
+  private regionHit(L: Layer, t: number, X0: number, Y0: number, X1: number, Y1: number) {
+    const tl = t - L.start, { m, P, opacity } = this.mods(L, t);
     if (opacity <= A.OPACITY_EPS) return null;
     const fr = L.boundsFrame(tl, m);
     if (!fr) return null;
     const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180;
     const hw = fr.w * Math.abs(sx) / 2, hh = fr.h * Math.abs(sy) / 2;
     if (!(hw > 0 && hh > 0) || !boxMeetsRect(cx, cy, hw, hh, Math.cos(a), Math.sin(a), X0, Y0, X1, Y1)) return null;
-    return { fr, cx, cy, sx, sy, rot, opacity, masks: m.masks };
+    return true;
   }
 
-  /** Sheet planning owns a separate renderer. Check both transformed boxes; for text, only
-   *  the transparent padding may have entered the frame, so draw it alone and check for ink. */
-  onCanvas(L: Layer, t: number, omit?: Layer) {
-    const hit = this.regionHit(L, t, 0, 0, this.W, this.H, omit);
-    if (!hit) return false;
-    const { fr, cx, cy, sx, sy, rot, opacity, masks } = hit;
-    if (!fr.canvas) return true;
+  /** Sheet planning owns this renderer. Paint one layer without the background or transition overlay. */
+  onCanvas(L: Layer, t: number, transition?: Layer) {
+    const tl = t - L.start, state = this.mods(L, t, transition);
+    if (state.opacity <= A.OPACITY_EPS) return false;
+    if (state.m.fx.some((f) => f.type === "glitch" && !glitchRng(tl, this.fps, f.p))) return false;
+    const fr = L.probeFrame(tl, state.m);
+    if (!fr) return false;
     this.ctx.clearRect(0, 0, this.W, this.H);
-    this.draw(fr.canvas, L.c, cx, cy, sx, sy, rot, opacity, "normal", 0, masks, L.q);
+    this.paint(L, tl, fr, state);
     const data = this.canvas.data();
-    for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 2) return true;
     return false;
   }
 
