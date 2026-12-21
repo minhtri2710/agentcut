@@ -1416,6 +1416,24 @@ console.log("chat scope");
   const orderDiff = diffTimelines(disk(), movedTracks).changes.filter((c) => c.what === "track" && c.fields?.some((f) => f.key === "index"));
   check("  moving a track (draw order) changes its clips: refused under a range they play outside and on a protected track; the diff names the new order",
     refused(reorder, /'t1'|track 'text'/) && refused(reorderProt, /protected/) && orderDiff.some((c) => c.id === "text"), { reorder, reorderProt, orderDiff });
+  { // the activity diff (History, a review-mode proposal) sees inside a compound: its nested tracks' settings, which tracks it has, their draw order, and the clips' order on a track
+    const box = (id: string, color: string) => ({ id, type: "color", color, start: 0, duration: 2 });
+    const base = structuredClone(disk()), ov = base.tracks.find((t: any) => t.id === "overlay");
+    ov.clips.push({ id: "cmpd", type: "compound", start: 0, duration: 2, tracks: [{ id: "nv", kind: "video", clips: [box("k1", "red"), box("k2", "blue")] }, { id: "nv2", kind: "video", clips: [] }, { id: "na", kind: "audio", clips: [] }] });
+    const diff = (f: (c: any, tl: any) => void) => { const n = structuredClone(base); f(n.tracks.find((t: any) => t.id === "overlay").clips.find((c: any) => c.id === "cmpd"), n); return diffTimelines(base, n).changes; };
+    const nested = (cs: any[], kind: string, id: string, key?: string) => cs.some((c) => c.what === "track" && c.kind === kind && c.id === id && c.inside === "cmpd" && (!key || c.fields?.some((f: any) => f.key === key)));
+    const moved = (cs: any[], id: string) => cs.some((c) => c.what === "clip" && c.id === id && c.fields?.some((f: any) => f.key === "index"));
+    const [o0, o1] = ov.clips.slice(0, 2).map((c: any) => c.id);
+    const seen = {
+      hidden: diff((c) => { c.tracks[0].hidden = true; }), muted: diff((c) => { c.tracks[2].muted = true; }), volume: diff((c) => { c.tracks[2].volume = 0.5; }),
+      added: diff((c) => { c.tracks.push({ id: "nv3", kind: "video", clips: [] }); }), removed: diff((c) => { c.tracks.splice(1, 1); }),
+      order: diff((c) => { c.tracks.splice(0, 2, c.tracks[1], c.tracks[0]); }), clips: diff((c) => { c.tracks[0].clips.reverse(); }),
+      top: diff((_c, tl) => { const t = tl.tracks.find((x: any) => x.id === "overlay"); t.clips.splice(0, 2, t.clips[1], t.clips[0]); }),
+    };
+    check("the activity diff names a change inside a compound: a nested track hidden, muted, its volume, added, removed or moved in the draw order, and a clip moved in a track's draw order (inside it or on top)",
+      nested(seen.hidden, "changed", "nv", "hidden") && nested(seen.muted, "changed", "na", "muted") && nested(seen.volume, "changed", "na", "volume") && nested(seen.added, "added", "nv3") && nested(seen.removed, "removed", "nv2")
+      && nested(seen.order, "changed", "nv", "index") && moved(seen.clips, "k1") && seen.clips.some((c) => c.id === "k1" && c.inside === "cmpd") && moved(seen.top, o0) && moved(seen.top, o1), seen);
+  }
   // a length that a clip's motion is spread over: a Ken Burns zoom over 10 s stretched to 12 s changes every frame, not only the new tail
   const kb = await tryApply([{ op: "add_clip", track: "overlay", type: "color", color: "#808080", at: 20, duration: 10, id: "kb", size: ["30%", "30%"], motion: "ken_burns" }], null);
   const kbLonger = await tryApply([{ op: "update_clip", id: "kb", set: { duration: 12 } }], { range: [29.5, 32] }); // the until_end bed's 0.5 s fade moves with the end too

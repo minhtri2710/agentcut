@@ -1,6 +1,6 @@
 // What one history step changed, as the page's activity list shows it: clips added, removed or changed (with the fields before and after), tracks,
 // markers and settings. Pure: two saved timelines in, the list out. Times are timeline seconds of the state the clip is in (a removed clip: where it was),
-// so a change can be found on the timeline; a clip inside a compound is placed at its compound.
+// so a change can be found on the timeline; a clip inside a compound is placed at its compound, and so are the compound's own tracks (inside).
 import { clone, EditError, isSpeech, parseTime, resolve, type Clip, type Timeline, type Track } from "./model.ts";
 import { enterExitOf } from "./anim.ts";
 import { compressorMemory } from "./audiofx.ts";
@@ -14,7 +14,7 @@ export type Change = {
   id: string;
   type?: string; // a clip's type, a track's kind
   track?: string;
-  inside?: string; // the compound a clip is in
+  inside?: string; // the compound a clip or track is in
   t?: number; end?: number;
   fields?: Field[];
 };
@@ -29,54 +29,64 @@ function fields(a: Record<string, unknown>, b: Record<string, unknown>, skip: st
   return keys.filter((k) => !same(a[k], b[k])).map((k) => ({ key: k, before: text(a[k]), after: text(b[k]) }));
 }
 
-/** root: the top-level track the clip plays on (a nested clip: its compound's) */
-type Placed = { c: Clip; track: string; root: string; inside?: string; t: number; end: number };
+/** root: the top-level track the clip plays on (a nested clip: its compound's); i: its place in its track's list */
+type Placed = { c: Clip; track: string; root: string; inside?: string; t: number; end: number; i: number };
 /** every clip by id, with where it plays: a top-level clip at its own time, a nested one at its compound's */
 function placed(tl: Timeline): Map<string, Placed> {
   const out = new Map<string, Placed>(), r = resolve(clone(tl));
   const walk = (tracks: Track[], inside: Placed | undefined) => {
     for (const tr of tracks) for (const c of tr.clips || []) {
-      const p: Placed = inside ? { c, track: tr.id, root: inside.root, inside: inside.c.id, t: inside.t, end: inside.end } : { c, track: tr.id, root: tr.id, t: +clipStart(c).toFixed(3), end: +clipEnd(c).toFixed(3) };
+      const p: Placed = inside ? { c, track: tr.id, root: inside.root, inside: inside.c.id, t: inside.t, end: inside.end, i: 0 } : { c, track: tr.id, root: tr.id, t: +clipStart(c).toFixed(3), end: +clipEnd(c).toFixed(3), i: 0 };
       if (c.id && !out.has(c.id)) out.set(c.id, p);
       if (c.type === "compound" && Array.isArray(c.tracks)) walk(c.tracks, p);
     }
   };
   walk(r.tracks, undefined);
   // the fields are compared as saved: the resolved copy only places them
-  const raw = new Map<string, Clip>();
-  const rawWalk = (tracks: Track[]) => { for (const tr of tracks) for (const c of tr.clips || []) { if (c.id && !raw.has(c.id)) raw.set(c.id, c); if (c.type === "compound" && Array.isArray(c.tracks)) rawWalk(c.tracks); } };
+  const raw = new Map<string, [Clip, number]>();
+  const rawWalk = (tracks: Track[]) => { for (const tr of tracks) for (const [i, c] of (tr.clips || []).entries()) { if (c.id && !raw.has(c.id)) raw.set(c.id, [c, i]); if (c.type === "compound" && Array.isArray(c.tracks)) rawWalk(c.tracks); } };
   rawWalk(tl.tracks);
-  for (const [id, p] of out) p.c = raw.get(id) ?? p.c;
+  for (const [id, p] of out) { const r = raw.get(id); if (r) [p.c, p.i] = r; }
   return out;
 }
 
-/** before -> after, clips in the order of their time (after, else before), then tracks, markers, settings; at most MAX_CHANGES, `more` says how many were left out */
+/** one list of tracks -> another (the timeline's, or one compound's: inside), by id: added, removed, a setting changed, a new place in the draw order */
+function trackChanges(xs: Track[], ys: Track[], inside?: string): Change[] {
+  const out: Change[] = [], ta = new Map(xs.map((t) => [t.id, t])), tb = new Map(ys.map((t) => [t.id, t])), into = inside ? { inside } : {};
+  const moved = movedTracks(xs, ys), ia = new Map(xs.map((t, i) => [t.id, i])), ib = new Map(ys.map((t, i) => [t.id, i]));
+  for (const [id, t] of tb) {
+    const o = ta.get(id);
+    if (!o) out.push({ kind: "added", what: "track", id, type: t.kind, ...into });
+    else {
+      const f = fields(o as unknown as Record<string, unknown>, t as unknown as Record<string, unknown>, ["clips"]);
+      if (moved.has(id)) f.unshift({ key: "index", before: text(ia.get(id)), after: text(ib.get(id)) });
+      if (f.length) out.push({ kind: "changed", what: "track", id, type: t.kind, ...into, fields: f });
+    }
+  }
+  for (const [id, t] of ta) if (!tb.has(id)) out.push({ kind: "removed", what: "track", id, type: t.kind, ...into });
+  return out;
+}
+
+/** before -> after, clips in the order of their time (after, else before), then tracks (the timeline's, then each compound's), markers, settings; at most MAX_CHANGES, `more` says how many were left out */
 export function diffTimelines(before: Timeline, after: Timeline): { changes: Change[]; more: number } {
-  const A = placed(before), B = placed(after), list: Change[] = [];
+  const A = placed(before), B = placed(after), list: Change[] = [], reordered = new Set<string>();
   const at = (p: Placed) => ({ track: p.track, ...(p.inside ? { inside: p.inside } : {}), t: p.t, end: p.end });
+  // a compound's tracks are compared as the timeline's: what plays inside it, in its draw order
+  const nested = [...B].flatMap(([id, b]) => { const a = A.get(id); return a && Array.isArray(a.c.tracks) && Array.isArray(b.c.tracks) ? [[id, a.c.tracks, b.c.tracks] as const] : []; });
+  for (const [, xs, ys] of [["", before.tracks, after.tracks] as const, ...nested]) reorderedClips(xs, ys, reordered);
   for (const [id, b] of B) {
     const a = A.get(id);
     if (!a) list.push({ kind: "added", what: "clip", id, type: b.c.type, ...at(b) });
     else {
       const f = fields(a.c, b.c, ["tracks"]);
+      if (reordered.has(id)) f.unshift({ key: "index", before: text(a.i), after: text(b.i) });
       if (a.track !== b.track) f.unshift({ key: "track", before: text(a.track), after: text(b.track) });
       if (f.length) list.push({ kind: "changed", what: "clip", id, type: b.c.type, ...at(b), fields: f });
     }
   }
   for (const [id, a] of A) if (!B.has(id)) list.push({ kind: "removed", what: "clip", id, type: a.c.type, ...at(a) });
   list.sort((x, y) => (x.t ?? 0) - (y.t ?? 0));
-  const ta = new Map(before.tracks.map((t) => [t.id, t])), tb = new Map(after.tracks.map((t) => [t.id, t]));
-  const moved = movedTracks(before, after), ia = new Map(before.tracks.map((t, i) => [t.id, i])), ib = new Map(after.tracks.map((t, i) => [t.id, i]));
-  for (const [id, t] of tb) {
-    const o = ta.get(id);
-    if (!o) list.push({ kind: "added", what: "track", id, type: t.kind });
-    else {
-      const f = fields(o as unknown as Record<string, unknown>, t as unknown as Record<string, unknown>, ["clips"]);
-      if (moved.has(id)) f.unshift({ key: "index", before: text(ia.get(id)), after: text(ib.get(id)) });
-      if (f.length) list.push({ kind: "changed", what: "track", id, type: t.kind, fields: f });
-    }
-  }
-  for (const [id, t] of ta) if (!tb.has(id)) list.push({ kind: "removed", what: "track", id, type: t.kind });
+  list.push(...trackChanges(before.tracks, after.tracks), ...nested.flatMap(([id, xs, ys]) => trackChanges(xs, ys, id)));
   if (!same(before.markers ?? [], after.markers ?? [])) list.push({ kind: "changed", what: "markers", id: "markers", fields: [{ key: "markers", before: text(before.markers ?? []), after: text(after.markers ?? []) }] });
   const s = fields(before.settings as unknown as Record<string, unknown>, after.settings as unknown as Record<string, unknown>);
   if (s.length) list.push({ kind: "changed", what: "settings", id: "settings", fields: s });
@@ -150,10 +160,22 @@ function changedSpans(a: Placed | undefined, b: Placed | undefined, ta: Map<stri
 }
 
 /** the tracks whose place among the drawn tracks changed (their draw order: sound tracks mix in any order) */
-function movedTracks(before: Timeline, after: Timeline): Set<string> {
-  const drawn = (tl: Timeline) => tl.tracks.filter((t) => t.kind !== "audio").map((t) => t.id), xs = drawn(before), ys = drawn(after);
+function movedTracks(before: Track[], after: Track[]): Set<string> {
+  const drawn = (ts: Track[]) => ts.filter((t) => t.kind !== "audio").map((t) => t.id), xs = drawn(before), ys = drawn(after);
   const a = xs.filter((x) => ys.includes(x)), b = ys.filter((x) => xs.includes(x));
   return new Set(a.filter((x, i) => b[i] !== x));
+}
+
+/** adds to `into` the clips whose order among the clips both versions of a track hold changed (a free track's draw order, a magnetic track's sequence) */
+function reorderedClips(before: Track[], after: Track[], into: Set<string>): Set<string> {
+  const ob = new Map(after.map((t) => [t.id, (t.clips || []).map((c) => c.id)]));
+  for (const t of before) {
+    const xs = (t.clips || []).map((c) => c.id), ys = ob.get(t.id);
+    if (!ys) continue;
+    const common = new Set(xs.filter((x) => ys.includes(x))), a = xs.filter((x) => common.has(x)), b = ys.filter((x) => common.has(x));
+    a.forEach((x, i) => { if (b[i] !== x) into.add(x); });
+  }
+  return into;
 }
 
 /** the ways an edit from `before` to `after` leaves the scope, one message each; empty: it stays inside. Clips are compared as saved and where they play
@@ -162,15 +184,8 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   const A = placed(before), B = placed(after), out: string[] = [], eps = 1e-3;
   const tracksA = new Map(before.tracks.map((t) => [t.id, t])), tracksB = new Map(after.tracks.map((t) => [t.id, t]));
   const clips = new Set(s.clips ?? []), tracks = new Set(s.tracks ?? []), [lo, hi] = s.range ?? [-Infinity, Infinity];
-  const order = (tl: Timeline) => new Map(tl.tracks.map((t) => [t.id, (t.clips || []).map((c) => c.id)]));
-  const oa = order(before), ob = order(after), reordered = new Set<string>();
-  for (const [id, xs] of oa) {
-    const ys = ob.get(id);
-    if (!ys) continue;
-    const common = new Set(xs.filter((x) => ys.includes(x))), a = xs.filter((x) => common.has(x)), b = ys.filter((x) => common.has(x));
-    a.forEach((x, i) => { if (b[i] !== x) reordered.add(x); });
-  }
-  const moved = movedTracks(before, after);
+  const reordered = reorderedClips(before.tracks, after.tracks, new Set());
+  const moved = movedTracks(before.tracks, after.tracks);
   // a clip's media record (relink_asset: another file, the same id) changes the clip with no field of its own changed
   const recordChanged = (a: Placed, b: Placed) => typeof b.c.asset === "string" && !same(before.assets?.[a.c.asset as string], after.assets?.[b.c.asset as string]);
   // a compound plays what is inside it: its nested tracks (their clips, order and settings) and the media records they read are its picture and sound
