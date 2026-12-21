@@ -209,6 +209,29 @@ console.log("a grapheme reveal of a joined or right-to-left word: shaped as the 
   }
 }
 
+console.log("a number inside a right-to-left word is one left-to-right run; bands of a word at a fractional x meet at whole canvas pixels");
+{
+  const { renderText, revealCount, TextStyle } = await import("../src/text.ts");
+  const px = (cv: any) => cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data as Uint8ClampedArray;
+  const ink = (cv: any) => { const d = px(cv); let lo = Infinity, hi = -Infinity; for (let i = 3; i < d.length; i += 4) if (d[i]) { const x = ((i - 3) / 4) % cv.width; lo = Math.min(lo, x); hi = Math.max(hi, x); } return [lo, hi]; };
+  const st = new TextStyle({ font_size: 120, align: "left" }, 1, 1080);
+  const only = (text: string, k: number) => { const n = revealCount(text, "grapheme"); return renderText(text, st, 2000, { units: { unit: "grapheme", states: Array.from({ length: n }, (_, i) => ({ a: i === k ? 1 : 0, dy: 0 })) } }); };
+  for (const [text, a, b] of [["ב-2.5", 2, 4], ["ב-10:30", 2, 6], ["سعر٢٫٥", 3, 5], ["ב-50%", 4, 0], ["ב-$50", 2, 3]] as const) {
+    const [a0, a1] = ink(only(text, a)), [b0, b1] = ink(only(text, b));
+    check("  " + text + ": unit " + a + " reads before unit " + b + " (left of it)", a1 <= b0 + 2, { [a]: [a0, a1], [b]: [b0, b1] });
+  }
+  // a word after "x " starts at a fractional x: with one unit at 63/64 opacity (its band drawn apart from its neighbours), no pixel may lose more than that
+  for (const align of ["center", "left"]) {
+    const text = "x سلام عليكم", n = revealCount(text, "grapheme"), c = new TextStyle({ font_size: 117, align }, 1, 1080), still = px(renderText(text, c, 2000));
+    let worst = 0;
+    for (let k = 0; k < n; k++) {
+      const p = px(renderText(text, c, 2000, { units: { unit: "grapheme", states: Array.from({ length: n }, (_, i) => ({ a: i === k ? 63 / 64 : 1, dy: 0 })) } }));
+      for (let i = 3; i < p.length; i += 4) worst = Math.max(worst, still[i] - p[i] - Math.ceil(still[i] / 64));
+    }
+    check("  " + text + " (" + align + "): bands meet at whole canvas pixels, no seam where two bands share a pixel", worst <= 10, { worst });
+  }
+}
+
 console.log("a grapheme reveal of a word that needs no shaping across letters draws each letter whole: its stroke and glow are not cut by its neighbour's place");
 {
   const { renderText, TextStyle } = await import("../src/text.ts");

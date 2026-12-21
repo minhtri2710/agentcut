@@ -138,12 +138,16 @@ interface TextOpts { room?: number; units?: { unit: "grapheme" | "word"; states:
 export const widestWord = (text: string, style: TextStyle) =>
   Math.max(0, ...splitWords(style.uppercase ? text.toUpperCase() : text).filter((w) => !CJK.test(w)).map((w) => measure(style, w)));
 
-/** Where each grapheme of a word sits in the word as the canvas draws it (a left-to-right line): [left, right] from the word's left edge. A simple bidi
- *  resolution: right-to-left letters are level 1; digits after one are level 2 (read left to right inside it); other letters, and digits at the start or after
- *  a left-to-right letter, are level 0; punctuation between two right-to-left sides is level 1, else 0. Each level-1+ block is laid out from its right edge.
- *  Bands meet at whole pixels (no seam where two half-covered pixels meet), and the outer two reach past the word (its stroke, glow and overhang). */
-function graphemeBands(style: TextStyle, gs: string[]): [number, number][] {
+/** Where each grapheme of a word whose left edge is at canvas x `x0` sits as the canvas draws it (a left-to-right line): [left, right] in canvas px. A simple bidi
+ *  resolution: right-to-left letters are level 1; digits after one are level 2 (read left to right inside it), a separator between two digits (2.5, 10:30, ٢٫٥)
+ *  and a percent or currency sign beside one with them; other letters, and digits at the start or after a left-to-right letter, are level 0; punctuation between two right-to-left sides is level 1, else 0.
+ *  Each level-1+ block is laid out from its right edge. Bands meet at whole canvas pixels (no seam where two half-covered pixels meet), and the outer two reach
+ *  past the word (its stroke, glow and overhang). */
+function graphemeBands(style: TextStyle, gs: string[], x0: number): [number, number][] {
   const cls = gs.map((g) => (/^\p{Nd}/u.test(g) ? "D" : /^\p{L}/u.test(g) ? (RTL_LETTER.test(g) ? "R" : "L") : "N"));
+  cls.forEach((c, i) => { if (c === "N" && /^[.,:\u066b\u066c]$/u.test(gs[i]) && cls[i - 1] === "D" && cls[i + 1] === "D") cls[i] = "D"; });
+  const sign = (i: number) => cls[i] === "N" && /^[%\u2030\u066a\p{Sc}]$/u.test(gs[i]); // a percent or currency sign next to a number goes with it (50%, $50)
+  for (let i = 0; i < gs.length; i++) if (cls[i] === "D") { for (let k = i - 1; sign(k); k--) cls[k] = "D"; for (let k = i + 1; sign(k); k++) cls[k] = "D"; }
   const lv = cls.map(() => 0);
   let strong = "L";
   cls.forEach((c, i) => { if (c === "R") { lv[i] = 1; strong = "R"; } else if (c === "L") strong = "L"; else if (c === "D") lv[i] = strong === "R" ? 2 : 0; });
@@ -171,7 +175,7 @@ function graphemeBands(style: TextStyle, gs: string[]): [number, number][] {
   }
   const order = out.map((_, k) => k).sort((a, b) => out[a][0] - out[b][0]);
   order.forEach((k, n) => {
-    const prev = order[n - 1], cut = prev === undefined ? -Infinity : Math.round((out[prev][1] + out[k][0]) / 2);
+    const prev = order[n - 1], cut = prev === undefined ? -Infinity : Math.round(x0 + (out[prev][1] + out[k][0]) / 2);
     out[k][0] = cut; if (prev !== undefined) out[prev][1] = cut;
   });
   if (order.length) out[order.at(-1)!][1] = Infinity;
@@ -244,7 +248,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
         const gs = graphemes(s), sts = gs.map(() => o.units!.states[unitAt++] ?? { a: 1, dy: 0 });
         if (sts.every((u) => u.a === sts[0].a && u.dy === sts[0].dy)) runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[0] });
         else if (SHAPED.test(s) && !style.letterSpacing) {
-          graphemeBands(style, gs).forEach(([a, b], j) => runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[j], clip: [ox + w.x + a, ox + w.x + b] }));
+          graphemeBands(style, gs, ox + w.x).forEach((clip, j) => runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[j], clip }));
         } else gs.forEach((g, j) => runs.push({ s: g, x: ox + w.x + (j ? measure(style, gs.slice(0, j).join("")) + style.letterSpacing : 0), y, color, word: w, ...sts[j] }));
       } else if (o.units) { const st = o.units.states[w.i] ?? { a: 1, dy: 0 }; runs.push({ s, x: ox + w.x, y, color, word: w, a: st.a, dy: st.dy }); }
       else runs.push({ s, x: ox + w.x, y, color, word: w });
