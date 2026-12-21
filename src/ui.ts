@@ -61,6 +61,9 @@ const THUMB_PLACEHOLDER = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail requests do not spawn unbounded ffmpeg processes
+/** the page's heavy reads (waveforms, sheets, review, transcripts, layout): a burst, or another tab of the same editor, queues instead of decoding all at once */
+const COMPUTE_CONCURRENCY = 2;
+const limitCompute = makeLimiter(COMPUTE_CONCURRENCY);
 
 
 export async function startUi(project: string | undefined, o: { port?: number } = {}) {
@@ -167,8 +170,15 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     }
     if (req.method === "GET" && path.startsWith("/api/peaks/")) { // a clip's waveform: PEAK_RATE peaks per second of the asset's sound, computed once per file version
       const a = asset(path.slice("/api/peaks/".length)), key = `${a.abs}|${fileStamp(a.abs)}`;
-      if (!waves.has(key)) { if (waves.size > 100) waves.clear(); waves.set(key, peaks(a.abs, PEAK_RATE).catch((e) => { waves.delete(key); throw e; })); }
-      return json(res, 200, { ok: true, rate: PEAK_RATE, peaks: await waves.get(key) });
+      const known = waves.get(key);
+      if (known) return json(res, 200, { ok: true, rate: PEAK_RATE, peaks: await known });
+      // not shared until it is done: the request that started a decode stops it when its page goes away, and another request starts its own
+      const gone = new AbortController();
+      res.once("close", () => gone.abort());
+      const wave = await limitCompute(() => (gone.signal.throwIfAborted(), peaks(a.abs, PEAK_RATE, gone.signal)));
+      if (waves.size > 100) waves.clear();
+      waves.set(key, Promise.resolve(wave));
+      return json(res, 200, { ok: true, rate: PEAK_RATE, peaks: wave });
     }
     if (req.method === "GET" && path.startsWith("/api/listen/")) { // a moment's sound to audition: the range [s, e) of the asset's first audio stream as 16-bit WAV
       const a = asset(path.slice("/api/listen/".length)), s = Number(url.searchParams.get("s")), e = Number(url.searchParams.get("e"));
@@ -226,15 +236,16 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       }
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
       if (path === "/api/chat/reset") { if (chat.ctl || starting) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
-      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await transcript(body.asset, gone.signal)) });
-      if (path === "/api/review") return json(res, 200, { ok: true, revision: p.load().revision, ...(await api.review(root, { signal: gone.signal })) });
+      const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
+      if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
+      if (path === "/api/review") return json(res, 200, { ok: true, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
       if (path === "/api/layout") { // the inspector's Placement: a suggestion for the selected text, applied by the page as one ops batch at its revision
-        const r = await api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal });
+        const r = await compute(() => api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...(r.previews && { previews: r.previews.map((x) => ({ ...x, url: fileUrl(x.image) })) }) });
       }
       if (path === "/api/sheet") {
         refuseUnknown(Object.keys(body), ["count", "times", "every", "cols", "guides"], "sheet");
-        const r = await api.sheet(root, { ...body, out: join(cacheDir, `sheet-${Date.now()}.jpg`) });
+        const r = await compute(() => api.sheet(root, { ...body, out: join(cacheDir, `sheet-${Date.now()}.jpg`) }));
         return json(res, 200, { ok: true, ...r, url: fileUrl(r.image) });
       }
       const cancel = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
@@ -641,7 +652,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server };
 }
 
-/** The checks every request passes first (DNS-rebinding / cross-site guards: only our own host, same-origin writes, no path traversal); the URL and its path, or
+/** The checks every request passes first (DNS-rebinding / cross-origin guards: only our own host, only our own pages' requests, same-origin writes, no path traversal); the URL and its path, or
  *  undefined once it has answered. An upload is the file's bytes; every other POST is JSON. Neither type can be sent cross-site without a preflight, which these servers never answer. */
 function guard(req: IncomingMessage, res: ServerResponse, server: ReturnType<typeof createServer>): { url: URL; path: string } | undefined {
   let url: URL, path: string;
@@ -650,8 +661,10 @@ function guard(req: IncomingMessage, res: ServerResponse, server: ReturnType<typ
   const port = (server.address() as any).port;
   if (!new Set([`127.0.0.1:${port}`, `localhost:${port}`]).has(req.headers.host ?? "")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "bad host" } });
   if (path.split(/[/\\]/).includes("..") || path.includes("\0")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "path traversal rejected" } });
-  // another site's page may not make this one compute or read anything (an <img> or fetch to the loopback port); opening the page from a link is fine
-  if (req.headers["sec-fetch-site"] === "cross-site" && !(path === "/" && req.headers["sec-fetch-mode"] === "navigate")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "cross-site request" } });
+  // no other page may make this one compute or read anything (an <img> or fetch to the loopback port), another site's nor another local port's (the same site);
+  // opening the page from a link is fine. A browser names the requester (same-origin: our own page; none: an address typed or bookmarked); other clients send nothing
+  const from = req.headers["sec-fetch-site"];
+  if (from !== undefined && from !== "same-origin" && from !== "none" && !(path === "/" && req.headers["sec-fetch-mode"] === "navigate")) return void json(res, 403, { ok: false, error: { code: "forbidden", message: `${from} request` } });
   if (req.method === "POST") {
     if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return void json(res, 403, { ok: false, error: { code: "forbidden", message: "cross-origin request" } });
     const want = path === "/api/upload" ? "application/octet-stream" : "application/json";

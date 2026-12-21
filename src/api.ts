@@ -485,7 +485,7 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   p.requireValid(tl);
   const { review: rv } = await inspectMod();
   const beats = typeof o.beats === "string" && o.beats !== "music" ? o.beats.split(",").map((x) => M.parseTime(x)) : o.beats as number[] | "music" | undefined;
-  return rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues });
+  return { revision: tl.revision, ...(await rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues })) }; // the revision of the timeline the findings were computed from
 }
 
 /** Where each text and captions clip can sit (compose.ts): clear of the subject (cached subject analyses only; nothing runs), of the protected regions and

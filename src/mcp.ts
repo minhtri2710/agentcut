@@ -86,10 +86,9 @@ async function propose(review: { url: string; token: string }, body: Record<stri
   const { code, message, hint, path, ...rest } = j?.error ?? {};
   throw new EditError(message ?? `the editor answered ${answer.status}`, code ?? "review_unavailable", hint ?? "nothing was changed", path, rest);
 }
-/** view_image serves picture files only, within MAX_VIEW_IMAGE_BYTES, and inside lockedRoot when locked. */
-function viewable(path: string, lockedRoot: string | null) {
+/** view_image serves picture files only, within MAX_VIEW_IMAGE_BYTES (inside lockedRoot when locked: TOOL_POLICY). */
+function viewable(path: string) {
   if (!own(IMAGE_MIME, extname(path).toLowerCase())) throw new EditError(`not an image file: ${path}`, "bad_request", `view_image shows ${Object.keys(IMAGE_MIME).join(", ")} files`);
-  if (lockedRoot) checkInside(lockedRoot, path, "view_image path");
   const st = statSync(path, { throwIfNoEntry: false });
   if (!st?.isFile()) throw new EditError(`no image file at ${path}`, "not_found", "pass the path of a file that exists, e.g. a render's contact_sheet");
   if (st.size > MAX_VIEW_IMAGE_BYTES) throw new EditError(`image file is too large (${(st.size / (1 << 20)).toFixed(1)} MB; limit ${MAX_VIEW_IMAGE_BYTES / (1 << 20)} MB)`, "bad_request", "resize the image or use preview_frame / contact_sheet with a smaller scale");
@@ -102,6 +101,40 @@ function checkInside(lockedRoot: string, target: string, what: string) {
   if (c !== lockedRoot && !c.startsWith(lockedRoot + sep))
     throw new EditError(`${what} '${target}' is outside the locked project ${lockedRoot}`, "forbidden", "this MCP session is locked to the open project: use a path inside the project folder");
 }
+/** What each tool may do, checked before its handler runs (buildServer's registerTool); a tool without an entry, or an entry without a tool, stops the server from starting.
+ *  effect: read (answers; caches, the feedback store and analyses only), preview (pictures in the project's previews/), edit (the timeline), write (a file at a path
+ *  the caller names, a download or a deletion: the person's to start in review mode), session (which project is open).
+ *  paths: the arguments (a path or a list of paths) that must be inside the project when the session is locked; media read by probe_media, analyze_*, transcribe
+ *  and apply_ops may live anywhere. review / scope: refused (forbidden) in review mode / under a chat scope, always (true) or for the call the function names.
+ *  unlocked: refused in a locked session. apply_ops and propose_alternatives are their own review and scope gate (a proposal; api.apply checks the scope). */
+type Policy = { effect: "read" | "preview" | "edit" | "write" | "session"; paths?: string[]; review?: true | ((a: any) => boolean); scope?: true | ((a: any) => boolean); unlocked?: true };
+const TOOL_POLICY: Record<string, Policy> = {
+  guide: { effect: "read" }, capabilities: { effect: "read" }, ops_reference: { effect: "read" }, timeline_schema: { effect: "read" },
+  create_project: { effect: "session", unlocked: true }, open_project: { effect: "session", unlocked: true },
+  project_info: { effect: "read" }, validate: { effect: "read" }, review: { effect: "read" }, find_moments: { effect: "read" },
+  apply_ops: { effect: "edit" }, propose_alternatives: { effect: "edit" },
+  undo: { effect: "edit", review: true, scope: true }, redo: { effect: "edit", review: true, scope: true },
+  prepare: { effect: "edit", review: (a) => !a.status_only, scope: (a) => !a.status_only },
+  import_files: { effect: "edit", paths: ["paths"], review: (a) => !a.plan_only, scope: (a) => !a.plan_only },
+  preview_frame: { effect: "preview" }, scopes: { effect: "preview" }, contact_sheet: { effect: "preview" }, motion_strip: { effect: "preview" },
+  audio_check: { effect: "preview", paths: ["source"] },
+  // its pictures go to previews/ as preview_frame's; a folder the caller names is a write
+  suggest_layout: { effect: "preview", paths: ["out"], review: (a) => !!a.preview && a.out !== undefined },
+  index_moments: { effect: "read" },
+  render: { effect: "write", paths: ["output"], review: true }, package_project: { effect: "write", paths: ["output"], review: true },
+  export_timeline: { effect: "write", paths: ["output"], review: true }, export_captions: { effect: "write", paths: ["output"], review: true },
+  tts: { effect: "write", paths: ["output"], review: true },
+  cache: { effect: "write", review: (a) => a.action === "prune" && !a.dry_run },
+  render_status: { effect: "read" }, cancel_job: { effect: "read" },
+  view_image: { effect: "read", paths: ["path"] },
+  probe_media: { effect: "read" }, analyze_beats: { effect: "read" }, analyze_scenes: { effect: "read" }, analyze_silence: { effect: "read" }, measure_loudness: { effect: "read" },
+  transcribe: { effect: "read" }, analyze_subject: { effect: "read", review: (a) => !!a.allow_download }, // the face model download is the person's
+  list_fonts: { effect: "read" }, list_voices: { effect: "read" },
+  report_feedback: { effect: "read" }, feedback_summary: { effect: "read" }, resolve_feedback: { effect: "read" },
+};
+for (const [name, p] of Object.entries(TOOL_POLICY))
+  if (p.effect === "write" && !p.review) throw new Error(`tool policy: ${name} writes, so review mode must refuse it (review)`);
+
 // tool-schema bounds for the arguments that size a render or a sheet (api.sheet itself caps `every` at 64 frames)
 const SCALE = z.number().gt(0).max(4);
 const TIME = z.number().finite().min(0);
@@ -141,37 +174,48 @@ export function buildServer() {
     if (state.project) return state.project;
     throw new EditError("no project selected", "no_project", "call create_project or open_project first, or pass project=<folder>");
   };
-  const confine = (path: string | undefined, what: string) => {
-    if (lockedRoot && path) checkInside(lockedRoot, path, what);
-    return path;
+  /** the checks TOOL_POLICY names for this call; throws forbidden */
+  const enforce = (name: string, a: Record<string, unknown>) => {
+    const p = own(TOOL_POLICY, name)!, when = (r: true | ((a: any) => boolean) | undefined) => r === true || (!!r && r(a));
+    if (p.unlocked) requireUnlocked(name);
+    if (lockedRoot) for (const k of p.paths ?? []) for (const v of ([] as unknown[]).concat(a[k] ?? [])) if (typeof v === "string") checkInside(lockedRoot, v, `${name} ${k}`);
+    if (when(p.review)) reviewed(name);
+    if (when(p.scope)) scoped(name);
   };
   const s = new McpServer({ name: "agentcut", version: VERSION }, { instructions: INSTRUCTIONS });
   // every tool call is timed and its outcome logged for the feedback summary (errors, guessed names, slow calls);
   // it is also tracked in `calls` until it settles, so shutdown can answer it before exiting;
   // each handler gets one signal (extra.signal, replaced) that aborts when the client cancels the call or the server shuts down
-  const register = s.registerTool.bind(s);
-  (s as any).registerTool = (name: string, cfg: any, handler: any) => (register as any)(name, cfg, (...args: any[]) => {
-    const a = args[0], extra = args[args.length - 1]; // a tool without an inputSchema is called with (extra) alone
-    const ctl = new AbortController();
-    const relays: [AbortSignal, () => void][] = [
-      [extra.signal, () => ctl.abort(new EditError("the call was cancelled", "aborted"))],
-      [stopCalls.signal, () => ctl.abort(stopCalls.signal.reason)],
-    ];
-    for (const [sig, fn] of relays) sig.aborted ? fn() : sig.addEventListener("abort", fn, { once: true });
-    const p = (async () => {
-      const t0 = performance.now();
-      let r;
-      try { r = await handler(a, { ...extra, signal: ctl.signal }); } finally { for (const [sig, fn] of relays) sig.removeEventListener("abort", fn); }
-      let res: any = r?.isError ? { ok: false, error: { code: "internal", message: "the tool replied with an error that is not JSON" } } : { ok: true };
-      try { const t = r?.content?.find((c: any) => c.type === "text")?.text; if (t?.startsWith("{")) res = JSON.parse(t); } catch { /* not JSON */ }
-      if (res?.job_id) res = { ok: true }; // a reply that describes a job is a read; the job's own failure is logged once, where the job ends (startJob)
-      recordCall("mcp", name, performance.now() - t0, res, name === "apply_ops" ? { ops: (a?.ops ?? []).map((o: any) => o?.op) } : {});
-      return r;
-    })();
-    calls.add(p);
-    p.then(() => calls.delete(p), () => calls.delete(p));
-    return p;
-  });
+  const register = s.registerTool.bind(s), registered = new Set<string>();
+  (s as any).registerTool = (name: string, cfg: any, handler: any) => {
+    if (!own(TOOL_POLICY, name)) throw new Error(`tool ${name} has no entry in TOOL_POLICY (src/mcp.ts): say what it may write and which checks apply`);
+    registered.add(name);
+    return (register as any)(name, cfg, (...args: any[]) => {
+      const a = args[0], extra = args[args.length - 1]; // a tool without an inputSchema is called with (extra) alone
+      const ctl = new AbortController();
+      const relays: [AbortSignal, () => void][] = [
+        [extra.signal, () => ctl.abort(new EditError("the call was cancelled", "aborted"))],
+        [stopCalls.signal, () => ctl.abort(stopCalls.signal.reason)],
+      ];
+      for (const [sig, fn] of relays) sig.aborted ? fn() : sig.addEventListener("abort", fn, { once: true });
+      const p = (async () => {
+        const t0 = performance.now();
+        let r;
+        try {
+          try { enforce(name, args.length > 1 ? a : {}); } catch (e) { r = fail(e); }
+          r ??= await handler(a, { ...extra, signal: ctl.signal });
+        } finally { for (const [sig, fn] of relays) sig.removeEventListener("abort", fn); }
+        let res: any = r?.isError ? { ok: false, error: { code: "internal", message: "the tool replied with an error that is not JSON" } } : { ok: true };
+        try { const t = r?.content?.find((c: any) => c.type === "text")?.text; if (t?.startsWith("{")) res = JSON.parse(t); } catch { /* not JSON */ }
+        if (res?.job_id) res = { ok: true }; // a reply that describes a job is a read; the job's own failure is logged once, where the job ends (startJob)
+        recordCall("mcp", name, performance.now() - t0, res, name === "apply_ops" ? { ops: (a?.ops ?? []).map((o: any) => o?.op) } : {});
+        return r;
+      })();
+      calls.add(p);
+      p.then(() => calls.delete(p), () => calls.delete(p));
+      return p;
+    });
+  };
   // the history author is the name the client declared when it connected; a client cannot change it, so a missing or refused one is recorded as "mcp", not an error
   const who = () => { try { return declaredAuthor(s.server.getClientVersion()?.name); } catch { return "mcp"; } };
   const P = z.string().optional().describe("project folder (optional after create/open)");
@@ -193,9 +237,9 @@ export function buildServer() {
   s.registerTool("create_project", {
     description: `Create a project folder and make it current; it starts at revision 0, which the result returns (your first apply_ops passes it). preset: ${presetsDoc()}.`,
     inputSchema: { path: z.string(), preset: z.string().default("reels"), width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().optional(), name: z.string().optional() },
-  }, wrap((a) => { requireUnlocked("create_project"); const r = api.create(a.path, { preset: a.preset, width: a.width, height: a.height, fps: a.fps, name: a.name }); state.project = r.project; return r; }));
+  }, wrap((a) => { const r = api.create(a.path, { preset: a.preset, width: a.width, height: a.height, fps: a.fps, name: a.name }); state.project = r.project; return r; }));
   s.registerTool("open_project", { description: "Select an existing project folder and return its summary.", inputSchema: { path: z.string() } },
-    wrap(async (a) => { requireUnlocked("open_project"); const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
+    wrap(async (a) => { const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
   s.registerTool("project_info", { description: "Compact text summary of the timeline (tracks bottom->top, clip ids/times) + validation counts. include_json returns the full JSON.", inputSchema: { project: P, include_json: z.boolean().default(false) } },
     wrap((a) => api.info(proj(a.project), a.include_json ? "both" : "summary")));
   const WHY = z.string().optional().describe("Why this batch is made (one line, up to 500 characters): kept beside the edit in the undo history and shown with it to the person and to other agents. apply_direction and apply_template record their own when you give none; say why for any other edit that is not obvious from its ops.");
@@ -214,8 +258,8 @@ export function buildServer() {
     return propose(review, { alternatives: a.alternatives, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who(), why: a.why }, signal);
   }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
-  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => { reviewed("undo"); scoped("undo"); return api.undo(proj(a.project), a.steps, a.revision, who()); }));
-  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => { reviewed("redo"); scoped("redo"); return api.redo(proj(a.project), a.steps, a.revision, who()); }));
+  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.undo(proj(a.project), a.steps, a.revision, who())));
+  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.redo(proj(a.project), a.steps, a.revision, who())));
 
   s.registerTool("preview_frame", {
     description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16).",
@@ -232,7 +276,7 @@ export function buildServer() {
   s.registerTool("audio_check", {
     description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice. source=<file> inspects a media file instead.",
     inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().optional() },
-  }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: confine(a.source, "audio_check source"), spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+  }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: a.source, spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("motion_strip", {
     description: "Judge transitions/animations: rows of `frames` consecutive timestamped frames. Default one row per transition (with pad s either side); start/end inspect any range instead (e.g. a text's enter animation).",
     inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().optional(), pad: z.number().optional() },
@@ -278,7 +322,7 @@ export function buildServer() {
     inputSchema: { project: P, output: z.string().optional(), start: z.number().optional(), end: z.number().optional(), draft: z.boolean().default(false), quality: z.enum(QUALITIES).optional(), scale: SCALE.optional(), fast: z.boolean().optional().describe("hardware encode (default: on for draft, off otherwise)"), codec: z.enum(CODEC_NAMES).optional(), alpha: z.boolean().optional().describe("keep transparency (default: on when background is transparent and the codec supports it)"), subtitles: z.boolean().default(false).describe(`also embed the captions clips as a soft subtitle track (${subtitlesDoc()})`), wait_seconds: z.number().default(55) },
   }, async (a, { signal }) => {
     let project: string, output: string | undefined;
-    try { reviewed("render"); project = proj(a.project); output = confine(a.output, "render output"); } catch (e) { return fail(e); }
+    try { project = proj(a.project); output = a.output; } catch (e) { return fail(e); }
     const id = startJob("render", project, (progress, signal) => api.render(project, { out: output, start: a.start, end: a.end, draft: a.draft, quality: a.quality, scale: a.scale, fast: a.fast, codec: a.codec, alpha: a.alpha, subtitles: a.subtitles, progress, signal }));
     return waitJob(id, a.wait_seconds, signal);
   });
@@ -287,7 +331,7 @@ export function buildServer() {
     inputSchema: { project: P, status_only: z.boolean().default(false), allow_download: z.boolean().default(false), wait_seconds: z.number().default(30) },
   }, async (a, { signal }) => {
     let project: string;
-    try { project = proj(a.project); if (a.status_only) return ok(api.prepareStatus(project)); reviewed("prepare"); scoped("prepare"); } catch (e) { return fail(e); }
+    try { project = proj(a.project); if (a.status_only) return ok(api.prepareStatus(project)); } catch (e) { return fail(e); }
     const author = who();
     return waitJob(startJob("prepare", project, (progress, signal) => api.prepare(project, { progress, signal, allowDownload: a.allow_download, author })), a.wait_seconds, signal);
   });
@@ -299,10 +343,8 @@ export function buildServer() {
     let project: string;
     try {
       project = proj(a.project);
-      for (const x of a.paths ?? []) confine(x, "import_files path");
       if (a.drive !== undefined && lockedRoot) throw new EditError("import_files cannot read Google Drive while this MCP session is locked to the open project", "forbidden", "ask the person to import the Drive folder in the editor or with the CLI");
       if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths, drive: a.drive, allowNetwork: a.allow_network, signal }));
-      reviewed("import_files"); scoped("import_files");
       requireRevision(a.revision); // before the job starts: a call with no revision does nothing
     } catch (e) { return fail(e); }
     const author = who();
@@ -311,7 +353,7 @@ export function buildServer() {
   s.registerTool("package_project", {
     description: "A portable copy of the project: a NEW folder (output; outside the project, or under its renders/) holding the current timeline and every file it uses (media, font, subtitle and LUT files, fonts/, cached mattes and stems) under relative paths, so it opens, plays, renders and edits on another machine with the originals gone. The current state only: revision 0, no undo history. The original is only read. Assets no clip uses are left out unless include_unused. Result: files, bytes, shared (the same bytes named twice, copied once), omitted [{kind, name, reason}] (missing files are named, never skipped silently), warnings, pending, system_fonts (font families the copy needs installed). When locked to a project, output must be under its renders/.",
     inputSchema: { project: P, output: z.string(), revision: REV, include_unused: z.boolean().default(false) },
-  }, wrap((a, signal) => { reviewed("package_project"); requireRevision(a.revision); return api.packageProject(proj(a.project), { out: confine(a.output, "package output")!, revision: a.revision, includeUnused: a.include_unused, signal }); }));
+  }, wrap((a, signal) => { requireRevision(a.revision); return api.packageProject(proj(a.project), { out: a.output, revision: a.revision, includeUnused: a.include_unused, signal }); }));
   s.registerTool("index_moments", {
     description: "Build the moment catalog of the project's media as a background job (render_status / cancel_job): one decode per file version measures shot boundaries, sharpness, motion, light, contrast, sound level and near-duplicates every 0.25 s; a file already indexed at its version is skipped. words=true also transcribes sound with no kept transcript (needs a transcription engine); subjects=true finds faces (uv and the face model already downloaded). Nothing in the timeline changes. Then find_moments.",
     inputSchema: { project: P, assets: z.array(z.string()).optional(), words: z.boolean().default(false), subjects: z.boolean().default(false), wait_seconds: z.number().default(30) },
@@ -327,15 +369,15 @@ export function buildServer() {
   s.registerTool("cache", {
     description: "Storage: action=info lists what the project and the user cache hold by owner and kind - user (media, renders, fonts, history: never removed), cache (.agentcut/cache: analyses, mattes, stems, scan memos), previews (frames, sheets, Play drafts, transcripts, library stills, chat frames), tmp (render scratch), shared (the user cache: proxies, removable; LUTs, models, analyses, not) - with referenced (the timeline needs it now), stale (nothing asks for it again), ages, and reclaimable (what a plain prune frees). action=prune deletes generated files: stale first, then unreferenced, oldest first (max_mb: until the total fits, then referenced ones too - prepare rebuilds them; older_than: e.g. '7d'; area: cache, previews or proxies; dry_run: list, remove nothing). A file an open reader holds (a cached picture's matte, a Play being shown, a proxy) is left and listed in held; files open in another process (Windows) in in_use. It also removes render scratch a gone process left in .agentcut/tmp. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
     inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional(), area: z.enum(PRUNE_AREAS).optional(), dry_run: z.boolean().default(false) },
-  }, wrap((a) => (a.action === "prune" ? (a.dry_run || reviewed("cache prune"), api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run })) : api.cache.info(proj(a.project)))));
+  }, wrap((a) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run }) : api.cache.info(proj(a.project)))));
   s.registerTool("export_timeline", {
     description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
     inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional() },
-  }, wrap((a) => { reviewed("export_timeline"); return api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") }); }));
+  }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: a.output })));
   s.registerTool("export_captions", {
     description: `Write the captions clips as a subtitle file (${extsOf(SUB_FORMATS, " or ")}) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.`,
     inputSchema: { project: P, output: z.string().optional().describe(`${extsOf(SUB_FORMATS, " or ")} path`), format: z.enum(SUB_NAMES).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
-  }, wrap((a) => { reviewed("export_captions"); return api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids }); }));
+  }, wrap((a) => api.exportCaptions(proj(a.project), { out: a.output, format: a.format, ids: a.ids })));
   s.registerTool("render_status", { description: "Status/result of a background job: render, prepare, import or index_moments (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
     description: `Stop a running render, prepare, import or index_moments job and wait until it has stopped (an import keeps the Drive files it already downloaded into media/, and the next plan lists them as downloaded): its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
@@ -347,7 +389,7 @@ export function buildServer() {
     return jobReply(m, m.record.status !== "failed");
   });
   s.registerTool("view_image", { description: "Return a local PNG/JPG (e.g. a render's contact_sheet) as an image.", inputSchema: { path: z.string() } },
-    async (a) => { try { return { content: [image(viewable(a.path, lockedRoot))] }; } catch (e) { return fail(e); } });
+    async (a) => { try { return { content: [image(viewable(a.path))] }; } catch (e) { return fail(e); } });
 
   s.registerTool("probe_media", { description: "Duration, size, fps, audio, alpha of a media file (video/image/audio/Lottie).", inputSchema: { path: z.string() } }, wrap((a) => api.probe(a.path)));
   s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
@@ -355,11 +397,11 @@ export function buildServer() {
   s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().optional() } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
   s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().optional(), min_silence: z.number().optional() } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));
   s.registerTool("measure_loudness", { description: "EBU R128 integrated loudness (LUFS), range and true peak.", inputSchema: { path: z.string() } }, wrap((a, signal) => api.analyze.loudness(a.path, signal)));
-  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().optional(), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => (a.allow_download && reviewed("analyze_subject with allow_download"), api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project))));
+  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().optional(), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project)));
   s.registerTool("transcribe", { description: "Word-level transcript (needs whisper.cpp + AGENTCUT_WHISPER_MODEL, or openai-whisper). model: a ggml model file (whisper.cpp) or a model name (openai-whisper), instead of AGENTCUT_WHISPER_MODEL. start/end (seconds of the media; start defaults to 0, end to the media end) transcribe only that stretch: pass the speech only, since whisper may invent text over a long music-only stretch; word times stay in media seconds, within start/end. Silences are left out before whisper (skipped_leading = seconds left out at the start); a music lead-in is not silence and still needs start.",
     inputSchema: { path: z.string(), language: z.string().optional(), model: z.string().optional(), start: TIME.optional(), end: TIME.optional() } }, wrap((a, signal) => api.analyze.transcribe(a.path, a.language, a.model, a.start, a.end, signal)));
   s.registerTool("tts", { description: "Text-to-speech into an audio file (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>'; see list_voices). rate: words/min. The output may not replace the project's own files. Returns path, duration and each sentence's [start, end]. To put speech on the timeline use op add_voiceover.",
-    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => (reviewed("tts"), api.analyze.tts(a.text, confine(a.output, "tts output"), a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal))));
+    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, a.output, a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal)));
   s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().optional() } }, wrap((a) => api.fonts(a.query)));
   s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a) => api.voices(a.lang)));
   s.registerTool("report_feedback", {
@@ -379,6 +421,8 @@ export function buildServer() {
   }, async (a) => { try { return a.markdown ? { content: [text(api.feedback.report(undefined, a.days).markdown!)] } : ok(api.feedback.summary(a.days)); } catch (e) { return fail(e); } });
   s.registerTool("resolve_feedback", { description: "Mark a feedback note resolved/wontfix after improving AgentCut.", inputSchema: { id: z.string(), status: z.enum(["resolved", "wontfix", "open"]).default("resolved"), note: z.string().optional() } },
     wrap((a) => api.feedback.resolve(a.id, a.status, a.note)));
+  const stale = Object.keys(TOOL_POLICY).filter((n) => !registered.has(n));
+  if (stale.length) throw new Error(`TOOL_POLICY names tools that are not registered: ${stale.join(", ")}`);
   return s;
 }
 

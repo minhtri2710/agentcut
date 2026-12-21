@@ -65,7 +65,7 @@ export function Changes({ d }: { d: Pick<Detail, "changes" | "more"> }) {
             <Badge variant={c.kind === "removed" ? "error" : c.kind === "added" ? "success" : "info"} label={t(c.kind === "added" ? "kAdded" : c.kind === "removed" ? "kRemoved" : "kChanged")} />
             {c.what === "clip" && c.t !== undefined
               ? <button type="button" className="ajump" onClick={() => jump(c)} aria-label={t("actJump", c.id, c.t.toFixed(2))}>{c.id}<span className="mut">{" " + (c.type ?? "") + " · " + (c.track ?? "") + (c.inside ? " · " + c.inside : "") + " · " + c.t.toFixed(2) + " s"}</span></button>
-              : <b>{c.what === "clip" ? c.id : c.what + (c.what === "track" ? " " + c.id : "")}</b>}
+              : <b>{c.what === "clip" ? c.id : c.what + (c.what === "track" ? " " + c.id + (c.inside ? " · " + c.inside : "") : "")}</b>}
           </div>
           {c.fields && c.fields.length > 0 && (
             <ul className="afields">
