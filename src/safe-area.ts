@@ -51,11 +51,13 @@ export interface TextBox {
   k: number; size: number; strokeW: number; bg?: Dict;
   shadow?: { color?: string; x: number; y: number; blur: number }; glow?: { color?: string; blur: number };
 }
+/** A layer's drop shadow when a field is left out (`shadow: true` takes them all): the renderer draws it (render.ts), and a text box keeps its room */
+export const SHADOW = { color: "#00000099", x: 0, y: 12, blur: 30 };
 export function textBox(c: Dict, k: number, baseMin: number): TextBox {
   const size = Number(c.font_size ?? Math.round(0.065 * baseMin)) * k, b: TextBox = { k, size, strokeW: c.stroke ? Number(c.stroke.width ?? 0) * k : 0 };
   b.bg = typeof c.background === "string" ? { color: c.background } : c.background ?? undefined;
   const sh = c.shadow === true ? {} : c.shadow;
-  if (sh) b.shadow = { color: sh.color, x: Number(sh.x ?? 0) * k, y: Number(sh.y ?? 4) * k, blur: Number(sh.blur ?? 10) * k };
+  if (sh) b.shadow = { color: sh.color, x: Number(sh.x ?? SHADOW.x) * k, y: Number(sh.y ?? SHADOW.y) * k, blur: Number(sh.blur ?? SHADOW.blur) * k };
   const gl = typeof c.glow === "string" ? { color: c.glow } : c.glow;
   if (gl) b.glow = { color: gl.color, blur: Number(gl.blur ?? 24) * k };
   return b;
