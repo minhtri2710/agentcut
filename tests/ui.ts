@@ -636,6 +636,31 @@ const pk = await jget("/api/peaks/" + toneId), mute = await jget("/api/peaks/" +
 check("/api/peaks: 50 peaks per second of the sound, a steady tone steady inside, 0..255", pk.j.ok && pk.j.rate === 50 && Math.abs(pk.j.peaks.length - 100) <= 1
   && pk.j.peaks.slice(2, -2).every((v: number) => v === pk.j.peaks[50] && v > 20 && v <= 255), { rate: pk.j.rate, n: pk.j.peaks?.length, some: pk.j.peaks?.slice(0, 5) });
 check("  and a video with no sound answers decode_failed", mute.status === 422 && mute.j.error?.code === "decode_failed", mute);
+{ // the routes that decode or draw share a small pool: a burst of waveforms starts two decodes at a time, and a request whose page went away stops its decode
+  const bin = join(tmp, "peaks-bin"), starts = join(tmp, "peaks.starts"), release = join(tmp, "peaks.release");
+  fakeBin(bin, "ffmpeg", `${ARGS}if (args.includes("f32le")) { fs.appendFileSync(${JSON.stringify(starts)}, process.pid + "\\n"); while (!fs.existsSync(${JSON.stringify(release)})) await new Promise((r) => setTimeout(r, 25)); }
+${passThrough(realBin("ffmpeg"))}`);
+  const ids: string[] = [];
+  for (const f of [440, 550, 660, 770]) { ff("-f", "lavfi", "-i", `sine=frequency=${f}:duration=1`, join(media, `burst-${f}.wav`)); ids.push((await applyLatest(dir, [{ op: "import_media", path: join(media, `burst-${f}.wav`) }])).results[0].asset); }
+  const pids = () => (existsSync(starts) ? readFileSync(starts, "utf8").trim().split("\n").filter(Boolean).map(Number) : []);
+  const was = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${was}`;
+  try {
+    const burst = ids.slice(0, 3).map((id) => jget("/api/peaks/" + id));
+    await until(() => pids().length >= 2, 20_000);
+    await sleep(400);
+    const held = pids().length;
+    writeFileSync(release, "");
+    const got = await Promise.all(burst);
+    check("/api/peaks: three waveforms asked at once decode two at a time; all three answer", held === 2 && pids().length === 3 && got.every((g) => g.status === 200 && g.j.peaks.length > 40), { held, got: got.map((g) => g.status) });
+    rmSync(release);
+    const ctl = new AbortController(), left = fetch(ui.url + "api/peaks/" + ids[3], { signal: ctl.signal }).catch(() => "aborted");
+    await until(() => pids().length === 4, 20_000);
+    const pid = pids()[3];
+    ctl.abort();
+    check("  a waveform request whose page went away stops its decode", await left === "aborted" && await until(() => !isAlive(pid), 10_000), pid);
+  } finally { process.env.PATH = was; writeFileSync(release, ""); }
+}
 // the library: each item a still from a scratch timeline, kept in previews/ui/library per AgentCut version; the scratch project is gone after
 {
   const { VERSION } = await import("../src/version.ts");
@@ -645,6 +670,14 @@ check("  and a video with no sound answers decode_failed", mute.status === 422 &
     && px.length === 3 && Math.max(...px) - Math.min(...px) <= 6, { status: bw.status, px: [...px] });
   const xs = await raw("/api/library/look/warm", { headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors" } }), nav = await raw("/", { headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" } });
   check("a request another site's page makes is refused (403, nothing rendered); opening the page from a link is not", xs.status === 403 && !existsSync(join(dir, "previews", "ui", "library", `look-warm-${VERSION}.jpg`)) && nav.status === 200, [xs.status, nav.status]);
+  // another port of 127.0.0.1 (or a name under localhost) is the same site but another origin: only the page itself, a person typing the address (none) and a
+  // client that sends no Sec-Fetch-Site (the CLI, curl) are served; opening the page from such a site's link still is
+  const sheets = () => (existsSync(join(dir, "previews", "ui")) ? readdirSync(join(dir, "previews", "ui")).filter((f) => f.startsWith("sheet-")).length : 0), sheets0 = sheets();
+  const site = (v: string | undefined, path = "/api/state", o: { method?: string; body?: unknown; headers?: Record<string, string> } = {}) => raw(path, { ...o, headers: { ...(v ? { "sec-fetch-site": v } : {}), ...o.headers } }).then((r) => r.status);
+  const sites = { state: await site("same-site"), sheet: await site("same-site", "/api/sheet", { method: "POST", body: { count: 1 } }), own: await site("same-origin"), typed: await site("none"), cli: await site(undefined),
+    link: await site("same-site", "/", { headers: { "sec-fetch-mode": "navigate" } }) };
+  check("a request from another origin of the same site (another local port) is refused (403, no sheet drawn); the page's own, a typed address, a client without the header and a link to the page are served",
+    sites.state === 403 && sites.sheet === 403 && sheets() === sheets0 && sites.own === 200 && sites.typed === 200 && sites.cli === 200 && sites.link === 200, sites);
   const m0 = statSync(file).mtimeMs, again = await raw("/api/library/look/bw");
   check("  a second request is the saved file", again.status === 200 && statSync(file).mtimeMs === m0 && again.body.equals(bw.body));
   const bad = await raw("/api/library/look/nope"), deep = await raw("/api/library/look/bw/x");
