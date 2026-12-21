@@ -484,6 +484,18 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const lpi = await callL("package_project", { output: join(LP, "renders", "pkg"), revision: lrev });
   check("locked MCP package_project refuses a folder outside the project and writes one under its renders/", lpo.json.error?.code === "forbidden" && !existsSync(join(tmp, "locked-pkg"))
     && lpi.json.ok && existsSync(join(LP, "renders", "pkg", "project.json")), { lpo: lpo.json, lpi: lpi.json });
+  { // every tool that takes a file or folder to write (output / out) refuses one outside the project, before it writes anything; a text that would move gives suggest_layout a picture to write
+    await callL("apply_ops", { revision: lrev, ops: [{ op: "add_clip", track: "main", type: "color", color: "#334455", duration: 2 }, { op: "add_clip", track: "text", text: "TOP", at: 0, duration: 2, position: "top" }] });
+    const OUTSIDE = join(tmp, "locked-writes"), rev = (await callL("project_info", {})).json.revision;
+    const extra: Record<string, Record<string, unknown>> = { suggest_layout: { preview: true, protect: [{ region: [0, 0, 1, 0.5] }] }, render: { wait_seconds: 30 }, package_project: { revision: rev } };
+    const fill = (s: any) => (s?.enum ? s.enum[0] : s?.type === "string" ? "x" : s?.type === "number" || s?.type === "integer" ? 0 : s?.type === "boolean" ? false : s?.type === "array" ? [] : {});
+    const writers = (await cLocked.listTools()).tools.flatMap((t: any) => ["output", "out"].filter((k) => k in (t.inputSchema.properties ?? {})).map((k) => ({ t, k })));
+    const tried = await Promise.all(writers.map(async ({ t, k }) => ({ name: t.name, r: await callL(t.name, { ...Object.fromEntries((t.inputSchema.required ?? []).map((f: string) => [f, fill(t.inputSchema.properties[f])])), ...extra[t.name], [k]: join(OUTSIDE, t.name) }) })));
+    const inside = await callL("suggest_layout", { ...extra.suggest_layout, out: join(LP, "previews", "layout-in") });
+    check("locked MCP: every tool with an output path (render, tts, exports, package, suggest_layout previews) refuses one outside the project and writes nothing there; suggest_layout still writes inside",
+      ["render", "tts", "export_timeline", "export_captions", "package_project", "suggest_layout"].every((n) => tried.some((x) => x.name === n)) && tried.every((x) => x.r.json?.error?.code === "forbidden") && !existsSync(OUTSIDE)
+      && inside.json.ok === true && inside.json.previews?.length === 1 && existsSync(inside.json.previews[0].image), { tried: tried.map((x) => [x.name, x.r.json?.error?.code ?? x.r.json?.ok]), outside: existsSync(OUTSIDE), inside: inside.json });
+  }
   if (process.platform !== "win32") { // the path the lock checks is the path read or written: a link inside the project that leads out, then "..", or a dangling link
     const OUT = join(tmp, "locked-outside");
     mkdirSync(join(OUT, "deep"), { recursive: true });
@@ -621,9 +633,10 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       timeline: await callA("export_timeline", { output: keep[1] }), captions: await callA("export_captions", { output: keep[2] }),
       tts: await callA("tts", { text: "hello", output: keep[3] }), prune: await callA("cache", { action: "prune", max_mb: 0 }),
       subject: await callA("analyze_subject", { path: join(tmp, "p.png"), allow_download: true }),
+      layout: await callA("suggest_layout", { preview: true, out: join(RP, "previews") }),
     };
-    const reads = [await callA("cache", {}), await callA("project_info"), await callA("prepare", { status_only: true }), await callA("cache", { action: "prune", max_mb: 0, dry_run: true })];
-    check("review mode refuses render, export_timeline, export_captions, tts, cache prune and a subject download (forbidden); no file is written or deleted, reads (a prune's dry run too) still answer",
+    const reads = [await callA("cache", {}), await callA("project_info"), await callA("prepare", { status_only: true }), await callA("cache", { action: "prune", max_mb: 0, dry_run: true }), await callA("suggest_layout", { preview: true })];
+    check("review mode refuses render, export_timeline, export_captions, tts, cache prune, a subject download and layout pictures at a chosen path (forbidden); no file is written or deleted, reads (a prune's dry run, layout pictures in previews/ as preview_frame's) still answer",
       Object.values(denied).every((d) => d.json.error?.code === "forbidden") && bytes() === b0 && readdirSync(join(RP, "renders")).join() === renders0 && disk().revision === r0 && reads.every((x) => x.json.ok === true),
       { denied: Object.fromEntries(Object.entries(denied).map(([k, d]) => [k, d.json.error?.code ?? d.json.status])), same: bytes() === b0, renders: readdirSync(join(RP, "renders")) });
     const dry = await callA("apply_ops", { dry_run: true, ops: [{ op: "update_clip", id: "c1", set: { color: "#ff0000" } }] });
