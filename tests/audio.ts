@@ -889,6 +889,34 @@ console.log("a transition on a magnetic track crossfades the sound of its two cl
   check("  the outgoing tone fades out and the incoming one fades in across it", freq(wav, 2.02, 2.12) < 500 && freq(wav, 2.88, 2.98) > 600, { start: freq(wav, 2.02, 2.12), end: freq(wav, 2.88, 2.98) });
 }
 
+console.log("a transition crossfades a clip's detached sound (detach_audio) as it does the sound on the clip");
+{
+  const mx = join(tmp, "xfade-det");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  const mixOf = async (tag: string, detach: string[], more: object[] = []) => {
+    const P = join(tmp, `xfade-det-${tag}`);
+    api.create(P, { width: 64, height: 64, fps: 10 });
+    await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+      { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }, ...detach.map((id) => ({ op: "detach_audio", id }))]);
+    for (const op of more) await applyLatest(P, [op]);
+    const p = api.openProject(P), tl = p.absolutized(p.load()), wav = await buildAudio(tl, join(tmp, `xfade-det-${tag}.wav`));
+    const alone = rms(wav, 0.5, 1.5), overlap = [2.05, 2.25, 2.45, 2.65, 2.85].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2));
+    const part = await buildAudio(tl, join(tmp, `xfade-det-${tag}-part.wav`), 2, 3, undefined, { preroll: 1, master: false });
+    return { alone: +alone.toFixed(2), overlap, after: +(rms(wav, 3.5, 4.5) - alone).toFixed(2), part: [2.05, 2.45, 2.85].map((t) => +(rms(part, t - 2, t - 1.9) - rms(wav, t, t + 0.1)).toFixed(2)) };
+  };
+  for (const [what, ids] of [["both clips' sound detached", ["vid1", "vid2"]], ["only the outgoing clip's sound detached", ["vid1"]], ["only the incoming clip's sound detached", ["vid2"]]] as const) {
+    const r = await mixOf(ids.join("-"), [...ids]);
+    check(`${what}: the sound holds its level through the overlap (no +3 dB), and a bounded mix of it matches the whole mix`,
+      r.overlap.every((d) => Math.abs(d) <= 0.5) && Math.abs(r.after) <= 0.2 && r.part.every((d) => Math.abs(d) <= 0.1), r);
+  }
+  const flat = await mixOf("flat", ["vid1", "vid2"]), made = await mixOf("made", ["vid1", "vid2"], [{ op: "make_compound", ids: ["vid1", "vid2", "aud1", "aud2"], id: "cmp" }]);
+  const back = await mixOf("back", ["vid1", "vid2"], [{ op: "make_compound", ids: ["vid1", "vid2", "aud1", "aud2"], id: "cmp" }, { op: "expand_compound", id: "cmp" }]);
+  check("  the pair and its detached sound sound the same grouped into a compound and expanded again (within 0.1 dB)",
+    [made, back].every((r) => Math.abs(r.alone - flat.alone) <= 0.1 && r.overlap.every((d, k) => Math.abs(d - flat.overlap[k]) <= 0.1)), { flat, made, back });
+}
+
 console.log("a crossfade sounds the same inside a compound, and a transition into a compound crossfades into the clips it holds");
 {
   const mx = join(tmp, "xfade-cmp"), P = join(tmp, "xfade-cmp-proj");

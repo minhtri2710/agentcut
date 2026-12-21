@@ -4,7 +4,7 @@ import { drawn } from "./clip-types.ts";
 import { playsFrom, pairOps, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { type Anim, EditError, normAnim, parseTime } from "./parse.ts";
-import { allClips, type Clip, clone, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track } from "./schema.ts";
+import { allClips, type Clip, clone, detachedFrom, fieldsFor, iterClips, linkedAudio, subTimeline, type Timeline, type Track } from "./schema.ts";
 
 export const clipStart = (c: Clip) => parseTime(c.start ?? 0);
 export const clipDur = (c: Clip) => parseTime(c.duration ?? 0);
@@ -99,6 +99,14 @@ function settleChains(tl: Timeline, dependsOn: (c: Clip) => string | undefined, 
     settle(c, t);
   };
   for (const [, , , c] of iterClips(tl)) visit(c);
+}
+
+/** The clips that play a clip's own sound, on one level of tracks (a compound's tracks are a level of their own): the clip, and the audio detached from it
+ *  (detachedFrom), which carries the sound of a video muted by detach_audio. What a transition into or out of the clip fades (audio.ts crossfades). */
+export function soundOf(tracks: Track[]): (c: Clip) => Clip[] {
+  const pieces = new Map<string, Clip[]>();
+  for (const t of tracks) for (const x of t.clips) if (x.type === "audio" && x.attach_to) pieces.set(x.attach_to, [...(pieces.get(x.attach_to) ?? []), x]);
+  return (c) => [c, ...(pieces.get(c.id) ?? []).filter((x) => detachedFrom(x, c))];
 }
 
 /** The detached sounds that stretch with an until_end picture, keeping their length difference (a J/L-cut lead), each mapped to its picture:

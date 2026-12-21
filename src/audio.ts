@@ -8,7 +8,7 @@ import { writeFile } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { ffmpegVersion, filterGraphFileArgs, needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
-import { type Clip, clipDur, clipStart, EditError, hasSound, isRetimed, isSpeech, PAIR, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, transitionOf, visibleSpan } from "./model.ts";
+import { type Clip, clipDur, clipStart, EditError, hasSound, isRetimed, isSpeech, PAIR, parseTime, resolve, soundOf, soundPeriod, type Timeline, totalDuration, type Track, transitionOf, visibleSpan } from "./model.ts";
 import { playsFrom, transitionSpan } from "./pair.ts";
 
 const { atempo } = FX;
@@ -148,20 +148,24 @@ function mapClip(c: Clip, w?: Win): Clip | null {
 /** A transition's sound: the clip it plays into fades in, and the clip it plays from fades out, over the same window, at equal power (quarter sine in, its
  *  cosine out: the powers sum to one; the FCPXML hand-off's Audio Crossfade). t0: the timeline second it starts, d: its length; after a fade out the clip is silent. */
 type Fade = { dir: "in" | "out"; t0: number; d: number };
-/** The fades of a track's clips (by index). A pair is the renderer's (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), and it crossfades its sound only when
- *  the outgoing clip ends within the transition: a storyline pair always does, nested in a compound too (make_compound keeps the times), so the rule reads the
- *  times alone. An outgoing clip that plays on past the transition (a free-track insert) keeps its whole sound, and the incoming one its own: they sum. */
-function crossfades(t: Track): Fade[][] {
-  const out: Fade[][] = t.clips.map(() => []);
-  if (t.kind === "audio") return out;
-  t.clips.forEach((c, i) => {
-    const spec = c.transition && PAIR.drawn(c) ? transitionOf(c) : null, p = spec ? playsFrom(t, i, PAIR) : null;
-    if (!spec || !p || !PAIR.drawn(p)) return;
-    const d = transitionSpan(spec.duration, clipDur(c), clipDur(p)), t0 = clipStart(c);
-    if (!(d > 1e-6) || clipStart(p) + clipDur(p) > t0 + d + 1e-4) return;
-    out[i].push({ dir: "in", t0, d });
-    out[t.clips.indexOf(p)].push({ dir: "out", t0, d });
-  });
+/** The fades of the clips on one level of tracks. A pair is the renderer's (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), and it crossfades its sound only
+ *  when the outgoing clip ends within the transition: a storyline pair always does, nested in a compound too (make_compound keeps the times), so the rule reads
+ *  the times alone. An outgoing clip that plays on past the transition (a free-track insert) keeps its whole sound, and the incoming one its own: they sum.
+ *  A clip's sound is what it plays itself and what was detached from it (layout.ts soundOf); a detached piece that reaches past the transition (the lead of
+ *  a J- or L-cut) is not faded. */
+function crossfades(tracks: Track[]): Map<Clip, Fade[]> {
+  const out = new Map<Clip, Fade[]>(), sound = soundOf(tracks), add = (c: Clip, x: Fade) => out.set(c, [...(out.get(c) ?? []), x]);
+  for (const t of tracks) {
+    if (t.kind === "audio") continue;
+    t.clips.forEach((c, i) => {
+      const spec = c.transition && PAIR.drawn(c) ? transitionOf(c) : null, p = spec ? playsFrom(t, i, PAIR) : null;
+      if (!spec || !p || !PAIR.drawn(p)) return;
+      const d = transitionSpan(spec.duration, clipDur(c), clipDur(p)), t0 = clipStart(c);
+      if (!(d > 1e-6) || clipStart(p) + clipDur(p) > t0 + d + 1e-4) return;
+      for (const x of sound(c)) if (clipStart(x) >= t0 - 1e-4) add(x, { dir: "in", t0, d });
+      for (const x of sound(p)) if (clipStart(x) + clipDur(x) <= t0 + d + 1e-4) add(x, { dir: "out", t0, d });
+    });
+  }
   return out;
 }
 /** A fade as filters of a clip that starts at `start` (seconds from its own start, as the chain runs); a clip that starts inside the fade takes its curve from there */
@@ -174,12 +178,13 @@ function fadeFilters(x: Fade, start: number): string[] {
 
 /** Every enabled clip on an unmuted track, compound clips flattened into parent-time clips (audio needs speed 1). */
 function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: Clip; gain: number }> {
+  const xf = crossfades(tracks);
   for (const t of tracks) {
     if (t.muted) continue;
-    const track = w ? { ...w.track, ...t } : t, gain = (w?.gain ?? 1) * Number(t.volume ?? 1), xf = crossfades(t);
-    for (const [i, c1] of t.clips.entries()) {
+    const track = w ? { ...w.track, ...t } : t, gain = (w?.gain ?? 1) * Number(t.volume ?? 1);
+    for (const c1 of t.clips) {
       if (c1.enabled === false) continue;
-      const c0 = xf[i].length ? { ...c1, _xf: xf[i] } : c1, c = mapClip(c0, w);
+      const f = xf.get(c1), c0 = f ? { ...c1, _xf: f } : c1, c = mapClip(c0, w);
       if (!c) continue;
       if (c.type !== "compound") { yield { track, clip: c, gain }; continue; }
       if (c.muted || isRetimed(c) || !Array.isArray(c.tracks)) continue;

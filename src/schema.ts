@@ -561,9 +561,12 @@ export function findClip(tl: Timeline, id: string): [Track, number, Clip] {
   throw new EditError(`clip '${id}' not found`, "not_found", s ? `did you mean '${s}'?` : `existing clips: ${ids.slice(0, 30).join(", ") || "(none)"}`);
 }
 
+/** Whether audio clip x carries the sound detached from video v (detach_audio, j_cut, l_cut): connected to it and playing the same file. */
+export const detachedFrom = (x: Clip, v: Clip) => v.type === "video" && x.type === "audio" && x.attach_to === v.id && x.asset === v.asset;
+
 export function linkedAudio(tl: Timeline, v: Clip): [Track, Clip][] {
   if (v.type !== "video") return [];
-  return [...iterClips(tl)].filter(([, , , x]) => x.type === "audio" && x.attach_to === v.id && x.asset === v.asset).map(([tr, , , x]) => [tr, x]);
+  return [...iterClips(tl)].filter(([, , , x]) => detachedFrom(x, v)).map(([tr, , , x]) => [tr, x]);
 }
 
 export function soundPeriod(tl: Timeline, c: Clip): number | null {
