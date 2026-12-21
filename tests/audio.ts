@@ -425,20 +425,22 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     tlz.settings.loudness = null;
     return tlz;
   };
-  const copy = join(tmp, "graph-copy.txt"), gbin = join(tmp, "graphbin");
-  // a stand-in ffmpeg that keeps a copy of the graph file it is handed, then runs the real one
+  const copy = join(tmp, "graph-copy.txt"), argvCopy = join(tmp, "graph-argv.json"), gbin = join(tmp, "graphbin");
+  // a stand-in ffmpeg that keeps a copy of the graph file it is handed and of its command line, then runs the real one
   fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.findIndex((x) => x === "-/filter_complex" || x === "-filter_complex_script");
-if (i >= 0) (await import("node:fs")).copyFileSync(a[i + 1], ${JSON.stringify(copy)});
+if (i >= 0) { (await import("node:fs")).copyFileSync(a[i + 1], ${JSON.stringify(copy)}); (await import("node:fs")).writeFileSync(${JSON.stringify(argvCopy)}, JSON.stringify(a)); }
 ${passThrough(realBin("ffmpeg"))}`);
   const graphMix = async (tl: any, out: string) => {
     const realPath = process.env.PATH!;
     rmSync(copy, { force: true });
+    rmSync(argvCopy, { force: true });
     hasCodec("encoders", "pcm_s16le"); // read once from the real ffmpeg before the stand-in takes PATH
     process.env.PATH = gbin + delimiter + realPath;
     let error: any;
     try { await buildAudio(tl, out); } catch (e) { error = e; } finally { process.env.PATH = realPath; }
     const chars = existsSync(copy) ? readFileSync(copy, "utf8").length : -1, secs = existsSync(out) ? Number(probeValue(out, "format=duration")) : NaN;
-    return { error: error && { code: error.code, message: String(error.message).slice(0, 200) }, chars, secs, left: readdirSync(tmp).filter((x) => x.endsWith(".graph.txt")) };
+    const argv: string[] | null = existsSync(argvCopy) ? JSON.parse(readFileSync(argvCopy, "utf8")) : null;
+    return { error: error && { code: error.code, message: String(error.message).slice(0, 200) }, chars, secs, argvChars: argv ? argv.join(" ").length : -1, left: readdirSync(tmp).filter((x) => x.endsWith(".graph.txt")) };
   };
   const big = await graphMix(await zigProject("ramp-zig600", 600), join(tmp, "zig600.wav"));
   check(`a 600 s zigzag ramp mixes whole through a graph file over the old argv bounds (${big.chars} chars), and leaves no graph file behind`,
@@ -449,6 +451,7 @@ ${passThrough(realBin("ffmpeg"))}`);
   const plain = await graphMix(plainTl, join(tmp, "many-plain.wav"));
   check(`400 unramped clips (over win32's old 30000-char command bound: ${plain.chars} chars of graph) mix to the timeline's length`,
     !plain.error && plain.chars > 30000 && Math.abs(plain.secs - 4) < 0.01 && !plain.left.length, plain);
+  check(`  their command line stays short: inputs are shared across clips, not opened once per clip (${plain.argvChars} chars; win32 caps it at 32767)`, plain.argvChars > 0 && plain.argvChars < 8000, plain.argvChars);
   const muted = await rmix("ramp-muted", (tl) => { tl.tracks.find((t: any) => t.id === "main").clips[0].muted = true; });
   check("muted: a ramped clip is silent", onsets(muted).length === 0, onsets(muted));
 }
