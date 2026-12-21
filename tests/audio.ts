@@ -415,8 +415,8 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     const r = await nestedRev(`ramp-nest-${srcIn}-${head}-${cdur}`, srcIn, head, cdur), w = worst(r.got, r.exp);
     check(`reversed in a compound window, ${what}: every click within one frame of the picture (${r.got.length} of ${r.exp.length})`, w < 1 / FPS, r);
   }
-  // the graph is one ffmpeg argument (the OS caps it: linux 128 KiB for one argument, win32 32767 chars for the command line, darwin 1 MiB for argv plus environment, see ARGV_LIMITS):
-  // a curve with hundreds of runs is refused by name before ffmpeg starts; a short one mixes with its graph under the smallest bound
+  // the graph is read from a file (the OS caps one argument at 128 KiB on linux and the command line at 32767 chars on win32): a curve with hundreds of runs,
+  // or hundreds of clips, mixes whole, and the file is gone once the mix is written
   const zigProject = async (name: string, secs: number) => {
     const Z = join(tmp, name);
     api.create(Z, { width: 320, height: 240, fps: FPS });
@@ -425,33 +425,30 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     tlz.settings.loudness = null;
     return tlz;
   };
-  const okOut = join(tmp, "zig10.wav"), copy = join(tmp, "graph-copy.txt");
-  let graphChars = -1; // the length of the -filter_complex argument of that mix, read through a stand-in ffmpeg
-  {
-    const gbin = join(tmp, "graphbin");
-    fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.indexOf("-filter_complex");
-if (i >= 0) (await import("node:fs")).writeFileSync(${JSON.stringify(copy)}, a[i + 1]);
+  const copy = join(tmp, "graph-copy.txt"), gbin = join(tmp, "graphbin");
+  // a stand-in ffmpeg that keeps a copy of the graph file it is handed, then runs the real one
+  fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.findIndex((x) => x === "-/filter_complex" || x === "-filter_complex_script");
+if (i >= 0) (await import("node:fs")).copyFileSync(a[i + 1], ${JSON.stringify(copy)});
 ${passThrough(realBin("ffmpeg"))}`);
-    const tlz = await zigProject("ramp-zig10", 10), realPath = process.env.PATH!;
+  const graphMix = async (tl: any, out: string) => {
+    const realPath = process.env.PATH!;
+    rmSync(copy, { force: true });
     hasCodec("encoders", "pcm_s16le"); // read once from the real ffmpeg before the stand-in takes PATH
     process.env.PATH = gbin + delimiter + realPath;
-    try { await buildAudio(tlz, okOut); } finally { process.env.PATH = realPath; }
-    graphChars = readFileSync(copy, "utf8").length;
-  }
-  check(`a 10 s zigzag ramp mixes with its graph under the smallest bound (${graphChars} chars of 30000)`, existsSync(okOut) && graphChars > 1000 && graphChars < 25000, graphChars);
-  const bigOut = join(tmp, "zig600.wav");
-  let big: any;
-  try { await buildAudio(await zigProject("ramp-zig600", 600), bigOut); } catch (e: any) { big = e; }
-  check("a 600 s zigzag ramp (over every platform's bound) is refused as too_complex, names the clip, and leaves no mix file behind", big?.code === "too_complex" && /vid1/.test(big.message) && /speed keyframes/.test(big.hint) && !existsSync(bigOut) && !existsSync(bigOut + ".raw.wav"), big && { code: big.code, message: big.message.slice(0, 200) });
-  // no ramped clip: the same refusal names no clip and points at shorter renders. win32's 30000-char command bound is the one an unramped mix reaches with the fewest clips (400 clips of one short path)
-  const plainOut = join(tmp, "many-plain.wav"), plainTl = (await zigProject("many-plain", 1)) as any, onlyClip = plainTl.tracks.find((t: any) => t.id === "main").clips[0];
+    let error: any;
+    try { await buildAudio(tl, out); } catch (e) { error = e; } finally { process.env.PATH = realPath; }
+    const chars = existsSync(copy) ? readFileSync(copy, "utf8").length : -1, secs = existsSync(out) ? Number(probeValue(out, "format=duration")) : NaN;
+    return { error: error && { code: error.code, message: String(error.message).slice(0, 200) }, chars, secs, left: readdirSync(tmp).filter((x) => x.endsWith(".graph.txt")) };
+  };
+  const big = await graphMix(await zigProject("ramp-zig600", 600), join(tmp, "zig600.wav"));
+  check(`a 600 s zigzag ramp mixes whole through a graph file over the old argv bounds (${big.chars} chars), and leaves no graph file behind`,
+    !big.error && big.chars > 120000 && Math.abs(big.secs - 600) < 0.01 && !big.left.length, big);
+  const plainTl = (await zigProject("many-plain", 1)) as any, onlyClip = plainTl.tracks.find((t: any) => t.id === "main").clips[0];
   delete onlyClip.keyframes;
   plainTl.tracks.find((t: any) => t.id === "main").clips = Array.from({ length: 400 }, (_, i) => ({ ...onlyClip, id: `p${i}`, start: i * 0.01, duration: 0.01 }));
-  const platformWas = Object.getOwnPropertyDescriptor(process, "platform")!;
-  let plain: any;
-  Object.defineProperty(process, "platform", { value: "win32" });
-  try { await buildAudio(plainTl, plainOut); } catch (e: any) { plain = e; } finally { Object.defineProperty(process, "platform", platformWas); }
-  check("an unramped mix over the platform bound is refused as too_complex with no clip named, the shorter-renders hint, and no mix file behind", plain?.code === "too_complex" && !/speed-ramped|p\d/.test(plain.message) && /shorter renders/.test(plain.hint) && !/speed keyframes/.test(plain.hint) && !existsSync(plainOut) && !existsSync(plainOut + ".raw.wav"), plain && { code: plain.code, message: plain.message.slice(0, 200), hint: plain.hint });
+  const plain = await graphMix(plainTl, join(tmp, "many-plain.wav"));
+  check(`400 unramped clips (over win32's old 30000-char command bound: ${plain.chars} chars of graph) mix to the timeline's length`,
+    !plain.error && plain.chars > 30000 && Math.abs(plain.secs - 4) < 0.01 && !plain.left.length, plain);
   const muted = await rmix("ramp-muted", (tl) => { tl.tracks.find((t: any) => t.id === "main").clips[0].muted = true; });
   check("muted: a ramped clip is silent", onsets(muted).length === 0, onsets(muted));
 }

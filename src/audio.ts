@@ -1,11 +1,11 @@
 // Audio mix: one FFmpeg filter graph (trim, tempo, reverse, processing, fades, automation, ducking) + 2-pass loudness.
-import { unlinkSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { inp } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
-import { needFfmpeg } from "./media.ts";
+import { ffmpegVersion, filterGraphFileArgs, needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
 import { type Clip, EditError, hasSound, isRetimed, isSpeech, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
 
@@ -86,9 +86,6 @@ async function measuredLoudness(path: string, input: string[], af: string, signa
   rememberMeasure(key, value);
   return value;
 }
-// The graph travels in one argv element (ffmpeg < 7 has no file form). What the OS caps, per platform: linux one argument (MAX_ARG_STRLEN 128 KiB, so the filter alone against 120000);
-// win32 the whole command line (32767 chars, so the joined argv against 30000); the others (darwin, the BSDs) all args plus the environment (ARG_MAX 1 MiB, so the joined argv against 900000, leaving ~148 KB for the environment).
-const ARGV_LIMITS: Record<string, { of: "filter" | "command"; max: number }> = { linux: { of: "filter", max: 120000 }, win32: { of: "command", max: 30000 }, other: { of: "command", max: 900000 } };
 const STEREO = "aformat=sample_fmts=fltp:channel_layouts=stereo";
 
 // volume='expr':eval=frame holds one gain per audio frame (decoder frames are 85-93 ms). The duck ramp is linear in amplitude, so its dB error is steep near the ramp's end:
@@ -356,15 +353,12 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   const all = Math.round(T * sr), fit = `apad=whole_len=${bounded ? len : all},atrim=end_sample=${bounded ? len : all}`;
   if (labels.length) graph.push(`${labels.join("")}amix=inputs=${labels.length}:duration=longest:normalize=0,${fit}[out]`);
   else { args.push("-f", "lavfi", "-i", `anullsrc=r=${sr}:cl=stereo`); graph.push(`[0:a]${bounded ? `atrim=end_sample=${len}` : `atrim=0:${T}`}[out]`); }
-  const raw = outWav + ".raw.wav", argv = [...args, "-filter_complex", graph.join(";"), "-map", "[out]", "-ac", "2", "-ar", String(sr), "-c:a", "pcm_f32le", raw];
-  const { of, max } = ARGV_LIMITS[process.platform] ?? ARGV_LIMITS.other, size = of === "filter" ? argv[argv.indexOf("-filter_complex") + 1].length : argv.join(" ").length;
-  if (size > max) {
-    const ids = srcs.filter((x) => x.clip.keyframes?.speed).map((x) => x.clip.id);
-    throw new EditError(`the audio mix is too large for one ffmpeg command (${size} chars, limit ${max})${ids.length ? `; speed-ramped clips: ${ids.join(", ")}` : ""}`, "too_complex",
-      ids.length ? "use fewer speed keyframes or split the clip, then ramp each part" : "split the timeline into shorter renders, or use fewer clips");
-  }
+  // the graph is read from a file, not the command line, so its size is not capped by the OS's argument limits (linux 128 KiB per argument, win32 32767 chars in all)
+  const raw = outWav + ".raw.wav", graphFile = outWav + ".graph.txt";
   try {
-    let r = await run("ffmpeg", argv, { signal });
+    writeFileSync(graphFile, graph.join(";\n"));
+    let r = await run("ffmpeg", [...args, ...filterGraphFileArgs(ffmpegVersion(), graphFile), "-map", "[out]", "-ac", "2", "-ar", String(sr), "-c:a", "pcm_f32le", raw], { signal });
+    try { unlinkSync(graphFile); } catch { /* ignore */ }
     if (r.status !== 0) throw new EditError(`audio mix failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
     const post: string[] = [];
     const lufs = tl.settings.loudness === undefined ? -14 : tl.settings.loudness;
@@ -382,7 +376,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), "-ac", "2", "-ar", String(sr), "-c:a", "pcm_s16le", outWav], { signal });
     if (r.status !== 0) throw new EditError(`audio loudness pass failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
   } finally {
-    try { unlinkSync(raw); } catch { /* ignore */ }
+    for (const f of [graphFile, raw]) try { unlinkSync(f); } catch { /* ignore */ }
   }
   return outWav;
 }

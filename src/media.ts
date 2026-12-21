@@ -62,6 +62,13 @@ export function ffmpegVersion(): string {
   return ffVersion!;
 }
 
+/** The arguments that read a -filter_complex graph from `file` on the FFmpeg named by `version` (a `-version` line): FFmpeg 7 added `-/filter_complex FILE` and
+ *  9 removed `-filter_complex_script`, so no one spelling covers 5.1 to 9. A git snapshot or an unknown version is current code: the newer spelling. */
+export function filterGraphFileArgs(version: string, file: string): string[] {
+  const v = parseFfmpegVersion(version);
+  return v && v[0] < 7 ? ["-filter_complex_script", file] : ["-/filter_complex", file];
+}
+
 /** FFmpeg's native vp8/vp9 decoders drop the alpha plane of a webm; the libvpx decoders keep it. */
 const VPX_DECODER = new Map([["vp8", "libvpx"], ["vp9", "libvpx-vp9"]]);
 

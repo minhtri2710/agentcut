@@ -1,5 +1,5 @@
 // Run: bun tests/ffmpeg-version.ts (no FFmpeg installation needed).
-import { checkFfmpegVersion, MIN_FFMPEG_VERSION, parseFfmpegVersion } from "../src/media.ts";
+import { checkFfmpegVersion, filterGraphFileArgs, MIN_FFMPEG_VERSION, parseFfmpegVersion } from "../src/media.ts";
 import { EditError } from "../src/model.ts";
 import { check, failures } from "./harness.ts";
 
@@ -26,5 +26,8 @@ for (const version of ["5.1", "5.1.0", "5.10", "6.0", "7.0.2-static", "n8.1", "N
   try { checkFfmpegVersion(version ? `ffmpeg version ${version} Copyright` : ""); } catch { allowed = false; }
   check(`allow ${version || "empty output"}`, allowed);
 }
+// a graph file: -filter_complex_script before FFmpeg 7, -/filter_complex from 7 (9 removed the older spelling); a snapshot build is current code
+for (const [version, flag] of [["5.1.6-0ubuntu1", "-filter_complex_script"], ["6.1.1", "-filter_complex_script"], ["7.0", "-/filter_complex"], ["8.0.1", "-/filter_complex"], ["9.1", "-/filter_complex"], ["N-12345-gabc", "-/filter_complex"]] as const)
+  check(`ffmpeg ${version} reads a graph file with ${flag}`, JSON.stringify(filterGraphFileArgs(`ffmpeg version ${version} Copyright`, "g.txt")) === JSON.stringify([flag, "g.txt"]));
 console.log(`\nffmpeg-version: ${failures()} failures`);
 process.exit(failures() ? 1 : 0);
