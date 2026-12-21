@@ -600,8 +600,9 @@ export class Renderer {
       img = lc;
     }
     const mutable = !fr.static && (!!fr.buf || L.type === "video"); // per-frame canvases may be modified in place
-    if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
-    if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
+    let slot = 2; // scratch slots this layer's effects and mask draw into, one after another: none overwrites a canvas still in use
+    if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, slot, mutable); img = r.canvas; opacity *= r.opacity; slot = r.next; }
+    if (c.mask) img = applyMask(img, c.mask, this.k * L.q, slot, !fx.length && !!fr.static);
     const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
     this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
   }

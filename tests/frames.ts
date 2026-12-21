@@ -79,6 +79,22 @@ function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canva
   });
   check("mask alpha cache and owned outputs preserve old pixels for all mask types", checks.every(Boolean), checks);
 }
+{
+  // every effect takes scratch slots of its own: a clip with many of them and a mask keeps its picture (10 rgb_split used to land on the mask's slot)
+  const centre = async (n: number) => {
+    const P = join(tmp, "fx-mask-" + n);
+    const c: any = api.create(P, { width: 64, height: 64, fps: 10, empty: true } as any);
+    const r: any = await api.apply(P, [{ op: "add_track", id: "v", kind: "video" }, { op: "add_clip", track: "v", type: "color", color: "#808080", at: 0, duration: 1, id: "c1",
+      effects: Array.from({ length: n }, () => ({ type: "rgb_split", amount: 0 })), mask: { shape: "rect" } }], { revision: c.revision ?? 0 });
+    if (r?.ok === false) return r;
+    const f: any = await api.frameImage(P, 0.5, { format: "png", scale: 1 });
+    const { loadImage } = await import("@napi-rs/canvas");
+    const cv = createCanvas(64, 64); cv.getContext("2d").drawImage(await loadImage(f.data), 0, 0);
+    return [...cv.getContext("2d").getImageData(32, 32, 1, 1).data].join(",");
+  };
+  const got = { 9: await centre(9), 10: await centre(10), 30: await centre(30) };
+  check("a masked clip keeps its picture under 9, 10 and 30 rgb_split effects", Object.values(got).every((v) => v === "128,128,128,255"), got);
+}
 const m = join(tmp, "media");
 mkdirSync(m);
 console.log("media ->", tmp);
