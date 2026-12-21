@@ -254,7 +254,7 @@ export const VISUAL_FIELDS: FieldTable = {
   keyframes: [T("object"), "{prop: [[t, value, easing?], ...]} t relative to clip start; props: " + ANIMATABLE.join(",")],
   enter: [T("string", "object"), "entrance animation: name or {type, duration, ease}: " + ENTER_EXIT.join(",")],
   exit: [T("string", "object"), "exit animation: name or {type, duration, ease}"],
-  transition: [T("string", "object"), "transition into this clip: on a magnetic track FROM the previous clip (their sound crossfades over it); on another track from the clip it starts over (pair.ts): " + TRANSITIONS.join(",")],
+  transition: [T("string", "object"), "transition into this clip (the two clips' sound crossfades over it): on a magnetic track FROM the previous clip; on another track from the clip it starts over (pair.ts): " + TRANSITIONS.join(",")],
   motion: [T("string", "object"), "continuous motion: name or {type, amount}: " + MOTIONS.join(",")],
   radius: ranged("radius", "rounded corner radius px"),
   shadow: [T("object", "boolean"), "{color, x, y, blur} drop shadow"],

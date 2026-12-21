@@ -8,7 +8,8 @@ import { writeFile } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { ffmpegVersion, filterGraphFileArgs, needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
-import { type Clip, EditError, hasSound, isRetimed, isSpeech, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
+import { type Clip, clipDur, clipStart, EditError, hasSound, isRetimed, isSpeech, PAIR, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, transitionOf, visibleSpan } from "./model.ts";
+import { playsFrom, transitionSpan } from "./pair.ts";
 
 const { atempo } = FX;
 
@@ -110,7 +111,7 @@ export function kfExpr(kfs: any[], v = "t"): string {
   return `if(lt(${v},${pts[0][0]}),${pts[0][1]},${seg(0, pts.length - 1)})`;
 }
 
-interface Win { base: number; w0: number; w1: number; gain: number; track: Track }
+interface Win { base: number; w0: number; w1: number; gain: number; track: Track; fades: Fade[] }
 /** clip c of a compound's nested timeline -> parent time, trimmed to the compound's visible window [w0, w1] */
 function mapClip(c: Clip, w?: Win): Clip | null {
   if (!w) return c;
@@ -135,25 +136,37 @@ function mapClip(c: Clip, w?: Win): Clip | null {
     if (c.keyframes?.volume) m.keyframes = { ...c.keyframes, volume: shift(c.keyframes.volume) };
     if (ramp) m.keyframes = { ...m.keyframes, speed: shift(ramp) };
   }
-  if (tail > 1e-6) { delete m.fade_out; delete m._xout; }
-  if (head > 1e-6) delete m._xin;
+  if (tail > 1e-6) delete m.fade_out;
+  // transition fades are windows in time: they move with the clip into the parent, and the compound's own (a transition into or out of it) reach the clips it holds
+  const fades = [...(c._xf ?? []).map((x: Fade) => ({ ...x, t0: w.base + x.t0 - w.w0 })), ...w.fades.filter((x) => x.dir === "in" ? w.base + a - w.w0 < x.t0 + x.d : w.base + b - w.w0 > x.t0)];
+  if (fades.length) m._xf = fades; else delete m._xf;
   return m;
 }
 
-/** A magnetic track's transitions as sound: the two clips of each overlap crossfade over it at equal power (the FCPXML hand-off's Audio Crossfade),
- *  so two clips at full level are not summed there. _xin/_xout: seconds the clip's sound fades in at its start and out at its end, besides its own fades. */
-function crossfades(t: Track): ({ _xin?: number; _xout?: number } | undefined)[] {
-  const out: ({ _xin?: number; _xout?: number } | undefined)[] = [];
-  if (!t.magnetic) return out;
+/** A transition's sound: the clip it plays into fades in, and the clip it plays from fades out, over the same window, at equal power (quarter sine in, its
+ *  cosine out: the powers sum to one; the FCPXML hand-off's Audio Crossfade). t0: the timeline second it starts, d: its length; after a fade out the clip is silent. */
+type Fade = { dir: "in" | "out"; t0: number; d: number };
+/** The fades of a track's clips (by index), paired as the renderer pairs the pictures (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), so the sound
+ *  crossfades wherever the picture does: on the storyline, on a free track, and inside a compound (whose nested tracks are free). */
+function crossfades(t: Track): Fade[][] {
+  const out: Fade[][] = t.clips.map(() => []);
+  if (t.kind === "audio") return out;
   t.clips.forEach((c, i) => {
-    const p = t.clips[i - 1];
-    if (!p || !c.transition) return;
-    const over = parseTime(p.start ?? 0) + parseTime(p.duration) - parseTime(c.start ?? 0);
-    if (!(over > 1e-6)) return;
-    out[i] = { ...out[i], _xin: over };
-    out[i - 1] = { ...out[i - 1], _xout: over };
+    const spec = c.transition && PAIR.drawn(c) ? transitionOf(c) : null, p = spec ? playsFrom(t, i, PAIR) : null;
+    if (!spec || !p || !PAIR.drawn(p)) return;
+    const d = transitionSpan(spec.duration, clipDur(c), clipDur(p)), t0 = clipStart(c);
+    if (!(d > 1e-6)) return;
+    out[i].push({ dir: "in", t0, d });
+    out[t.clips.indexOf(p)].push({ dir: "out", t0, d });
   });
   return out;
+}
+/** A fade as filters of a clip that starts at `start` (seconds from its own start, as the chain runs); a clip that starts inside the fade takes its curve from there */
+function fadeFilters(x: Fade, start: number): string[] {
+  const st = x.t0 - start;
+  if (st >= -1e-9) return [`afade=t=${x.dir}:st=${Math.max(0, st)}:d=${x.d}:curve=qsin`];
+  if (-st >= x.d) return x.dir === "in" ? [] : ["volume=0"];
+  return [EVAL_FRAME, `volume='${x.dir === "in" ? "sin" : "cos"}(PI/2*min(1,(t+${-st})/${x.d}))':eval=frame`, REFRAME];
 }
 
 /** Every enabled clip on an unmuted track, compound clips flattened into parent-time clips (audio needs speed 1). */
@@ -163,12 +176,12 @@ function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: C
     const track = w ? { ...w.track, ...t } : t, gain = (w?.gain ?? 1) * Number(t.volume ?? 1), xf = crossfades(t);
     for (const [i, c1] of t.clips.entries()) {
       if (c1.enabled === false) continue;
-      const c0 = xf[i] ? { ...c1, ...xf[i] } : c1, c = mapClip(c0, w);
+      const c0 = xf[i].length ? { ...c1, _xf: xf[i] } : c1, c = mapClip(c0, w);
       if (!c) continue;
       if (c.type !== "compound") { yield { track, clip: c, gain }; continue; }
       if (c.muted || isRetimed(c) || !Array.isArray(c.tracks)) continue;
       const w0 = parseTime(c.in ?? 0);
-      yield* flatClips(c.tracks, { base: parseTime(c.start ?? 0), w0, w1: w0 + parseTime(c.duration), gain: gain * Number(c.volume ?? 1), track });
+      yield* flatClips(c.tracks, { base: parseTime(c.start ?? 0), w0, w1: w0 + parseTime(c.duration), gain: gain * Number(c.volume ?? 1), track, fades: c._xf ?? [] });
     }
   }
 }
@@ -250,12 +263,13 @@ function cutUnit(sr: number, srcRate: number | undefined): number {
  *  (afade's curve runs from its own start, so a fade cut short would start again at full level). */
 function fromOrigin(c: Clip, tr: Track, O: number, sr: number, srcRate: number | undefined): Clip {
   // cut a whole number of gain frames into the clip (its automation steps on a grid from its own start); the rest up to O is trimmed after adelay's place
-  const s = parseTime(c.start ?? 0), fadeAt = Math.round((parseTime(c.duration) - Math.max(Number(c.fade_out ?? 0), c._xout ?? 0)) * sr), speed = Number(c.speed ?? 1) || 1, unit = cutUnit(sr, srcRate);
+  const xf: Fade[] = c._xf ?? [], s = parseTime(c.start ?? 0), outAt = Math.min(Infinity, ...xf.filter((x) => x.dir === "out").map((x) => x.t0 - s));
+  const fadeAt = Math.round(Math.min(parseTime(c.duration) - Number(c.fade_out ?? 0), outAt) * sr), speed = Number(c.speed ?? 1) || 1, unit = cutUnit(sr, srcRate);
   const head = (unit * Math.floor(Math.min(O - Math.round(s * sr), fadeAt) / unit)) / sr;
   if (head <= 0 || c.loop || c.reverse || c.keyframes?.speed || c._span !== undefined || FX.denoiseStrength(c.denoise ?? tr.denoise) || FX.normalizeTarget(c.normalize ?? tr.normalize) !== null
-    || speed !== 1 || Number(c.pitch ?? tr.pitch ?? 0) || Math.max(Number(c.fade_in ?? 0), c._xin ?? 0) > head) return c;
+    || speed !== 1 || Number(c.pitch ?? tr.pitch ?? 0) || Number(c.fade_in ?? 0) > head || xf.some((x) => x.dir === "in" && x.t0 + x.d - s > head)) return c;
   const m: Clip = { ...c, start: s + head, duration: parseTime(c.duration) - head, in: parseTime(c.in ?? 0) + head * speed };
-  delete m.fade_in; delete m._xin;
+  delete m.fade_in;
   if (c.keyframes?.volume) m.keyframes = { ...c.keyframes, volume: parseKfs(c.keyframes.volume).map(([t, v, e]) => [t - head, v, e]) };
   return m;
 }
@@ -324,8 +338,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (c.keyframes?.volume) ch.push(EVAL_FRAME, `volume='${kfExpr(c.keyframes.volume)}':eval=frame`, REFRAME);
     if (c.fade_in) ch.push(`afade=t=in:st=0:d=${Number(c.fade_in)}`);
     if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, dur - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
-    if (c._xin) ch.push(`afade=t=in:st=0:d=${c._xin}:curve=qsin`); // quarter sine in, its cosine out: the two sides' powers sum to one across the transition
-    if (c._xout) ch.push(`afade=t=out:st=${Math.max(0, dur - c._xout)}:d=${c._xout}:curve=qsin`);
+    for (const x of (c._xf ?? []) as Fade[]) ch.push(...fadeFilters(x, start));
     // adelay stamps its lead-in silence from an unset pts when its first input frame is late (an in-point > 0 drops the first decoded frames), so a later atrim or amix drops it: restamp by sample count
     // a clip that starts before a bounded mix's origin runs from its own start and is cut there, so its fades, envelopes and processing match the whole mix
     const lead = Math.round(start * sr) - O;

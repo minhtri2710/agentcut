@@ -886,6 +886,26 @@ console.log("a transition on a magnetic track crossfades the sound of its two cl
   check("  the outgoing tone fades out and the incoming one fades in across it", freq(wav, 2.02, 2.12) < 500 && freq(wav, 2.88, 2.98) > 600, { start: freq(wav, 2.02, 2.12), end: freq(wav, 2.88, 2.98) });
 }
 
+console.log("a crossfade sounds the same inside a compound, and a transition into a compound crossfades into the clips it holds");
+{
+  const mx = join(tmp, "xfade-cmp"), P = join(tmp, "xfade-cmp-proj");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660], ["c.mp4", 550]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+    { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } },
+    { op: "add_clip", track: "main", src: join(mx, "c.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }]);
+  const p = api.openProject(P), mixOf = async (tag: string) => buildAudio(p.absolutized(p.load()), join(tmp, `xfade-cmp-${tag}.wav`));
+  const flat = await mixOf("flat");
+  // B and C into one compound: A -> compound is a transition into it, B -> C a crossfade inside it
+  const made: any = await applyLatest(P, [{ op: "make_compound", ids: ["main#1", "main#2"] }]);
+  const nested = await mixOf("nested"), level = (f: string) => [0.5, 2.05, 2.45, 2.85, 3.5, 4.05, 4.45, 4.85, 5.5].map((t) => +rms(f, t, t + 0.1).toFixed(2));
+  const a = level(flat), b = level(nested), spread = (xs: number[]) => Math.max(...xs) - Math.min(...xs);
+  check("both overlaps hold the clips' level, as on the storyline, and the compound's mix matches it within 0.1 dB at every point",
+    made.results?.[0]?.op === "make_compound" && spread(b) <= 0.5 && a.every((x, i) => Math.abs(x - b[i]) <= 0.1), { flat: a, nested: b });
+}
+
 console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples for its range, and its pieces join with no seam");
 {
   // clips that start before the range (cut at the origin, or kept whole for denoise, normalize, tempo and pitch), a bus compressor that needs its preroll,
