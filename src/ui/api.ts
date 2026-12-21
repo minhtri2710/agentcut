@@ -36,8 +36,8 @@ export const appliedText = (r: Dict) => t("applied", r.revision) + (r.errors ? t
 
 /** every edit goes out stamped. Resolves undefined when the edit failed (the error is shown). */
 /** revision: the one the edit was computed from, when that is not the page's current one (an answer the server measured at a revision) */
-export function ops(list: Op[], label?: string, revision?: number): Promise<Dict | undefined> {
-  return (revision === undefined ? stamped("/api/ops", { ops: list, label }) : api("/api/ops", { ops: list, label, revision })).then((r): Dict | undefined => {
+export function ops(list: Op[], label?: string, revision?: number, why?: string): Promise<Dict | undefined> {
+  return (revision === undefined ? stamped("/api/ops", { ops: list, label, why }) : api("/api/ops", { ops: list, label, revision, why })).then((r): Dict | undefined => {
     show("ok", appliedText(r));
     return r;
   }, (e) => { fail(e); return undefined; });

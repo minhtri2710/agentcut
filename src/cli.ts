@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "gui
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "drive", "select", "tags", "asset", "protect"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "drive", "select", "tags", "asset", "protect"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -26,6 +26,7 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              from the previous result's "revision" (init returns 0). If the project moved past N the call fails with code "conflict", names who changed what, and changes nothing
              (undo needs no revision only while project.json is damaged; prepare takes none)
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
+             --why TEXT (apply/op, optional): one line, up to 500 characters, on why the batch was made; history, undo and redo list it with the entry (apply_direction and apply_template record their own when none is given)
 Import:      import PATH... | --drive LINK --allow-network  [--plan] [--select a,b] [--copy]  (files and folders, or a public Google Drive folder, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
              files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author. Drive is read only with --allow-network)
@@ -246,8 +247,8 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.info(P, f.json ? "both" : "summary");
         if (f.text) { console.log(res.summary); return; }
         break;
-      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, signal }); break; }
-      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), revision: based(f["dry-run"]), signal }); break; }
+      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, why: f.why, signal }); break; }
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
       case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
       case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap

@@ -888,6 +888,26 @@ process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: af
     j?.errCode === "not_writable" && j.redoDirDuringWrite === false && j.redoAfter === 1, { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
+console.log("history: why");
+{
+  const p = await project("why"), rev = async () => (await api.info(p)).revision;
+  await applyLatest(p, [{ op: "add_marker", t: 1 }], { why: "  the hook was late  " });
+  await applyLatest(p, [{ op: "add_marker", t: 2 }]);
+  const h0 = api.history(p).undo.slice(-2) as any[];
+  check("an explicit why is stored trimmed and listed by history; an edit without one lists none", h0[0].why === "the hook was late" && h0[1].why === undefined && !("why" in h0[1]), h0);
+  const u: any = await undoLatest(p, 2);
+  check("undo reports each entry's why", u.undone[0].why === undefined && u.undone[1].why === "the hook was late", u.undone);
+  check("  and the redo stack keeps it", (api.history(p).redo as any[]).some((e) => e.why === "the hook was late"), api.history(p).redo);
+  const r: any = await redoLatest(p, 2);
+  check("redo reports it again and the undo stack lists it", r.redone.some((e: any) => e.why === "the hook was late") && (api.history(p).undo as any[]).some((e) => e.why === "the hook was late"), r.redone);
+  const n = api.history(p).undo.length, before = await rev();
+  for (const [what, why] of [["empty", ""], ["blank", "   "], ["not text", 5], ["with a line break", "a\nb"], ["too long", "x".repeat(501)]] as const) {
+    const c = await code(() => applyLatest(p, [{ op: "add_marker", t: 3 }], { why: why as any }));
+    check(`a why that is ${what} is bad_value and saves nothing`, c === "bad_value" && api.history(p).undo.length === n && (await rev()) === before, { c });
+  }
+  check("a why of exactly 500 characters is kept", (await code(() => applyLatest(p, [{ op: "add_marker", t: 4 }], { why: "y".repeat(500) }))) === "ok" && (api.history(p).undo.at(-1) as any).why.length === 500);
+}
+
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);

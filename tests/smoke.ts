@@ -148,6 +148,21 @@ cliLatest(["rm", "col1"], C); cliLatest(["undo"], C);
 check("undo restores", cli(["info"], C).duration === d0);
 cliLatest(["redo"], C); cliLatest(["undo"], C);
 
+console.log("history why");
+{
+  const W = join(tmp, "why"), WC = { cwd: W };
+  cli(["init", W, "--preset", "reels"]);
+  const a = cliLatest(["op", "add_marker", "t=1", "--author", "zed", "--why", "mark the drop"], WC);
+  const top = () => cli(["history"], WC).undo.at(-1);
+  check("apply --why is recorded and history lists it", a.ok === true && top().why === "mark the drop", top());
+  const u = cliLatest(["undo", "--author", "dave"], WC), r = cliLatest(["redo", "--author", "dave"], WC);
+  check("undo and redo report it", u.undone[0].why === "mark the drop" && r.redone[0].why === "mark the drop", [u.undone, r.redone]);
+  const n = cli(["history"], WC).undo.length, bad = cliLatest(["op", "add_marker", "t=2", "--author", "zed", "--why", "   "], { ...WC, ok: false });
+  check("a blank --why is bad_value and saves nothing", bad.error?.code === "bad_value" && cli(["history"], WC).undo.length === n, bad);
+  const nv = cli(["op", "add_marker", "t=2", "--author", "zed", "--why"], { ...WC, ok: false });
+  check("--why with no value is usage", nv.error?.code === "usage", nv);
+}
+
 console.log("history authors");
 {
   const H = join(tmp, "authors"), HC = { cwd: H };

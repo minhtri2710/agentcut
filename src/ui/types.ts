@@ -12,7 +12,7 @@ export type Timeline = {
   assets: Record<string, Asset>;
   markers?: { t: number | string; label?: string }[];
 };
-export type HistoryEntry = { label?: string; author?: string; movedBy?: string; revision: number; time?: number };
+export type HistoryEntry = { label?: string; author?: string; movedBy?: string; why?: string; revision: number; time?: number };
 export type Issue = { level: "error" | "warning"; path: string; message: string; hint?: string };
 export type State = {
   revision: number;

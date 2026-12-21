@@ -25,7 +25,7 @@ import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { DIRECTIONS } from "./directions.ts";
 import { COMPOSITIONS } from "./motion.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
-import { checkAuthor, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
+import { checkAuthor, checkWhy, findProject, MAX_HISTORY, WHY_MAX, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
 import { checkScope, diffTimelines, type Scope } from "./changes.ts";
 
@@ -145,7 +145,7 @@ function issueKey(tl: M.Timeline, ord: Map<M.Clip, number>, i: M.Issue) {
 /** expect: the batch saves only if it gives this very timeline (propose's digest), its media named with propose's stamp and the bytes it copies into media/
  *  the ones reviewed (copies): an approved proposal is the one reviewed. speech: the review heard estimated speech (Project.deferSpeech), so the batch is checked
  *  against the digest once more with estimated speech, and only then applied with the real engine, whose lengths the review could not know. */
-type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; signal?: AbortSignal; expect?: Expect; scope?: Scope } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
+type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; why?: string; signal?: AbortSignal; expect?: Expect; scope?: Scope } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
 export type Expect = { digest: string; stamp: number; copies: Record<string, string>; speech: boolean };
 const digest = (tl: M.Timeline) => createHash("sha256").update(JSON.stringify(tl)).digest("hex");
 
@@ -158,6 +158,7 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
   o.signal?.throwIfAborted();
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
   if (!Array.isArray(list)) throw new M.EditError("ops must be an array of op objects, or one op object", "bad_request", "each op is {op: name, ...args}");
+  checkWhy(o.why); // a refused reason fails before any analysis, a dry run too
   if (!o.dryRun) { checkAuthor(o.author); requireRevision(o.revision); } // before any analysis or font work: a call with no identity or no revision does nothing
   if (o.expect?.speech && !o.dryRun) await rounds(project, list, { ...o, dryRun: true }); // the reviewed batch, as reviewed (no engine); a conflict ends here
   return (await rounds(project, list, o)).result;
@@ -165,8 +166,8 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
 
 /** A batch to show a person before it applies (the UI chat's review): a dry run on `revision` that also lists what it would change (changes.ts) and
  *  the expect that binds apply to it: the same ops on the same revision must give the same timeline again, or the apply is a conflict and saves nothing. */
-export async function propose(project: string | undefined, ops: M.Dict[], o: { revision: number | undefined; author: string; allowInvalid?: boolean; signal?: AbortSignal; scope?: Scope }) {
-  checkAuthor(o.author); requireRevision(o.revision);
+export async function propose(project: string | undefined, ops: M.Dict[], o: { revision: number | undefined; author: string; why?: string; allowInvalid?: boolean; signal?: AbortSignal; scope?: Scope }) {
+  checkAuthor(o.author); checkWhy(o.why); requireRevision(o.revision);
   if (!Array.isArray(ops)) throw new M.EditError("ops must be an array of op objects", "bad_request", "each op is {op: name, ...args}");
   const r = await rounds(project, ops, { dryRun: true, revision: o.revision, author: o.author, allowInvalid: o.allowInvalid, signal: o.signal, scope: o.scope }, true);
   const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
@@ -237,6 +238,17 @@ async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts,
   try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
 }
 
+/** The reason a batch records when its caller gave none: only ops whose result already says why they did what they did (a direction with what its beats did, a template), never a guess for a plain edit. */
+function autoWhy(results: M.Dict[]): string | undefined {
+  for (const r of results) {
+    const text = r.op === "apply_direction" ? `direction '${r.direction}': ${r.beats}` : r.op === "apply_template" ? `template '${r.template}'` : undefined;
+    if (!text) continue;
+    const chars = [...text.replace(/\s+/g, " ").trim()];
+    return chars.length <= WHY_MAX ? chars.join("") : chars.slice(0, WHY_MAX - 1).join("") + "…";
+  }
+  return undefined;
+}
+
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
 export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
@@ -267,7 +279,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
         const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
-        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author).dropped; saved = true;
+        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author, o.why ?? autoWhy(results)).dropped; saved = true;
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
       const speech = p.speechEstimated ? { speech_estimated: true, speech_note: "a dry run speaks nothing: each voiceover is silence of an estimated length; the real speech is made (and any provider used) only when the batch is saved" } : {};

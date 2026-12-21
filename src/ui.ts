@@ -81,7 +81,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   /** the batch the review-mode run waits on (one at a time: its MCP call holds until it is answered); applying: approved, being saved */
   /** one choice of the waiting batch: its label, ops, the expect that binds its apply, and the states its previews draw (in memory only, never saved) */
   type Alt = { label: string; ops: Dict[]; expect: api.Expect; before: Timeline; next: Timeline; frames: Map<string, Promise<{ data: Buffer } | { error: string }>>; stamps: { before: string; next: string }; takes: Map<string, string> };
-  let pending: { id: string; alts: Alt[]; revision: number; author: string; allowInvalid: boolean; scope?: Scope; view: Dict; res: ServerResponse; applying: boolean } | undefined;
+  let pending: { id: string; alts: Alt[]; revision: number; author: string; why?: string; allowInvalid: boolean; scope?: Scope; view: Dict; res: ServerResponse; applying: boolean } | undefined;
   let assetsKey: string | undefined;
   let assets: Record<string, Asset> | undefined;
 
@@ -210,7 +210,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       const body = await readJson(req);
       const rev = body.revision; // as sent: no revision is missing_revision, and anything but a whole number >= 0 is bad_revision that echoes it
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says
-      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, signal: gone.signal }));
+      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal }));
       if (path === "/api/undo") return json(res, 200, { ok: true, ...api.undo(root, body.steps ?? 1, rev, UI_AUTHOR) }); // steps: the history panel undoes back to an entry
       if (path === "/api/redo") return json(res, 200, { ok: true, ...api.redo(root, body.steps ?? 1, rev, UI_AUTHOR) });
       if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame)) });
@@ -409,7 +409,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     for (const [k, a] of list.entries()) {
       let r: Awaited<ReturnType<typeof api.propose>>;
       try {
-        r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, allowInvalid, signal, scope });
+        r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, why: body.why, allowInvalid, signal, scope });
         // choosing an alternative applies it as one undo step: one that changes nothing would apply none, and looks like a choice that did something
         const bare = (tl: Dict) => JSON.stringify({ ...tl, revision: 0 });
         if (list.length > 1 && bare(r.states.before) === bare(r.states.next)) throw new EditError("it changes nothing", "bad_request", "send only alternatives that each change the timeline; keeping it as it is is the person's Reject all");
@@ -423,7 +423,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
     p.checkRevision(body.revision as number, p.load().revision); // saved while it was checked: the live-sync poll may already have passed that revision
     const id = randomBytes(8).toString("hex"), view = { id, author: body.author, revision: body.revision, ...(scope ? { scope } : {}), alternatives: shown };
-    pending = { id, alts, revision: body.revision, author: body.author, allowInvalid, scope, view, res, applying: false };
+    pending = { id, alts, revision: body.revision, author: body.author, why: body.why, allowInvalid, scope, view, res, applying: false };
     res.on("close", () => { if (pending?.id === id) expire("the agent stopped waiting for the review"); });
     proposalSeq++; broadcast("proposal", proposalNews());
   }
@@ -527,7 +527,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     const w = pending, a = w.alts[k as number], chosen = n > 1 ? { chosen: { alternative: k as number, label: a.label } } : {};
     w.applying = true;
     try {
-      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope })), ...chosen };
+      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, why: w.why, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope })), ...chosen };
       settle(200, r, { status: "approved", revision: r.revision, ...(n > 1 ? { alternative: k as number, label: a.label } : {}) });
       return r;
     } catch (e: any) {

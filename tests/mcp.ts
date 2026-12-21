@@ -85,6 +85,11 @@ check("export_timeline to a file with no extension is refused naming the file, n
 await writeLatest(call, "apply_ops", { ops: [{ op: "add_captions", words: [{ text: "Hi", start: 0.2, end: 0.8 }] }] });
 const ec = await call("export_captions", { output: join(tmp, "subs.vtt") });
 check("export_captions vtt", ec.json.ok && ec.json.cues === 1 && readFileSync(join(tmp, "subs.vtt"), "utf8").startsWith("WEBVTT"), ec.json);
+const mw = await writeLatest(call, "apply_ops", { ops: [{ op: "add_marker", t: 5 }], why: "pin the beat" });
+const mwu = await writeLatest(call, "undo");
+check("apply_ops takes a why that undo then reports", mw.json.ok === true && mwu.json.undone?.[0]?.why === "pin the beat", [mw.json, mwu.json]);
+await writeLatest(call, "redo");
+check("  a blank why is bad_value", (await writeLatest(call, "apply_ops", { ops: [{ op: "add_marker", t: 6 }], why: " " })).json.error?.code === "bad_value");
 const mu = await writeLatest(call, "undo");
 check("undo reports the name the client declared when it connected, as the edit's author and as who undid it", mu.json.undone?.[0]?.author === "agentcut-test" && mu.json.undone[0].movedBy === "agentcut-test" && typeof mu.json.undone[0].label === "string", mu.json);
 { // a client whose declared name is empty or reserved is recorded as "mcp", not refused: it cannot change the name it declared

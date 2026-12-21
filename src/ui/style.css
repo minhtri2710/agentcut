@@ -158,6 +158,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .arow{display:flex;flex-wrap:wrap;column-gap:8px;align-items:baseline;min-width:0}.arow .mono{white-space:nowrap}
 #hundo .arow .hu,#hredo .arow .hr{flex:1 1 calc(100% - 40px);max-width:none;white-space:normal;overflow-wrap:anywhere;font-weight:600}
 #hundo .aopen,#hredo .aopen{flex:none;order:2;padding:2px 4px;max-width:none}.arow>.mut{order:3;padding-left:6px}
+.arow>.awhy{order:4;flex:1 1 100%;font-size:.92em;color:var(--color-text-secondary,inherit);overflow-wrap:anywhere}.awhydetail{overflow-wrap:anywhere}
 .aentry.other>.arow>.mut:first-of-type{color:var(--color-text-warning)}
 .adetail{background:var(--raised);border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:6px}
 .acmp{display:grid;grid-template-columns:1fr 1fr;gap:6px}.acmp figure{margin:0;display:flex;flex-direction:column;gap:2px;min-width:0}

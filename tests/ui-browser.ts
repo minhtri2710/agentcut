@@ -1866,11 +1866,20 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await js(`${short}.click()`);
     check("  clicking a finding selects its clip and seeks to its time", await untilPage("finding selected", `$("selinfo").textContent.indexOf("blink on ") === 0`) && Math.abs(await nowT() - 0.3) < 0.02, await js(`[$("selinfo").textContent, $("time").textContent]`));
     await applyLatest(dir, [{ op: "add_marker", t: 0.41, label: "p1" }]);
-    await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }]);
+    await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }], { why: "mark the beat before the cut" });
     await untilPage("markers seen", atRev(load().revision));
     await click("#tab-history");
     check("the History tab lists the edits newest first, with their authors", await untilPage("history", `document.querySelectorAll("#hundo > li").length >= 2 && document.querySelector("#hundo > li button.hu").textContent === "add_marker"`)
       && await js(`document.querySelector("#hundo > li .mut").textContent`) === "by test", await js(`$("history").textContent.slice(0, 200)`));
+    { // why: a reason recorded with an edit shows as its own line, in both languages
+      const whyLine = `document.querySelector("#hundo > li [data-role=why]")?.textContent`;
+      await untilPage("why seen", `${atRev(load().revision)} && !!${whyLine}`);
+      check("the History tab shows an edit's why beside it", (await js(whyLine)) === t("why", "mark the beat before the cut"), await js(whyLine));
+      await lang("vi");
+      check("  and its label follows the language switch", await untilPage("why vi", `${whyLine} === ${JSON.stringify("vì: mark the beat before the cut")}`), await js(whyLine));
+      await lang("en");
+      await untilPage("why en", `${whyLine} === ${JSON.stringify("why: mark the beat before the cut")}`);
+    }
     const revH = load().revision;
     await js(`document.querySelectorAll("#hundo > li button.hu")[1].click()`);
     check("  clicking the second newest undoes it and the newest in one step", await untilFile((tl) => tl.revision === revH + 2 && !(tl.markers ?? []).some((m: any) => m.label === "p1" || m.label === "p2")), load().markers);

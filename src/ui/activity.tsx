@@ -95,12 +95,14 @@ function Entry({ e, i, kind, list, neighbour }: { e: HistoryEntry; i: number; ki
       <div className="arow">
         <button type="button" className={kind === "undo" ? "hu" : "hr"} title={scope} aria-label={e.label + ": " + scope} onClick={() => hist(kind, i + 1)}>{e.label || "?"}</button>
         <span className="mut">{t("by", e.author || "unknown")}</span>
+        {e.why && <span className="awhy" data-role="why">{t("why", e.why)}</span>}
         <span className="mut mono">{t("actAt", e.revision, when)}</span>
         <button type="button" className="aopen" aria-expanded={open} aria-label={t(open ? "actHide" : "actShow", e.label || "?")} title={t(open ? "actHide" : "actShow", e.label || "?")} onClick={toggle}>{ico(open ? ChevronDown : ChevronRight)}</button>
       </div>
       {open && (
         <div className="adetail" role="region" aria-label={t("actShow", e.label || "?")}>
           <div className="mut ascope">{scope}</div>
+          {e.why && <div className="awhydetail">{t("why", e.why)}</div>}
           {!d && <div className="mut">{t("actLoading")}</div>}
           {d && "error" in d && <div className="cerr">{d.error.message}{d.error.hint ? " (" + d.error.hint + ")" : ""}</div>}
           {d && !("error" in d) && [
