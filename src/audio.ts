@@ -146,8 +146,9 @@ function mapClip(c: Clip, w?: Win): Clip | null {
 /** A transition's sound: the clip it plays into fades in, and the clip it plays from fades out, over the same window, at equal power (quarter sine in, its
  *  cosine out: the powers sum to one; the FCPXML hand-off's Audio Crossfade). t0: the timeline second it starts, d: its length; after a fade out the clip is silent. */
 type Fade = { dir: "in" | "out"; t0: number; d: number };
-/** The fades of a track's clips (by index), paired as the renderer pairs the pictures (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), so the sound
- *  crossfades wherever the picture does: on the storyline, on a free track, and inside a compound (whose nested tracks are free). */
+/** The fades of a track's clips (by index). A pair is the renderer's (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), and it crossfades its sound only when
+ *  the outgoing clip ends within the transition: a storyline pair always does, nested in a compound too (make_compound keeps the times), so the rule reads the
+ *  times alone. An outgoing clip that plays on past the transition (a free-track insert) keeps its whole sound, and the incoming one its own: they sum. */
 function crossfades(t: Track): Fade[][] {
   const out: Fade[][] = t.clips.map(() => []);
   if (t.kind === "audio") return out;
@@ -155,7 +156,7 @@ function crossfades(t: Track): Fade[][] {
     const spec = c.transition && PAIR.drawn(c) ? transitionOf(c) : null, p = spec ? playsFrom(t, i, PAIR) : null;
     if (!spec || !p || !PAIR.drawn(p)) return;
     const d = transitionSpan(spec.duration, clipDur(c), clipDur(p)), t0 = clipStart(c);
-    if (!(d > 1e-6)) return;
+    if (!(d > 1e-6) || clipStart(p) + clipDur(p) > t0 + d + 1e-4) return;
     out[i].push({ dir: "in", t0, d });
     out[t.clips.indexOf(p)].push({ dir: "out", t0, d });
   });

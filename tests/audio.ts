@@ -906,6 +906,21 @@ console.log("a crossfade sounds the same inside a compound, and a transition int
     made.results?.[0]?.op === "make_compound" && spread(b) <= 0.5 && a.every((x, i) => Math.abs(x - b[i]) <= 0.1), { flat: a, nested: b });
 }
 
+console.log("a free-track clip that plays on past a transition into a clip over it keeps its sound: only a pair whose outgoing sound ends in the transition crossfades");
+{
+  const mx = join(tmp, "xfade-free"), P = join(tmp, "xfade-free-proj");
+  mkdirSync(mx);
+  for (const [f, hz, d] of [["a.mp4", 440, 6], ["b.mp4", 660, 3]] as const)
+    ff("-f", "lavfi", "-i", `color=c=gray:s=64x64:r=10:d=${d}`, "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=${d}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "overlay", src: join(mx, "a.mp4"), at: 0, duration: 6, id: "A" },
+    { op: "add_clip", track: "overlay", src: join(mx, "b.mp4"), at: 2, duration: 2, id: "B", transition: { type: "crossfade", duration: 0.5 } }]);
+  const p = api.openProject(P), wav = await buildAudio(p.absolutized(p.load()), join(tmp, "xfade-free.wav"));
+  const alone = rms(wav, 1, 1.1), after = [4.6, 5.5].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2)), both = [2.05, 3].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2));
+  check("A plays at its level after B (no fade to silence while it is still on screen), and the two sum from B's start as before: neither side fades",
+    after.every((d) => Math.abs(d) <= 0.2) && both.every((d) => Math.abs(d - 3.01) <= 0.3), { alone: +alone.toFixed(2), after, both });
+}
+
 console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples for its range, and its pieces join with no seam");
 {
   // clips that start before the range (cut at the origin, or kept whole for denoise, normalize, tempo and pitch), a bus compressor that needs its preroll,
