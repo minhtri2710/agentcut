@@ -1,9 +1,10 @@
 // Audio mix: one FFmpeg filter graph (trim, tempo, reverse, processing, fades, automation, ducking) + 2-pass loudness.
-import { unlinkSync, writeFileSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { inp } from "./ffinput.ts";
+import { writeFile } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { ffmpegVersion, filterGraphFileArgs, needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
@@ -375,7 +376,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   // the graph is read from a file, not the command line, so its size is not capped by the OS's argument limits (linux 128 KiB per argument, win32 32767 chars in all)
   const raw = outWav + ".raw.wav", graphFile = outWav + ".graph.txt";
   try {
-    writeFileSync(graphFile, graph.join(";\n"));
+    writeFile(graphFile, graph.join(";\n"));
     let r = await run("ffmpeg", [...args, ...filterGraphFileArgs(ffmpegVersion(), graphFile), "-map", "[out]", "-ac", "2", "-ar", String(sr), "-c:a", "pcm_f32le", raw], { signal });
     try { unlinkSync(graphFile); } catch { /* ignore */ }
     if (r.status !== 0) throw new EditError(`audio mix failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
