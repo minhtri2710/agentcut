@@ -238,7 +238,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (path === "/api/chat/reset") { if (chat.ctl || starting) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
-      if (path === "/api/review") return json(res, 200, { ok: true, revision: p.load().revision, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
+      if (path === "/api/review") return json(res, 200, { ok: true, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
       if (path === "/api/layout") { // the inspector's Placement: a suggestion for the selected text, applied by the page as one ops batch at its revision
         const r = await compute(() => api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...(r.previews && { previews: r.previews.map((x) => ({ ...x, url: fileUrl(x.image) })) }) });

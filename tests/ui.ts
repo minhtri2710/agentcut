@@ -879,6 +879,9 @@ check("SSE reported the job", await waitJob(job.id));
   check("  and redo with steps 2 brings both back", back.j.done === 2 && labels().includes("h1") && labels().includes("h2"), back.j);
   const rv = await jget("/api/review", { method: "POST", body: {} });
   check("/api/review answers review's findings and the revision it read", rv.j.ok && Array.isArray(rv.j.findings) && typeof rv.j.clean === "boolean" && rv.j.revision === (await api.info(dir)).revision, rv.j);
+  // the findings carry the revision of the timeline review loaded, not one read before it started (the UI reads it after queueing for a compute slot)
+  const before = (await api.info(dir)).revision, seen = (await api.review(dir)) as any, moved = await applyLatest(dir, [{ op: "add_marker", t: 0.13, label: "h3" }]), after = (await api.review(dir)) as any;
+  check("api.review labels its findings with the revision it computed them from (CLI, MCP and UI alike)", seen.revision === before && after.revision > seen.revision && after.revision === (await api.info(dir)).revision, { seen: seen.revision, after: after.revision, moved });
 }
 { // the export dialog: a format from the list, the file named by the server in renders/, the result with its QA
   const bad = await jget("/api/render", { method: "POST", body: { format: ".txt" } }), path = await jget("/api/render", { method: "POST", body: { format: "../x.mp4" } });
