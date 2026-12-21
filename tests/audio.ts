@@ -415,8 +415,8 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     const r = await nestedRev(`ramp-nest-${srcIn}-${head}-${cdur}`, srcIn, head, cdur), w = worst(r.got, r.exp);
     check(`reversed in a compound window, ${what}: every click within one frame of the picture (${r.got.length} of ${r.exp.length})`, w < 1 / FPS, r);
   }
-  // the graph is one ffmpeg argument (the OS caps it: linux 128 KiB for one argument, win32 32767 chars for the command line, darwin 1 MiB for argv plus environment, see ARGV_LIMITS):
-  // a curve with hundreds of runs is refused by name before ffmpeg starts; a short one mixes with its graph under the smallest bound
+  // the graph is read from a file (the OS caps one argument at 128 KiB on linux and the command line at 32767 chars on win32): a curve with hundreds of runs,
+  // or hundreds of clips, mixes whole, and the file is gone once the mix is written
   const zigProject = async (name: string, secs: number) => {
     const Z = join(tmp, name);
     api.create(Z, { width: 320, height: 240, fps: FPS });
@@ -425,33 +425,33 @@ console.log("a speed-ramped video clip plays its sound, time-mapped by the curve
     tlz.settings.loudness = null;
     return tlz;
   };
-  const okOut = join(tmp, "zig10.wav"), copy = join(tmp, "graph-copy.txt");
-  let graphChars = -1; // the length of the -filter_complex argument of that mix, read through a stand-in ffmpeg
-  {
-    const gbin = join(tmp, "graphbin");
-    fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.indexOf("-filter_complex");
-if (i >= 0) (await import("node:fs")).writeFileSync(${JSON.stringify(copy)}, a[i + 1]);
+  const copy = join(tmp, "graph-copy.txt"), argvCopy = join(tmp, "graph-argv.json"), gbin = join(tmp, "graphbin");
+  // a stand-in ffmpeg that keeps a copy of the graph file it is handed and of its command line, then runs the real one
+  fakeBin(gbin, "ffmpeg", `const a = process.argv.slice(2), i = a.findIndex((x) => x === "-/filter_complex" || x === "-filter_complex_script");
+if (i >= 0) { (await import("node:fs")).copyFileSync(a[i + 1], ${JSON.stringify(copy)}); (await import("node:fs")).writeFileSync(${JSON.stringify(argvCopy)}, JSON.stringify(a)); }
 ${passThrough(realBin("ffmpeg"))}`);
-    const tlz = await zigProject("ramp-zig10", 10), realPath = process.env.PATH!;
+  const graphMix = async (tl: any, out: string) => {
+    const realPath = process.env.PATH!;
+    rmSync(copy, { force: true });
+    rmSync(argvCopy, { force: true });
     hasCodec("encoders", "pcm_s16le"); // read once from the real ffmpeg before the stand-in takes PATH
     process.env.PATH = gbin + delimiter + realPath;
-    try { await buildAudio(tlz, okOut); } finally { process.env.PATH = realPath; }
-    graphChars = readFileSync(copy, "utf8").length;
-  }
-  check(`a 10 s zigzag ramp mixes with its graph under the smallest bound (${graphChars} chars of 30000)`, existsSync(okOut) && graphChars > 1000 && graphChars < 25000, graphChars);
-  const bigOut = join(tmp, "zig600.wav");
-  let big: any;
-  try { await buildAudio(await zigProject("ramp-zig600", 600), bigOut); } catch (e: any) { big = e; }
-  check("a 600 s zigzag ramp (over every platform's bound) is refused as too_complex, names the clip, and leaves no mix file behind", big?.code === "too_complex" && /vid1/.test(big.message) && /speed keyframes/.test(big.hint) && !existsSync(bigOut) && !existsSync(bigOut + ".raw.wav"), big && { code: big.code, message: big.message.slice(0, 200) });
-  // no ramped clip: the same refusal names no clip and points at shorter renders. win32's 30000-char command bound is the one an unramped mix reaches with the fewest clips (400 clips of one short path)
-  const plainOut = join(tmp, "many-plain.wav"), plainTl = (await zigProject("many-plain", 1)) as any, onlyClip = plainTl.tracks.find((t: any) => t.id === "main").clips[0];
+    let error: any;
+    try { await buildAudio(tl, out); } catch (e) { error = e; } finally { process.env.PATH = realPath; }
+    const chars = existsSync(copy) ? readFileSync(copy, "utf8").length : -1, secs = existsSync(out) ? Number(probeValue(out, "format=duration")) : NaN;
+    const argv: string[] | null = existsSync(argvCopy) ? JSON.parse(readFileSync(argvCopy, "utf8")) : null;
+    return { error: error && { code: error.code, message: String(error.message).slice(0, 200) }, chars, secs, argvChars: argv ? argv.join(" ").length : -1, left: readdirSync(tmp).filter((x) => x.endsWith(".graph.txt")) };
+  };
+  const big = await graphMix(await zigProject("ramp-zig600", 600), join(tmp, "zig600.wav"));
+  check(`a 600 s zigzag ramp mixes whole through a graph file over the old argv bounds (${big.chars} chars), and leaves no graph file behind`,
+    !big.error && big.chars > 120000 && Math.abs(big.secs - 600) < 0.01 && !big.left.length, big);
+  const plainTl = (await zigProject("many-plain", 1)) as any, onlyClip = plainTl.tracks.find((t: any) => t.id === "main").clips[0];
   delete onlyClip.keyframes;
   plainTl.tracks.find((t: any) => t.id === "main").clips = Array.from({ length: 400 }, (_, i) => ({ ...onlyClip, id: `p${i}`, start: i * 0.01, duration: 0.01 }));
-  const platformWas = Object.getOwnPropertyDescriptor(process, "platform")!;
-  let plain: any;
-  Object.defineProperty(process, "platform", { value: "win32" });
-  try { await buildAudio(plainTl, plainOut); } catch (e: any) { plain = e; } finally { Object.defineProperty(process, "platform", platformWas); }
-  check("an unramped mix over the platform bound is refused as too_complex with no clip named, the shorter-renders hint, and no mix file behind", plain?.code === "too_complex" && !/speed-ramped|p\d/.test(plain.message) && /shorter renders/.test(plain.hint) && !/speed keyframes/.test(plain.hint) && !existsSync(plainOut) && !existsSync(plainOut + ".raw.wav"), plain && { code: plain.code, message: plain.message.slice(0, 200), hint: plain.hint });
+  const plain = await graphMix(plainTl, join(tmp, "many-plain.wav"));
+  check(`400 unramped clips (over win32's old 30000-char command bound: ${plain.chars} chars of graph) mix to the timeline's length`,
+    !plain.error && plain.chars > 30000 && Math.abs(plain.secs - 4) < 0.01 && !plain.left.length, plain);
+  check(`  their command line stays short: inputs are shared across clips, not opened once per clip (${plain.argvChars} chars; win32 caps it at 32767)`, plain.argvChars > 0 && plain.argvChars < 8000, plain.argvChars);
   const muted = await rmix("ramp-muted", (tl) => { tl.tracks.find((t: any) => t.id === "main").clips[0].muted = true; });
   check("muted: a ramped clip is silent", onsets(muted).length === 0, onsets(muted));
 }
@@ -529,6 +529,20 @@ console.log("a clip with an in-point > 0 sounds from its own start: the mix keep
   const fs = ((await api.audioCheck(Q, { out: join(tmp, "in-check.png") })) as any).findings;
   check("audio_check: the silence before a clip with in > 0 is found, and so is its abrupt end",
     fs.some((f: any) => f.type === "silence" && f.start === 0 && Math.abs(f.end - 3) < 0.05) && fs.some((f: any) => f.type === "cut_off" && f.id === "late" && f.t === 6), fs);
+}
+
+console.log("audio_check on a 45-minute project, with a Node-sized stack (bun's own is larger and hid a spread over 135000 windows)");
+{
+  const L = join(tmp, "long-check"), long = join(m, "long45.wav");
+  ff("-f", "lavfi", "-i", "sine=f=440:r=8000:d=2700", "-c:a", "pcm_s16le", long);
+  api.create(L, { width: 64, height: 64, fps: 10 });
+  await applyLatest(L, [{ op: "add_clip", track: "music", src: long, at: 0, duration: 2700 }]);
+  const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "author-api.ts"))});
+try { const r = await api.audioCheck(${JSON.stringify(L)}, { out: ${JSON.stringify(join(tmp, "long-check.png"))} }); console.log(JSON.stringify({ lanes: r.lanes })); }
+catch (e) { console.log(JSON.stringify({ error: String(e) })); }`;
+  const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, BUN_JSC_maxPerThreadStackUsage: "1000000" } });
+  let out: any; try { out = JSON.parse(r.stdout.trim().split("\n").at(-1) ?? ""); } catch { out = { stdout: r.stdout.slice(-300), stderr: r.stderr.slice(-300) }; }
+  check("audio_check reports a 45-minute music lane and the mix with no RangeError", out?.lanes?.length === 2 && out.lanes.every((l: any) => Number.isFinite(l.peak_dbfs)), out);
 }
 
 console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
@@ -857,6 +871,85 @@ console.log("inherited names are no eq or compressor presets");
   const r: any = await api.render(L, { out: join(L, "renders", "late.wav") });
   const head = rms(r.output, 0, a0 - 0.05), body = rms(r.output, a0 + 0.05, a0 + 0.5);
   check(`late sound (starts at ${a0.toFixed(3)} s): silent before it, the tone after`, a0 > 0.3 && !(head > -60) && body > -30, { a0, head, body });
+}
+
+console.log("a transition on a magnetic track crossfades the sound of its two clips, as the FCPXML hand-off's audio crossfade does");
+{
+  const mx = join(tmp, "xfade"), P = join(tmp, "xfade-proj");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+    { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }]);
+  const p = api.openProject(P), wav = await buildAudio(p.absolutized(p.load()), join(tmp, "xfade.wav"));
+  const alone = rms(wav, 0.5, 1.5), steps = [2.05, 2.25, 2.45, 2.65, 2.85].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2)), after = rms(wav, 3.5, 4.5);
+  check("the sound holds its level through the 1 s overlap (no +3 dB of two full-level clips) and each side is at full level outside it", steps.every((d) => Math.abs(d) <= 0.5) && Math.abs(after - alone) <= 0.2,
+    { alone: +alone.toFixed(2), overlap: steps, after: +after.toFixed(2) });
+  check("  the outgoing tone fades out and the incoming one fades in across it", freq(wav, 2.02, 2.12) < 500 && freq(wav, 2.88, 2.98) > 600, { start: freq(wav, 2.02, 2.12), end: freq(wav, 2.88, 2.98) });
+}
+
+console.log("a transition crossfades a clip's detached sound (detach_audio) as it does the sound on the clip");
+{
+  const mx = join(tmp, "xfade-det");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  const mixOf = async (tag: string, detach: string[], more: object[] = []) => {
+    const P = join(tmp, `xfade-det-${tag}`);
+    api.create(P, { width: 64, height: 64, fps: 10 });
+    await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+      { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }, ...detach.map((id) => ({ op: "detach_audio", id }))]);
+    for (const op of more) await applyLatest(P, [op]);
+    const p = api.openProject(P), tl = p.absolutized(p.load()), wav = await buildAudio(tl, join(tmp, `xfade-det-${tag}.wav`));
+    const alone = rms(wav, 0.5, 1.5), overlap = [2.05, 2.25, 2.45, 2.65, 2.85].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2));
+    const part = await buildAudio(tl, join(tmp, `xfade-det-${tag}-part.wav`), 2, 3, undefined, { preroll: 1, master: false });
+    return { alone: +alone.toFixed(2), overlap, after: +(rms(wav, 3.5, 4.5) - alone).toFixed(2), part: [2.05, 2.45, 2.85].map((t) => +(rms(part, t - 2, t - 1.9) - rms(wav, t, t + 0.1)).toFixed(2)) };
+  };
+  for (const [what, ids] of [["both clips' sound detached", ["vid1", "vid2"]], ["only the outgoing clip's sound detached", ["vid1"]], ["only the incoming clip's sound detached", ["vid2"]]] as const) {
+    const r = await mixOf(ids.join("-"), [...ids]);
+    check(`${what}: the sound holds its level through the overlap (no +3 dB), and a bounded mix of it matches the whole mix`,
+      r.overlap.every((d) => Math.abs(d) <= 0.5) && Math.abs(r.after) <= 0.2 && r.part.every((d) => Math.abs(d) <= 0.1), r);
+  }
+  const flat = await mixOf("flat", ["vid1", "vid2"]), made = await mixOf("made", ["vid1", "vid2"], [{ op: "make_compound", ids: ["vid1", "vid2", "aud1", "aud2"], id: "cmp" }]);
+  const back = await mixOf("back", ["vid1", "vid2"], [{ op: "make_compound", ids: ["vid1", "vid2", "aud1", "aud2"], id: "cmp" }, { op: "expand_compound", id: "cmp" }]);
+  check("  the pair and its detached sound sound the same grouped into a compound and expanded again (within 0.1 dB)",
+    [made, back].every((r) => Math.abs(r.alone - flat.alone) <= 0.1 && r.overlap.every((d, k) => Math.abs(d - flat.overlap[k]) <= 0.1)), { flat, made, back });
+}
+
+console.log("a crossfade sounds the same inside a compound, and a transition into a compound crossfades into the clips it holds");
+{
+  const mx = join(tmp, "xfade-cmp"), P = join(tmp, "xfade-cmp-proj");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660], ["c.mp4", 550]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+    { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } },
+    { op: "add_clip", track: "main", src: join(mx, "c.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }]);
+  const p = api.openProject(P), mixOf = async (tag: string) => buildAudio(p.absolutized(p.load()), join(tmp, `xfade-cmp-${tag}.wav`));
+  const flat = await mixOf("flat");
+  // B and C into one compound: A -> compound is a transition into it, B -> C a crossfade inside it
+  const made: any = await applyLatest(P, [{ op: "make_compound", ids: ["main#1", "main#2"] }]);
+  const nested = await mixOf("nested"), level = (f: string) => [0.5, 2.05, 2.45, 2.85, 3.5, 4.05, 4.45, 4.85, 5.5].map((t) => +rms(f, t, t + 0.1).toFixed(2));
+  const a = level(flat), b = level(nested), spread = (xs: number[]) => Math.max(...xs) - Math.min(...xs);
+  check("both overlaps hold the clips' level, as on the storyline, and the compound's mix matches it within 0.1 dB at every point",
+    made.results?.[0]?.op === "make_compound" && spread(b) <= 0.5 && a.every((x, i) => Math.abs(x - b[i]) <= 0.1), { flat: a, nested: b });
+}
+
+console.log("a free-track clip that plays on past a transition into a clip over it keeps its sound: only a pair whose outgoing sound ends in the transition crossfades");
+{
+  const mx = join(tmp, "xfade-free"), P = join(tmp, "xfade-free-proj");
+  mkdirSync(mx);
+  for (const [f, hz, d] of [["a.mp4", 440, 6], ["b.mp4", 660, 3]] as const)
+    ff("-f", "lavfi", "-i", `color=c=gray:s=64x64:r=10:d=${d}`, "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=${d}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "overlay", src: join(mx, "a.mp4"), at: 0, duration: 6, id: "A" },
+    { op: "add_clip", track: "overlay", src: join(mx, "b.mp4"), at: 2, duration: 2, id: "B", transition: { type: "crossfade", duration: 0.5 } }]);
+  const p = api.openProject(P), wav = await buildAudio(p.absolutized(p.load()), join(tmp, "xfade-free.wav"));
+  const alone = rms(wav, 1, 1.1), after = [4.6, 5.5].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2)), both = [2.05, 3].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2));
+  check("A plays at its level after B (no fade to silence while it is still on screen), and the two sum from B's start as before: neither side fades",
+    after.every((d) => Math.abs(d) <= 0.2) && both.every((d) => Math.abs(d - 3.01) <= 0.3), { alone: +alone.toFixed(2), after, both });
 }
 
 console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples for its range, and its pieces join with no seam");

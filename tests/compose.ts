@@ -83,6 +83,15 @@ console.log("vertical: a title over the face moves off it, as one undoable batch
   check("  the batch at an older revision is a conflict, never a silent write", stale.code === "conflict", stale.code);
 }
 
+console.log("two titles over one face: each counts where the other was placed, so their suggested boxes do not overlap");
+{
+  const P = await project("two-titles", "reels", [{ src: files.mid }], [{ text: "FIRST", at: 0, duration: 3, y: "50%", id: "t1", ...BOX }, { text: "SECOND", at: 0, duration: 3, y: "50%", id: "t2", ...BOX }]);
+  const r: any = await api.suggestLayout(P), a = rowOf(r, "t1"), b = rowOf(r, "t2");
+  const box = (row: any) => row.suggested?.box ?? row.current.box, [p, q] = [box(a), box(b)];
+  const shared = Math.max(0, Math.min(p[0] + p[2], q[0] + q[2]) - Math.max(p[0], q[0])) * Math.max(0, Math.min(p[1] + p[3], q[1] + q[3]) - Math.max(p[1], q[1]));
+  check("both leave the face, and the second is placed clear of where the first moved to", a.status === "move" && b.status === "move" && shared === 0 && !(b.suggested?.crowds ?? []).length, { t1: a.suggested ?? a.status, t2: b.suggested ?? b.status, shared });
+}
+
 console.log("stable where it fits");
 {
   const P = await project("v-ok", "reels", [{ src: files.mid }], [{ text: "Đã ổn", at: 0, duration: 2, y: "22%", id: "t1", ...BOX }]);

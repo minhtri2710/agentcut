@@ -211,24 +211,42 @@ const UNCONVERTED_TRANSFERS = ["linear", "log100", "log316", "smpte428", "vlog"]
 const UNCONVERTED_PRIMARIES = ["smpte431", "smpte432", "vgamut"];
 const namedMatrix = (colorSpace: string, convert: string | undefined) => (NO_MATRIX.includes(colorSpace) && convert?.endsWith("+2020") ? "bt2020nc" : colorSpace);
 
-/** Warning for a video asset whose colours remain unconverted to BT.709 (undefined: converted or standard SDR). */
+/** Warning for a video or image asset whose colours remain unconverted to BT.709 (undefined: converted, standard SDR, or an image with no colour tags recorded). */
 export function colourIssue(id: string, a: Dict | undefined): { field: string; message: string; hint: string } | undefined {
-  if (a?.kind !== "video") return undefined;
-  const { color_space: matrix, color_primaries: primaries, color_transfer: transfer } = a, hint = "convert the file to SDR BT.709 first (tone-map it with a video tool), then relink_asset to the copy";
+  if (!tagged(a)) return undefined;
+  const { color_space: matrix = "unknown", color_primaries: primaries, color_transfer: transfer } = a, hint = "convert the file to SDR BT.709 first (tone-map it with a video tool), then relink_asset to the copy";
   const left = "AgentCut does not convert these colours to BT.709, and the export is tagged BT.709, so they can look wrong";
   if (UNCONVERTED_TRANSFERS.includes(transfer)) return { field: "color_transfer", message: `'${id}' is tagged ${primaries}/${transfer}: ${left}`, hint };
   if (UNCONVERTED_PRIMARIES.includes(primaries)) return { field: "color_primaries", message: `'${id}' is tagged ${primaries}/${transfer}: its primaries are not converted to BT.709, and the export is tagged BT.709, so its colours can look wrong`, hint };
   const matrixName = NO_MATRIX.includes(matrix) ? "unnamed" : matrix;
-  if ((transfer === "smpte2084" || transfer === "arib-std-b67") && namedMatrix(matrix, conversionFor(primaries, transfer)) !== "bt2020nc")
+  if ((transfer === "smpte2084" || transfer === "arib-std-b67") && isYuv(a.pix_fmt) && namedMatrix(matrix, conversionFor(primaries, transfer)) !== "bt2020nc")
     return { field: "color_space", message: `'${id}' is ${transfer} with the ${matrixName} matrix: its curve is converted but read through that matrix, so the colours can look wrong`, hint };
   if ((primaries === "bt2020" || (matrix === "bt2020nc" && primaries === "unknown")) && !conversionFor(primaries, transfer))
     return { field: primaries === "bt2020" ? "color_transfer" : "color_primaries", message: `'${id}' is tagged ${primaries}/${transfer} with the ${matrixName} matrix: AgentCut has no conversion of that to BT.709, and the export is tagged BT.709, so its colours can look wrong`, hint };
   return undefined;
 }
 
+/** Whether a picture of this pixel format is read through a matrix: a YUV one, or one whose format is not recorded. */
+const isYuv = (pixFmt: unknown) => typeof pixFmt !== "string" || /^(?:yuv|nv\d|p[024]\d\d|yuyv|uyvy|yvyu|uyyvyy|ayuv|y21[02]|xv3[06]|vuya|vuyx)/.test(pixFmt);
+/** A video asset, or an image asset whose probe recorded its primaries and transfer: an asset whose colours the pipeline reads by its tags. */
+const tagged = (a: Dict | undefined): a is Dict => a?.kind === "video" || (a?.kind === "image" && typeof a.color_primaries === "string" && typeof a.color_transfer === "string");
+
+/** The conversion key to BT.709 of a video asset or a tagged image asset (undefined: none). */
+export const conversionOf = (a: Dict | undefined) => (tagged(a) ? conversionFor(String(a.color_primaries), String(a.color_transfer)) : undefined);
+
+/** How a picture asset (or a matte job's facts) is read: `convert` its conversion key to BT.709, `matrix` the matrix its YUV is read with (each undefined: none).
+ *  A video goes by the matrix rule. A still is read as its decoder gives it unless it needs a conversion (PQ, HLG, BT.2020 primaries), so an untagged JPEG
+ *  keeps the decoder's BT.601; one that does is read with its own matrix, or bt2020nc when it names none, as a video is. */
+export function pictureColour(a: Dict, w: number, h: number): { convert?: string; matrix?: string } {
+  const convert = conversionOf(a);
+  if (!tagged(a)) return {};
+  const matrix = a.kind === "video" || convert ? matrixFor(String(a.color_space ?? "unknown"), w, h, convert, a.pix_fmt) : undefined;
+  return { ...(convert ? { convert } : {}), ...(matrix ? { matrix } : {}) };
+}
+
 /** The matrix a YUV video picture is read with (undefined: decoder default BT.601; non-YUV pixel formats bypass matrix tagging). */
 export function matrixFor(colorSpace: string, w: number, h: number, convert: string | undefined, pixFmt?: string): string | undefined {
-  if (pixFmt !== undefined && !/^(?:yuv|nv\d|p[024]\d\d|yuyv|uyvy|yvyu|uyyvyy|ayuv|y21[02]|xv3[06]|vuya|vuyx)/.test(pixFmt)) return undefined;
+  if (!isYuv(pixFmt)) return undefined;
   const name = namedMatrix(colorSpace, convert);
   if (COLOR_SPACES.includes(name)) return name;
   if (!NO_MATRIX.includes(colorSpace)) throw new EditError(`color_space ${JSON.stringify(colorSpace)} is not a matrix name`, "bad_media", `use one of: ${[...NO_MATRIX, ...COLOR_SPACES].join(", ")}`);

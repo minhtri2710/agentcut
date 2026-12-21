@@ -141,7 +141,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
     if (want) for (const id of want) if (!texts.some((L) => L.c.id === id)) throw new EditError(`'${id}' is not a text or captions clip drawn on a top-level track`, "not_found", "pass the ids of text/captions clips (see the project info); a clip inside a compound is placed in the compound");
     const order = texts.filter((L) => !want || want.has(L.c.id)).sort((a, b) => a.start - b.start);
     const boxes = new Map<string, Box | null>();
-    for (const L of texts) boxes.set(L.c.id, await placedBox(r0, L)); // where each text is now
+    for (const L of texts) boxes.set(L.c.id, await placedBox(r0, L)); // where each text is now; a text this batch moves takes its new box, so the texts after it keep clear of it
     const clips: any[] = [], ops: any[] = [];
     let series: number | null = null; // the centre the previous text took: a run of titles keeps one place
     for (const L of order) {
@@ -247,6 +247,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
       row.reason = `moves to ${moveX ? `x ${xPct}%, ` : ""}y ${yPct}%: ${issues.join("; ")}${left.length ? ` (still: ${left.join("; ")})` : ""}`;
       row.op = { op: "update_clip", id, set };
       ops.push(row.op);
+      boxes.set(id, best.box);
       series = best.y;
     }
     return { clips, ops };

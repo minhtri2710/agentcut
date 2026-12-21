@@ -124,9 +124,9 @@ function active(f: Dict, t: number) {
 
 /**
  * Apply effects to a layer canvas. Returns the (possibly new) canvas and an opacity multiplier.
- * t = seconds since clip start, k = render scale (px params), slot = scratch namespace.
+ * t = seconds since clip start, k = render scale (px params), slot = the first scratch slot it may use; next = the first one it left unused.
  */
-export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: number, k: number, slot = 2, mutable = false): { canvas: Canvas; opacity: number } {
+export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: number, k: number, slot = 2, mutable = false): { canvas: Canvas; opacity: number; next: number } {
   let cur = src, opacity = 1;
   const w = src.width, h = src.height;
   const cssParts: string[] = [];
@@ -233,7 +233,7 @@ export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: numbe
       default: kind satisfies never;
     }
   }
-  return { canvas: cur, opacity };
+  return { canvas: cur, opacity, next: slot };
 }
 
 // ------------------------------------------------------------------ masks (layer space)

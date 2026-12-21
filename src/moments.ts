@@ -15,7 +15,7 @@ import { capPreviews } from "./cache.ts";
 import { inp } from "./ffinput.ts";
 import { lutFile } from "./hdr-lut.ts";
 import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
-import { type Asset, clone, conversionChain, conversionFor, type Dict, EditError, matrixFor, resolve, type Timeline } from "./model.ts";
+import { type Asset, clone, conversionChain, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName, transcriptName, UI_PREVIEWS } from "./preview-names.ts";
@@ -73,8 +73,7 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
   if (picture) {
     const pick = still && Number.isInteger(a.stream_group) ? `[0:g:${a.stream_group}]` : "[0:V:0]";
     // the picture as the editor shows it: read with its matrix, PQ/HLG/BT.2020 converted to BT.709, after the resize (the measures are of a 192 px grey picture)
-    const convert = a.kind === "video" ? conversionFor(String(a.color_primaries), String(a.color_transfer)) : undefined;
-    const matrix = a.kind === "video" ? matrixFor(String(a.color_space ?? "unknown"), Number(a.width), Number(a.height), convert, a.pix_fmt as string | undefined) : undefined;
+    const { convert, matrix } = pictureColour(a, Number(a.width), Number(a.height));
     const view = [...(matrix ? [`setparams=colorspace=${matrix}`] : []), `scale=${w}:${h}:flags=area`,
       ...(convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : []), "format=gray"].join(",");
     graph.push(still ? `${pick}${view}[v]`

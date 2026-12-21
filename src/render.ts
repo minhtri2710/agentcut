@@ -10,7 +10,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { transitionSpan } from "./pair.ts";
 import { run } from "./proc.ts";
-import { edgesOf, ringPx, safeCentredWidth, safeZones } from "./safe-area.ts";
+import { edgesOf, ringPx, safeCentredWidth, safeZones, SHADOW } from "./safe-area.ts";
 import {
   type Blend, type Clip, css, type Dict, type Mask, type Shape, EditError, isOn, isOpaqueClip, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
   type Track, type Transition, transitionOf, type VideoFacts, visualPlan,
@@ -392,7 +392,8 @@ export class Layer {
 }
 
 const shadowCache = new WeakMap<Canvas, { key: string; canvas: Canvas; pad: number }>();
-/** Blurred, tinted silhouette of `img` (drawn at layer size + 2*pad). Rendered at reduced resolution: blur hides it. */
+let shadowTmp: Canvas | null = null; // the sprite of a layer whose picture changes by itself: drawn at once and never kept, so one canvas serves every such shadow
+/** Blurred, tinted silhouette of `img` (drawn at layer size + 2*pad). Rendered at reduced resolution: blur hides it. Not cacheable: valid until the next call. */
 function shadowSprite(img: Canvas, color: string, blurPx: number, cacheable: boolean) {
   const key = `${color}|${blurPx.toFixed(1)}|${img.width}x${img.height}`;
   const hit = cacheable ? shadowCache.get(img) : undefined;
@@ -400,7 +401,10 @@ function shadowSprite(img: Canvas, color: string, blurPx: number, cacheable: boo
   const sigma = blurPx / 2, pad = Math.ceil(sigma * 3);
   const d = Math.max(1, Math.min(4, sigma / 3)); // downscale factor
   const w = Math.max(2, Math.ceil((img.width + 2 * pad) / d)), h = Math.max(2, Math.ceil((img.height + 2 * pad) / d));
-  const cv = createCanvas(w, h), ctx = cv.getContext("2d");
+  const reuse = !cacheable && shadowTmp?.width === w && shadowTmp.height === h;
+  const cv = reuse ? shadowTmp! : createCanvas(w, h), ctx = cv.getContext("2d");
+  if (reuse) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; ctx.clearRect(0, 0, w, h); }
+  else if (!cacheable) shadowTmp = cv;
   if (sigma > 0.3) ctx.filter = `blur(${(sigma / d).toFixed(2)}px)`;
   ctx.drawImage(img, pad / d, pad / d, img.width / d, img.height / d);
   ctx.filter = "none";
@@ -600,8 +604,9 @@ export class Renderer {
       img = lc;
     }
     const mutable = !fr.static && (!!fr.buf || L.type === "video"); // per-frame canvases may be modified in place
-    if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, 2, mutable); img = r.canvas; opacity *= r.opacity; }
-    if (c.mask) img = applyMask(img, c.mask, this.k * L.q, 20, !fx.length && !!fr.static);
+    let slot = 2; // scratch slots this layer's effects and mask draw into, one after another: none overwrites a canvas still in use
+    if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, slot, mutable); img = r.canvas; opacity *= r.opacity; slot = r.next; }
+    if (c.mask) img = applyMask(img, c.mask, this.k * L.q, slot, !fx.length && !!fr.static);
     const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
     this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
   }
@@ -757,13 +762,13 @@ export class Renderer {
     if (sh) {
       // Skia blurs a drawImage shadow at full resolution every frame (~50 ms at 1080p). Opaque boxes use the analytic
       // rounded-rect shadow; everything else draws a low-res blurred silhouette, cached per source canvas.
-      const sb = Number(sh.blur ?? 30) * this.k, ox = Number(sh.x ?? 0) * this.k / sx, oy = Number(sh.y ?? 12) * this.k / sy;
+      const sb = Number(sh.blur ?? SHADOW.blur) * this.k, ox = Number(sh.x ?? SHADOW.x) * this.k / sx, oy = Number(sh.y ?? SHADOW.y) * this.k / sy;
       if (opaque || radius) {
-        ctx.shadowColor = css(sh.color ?? "#00000099"); ctx.shadowBlur = sb;
-        ctx.shadowOffsetX = Number(sh.x ?? 0) * this.k; ctx.shadowOffsetY = Number(sh.y ?? 12) * this.k;
+        ctx.shadowColor = css(sh.color ?? SHADOW.color); ctx.shadowBlur = sb;
+        ctx.shadowOffsetX = Number(sh.x ?? SHADOW.x) * this.k; ctx.shadowOffsetY = Number(sh.y ?? SHADOW.y) * this.k;
         ctx.fillStyle = "#000"; ctx.beginPath(); ctx.roundRect(-lw / 2, -lh / 2, lw, lh, radius); ctx.fill(); ctx.shadowColor = "transparent";
       } else {
-        const sp = shadowSprite(img, css(sh.color ?? "#00000099"), sb / Math.max(1e-3, Math.abs(sx)), stable);
+        const sp = shadowSprite(img, css(sh.color ?? SHADOW.color), sb / Math.max(1e-3, Math.abs(sx)), stable);
         ctx.drawImage(sp.canvas, -lw / 2 - sp.pad + ox, -lh / 2 - sp.pad + oy, lw + 2 * sp.pad, lh + 2 * sp.pad);
       }
     }

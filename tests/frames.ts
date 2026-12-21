@@ -79,6 +79,42 @@ function referenceMask(src: Canvas, mask: Record<string, any>, k: number): Canva
   });
   check("mask alpha cache and owned outputs preserve old pixels for all mask types", checks.every(Boolean), checks);
 }
+{
+  // every effect takes scratch slots of its own: a clip with many of them and a mask keeps its picture (10 rgb_split used to land on the mask's slot)
+  const centre = async (n: number) => {
+    const P = join(tmp, "fx-mask-" + n);
+    const c: any = api.create(P, { width: 64, height: 64, fps: 10, empty: true } as any);
+    const r: any = await api.apply(P, [{ op: "add_track", id: "v", kind: "video" }, { op: "add_clip", track: "v", type: "color", color: "#808080", at: 0, duration: 1, id: "c1",
+      effects: Array.from({ length: n }, () => ({ type: "rgb_split", amount: 0 })), mask: { shape: "rect" } }], { revision: c.revision ?? 0 });
+    if (r?.ok === false) return r;
+    const f: any = await api.frameImage(P, 0.5, { format: "png", scale: 1 });
+    const { loadImage } = await import("@napi-rs/canvas");
+    const cv = createCanvas(64, 64); cv.getContext("2d").drawImage(await loadImage(f.data), 0, 0);
+    return [...cv.getContext("2d").getImageData(32, 32, 1, 1).data].join(",");
+  };
+  const got = { 9: await centre(9), 10: await centre(10), 30: await centre(30) };
+  check("a masked clip keeps its picture under 9, 10 and 30 rgb_split effects", Object.values(got).every((v) => v === "128,128,128,255"), got);
+}
+{
+  // a text or captions shadow is drawn once, by the renderer: a red shadow 100 px below white glyphs shows one red band 100 px down, not a second one 200 px down
+  const bands = async (kind: "text" | "captions") => {
+    const P = join(tmp, "shadow-" + kind), shadow = { color: "#ff0000", x: 0, y: 100, blur: 0 };
+    const c: any = api.create(P, { width: 400, height: 400, fps: 10, empty: true } as any);
+    const clip = kind === "text" ? { op: "add_clip", track: "t", text: "I", at: 0, duration: 1, font_size: 60, color: "#ffffff", x: 200, y: 100, shadow }
+      : { op: "add_captions", track: "t", words: [{ text: "I", start: 0, end: 1 }], preset: "clean", y: 100, font_size: 60, color: "#ffffff", background: null, shadow };
+    const r: any = await api.apply(P, [{ op: "add_track", id: "t", kind: "video" }, clip], { revision: c.revision ?? 0 });
+    if (r?.ok === false) return { error: r.error };
+    const { loadImage } = await import("@napi-rs/canvas");
+    const cv = createCanvas(400, 400), g = cv.getContext("2d");
+    g.drawImage(await loadImage(((await api.frameImage(P, 0.5, { format: "png", scale: 1 })) as any).data), 0, 0);
+    const d = g.getImageData(0, 0, 400, 400).data, rows = (hit: (i: number) => boolean) => Array.from({ length: 400 }, (_, y) => y).filter((y) => { for (let x = 100; x < 300; x++) if (hit((y * 400 + x) * 4)) return true; return false; });
+    const runs = (ys: number[]) => ys.reduce((o: number[][], y) => { const l = o.at(-1); if (l && y === l[1] + 1) l[1] = y; else o.push([y, y]); return o; }, []);
+    return { white: runs(rows((i) => d[i] > 200 && d[i + 1] > 200 && d[i + 2] > 200)), red: runs(rows((i) => d[i] > 120 && d[i + 1] < 60 && d[i + 2] < 60)) };
+  };
+  const got = { text: await bands("text"), captions: await bands("captions") };
+  const once = (b: any) => b.white?.length === 1 && b.red?.length === 1 && Math.abs(b.red[0][0] - b.white[0][0] - 100) <= 2;
+  check("a text and a captions shadow 100 px down each draw one band 100 px below the glyphs", once(got.text) && once(got.captions), got);
+}
 const m = join(tmp, "media");
 mkdirSync(m);
 console.log("media ->", tmp);

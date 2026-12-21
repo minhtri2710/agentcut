@@ -5,13 +5,13 @@ import { setCanvas } from "./canvas.ts";
 import { splitWords } from "./captions.ts";
 import { cssFont, type FontSpec, resolveFont } from "./fonts.ts";
 import { css, type Dict, parseColor, parseLen } from "./model.ts";
-import { bgPad, textBox, textMargin } from "./safe-area.ts";
+import { bgPad, type TextBox, textBox, textMargin } from "./safe-area.ts";
 
 setCanvas(Skia);
 
 export class TextStyle {
   font: FontSpec; size: number; fill: string; gradient?: Dict; strokeW: number; strokeC?: string;
-  bg?: Dict; shadow?: { color: string; x: number; y: number; blur: number }; glow?: { color: string; blur: number };
+  bg?: Dict; shadow?: TextBox["shadow"]; glow?: { color: string; blur: number }; // shadow: only the room it takes (render.ts draws it)
   align: "left" | "center" | "right"; lineHeight: number; letterSpacing: number; uppercase: boolean; k: number;
   constructor(c: Dict, k: number, baseMin: number) {
     const b = textBox(c, k, baseMin);
@@ -23,7 +23,7 @@ export class TextStyle {
     this.strokeW = b.strokeW;
     this.strokeC = c.stroke ? css(c.stroke.color ?? "black") : undefined;
     this.bg = b.bg;
-    if (b.shadow) this.shadow = { ...b.shadow, color: css(b.shadow.color ?? "#000000aa") };
+    this.shadow = b.shadow;
     if (b.glow) this.glow = { ...b.glow, color: css(b.glow.color ?? "#00e5ff") };
     this.align = c.align ?? "center";
     this.lineHeight = Number(c.line_height ?? 1.15);
@@ -186,7 +186,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   if (style.uppercase) text = text.toUpperCase();
   const L = layout(text, style, maxWidth);
   const bg = style.bg, bpad = bgPad(style);
-  const sh = style.shadow, gl = style.glow;
+  const gl = style.glow; // the shadow is the renderer's (render.ts draw, the whole layer, pill included): only its room is kept here, in the margin
   const margin = textMargin(style, o.highlightBg) + Math.ceil(o.room ?? 0); // room: the lift of a reveal, so a unit below its place is not cut off
   const textH = L.lh * (L.lines.length - 1) + L.glyphH;
   const W = Math.ceil(L.width + 2 * margin + 2), H = Math.ceil(textH + 2 * margin + 2);
@@ -214,7 +214,7 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   }
   const hlC = o.highlightColor ? css(o.highlightColor) : null;
   const hlBg = o.highlightBg ? css(o.highlightBg) : null;
-  // collect glyph runs once, then draw passes (shadow/glow -> stroke -> fill)
+  // collect glyph runs once, then draw passes (glow -> stroke -> fill)
   const runs: { s: string; x: number; y: number; color: any; word: Word; a?: number; dy?: number; clip?: [number, number] }[] = [];
   let unitAt = 0;
   let charsLeft = o.visibleChars ?? null;
@@ -273,11 +273,6 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   if (gl) {
     ctx.save(); ctx.shadowColor = gl.color; ctx.shadowBlur = gl.blur;
     drawRuns("fill", gl.color); drawRuns("fill", gl.color);
-    ctx.restore();
-  }
-  if (sh) {
-    ctx.save(); ctx.shadowColor = sh.color; ctx.shadowBlur = sh.blur; ctx.shadowOffsetX = sh.x; ctx.shadowOffsetY = sh.y;
-    if (style.strokeW) drawRuns("stroke"); else drawRuns("fill");
     ctx.restore();
   }
   if (style.strokeW) drawRuns("stroke");

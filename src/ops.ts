@@ -1093,6 +1093,10 @@ function keepPlaced(prior: Timeline, work: Timeline) {
 function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
   const work = structuredClone(tl);
   const results: Dict[] = [];
+  // an op whose analysis is not in the memo is skipped and the rest run on, so one round collects the misses of every op. After a skip the timeline is not
+  // the batch's, so the first error ends the collection (it may come from the skip); the ops between can still ask for an analysis the batch would not reach
+  // (an error the skipped op's result would cause), as an analysis before a validation error is computed too: nothing is saved either way
+  const missing = new Map<string, AN.NeedsAnalysis["reqs"][number]>();
   for (const [i, o] of ops.entries()) {
     if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
     const name: string = o.op, def = own(OPS, name);
@@ -1109,11 +1113,14 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
         keepPlaced(prior, work);
       }
     } catch (e: any) {
+      if (e instanceof AN.NeedsAnalysis) { for (const r of e.reqs) missing.set(AN.keyOf(r), r); continue; }
+      if (missing.size) break;
       if (e instanceof EditError) { e.path = e.path ? `ops[${i}](${name})${e.path.startsWith(".") ? "" : " "}${e.path}` : `ops[${i}](${name})`; throw e; }
       if (e instanceof TypeError && /undefined|null/.test(e.message)) throw new EditError(`ops[${i}](${name}): missing or invalid argument`, "missing_arg", `${name} takes: ${Object.keys(def.args).join(", ")}`, `ops[${i}]`);
       throw e;
     }
   }
+  if (missing.size) throw new AN.NeedsAnalysis([...missing.values()]);
   resolve(work);
   return [work, results];
 }

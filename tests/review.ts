@@ -94,6 +94,15 @@ console.log("scopes: full-range luma");
   const s = await api.scopes(P, 0.5, { out: join(tmp, "white-scopes.jpg") });
   check("pure white reads as luma 1.0 (was 0.92 = limited range)", s.stats.luma.max > 0.98 && s.stats.luma.avg > 0.98, s.stats);
   await applyLatest(P, [{ op: "remove_clip", id: "col1" }]);
+  // the pipeline encodes BT.709, so luma weighs the primaries as BT.709 does (BT.601 gives green 0.587, red 0.299, blue 0.114)
+  const lumas: Record<string, number> = {};
+  for (const [name, color, y] of [["green", "#00FF00", 0.7152], ["red", "#FF0000", 0.2126], ["blue", "#0000FF", 0.0722]] as const) {
+    const id = (await applyLatest(P, [{ op: "add_clip", track: "main", type: "color", color, duration: 1 }])).results[0].id as string;
+    lumas[name] = (await api.scopes(P, 0.5, { out: join(tmp, `${name}-scopes.jpg`) })).stats.luma.avg;
+    await applyLatest(P, [{ op: "remove_clip", id }]);
+    lumas[name + "_want"] = y;
+  }
+  check("pure green, red and blue read BT.709 luma (0.7152, 0.2126, 0.0722) within 0.01", ["green", "red", "blue"].every((k) => Math.abs(lumas[k] - lumas[k + "_want"]) < 0.01), lumas);
 }
 
 const add = await applyLatest(P, [{ op: "add_clip", track: "main", src: join(m, "av.mp4"), fit: "contain" }]);

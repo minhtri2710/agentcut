@@ -1715,6 +1715,24 @@ console.log("colour: a source with no matrix tag is read as BT.709 when it is HD
     check(`a ${what} source is read as ${kind === "sdr" ? "the BT.709 colours it was made from" : "BT.2100's 203-nit display mapping of its colours"} (within 6 per channel); with its tags unknown it is not (the same file, off by tens)`,
       off(got, want) <= 6 && off(raw, want) > 20, { got, want, off: off(got, want), unconverted: off(raw, want) });
   }
+  // a still that carries the same tags (a PNG with cICP, as an AVIF or HEIC carries them) is converted the same way, and warned about the same way
+  {
+    const still = join(m, "patches-pq.png"), dci = join(m, "dci-still.png");
+    ff("-i", files.pq, "-frames:v", "1", "-vf", "scale=in_color_matrix=bt2020:in_range=tv:out_range=pc,format=rgb48be,setparams=colorspace=gbr:color_primaries=bt2020:color_trc=smpte2084:range=pc", still);
+    ff("-f", "lavfi", "-i", "color=c=0x30a060:s=32x32:d=1", "-frames:v", "1", "-vf", "setparams=colorspace=gbr:color_primaries=bt709:color_trc=smpte428:range=pc,format=rgb24", dci);
+    const info = await api.probe(still), w = info.width, n = w / 16;
+    const src = new FrameSource({ path: still, kind: "image", srcW: w, srcH: 32, rate: 24, fit: "fill", box: [w, 32], facts: info as any });
+    let got: number[][];
+    try { const b = await src.readAt(0); got = Array.from({ length: n }, (_, i) => [0, 1, 2].map((c) => b[(16 * w + i * 16 + 8) * 4 + c])); } finally { src.close(); }
+    const video = await bandsOf(files.pq);
+    check("a PQ still is probed with its tags and drawn as the PQ video of the same signal is (within 3 per channel), BT.2100's display mapping (within 6)",
+      info.kind === "image" && info.color_transfer === "smpte2084" && info.color_primaries === "bt2020" && off(got, video) <= 3 && off(got, expected("pq")) <= 6, { tags: [info.color_primaries, info.color_transfer], got, video, want: expected("pq") });
+    const S = join(tmp, "still-colour");
+    api.create(S, { width: 64, height: 64, fps: 24 });
+    await applyLatest(S, [{ op: "add_clip", track: "main", src: still, duration: 1 }, { op: "add_clip", track: "main", src: dci, duration: 1 }]);
+    const issues = ((await api.validate(S)) as any).issues.filter((i: any) => i.level === "warning" && /\$\.assets\.[^.]+\.colou?r_/.test(i.path)).map((i: any) => i.path);
+    check("a still with a transfer AgentCut does not convert (smpte428) is warned about on its color_transfer, as a video is; the PQ still is not", issues.length === 1 && /color_transfer$/.test(issues[0]), issues);
+  }
   // highlights: a white and a saturated orange at 203, 300, 500, 1000 nit (and PQ beyond, to 4000): each step is brighter than the one below it and
   // none clips to a plateau below white (an orange brighter than white is scaled down whole, so its red reaches 255 and holds there); the orange keeps
   // its hue (its green and blue stay the same fraction of its red, in linear light) all the way up
@@ -1749,9 +1767,10 @@ console.log("colour: a source with no matrix tag is read as BT.709 when it is HD
   check("  a LUT file replaced during this process by a valid-looking black one is written again before the next read (a stat per use, bytes read only after a change)", lutFile("hlg+2020") === hlgLut && readFileSync(hlgLut, "utf8") === lutText("hlg+2020"));
   const t0 = performance.now(); for (let i = 0; i < 2000; i++) lutFile("hlg+2020");
   check("  and an unchanged file costs a stat, not a hash: 2000 uses in " + (performance.now() - t0).toFixed(0) + " ms", performance.now() - t0 < 500);
-  const stamp = (t: string) => conversionStamp({ a: { kind: "video", color_primaries: "bt2020", color_transfer: t }, b: { kind: "image", color_primaries: "bt2020", color_transfer: "smpte2084" } });
-  check("  the HDR LUTs a timeline's assets convert through are named for the cache names that hold converted pixels (a Play, a darkness memo); SDR and images name none",
-    stamp("arib-std-b67").includes(lutSha("hlg+2020")!.slice(0, 16)) && stamp("smpte2084").includes(lutSha("pq+2020")!.slice(0, 16)) && stamp("bt709") === "" && stamp("unknown") === "");
+  const stamp = (t: string, still: object = {}) => conversionStamp({ a: { kind: "video", color_primaries: "bt2020", color_transfer: t }, b: { kind: "image", ...still } });
+  check("  the HDR LUTs a timeline's assets convert through are named for the cache names that hold converted pixels (a Play, a darkness memo); SDR and untagged images name none, a PQ-tagged still names its LUT",
+    stamp("arib-std-b67").includes(lutSha("hlg+2020")!.slice(0, 16)) && stamp("smpte2084").includes(lutSha("pq+2020")!.slice(0, 16)) && stamp("bt709") === "" && stamp("unknown") === ""
+    && stamp("bt709", { color_primaries: "bt2020", color_transfer: "smpte2084" }) === `pq+2020:${lutSha("pq+2020")!.slice(0, 16)}`);
 }
 
 console.log("an interactive read (quick Play, a drag) converts HDR and grades after the resize where that is safe, and only then");

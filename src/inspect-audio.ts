@@ -1,7 +1,7 @@
 // Audio inspection for agents that can only see stills: one image (time ruler, per-track waveforms, the rendered mix,
 // optional spectrogram, clip boundaries, markers, findings) + numeric findings (clipping/overs, silences, cut-offs, ducking).
-import { closeSync, mkdtempSync, openSync, readSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, mkdtempSync, openSync, readSync, unlinkSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import * as AN from "./analyze.ts";
@@ -19,6 +19,14 @@ const DUCK_NEIGHBOURHOOD_S = 0.5; // each side: music_not_ducked compares power 
 const HINT_GAP_DB = 12; // the hint aims at the 6 dB threshold plus 6 dB of margin (covers the ~4 dB stem/metric bias seen against LUFS)
 const db = (x: number) => (x > 1e-9 ? 20 * Math.log10(x) : -180);
 const r3 = (x: number) => +x.toFixed(3), r1 = (x: number) => +x.toFixed(1);
+/** the largest value of xs, 0 when empty: a loop, as a spread call overflows Node's stack past ~120000 windows (40 min) */
+function peakOf(xs: Float64Array): number {
+  let m = 0;
+  for (const x of xs) if (x > m) m = x;
+  return m;
+}
+/** stem mixes run at once: each is one ffmpeg graph (plus its clips' measurements) and a stem file, so a few at a time keep CPU busy without multiplying memory and disk */
+const STEM_MIXES = Math.max(1, Math.min(4, availableParallelism() >> 1));
 
 interface Win { rms: Float64Array; peak: Float64Array; dur: number }
 interface Lane extends Win { id: string; role?: string; clips: Clip[] }
@@ -94,18 +102,22 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
       markers = tl.markers ?? [];
       const main = tl.tracks.find((t) => t.magnetic && (t.kind ?? "video") !== "audio");
       cuts = (main?.clips ?? []).slice(1).map(clipStart);
-      for (const [j, tr] of tl.tracks.entries()) {
-        // stem: every other track at volume 0 (still feeds ducking), raw gain stage, mix rate (16 kHz stems cost no time but dropped the voice's >8 kHz energy, ~0.9 dB)
-        const stem: Timeline = { ...tl, settings: { ...tl.settings, loudness: null, sample_rate: 48000 },
-          tracks: tl.tracks.map((t, i) => (i === j ? t : { ...t, volume: 0 })) };
-        const srcs = audioSources(stem);
-        if (!srcs.length) continue;
-        const wav = join(tmp, `stem${j}.wav`);
-        await buildAudio(stem, wav, 0, undefined, o.signal);
-        lanes.push({ id: tr.id, role: tr.role, clips: tr.clips.filter((c) => srcs.some((s) => s.clip.id === c.id) || c.type === "compound"), ...readWindows(wav) });
-      }
+      // stem: every other track at volume 0 (still feeds ducking), raw gain stage, mix rate (16 kHz stems cost no time but dropped the voice's >8 kHz energy, ~0.9 dB)
+      const stems = tl.tracks.map((tr, j) => {
+        const stem: Timeline = { ...tl, settings: { ...tl.settings, loudness: null, sample_rate: 48000 }, tracks: tl.tracks.map((t, i) => (i === j ? t : { ...t, volume: 0 })) };
+        return { tr, j, stem, srcs: audioSources(stem) };
+      }).filter((s) => s.srcs.length);
       mixPath = join(tmp, "mix.wav");
-      await buildAudio(structuredClone(tl), mixPath, 0, undefined, o.signal);
+      // the stems and the mix are independent mixes: a few run at once; each stem is read into windows and deleted as soon as it is written
+      const mix = structuredClone(tl);
+      lanes.push(...await AN.pool(STEM_MIXES, stems.length + 1, async (k) => {
+        if (k === stems.length) { await buildAudio(mix, mixPath, 0, undefined, o.signal); return []; }
+        const { tr, j, stem, srcs } = stems[k], wav = join(tmp, `stem${j}.wav`);
+        await buildAudio(stem, wav, 0, undefined, o.signal);
+        const w = readWindows(wav);
+        unlinkSync(wav);
+        return [{ id: tr.id, role: tr.role, clips: tr.clips.filter((c) => srcs.some((s) => s.clip.id === c.id) || c.type === "compound"), ...w }];
+      }).then((r) => r.flat()));
     }
     const mw = readWindows(mixPath);
     const T = o.source ? mw.dur : Math.max(mw.dur, totalDuration(tl!));
@@ -114,10 +126,10 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
 
     // 1. clipping (sample peak >= -0.1 dBFS) and overs (> -1 dBFS, the usual true-peak ceiling)
     for (const [s, e] of runs(mw.peak.length, (k) => mw.peak[k] >= 0.9886, 0, 0.1))
-      findings.push({ type: "clipping", start: r3(s), end: r3(e), peak_dbfs: r1(db(Math.max(...mw.peak.subarray(Math.floor(s / WIN), Math.ceil(e / WIN))))),
+      findings.push({ type: "clipping", start: r3(s), end: r3(e), peak_dbfs: r1(db(peakOf(mw.peak.subarray(Math.floor(s / WIN), Math.ceil(e / WIN))))),
         hint: "lower the loud clip's volume (or the track's) until the peak stays below -1 dBFS" });
     for (const [s, e] of runs(mw.peak.length, (k) => mw.peak[k] > 0.891 && mw.peak[k] < 0.9886, 0, 0.1))
-      findings.push({ type: "over", start: r3(s), end: r3(e), peak_dbfs: r1(db(Math.max(...mw.peak.subarray(Math.floor(s / WIN), Math.ceil(e / WIN))))),
+      findings.push({ type: "over", start: r3(s), end: r3(e), peak_dbfs: r1(db(peakOf(mw.peak.subarray(Math.floor(s / WIN), Math.ceil(e / WIN))))),
         hint: "peaks above -1 dBFS may distort after lossy encoding; lower the volume there" });
     if (loud.true_peak_dbfs !== null && loud.true_peak_dbfs > -1)
       findings.push({ type: "true_peak", value_dbfs: loud.true_peak_dbfs, hint: "true peak above -1 dBTP; lower the loudest source" });
@@ -179,8 +191,8 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
     const img = await draw({ lanes, mix: mw, findings, markers, cuts, t0, t1, width: o.width ?? 1400, spec, mixPath, source: o.source, signal: o.signal });
     return {
       image: img, duration: r3(T), range: [r3(t0), r3(t1)],
-      lanes: [...lanes.map((l) => ({ track: l.id, role: l.role, peak_dbfs: r1(db(Math.max(...l.peak))), rms_dbfs: r1(levelDb(l.rms, 0, l.dur)) })),
-        { track: "mix", peak_dbfs: r1(db(Math.max(0, ...mw.peak))), rms_dbfs: r1(levelDb(mw.rms, 0, mw.dur)) }],
+      lanes: [...lanes.map((l) => ({ track: l.id, role: l.role, peak_dbfs: r1(db(peakOf(l.peak))), rms_dbfs: r1(levelDb(l.rms, 0, l.dur)) })),
+        { track: "mix", peak_dbfs: r1(db(peakOf(mw.peak))), rms_dbfs: r1(levelDb(mw.rms, 0, mw.dur)) }],
       loudness: { integrated_lufs: loud.integrated_lufs, range_lu: loud.range_lu, true_peak_dbfs: loud.true_peak_dbfs },
       findings,
     };
@@ -235,7 +247,7 @@ async function draw(a: { lanes: Lane[]; mix: Win; findings: Dict[]; markers: Dic
     ctx.globalAlpha = 1;
     ctx.fillStyle = "#333"; ctx.fillRect(G, mid, PW, 1);
     ctx.fillStyle = r.color; ctx.fillText(r.label, 6, r.y + 16);
-    ctx.fillStyle = "#888"; ctx.fillText(`pk ${r1(db(Math.max(0, ...r.w.peak)))} dB`, 6, r.y + 32);
+    ctx.fillStyle = "#888"; ctx.fillText(`pk ${r1(db(peakOf(r.w.peak)))} dB`, 6, r.y + 32);
     for (const c of r.clips ?? []) { const x0 = Math.max(G, X(clipStart(c))); if (x0 < Math.min(G + PW, X(clipEnd(c)))) { ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(x0 + 1, r.y + 1, ctx.measureText(c.id).width + 5, 14); ctx.fillStyle = "#ddd"; ctx.fillText(c.id, x0 + 3, r.y + 12); } }
     for (const f of a.findings) { // findings on the lane they belong to
       const on = f.track === r.id || (r.id === "mix" && ["clipping", "over", "silence"].includes(f.type)) || (f.tracks ?? []).includes(r.id);

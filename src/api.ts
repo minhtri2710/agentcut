@@ -153,7 +153,8 @@ const digest = (tl: M.Timeline) => createHash("sha256").update(JSON.stringify(tl
 /** author: who is making the change (required unless dryRun: the history entry records it; see checkAuthor). revision: the revision the caller based the ops on, required unless dryRun
  *  (missing_revision; a stale one is EditError "conflict", which names who changed the project): the batch never lands on a state the caller did not see, since ids are reused.
  *  An op that needs a transcription, speech, a silence scan or beats throws AN.NeedsAnalysis; the analysis runs here (async, stopped by `signal`),
- *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again: one round per analysis the batch asks for, plus the last.
+ *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again. A round collects the analyses of every op it reaches,
+ *  so the rounds are one per level of analyses that need each other (speech, then the silence scan of that speech), plus the last.
  *  A conflict ends the call and the analysis with it: the resend runs it again. scope: what the batch may change (changes.ts checkScope; a dry run is checked too), else out_of_scope. */
 export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts) {
   o.signal?.throwIfAborted();
@@ -286,8 +287,8 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
       // a scoped batch that speaks is first checked with estimated speech: a batch out of scope makes no request to a speech provider (no charge)
-      if (e.req.kind === "tts" && !scopeChecked) { scopeChecked = true; await rounds(p.root, list, { ...o, dryRun: true }); }
-      await AN.compute(p, e.req, o.signal);
+      if (e.reqs.some((r) => r.kind === "tts") && !scopeChecked) { scopeChecked = true; await rounds(p.root, list, { ...o, dryRun: true }); }
+      for (const r of e.reqs) await AN.compute(p, r, o.signal);
     } finally { p.discardStaged(saved); }
   }
 }

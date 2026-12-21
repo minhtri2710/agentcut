@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { inputSeek } from "./media.ts";
-import { conversionFor, type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, matrixFor, type ModelPin, ORT_ENV, sizeText } from "./model.ts";
+import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
 import { commit, createFile, ensureDir, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFile } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
@@ -424,7 +424,7 @@ export function matteJob(path: string, o: { kind: string; fps?: number | null; d
   // the helper's frame reader reads a video with the same matrix FrameSource does (the asset's name, else bt2020nc for an untagged one converted from BT.2020, else bt709 for an untagged HD one) and converts it the same way (the key of conversionFor);
   // the job carries each only when there is one, and a video with no color_space, color_primaries or color_transfer is refused
   if (o.kind === "video" && (o.colorSpace === undefined || o.colorPrimaries === undefined || o.colorTransfer === undefined)) throw new EditError("a video matte job needs the asset's color_space, color_primaries and color_transfer", "bad_media", "relink_asset with the file's path records them");
-  const convert = o.kind === "video" ? conversionFor(o.colorPrimaries!, o.colorTransfer!) : undefined, matrix = o.kind === "video" ? matrixFor(o.colorSpace!, o.srcW, o.srcH, convert, o.pixFmt) : undefined;
+  const { convert, matrix } = pictureColour({ kind: o.kind, color_space: o.colorSpace, color_primaries: o.colorPrimaries, color_transfer: o.colorTransfer, pix_fmt: o.pixFmt }, o.srcW, o.srcH);
   // a PQ or HLG conversion's LUT is named by its hash, so a changed curve is another cache file
   const lut = convert ? lutSha(convert) : null;
   const params = { kind: o.kind, fps, ...(fps ? { container_start: o.container_start } : {}), ...(o.kind === "image" && o.group !== undefined ? { group: o.group } : {}), w, h, model, ...(matrix ? { matrix } : {}), ...(convert ? { convert } : {}), ...(lut ? { convert_lut: lut.slice(0, 16) } : {}) };

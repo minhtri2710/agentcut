@@ -740,8 +740,8 @@ fs.writeFileSync((await import("node:path")).join(after("--output_dir"), (await 
       try { r = await api.apply(Z, [{ op: "add_captions", transcribe: src, language: "vi" }, { op: "add_voiceover", text: "Chào bạn", voice: "piper" }, { op: "add_marker", t: 1, label: "m" }], { revision: rev0 }); } // the revision is passed, not read: reading would add loads to the count
       finally { if (tmpNow === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpNow; }
       const used = rounds;
-      check("two analysis ops and an edit take 3 rounds, start each engine once, save once and keep the speech in media/ only",
-        used === 3 && started("whisper.calls") === w0 + 1 && started("piper.calls") === p0 + 1 && r.revision === rev0 + 1 && api.history(Z).undo.length === undo0 + 1
+      check("two independent analysis ops and an edit take 2 rounds (one collects both analyses), start each engine once, save once and keep the speech in media/ only",
+        used === 2 && started("whisper.calls") === w0 + 1 && started("piper.calls") === p0 + 1 && r.revision === rev0 + 1 && api.history(Z).undo.length === undo0 + 1
         && /^media\/vo-\d+\.wav$/.test(r.results[1].path) && readdirSync(join(Z, "media")).join() === r.results[1].path.slice(6) && leftovers().length === 0,
         { used, whisper: started("whisper.calls") - w0, piper: started("piper.calls") - p0, rev: r.revision, results: r.results.map((x: any) => x.op), media: readdirSync(join(Z, "media")), left: leftovers() });
       check("the results are those of the batch: captions from the transcript, the voiceover clip, the marker",
@@ -796,6 +796,17 @@ process.exit((await import("node:child_process")).spawnSync("ffmpeg", ["-v", "er
           a1 = await applyLatest(V4, [speak]); a2 = await applyLatest(V4, [cut]);
         } finally { clearTimeout(stop); process.env.PATH = pathNow; }
         const same = (o: unknown) => JSON.stringify(o).replace(/vo[-_]\d+/g, "vo-N"), tlOf = async (P: string) => { const t = (await api.info(P, "json")).timeline; delete t.revision; return t; };
+        // four voiceovers with captions: each needs its speech, then the silence scan of that speech; a round collects every op's, so 3 rounds whatever the count
+        process.env.PATH = `${binV}${delimiter}${pathNow}`;
+        const V5 = join(tmp, "four-vo");
+        api.create(V5, { preset: "720p" });
+        let four: any, fourUsed = -1;
+        try { rounds = 0; four = await api.apply(V5, ["Một.", "Hai ba.", "Bốn năm sáu.", "Bảy."].map((text) => ({ op: "add_voiceover", text, voice: "piper", captions: true })), { revision: 0 }).catch((x) => x); fourUsed = rounds; }
+        finally { process.env.PATH = pathNow; }
+        const fourClips = four?.ok ? (await api.info(V5, "json")).timeline.tracks.flatMap((t: any) => t.clips) : [];
+        check("four add_voiceover ops with captions in one batch take 3 rounds and save four voices with their captions once",
+          four?.ok === true && fourUsed === 3 && four.revision === 1 && fourClips.filter((c: any) => c.type === "audio").length === 4 && fourClips.filter((c: any) => c.type === "captions").length === 4,
+          four?.ok ? { used: fourUsed, types: fourClips.map((c: any) => c.type) } : { code: four?.code, msg: four?.message, used: fourUsed });
         check("add_voiceover then remove_silence of its clip in one batch: 3 rounds, saved once, one voiceover file, the results and timeline of the two ops applied separately",
           b?.ok === true && used === 3 && undo3 === 1 && b.revision === 1 && readdirSync(join(V3, "media")).length === 1 && same(b.results) === same([a1.results[0], a2.results[0]]) && same((await tlOf(V3))) === same((await tlOf(V4))),
           b?.ok ? { used, undo3, media: readdirSync(join(V3, "media")) } : { code: b?.code, msg: b?.message, used });
