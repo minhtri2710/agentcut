@@ -11,6 +11,7 @@ import {
 import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
 import { alive } from "./reaper.ts";
+import { WHY_BAD, WHY_MAX } from "./why.ts";
 import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, sleepSync, whileHeld, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
@@ -93,12 +94,11 @@ export function checkAuthor(v: unknown): string {
   if (typeof v !== "string" || v.length > AUTHOR_MAX || !AUTHOR_TEXT.test(v)) throw new EditError(`author must be ${authorRule}, got ${JSON.stringify(typeof v === "string" ? v.slice(0, 40) : v)}${typeof v === "string" && v.length > 40 ? ` (${v.length} characters)` : ""}`, "bad_author", authorRule);
   return v;
 }
-export const WHY_MAX = 500;
 /** The reason a batch was made, recorded beside its history entry: absent stays absent; else one line of plain text, trimmed, 1 to WHY_MAX characters (bad_value). */
 export function checkWhy(v: unknown): string | undefined {
   if (v === undefined) return undefined;
   const hint = `one line of plain text, 1 to ${WHY_MAX} characters: what the edit is for`;
-  if (typeof v !== "string" || !v.trim() || [...v.trim()].length > WHY_MAX || /\p{C}/u.test(v.trim())) throw new EditError(`why must be ${hint}, got ${JSON.stringify(typeof v === "string" ? v.slice(0, 40) : v)}${typeof v === "string" && v.length > 40 ? ` (${v.length} characters)` : ""}`, "bad_value", hint);
+  if (typeof v !== "string" || !v.trim() || [...v.trim()].length > WHY_MAX || WHY_BAD.test(v.trim())) throw new EditError(`why must be ${hint}, got ${JSON.stringify(typeof v === "string" ? v.slice(0, 40) : v)}${typeof v === "string" && v.length > 40 ? ` (${v.length} characters)` : ""}`, "bad_value", hint);
   return v.trim();
 }
 /** An author the CLI or an MCP client declared: checkAuthor, and neither the page's word nor the old-entry word, so it cannot pass as the person at the page or as an entry from before the field. */

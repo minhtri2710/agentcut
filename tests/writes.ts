@@ -905,6 +905,15 @@ console.log("history: why");
     const c = await code(() => applyLatest(p, [{ op: "add_marker", t: 3 }], { why: why as any }));
     check(`a why that is ${what} is bad_value and saves nothing`, c === "bad_value" && api.history(p).undo.length === n && (await rev()) === before, { c });
   }
+  const emoji = await code(() => applyLatest(p, [{ op: "add_marker", t: 3.5 }], { why: "keep the ❤️‍🔥 beat, שלום\u200F" }));
+  check("a why with a joined emoji and a direction mark is kept; a bell or a lone surrogate is bad_value", emoji === "ok" && (api.history(p).undo.at(-1) as any).why === "keep the ❤️‍🔥 beat, שלום\u200F"
+    && (await code(() => applyLatest(p, [{ op: "add_marker", t: 3.6 }], { why: "a\u0007b" }))) === "bad_value" && (await code(() => applyLatest(p, [{ op: "add_marker", t: 3.7 }], { why: "a\ud800b" }))) === "bad_value", emoji);
+  { // the text the program makes (a finding's message, a clip id) is cleaned into a valid why: what the review Fix button sends
+    const { cleanWhy } = await import("../src/why.ts"), { checkWhy } = await import("../src/project.ts");
+    const messy = "text \"❤️‍🔥\u0007\" is\n too\tshort \ud800" + "😀".repeat(600), c = cleanWhy(messy)!;
+    check("cleanWhy drops control characters and lone surrogates, keeps joined emoji, cuts at 500 code points without splitting a pair, and the result passes checkWhy",
+      c.includes("❤️‍🔥") && !/[\p{Cc}\p{Cs}]/u.test(c) && [...c].length === 500 && c.endsWith("…") && checkWhy(c) === c && cleanWhy(" \n\u0007 ") === undefined, c.slice(0, 60));
+  }
   check("a why of exactly 500 characters is kept", (await code(() => applyLatest(p, [{ op: "add_marker", t: 4 }], { why: "y".repeat(500) }))) === "ok" && (api.history(p).undo.at(-1) as any).why.length === 500);
 }
 

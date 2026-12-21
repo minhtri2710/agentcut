@@ -25,7 +25,8 @@ import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { DIRECTIONS } from "./directions.ts";
 import { COMPOSITIONS } from "./motion.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
-import { checkAuthor, checkWhy, findProject, MAX_HISTORY, WHY_MAX, Project, refuseSource, requireRevision, summarize } from "./project.ts";
+import { cleanWhy } from "./why.ts";
+import { checkAuthor, checkWhy, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFile } from "./safe-write.ts";
 import { checkScope, diffTimelines, type Scope } from "./changes.ts";
 
@@ -242,9 +243,7 @@ async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts,
 function autoWhy(results: M.Dict[]): string | undefined {
   for (const r of results) {
     const text = r.op === "apply_direction" ? `direction '${r.direction}': ${r.beats}` : r.op === "apply_template" ? `template '${r.template}'` : undefined;
-    if (!text) continue;
-    const chars = [...text.replace(/\s+/g, " ").trim()];
-    return chars.length <= WHY_MAX ? chars.join("") : chars.slice(0, WHY_MAX - 1).join("") + "…";
+    if (text) return cleanWhy(text);
   }
   return undefined;
 }

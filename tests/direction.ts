@@ -349,6 +349,14 @@ console.log("history: why");
   check("an explicit why replaces the automatic one", (api.history(P).undo.at(-1) as any).why === "the client wants it lively", api.history(P).undo.at(-1));
   await applyLatest(P, [{ op: "add_marker", t: 1 }]);
   check("a plain edit records no why", (api.history(P).undo.at(-1) as any).why === undefined, api.history(P).undo.at(-1));
+  { // a clip id with a bell and a joined emoji reaches the automatic why: it is cleaned, never a refusal of a valid direction
+    const odd = "nhạc❤️‍🔥\u0007";
+    await applyLatest(P, [{ op: "add_clip", track: "music", asset: "bed", at: 0, until_end: true, id: odd }]);
+    const ok = await applyLatest(P, [{ op: "apply_direction", name: "cinematic" }]).then(() => true, (e: any) => e);
+    const w = (api.history(P).undo.at(-1) as any).why;
+    check("an id with a control character and a joined emoji does not make apply_direction fail: its why drops the control character and keeps the emoji", ok === true && typeof w === "string" && w.includes("cinematic") && w.includes("❤️‍🔥") && !/\p{Cc}/u.test(w), [ok, w]);
+    await undoLatest(P, 2);
+  }
   await undoLatest(P, 3);
   check("  guard: the three steps undone leave the cut as it was", digest(await tl()) === was);
 }

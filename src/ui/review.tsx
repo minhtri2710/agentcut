@@ -9,6 +9,7 @@ import { fail } from "./messages.ts";
 import { changed, findClip, openPath, select, st } from "./state.ts";
 import type { ApiError, Dict, Issue } from "./types.ts";
 import { seek } from "./viewer.tsx";
+import { cleanWhy } from "../why.ts";
 
 function runReview() {
   st.review = { busy: true }; changed();
@@ -58,7 +59,7 @@ export function Review() {
               {f.confidence !== undefined && <div className="mut" data-role="basis">{t("confidenceOf", Math.round(f.confidence * 100)) + " · " + Object.entries(f.basis ?? {}).map(([k, v]) => k + " " + v).join(", ")}</div>}
               {f.limits && <div className="mut" data-role="limits">{t("limitsOf", f.limits)}</div>}
               {f.fix && <Button size="sm" className="findfix" label={stale ? t("findingStale") : t("findingFix", f.fix.label)} isDisabled={stale || !st.S}
-                onClick={(e: { stopPropagation(): void }) => { e.stopPropagation(); ops(f.fix.ops, "review " + f.type, r.revision, [...String(f.message ?? "").replace(/\s+/g, " ").trim()].slice(0, 500).join("") || undefined).then((x) => { if (x) { st.review = null; changed(); } }); }} />}
+                onClick={(e: { stopPropagation(): void }) => { e.stopPropagation(); ops(f.fix.ops, "review " + f.type, r.revision, cleanWhy(String(f.message ?? ""))).then((x) => { if (x) { st.review = null; changed(); } }); }} />}
             </li>
           ))}
         </ul>
