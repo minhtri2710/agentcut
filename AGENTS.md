@@ -11,7 +11,7 @@ For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>`
 - Canvas: settings.width x height @ fps. Presets: reels|tiktok|shorts|story 1080x1920, youtube|landscape 1920x1080, 720p 1280x720, 4k 3840x2160, square 1080x1080, portrait 1080x1350.
 - Tracks are layers: tracks[0] is BOTTOM; later tracks draw ON TOP. Audio tracks are not drawn. A track with locked: true refuses clip changes (code locked); leave it alone unless asked (`update_track set={locked:false}`).
 - Default tracks: main (magnetic) · overlay · text · voice (audio, role=voice) · music (audio, ducks -20 dB under voice).
-- Magnetic track (primary storyline): clips play back-to-back in list order, start is computed; a transition overlaps the previous clip. Reorder with move_clip index; gap clips = pauses.
+- Magnetic track (primary storyline): clips play back-to-back in list order, start is computed; a transition overlaps the previous clip and crossfades the two clips' sound over the overlap (equal power, as the FCPXML hand-off's audio crossfade). Reorder with move_clip index; gap clips = pauses.
 - Free tracks: explicit start ('at': seconds, "end", "end-2"). Overlaps are fine; list order is draw order (later on top). Transitions pair by time with the latest clip drawn below that overlaps the start; add_transition shifts the incoming clip back and places it just above its partner.
 - Clip types: video · image · text · captions · shape · color (solid/gradient) · lottie · audio · gap · compound.
 - Units: times `2.5`, `"2.5s"`, `"1500ms"`, `"00:02.5"`; lengths px or `"10%"`; colours `"#RRGGBB[AA]"`, `rgba()`, basic names.

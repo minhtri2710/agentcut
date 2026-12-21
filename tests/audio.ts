@@ -870,6 +870,22 @@ console.log("inherited names are no eq or compressor presets");
   check(`late sound (starts at ${a0.toFixed(3)} s): silent before it, the tone after`, a0 > 0.3 && !(head > -60) && body > -30, { a0, head, body });
 }
 
+console.log("a transition on a magnetic track crossfades the sound of its two clips, as the FCPXML hand-off's audio crossfade does");
+{
+  const mx = join(tmp, "xfade"), P = join(tmp, "xfade-proj");
+  mkdirSync(mx);
+  for (const [f, hz] of [["a.mp4", 440], ["b.mp4", 660]] as const)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=10:d=3", "-f", "lavfi", "-i", `sine=f=${hz}:r=48000:d=3`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", join(mx, f));
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", src: join(mx, "a.mp4"), duration: 3 },
+    { op: "add_clip", track: "main", src: join(mx, "b.mp4"), duration: 3, transition: { type: "crossfade", duration: 1 } }]);
+  const p = api.openProject(P), wav = await buildAudio(p.absolutized(p.load()), join(tmp, "xfade.wav"));
+  const alone = rms(wav, 0.5, 1.5), steps = [2.05, 2.25, 2.45, 2.65, 2.85].map((t) => +(rms(wav, t, t + 0.1) - alone).toFixed(2)), after = rms(wav, 3.5, 4.5);
+  check("the sound holds its level through the 1 s overlap (no +3 dB of two full-level clips) and each side is at full level outside it", steps.every((d) => Math.abs(d) <= 0.5) && Math.abs(after - alone) <= 0.2,
+    { alone: +alone.toFixed(2), overlap: steps, after: +after.toFixed(2) });
+  check("  the outgoing tone fades out and the incoming one fades in across it", freq(wav, 2.02, 2.12) < 500 && freq(wav, 2.88, 2.98) > 600, { start: freq(wav, 2.02, 2.12), end: freq(wav, 2.88, 2.98) });
+}
+
 console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples for its range, and its pieces join with no seam");
 {
   // clips that start before the range (cut at the origin, or kept whole for denoise, normalize, tempo and pitch), a bus compressor that needs its preroll,
