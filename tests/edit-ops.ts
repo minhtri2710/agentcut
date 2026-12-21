@@ -15,6 +15,7 @@ const api = await import("./author-api.ts");
 const { applyOps } = await import("../src/ops.ts");
 const { PAIR } = await import("../src/model.ts");
 const { playsFrom } = await import("../src/pair.ts");
+const { MAX_HISTORY } = await import("../src/project.ts");
 const { newTimeline, validate, resolve, canLoop, parseColor, totalDuration } = await import("../src/model.ts");
 
 const t0 = performance.now();
@@ -194,6 +195,22 @@ console.log("explicit length edits, trim_start by clip type, edits at timeline 0
   check("an until_end clip not edited in length keeps stretching", at(ur, "bed").until_end === true && near(at(ur, "bed").duration, 10), at(ur, "bed"));
   const [u2] = (await run((await bed()), [{ op: "add_clip", track: "music", asset: "s", type: "audio", id: "bed2", until_end: true }]));
   check("a second until_end clip with no start spans with the first and the timeline keeps its length", near(at(u2, "bed2").start, 0) && near(at(u2, "bed2").duration, 10) && near(totalDuration(u2), 10), at(u2, "bed2"));
+  { // the detached sound of an until_end shot stretches with it, so it never holds out the end the shot stretches to
+    const [d0] = (await run(mk(), [{ op: "add_clip", track: "main", asset: "v", id: "e1", duration: 0.6 }, { op: "add_clip", track: "main", asset: "v", id: "e2", in: 2, until_end: true },
+      { op: "add_clip", track: "music", asset: "s", type: "audio", id: "eb", at: 0, duration: 3 }, { op: "detach_audio", id: "e2" }]));
+    const [d1] = (await run(d0, [{ op: "update_clip", id: "e1", duration: 1 }]));
+    const snd = d1.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.attach_to === "e2"), again = resolve(structuredClone(d1));
+    check("until_end shot with detached sound: a longer shot before it shrinks both, and the timeline keeps the bed's 3 s", near(totalDuration(d1), 3) && near(at(d1, "e2").duration, 2) && near(snd?.duration, 2) && near(snd?.start, 1)
+      && JSON.stringify(again) === JSON.stringify(d1), { total: totalDuration(d1), e2: at(d1, "e2"), snd });
+    // that sound's length is computed like its picture's, so a locked sound track does not refuse an edit elsewhere that stretches both
+    const [lk] = (await run(d0, [{ op: "update_track", id: "dialogue", set: { locked: true } }]));
+    const sid = lk.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.attach_to === "e2").id;
+    const passes = async (ops: any[]) => { try { await run(structuredClone(lk), ops); return true; } catch (e: any) { return e.code; } };
+    const moved = [await passes([{ op: "update_clip", id: "e1", duration: 1 }]), await passes([{ op: "update_clip", id: "eb", duration: 2.5 }]), await passes([{ op: "add_clip", track: "main", asset: "v", id: "e0", duration: 0.5, index: 0 }]),
+      await passes([{ op: "update_clip", id: "e2", duration: 1.5 }])];
+    check("  a locked sound track: a longer shot before it, a shorter bed, a new shot before it and a length given to the picture all apply", moved.every((x) => x === true), moved);
+    (await refuses("  and an edit of the locked sound itself is still refused", structuredClone(lk), [{ op: "update_clip", id: sid, duration: 1 }], "locked"));
+  }
   (await refuses("trim_start past the clip's length is refused with a hint", (await bed()), [{ op: "trim_clip", id: "mv", trim_start: 12 }], "bad_trim"));
   // trim_start by clip type
   const kinds = (await run(mk(), [
@@ -1807,16 +1824,18 @@ console.log("op arguments, documented ranges, undo steps");
   // who made each change: recorded by apply, kept when an entry moves between the stacks, and who moved it is recorded too
   const real = await import("../src/api.ts"); // no default author here, unlike ./author-api.ts
   const ha = join(tmp, "author-proj"), same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  // history() as listed, with each entry's stored time checked as a clock value and left out of the comparison (it is the wall clock)
+  const listed = () => { const h: any = api.history(ha), timed = [...h.undo, ...h.redo].every((e: any) => typeof e.time === "number"), drop = (l: any[]) => l.map(({ time: _t, ...e }: any) => e); return timed ? { ...h, undo: drop(h.undo), redo: drop(h.redo) } : h; };
   const hmade = api.create(ha, { preset: "720p" });
   const a1 = await api.apply(ha, [{ op: "add_marker", t: 1, label: "m1" }], { label: "one", author: "alice", revision: hmade.revision });
   const a2 = await api.apply(ha, [{ op: "add_marker", t: 2, label: "m2" }], { label: "two", author: "bob", revision: a1.revision });
-  check("history lists each entry's label and author, oldest first", same(api.history(ha).undo, [{ label: "one", author: "alice" }, { label: "two", author: "bob" }]), api.history(ha));
+  check("history lists each entry's label, author and the revision of the state it holds, oldest first, and how many each stack holds", same(listed(), { undo: [{ label: "one", author: "alice", revision: 0 }, { label: "two", author: "bob", revision: 1 }], redo: [], total: { undo: 2, redo: 0 }, cap: MAX_HISTORY }), api.history(ha));
   const un2: any = api.undo(ha, 2, a2.revision, "carol");
   check("undo reports each entry's author and who undid it", same(un2.undone, [{ label: "two", author: "bob", movedBy: "carol" }, { label: "one", author: "alice", movedBy: "carol" }]), un2);
-  check("the redo stack keeps the authors and the mover", same(api.history(ha), { undo: [], redo: [{ label: "two", author: "bob", movedBy: "carol" }, { label: "one", author: "alice", movedBy: "carol" }] }), api.history(ha));
+  check("the redo stack keeps the authors and the mover", same(listed(), { undo: [], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }, { label: "one", author: "alice", movedBy: "carol", revision: 3 }], total: { undo: 0, redo: 2 }, cap: MAX_HISTORY }), api.history(ha));
   const re2: any = api.redo(ha, 1, un2.revision, "dave");
   check("redo reports the author and its own mover, and the entry moves back with both", same(re2.redone, [{ label: "one", author: "alice", movedBy: "dave" }])
-    && same(api.history(ha), { undo: [{ label: "one", author: "alice", movedBy: "dave" }], redo: [{ label: "two", author: "bob", movedBy: "carol" }] }), { re2, h: api.history(ha) });
+    && same(listed(), { undo: [{ label: "one", author: "alice", movedBy: "dave", revision: 4 }], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }], total: { undo: 1, redo: 1 }, cap: MAX_HISTORY }), { re2, h: api.history(ha) });
   const before = readFileSync(join(ha, "project.json"), "utf8"), count = () => readdirSync(join(ha, ".agentcut", "history", "undo")).length, n0 = count();
   const refused = async (what: string, f: () => unknown, code: string) => {
     const e: any = await Promise.resolve().then(f).then(() => ({}), (x: any) => x);

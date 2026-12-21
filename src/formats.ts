@@ -61,6 +61,10 @@ export const QUALITY: Record<string, { crf: number; preset: string; vp9: number;
   high: { crf: 16, preset: "slow", vp9: 24, x265: 20, vt: 75 },
 };
 
+/** The UI's quick Play (encode.ts RenderOpts.preview): its H.264 encoder (draft software x264 that holds no frame back for reordering) and its fragmenting
+ *  (a fragment about every 0.1 s, so the page's first picture waits for little). The UI's cache key of a quick Play hashes these, so a change here is never served from an older file. */
+export const PREVIEW_ENCODE = { encoder: ["-c:v", "libx264", "-crf", String(QUALITY.draft.crf), "-preset", QUALITY.draft.preset, "-tune", "zerolatency"], fragUs: 100_000 };
+
 /** Every extension the encoder writes (encode.ts renderVideo): the videos, the gif and the audio-only files. */
 export const ENCODED_EXTS = [...Object.keys(FORMATS), GIF, ...Object.keys(AUDIO_FORMATS)];
 /** Every extension render writes a file for (the interchange and subtitle exports it hands on are not renders). */

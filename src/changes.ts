@@ -1,0 +1,217 @@
+// What one history step changed, as the page's activity list shows it: clips added, removed or changed (with the fields before and after), tracks,
+// markers and settings. Pure: two saved timelines in, the list out. Times are timeline seconds of the state the clip is in (a removed clip: where it was),
+// so a change can be found on the timeline; a clip inside a compound is placed at its compound.
+import { clone, EditError, isSpeech, parseTime, resolve, type Clip, type Timeline, type Track } from "./model.ts";
+import { enterExitOf } from "./anim.ts";
+import { compressorMemory } from "./audiofx.ts";
+import { clipEnd, clipStart } from "./layout.ts";
+import { TRANSITION_SECONDS } from "./pair.ts";
+
+export type Field = { key: string; before?: string; after?: string };
+export type Change = {
+  kind: "added" | "removed" | "changed";
+  what: "clip" | "track" | "markers" | "settings" | "assets";
+  id: string;
+  type?: string; // a clip's type, a track's kind
+  track?: string;
+  inside?: string; // the compound a clip is in
+  t?: number; end?: number;
+  fields?: Field[];
+};
+
+const MAX_TEXT = 80, MAX_CHANGES = 200;
+const text = (v: unknown) => { if (v === undefined) return undefined; const s = typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v) ?? String(v); return s.length > MAX_TEXT ? s.slice(0, MAX_TEXT - 1) + "…" : s; };
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** the fields of two versions of one object that differ (skip: keys compared elsewhere) */
+function fields(a: Record<string, unknown>, b: Record<string, unknown>, skip: string[] = []): Field[] {
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => !skip.includes(k)).sort();
+  return keys.filter((k) => !same(a[k], b[k])).map((k) => ({ key: k, before: text(a[k]), after: text(b[k]) }));
+}
+
+/** root: the top-level track the clip plays on (a nested clip: its compound's) */
+type Placed = { c: Clip; track: string; root: string; inside?: string; t: number; end: number };
+/** every clip by id, with where it plays: a top-level clip at its own time, a nested one at its compound's */
+function placed(tl: Timeline): Map<string, Placed> {
+  const out = new Map<string, Placed>(), r = resolve(clone(tl));
+  const walk = (tracks: Track[], inside: Placed | undefined) => {
+    for (const tr of tracks) for (const c of tr.clips || []) {
+      const p: Placed = inside ? { c, track: tr.id, root: inside.root, inside: inside.c.id, t: inside.t, end: inside.end } : { c, track: tr.id, root: tr.id, t: +clipStart(c).toFixed(3), end: +clipEnd(c).toFixed(3) };
+      if (c.id && !out.has(c.id)) out.set(c.id, p);
+      if (c.type === "compound" && Array.isArray(c.tracks)) walk(c.tracks, p);
+    }
+  };
+  walk(r.tracks, undefined);
+  // the fields are compared as saved: the resolved copy only places them
+  const raw = new Map<string, Clip>();
+  const rawWalk = (tracks: Track[]) => { for (const tr of tracks) for (const c of tr.clips || []) { if (c.id && !raw.has(c.id)) raw.set(c.id, c); if (c.type === "compound" && Array.isArray(c.tracks)) rawWalk(c.tracks); } };
+  rawWalk(tl.tracks);
+  for (const [id, p] of out) p.c = raw.get(id) ?? p.c;
+  return out;
+}
+
+/** before -> after, clips in the order of their time (after, else before), then tracks, markers, settings; at most MAX_CHANGES, `more` says how many were left out */
+export function diffTimelines(before: Timeline, after: Timeline): { changes: Change[]; more: number } {
+  const A = placed(before), B = placed(after), list: Change[] = [];
+  const at = (p: Placed) => ({ track: p.track, ...(p.inside ? { inside: p.inside } : {}), t: p.t, end: p.end });
+  for (const [id, b] of B) {
+    const a = A.get(id);
+    if (!a) list.push({ kind: "added", what: "clip", id, type: b.c.type, ...at(b) });
+    else {
+      const f = fields(a.c, b.c, ["tracks"]);
+      if (a.track !== b.track) f.unshift({ key: "track", before: text(a.track), after: text(b.track) });
+      if (f.length) list.push({ kind: "changed", what: "clip", id, type: b.c.type, ...at(b), fields: f });
+    }
+  }
+  for (const [id, a] of A) if (!B.has(id)) list.push({ kind: "removed", what: "clip", id, type: a.c.type, ...at(a) });
+  list.sort((x, y) => (x.t ?? 0) - (y.t ?? 0));
+  const ta = new Map(before.tracks.map((t) => [t.id, t])), tb = new Map(after.tracks.map((t) => [t.id, t]));
+  const moved = movedTracks(before, after), ia = new Map(before.tracks.map((t, i) => [t.id, i])), ib = new Map(after.tracks.map((t, i) => [t.id, i]));
+  for (const [id, t] of tb) {
+    const o = ta.get(id);
+    if (!o) list.push({ kind: "added", what: "track", id, type: t.kind });
+    else {
+      const f = fields(o as unknown as Record<string, unknown>, t as unknown as Record<string, unknown>, ["clips"]);
+      if (moved.has(id)) f.unshift({ key: "index", before: text(ia.get(id)), after: text(ib.get(id)) });
+      if (f.length) list.push({ kind: "changed", what: "track", id, type: t.kind, fields: f });
+    }
+  }
+  for (const [id, t] of ta) if (!tb.has(id)) list.push({ kind: "removed", what: "track", id, type: t.kind });
+  if (!same(before.markers ?? [], after.markers ?? [])) list.push({ kind: "changed", what: "markers", id: "markers", fields: [{ key: "markers", before: text(before.markers ?? []), after: text(after.markers ?? []) }] });
+  const s = fields(before.settings as unknown as Record<string, unknown>, after.settings as unknown as Record<string, unknown>);
+  if (s.length) list.push({ kind: "changed", what: "settings", id: "settings", fields: s });
+  const aa = before.assets ?? {}, ab = after.assets ?? {}, path = (x: { path?: string } | undefined, k: string) => text(x?.path ?? k);
+  const assets = [...new Set([...Object.keys(aa), ...Object.keys(ab)])].filter((k) => !same(aa[k], ab[k]))
+    .map((k) => ({ key: k, ...(k in aa ? { before: path(aa[k], k) } : {}), ...(k in ab ? { after: path(ab[k], k) } : {}) }));
+  if (assets.length) list.push({ kind: "changed", what: "assets", id: "assets", fields: assets }); // a relink (the record changed, the id kept) is named with its old and new file
+  return { changes: list.slice(0, MAX_CHANGES), more: Math.max(0, list.length - MAX_CHANGES) };
+}
+
+
+/** What a UI chat run may change (ui.ts startChat): only clips that play inside range [a, b] (timeline seconds), and never a protected clip or a clip on a
+ *  protected track. Fixed for the run; the run's MCP server checks every batch (api.ts apply) and the editor checks each proposal against it. */
+export type Scope = { range?: [number, number]; clips?: string[]; tracks?: string[] };
+
+/** a scope in words, as the agent reads it */
+export const scopeText = (s: Scope) => [s.range ? `only clips that play within ${s.range[0]}-${s.range[1]} s (transitions and ducking included)` : "", s.clips ? `never the clips ${s.clips.join(", ")}` : "",
+  s.tracks ? `nothing on the tracks ${s.tracks.join(", ")}` : ""].filter(Boolean).join("; ");
+
+/** a scope as sent (the page, the run's env): {range?: [a, b] with 0 <= a < b, clips?: [id], tracks?: [id]}; nothing set is no scope */
+export function parseScope(v: unknown): Scope | undefined {
+  if (v === undefined || v === null) return undefined;
+  const bad = (m: string) => new EditError(`scope ${m}`, "bad_request", "scope is {range?: [start, end] in seconds, clips?: [clip ids], tracks?: [track ids]}");
+  if (typeof v !== "object" || Array.isArray(v)) throw bad("must be an object");
+  const o = v as Record<string, unknown>, extra = Object.keys(o).filter((k) => k !== "range" && k !== "clips" && k !== "tracks");
+  if (extra.length) throw bad(`has unknown field ${extra[0]}`);
+  const ids = (k: "clips" | "tracks") => {
+    const x = o[k];
+    if (x === undefined) return undefined;
+    if (!Array.isArray(x) || x.some((s) => typeof s !== "string" || !s)) throw bad(`${k} must be a list of ids`);
+    return x.length ? [...new Set(x as string[])] : undefined;
+  };
+  let range: [number, number] | undefined;
+  if (o.range !== undefined && o.range !== null) {
+    const r = o.range;
+    if (!Array.isArray(r) || r.length !== 2 || !r.every((n) => typeof n === "number" && Number.isFinite(n)) || !(r[0] >= 0 && r[0] < r[1])) throw bad("range must be [start, end] with 0 <= start < end");
+    range = [r[0], r[1]];
+  }
+  const s: Scope = { ...(range ? { range } : {}), ...(ids("clips") ? { clips: ids("clips") } : {}), ...(ids("tracks") ? { tracks: ids("tracks") } : {}) };
+  return Object.keys(s).length ? s : undefined;
+}
+
+/** where a change to a clip is seen or heard: [t0, t1] of it, widened by what plays beyond it (a transition before its start, ducking around a speech clip,
+ *  a track compressor after it) */
+function reach(p: Placed, tracks: Map<string, Track>, t0 = p.t, t1 = p.end): [number, number] {
+  const tr = tracks.get(p.root), tx = p.inside ? undefined : p.c.transition;
+  const into = tx && t0 <= p.t ? (typeof tx === "object" && tx.duration !== undefined ? parseTime(tx.duration) : TRANSITION_SECONDS) : 0;
+  const duck = tr && isSpeech(tr.role) ? 0.25 : 0, memory = tr ? compressorMemory(tr.compressor) : 0;
+  return [t0 - Math.max(into, duck), t1 + duck + memory];
+}
+
+/** the motions spread over a clip's whole length (anim.ts motionMods: they read tl / D); the others repeat in clip time */
+const SPREAD = new Set(["ken_burns", "ken_burns_out", "zoom_slow", "pan_left", "pan_right", "pan_up", "pan_down"]);
+/** how far before its end a clip's picture or sound depends on where the end is: its fade-out and exit animation; Infinity when all of it does (a motion spread
+ *  over its length, a reversed clip read back from its end, a typewriter or words entrance timed by its length) */
+function lengthReach(c: Clip): number {
+  const motion = typeof c.motion === "string" ? c.motion : c.motion?.type;
+  if (SPREAD.has(motion) || c.reverse) return Infinity;
+  if ((["enter", "exit"] as const).some((k) => ["typewriter", "words"].includes(enterExitOf(c, k)?.type as string) && !(typeof c[k] === "object" && "duration" in c[k]))) return Infinity;
+  return Math.max(parseTime(c.fade_out ?? 0), enterExitOf(c, "exit")?.duration ?? 0);
+}
+
+/** where an edit changes what clip a/b plays: only its tail when nothing but its end moved (a length that follows the timeline's end, e.g. until_end music:
+ *  the fade-out moves with the end) and its picture does not depend on its length, else all of both spans */
+function changedSpans(a: Placed | undefined, b: Placed | undefined, ta: Map<string, Track>, tb: Map<string, Track>, recorded: boolean): [number, number][] {
+  if (a && b && !recorded && a.t === b.t && a.track === b.track && a.root === b.root && fields(a.c, b.c, ["tracks", "duration"]).length === 0) {
+    const lo = Math.min(a.end, b.end) - lengthReach(a.c), hi = Math.max(a.end, b.end);
+    return [reach(a, ta, Math.max(a.t, lo), hi), reach(b, tb, Math.max(b.t, lo), hi)];
+  }
+  return [...(a ? [reach(a, ta)] : []), ...(b ? [reach(b, tb)] : [])];
+}
+
+/** the tracks whose place among the drawn tracks changed (their draw order: sound tracks mix in any order) */
+function movedTracks(before: Timeline, after: Timeline): Set<string> {
+  const drawn = (tl: Timeline) => tl.tracks.filter((t) => t.kind !== "audio").map((t) => t.id), xs = drawn(before), ys = drawn(after);
+  const a = xs.filter((x) => ys.includes(x)), b = ys.filter((x) => xs.includes(x));
+  return new Set(a.filter((x, i) => b[i] !== x));
+}
+
+/** the ways an edit from `before` to `after` leaves the scope, one message each; empty: it stays inside. Clips are compared as saved and where they play
+ *  (resolved), so a change that moves a clip by a ripple, an attachment or a computed length counts as a change to that clip; on a free track the draw order counts. */
+export function scopeViolations(before: Timeline, after: Timeline, s: Scope): string[] {
+  const A = placed(before), B = placed(after), out: string[] = [], eps = 1e-3;
+  const tracksA = new Map(before.tracks.map((t) => [t.id, t])), tracksB = new Map(after.tracks.map((t) => [t.id, t]));
+  const clips = new Set(s.clips ?? []), tracks = new Set(s.tracks ?? []), [lo, hi] = s.range ?? [-Infinity, Infinity];
+  const order = (tl: Timeline) => new Map(tl.tracks.map((t) => [t.id, (t.clips || []).map((c) => c.id)]));
+  const oa = order(before), ob = order(after), reordered = new Set<string>();
+  for (const [id, xs] of oa) {
+    const ys = ob.get(id);
+    if (!ys) continue;
+    const common = new Set(xs.filter((x) => ys.includes(x))), a = xs.filter((x) => common.has(x)), b = ys.filter((x) => common.has(x));
+    a.forEach((x, i) => { if (b[i] !== x) reordered.add(x); });
+  }
+  const moved = movedTracks(before, after);
+  // a clip's media record (relink_asset: another file, the same id) changes the clip with no field of its own changed
+  const recordChanged = (a: Placed, b: Placed) => typeof b.c.asset === "string" && !same(before.assets?.[a.c.asset as string], after.assets?.[b.c.asset as string]);
+  // a compound plays what is inside it: its nested tracks (their clips, order and settings) and the media records they read are its picture and sound
+  const nestedAssets = (tl: Timeline, c: Clip) => {
+    const ids: string[] = [], walk = (ts: Track[]) => { for (const t of ts) for (const x of t.clips || []) { if (typeof x.asset === "string") ids.push(x.asset); if (Array.isArray(x.tracks)) walk(x.tracks); } };
+    if (Array.isArray(c.tracks)) walk(c.tracks);
+    return ids.map((k) => { const a = tl.assets?.[k]; if (!a) return a; const { moments: _labels, ...plays } = a; return plays; }); // labels (annotate_moment) are for search: they change no picture or sound
+  };
+  const insideChanged = (a: Placed, b: Placed) => (a.c.type === "compound" || b.c.type === "compound") && (!same(a.c.tracks, b.c.tracks) || !same(nestedAssets(before, a.c), nestedAssets(after, b.c)));
+  for (const id of new Set([...A.keys(), ...B.keys()])) {
+    const a = A.get(id), b = B.get(id), recorded = !!a && !!b && (recordChanged(a, b) || insideChanged(a, b));
+    const changed = !a || !b || a.track !== b.track || a.root !== b.root || a.t !== b.t || a.end !== b.end || reordered.has(id) || moved.has(b.root) || recorded || fields(a.c, b.c, ["tracks"]).length > 0;
+    if (!changed) continue;
+    const what = !a ? "adds" : !b ? "removes" : "changes";
+    if (clips.has(id)) out.push(`it ${what} protected clip '${id}'`);
+    const tr = [a?.root, b?.root].find((x) => x !== undefined && tracks.has(x));
+    if (tr !== undefined) out.push(`it ${what} clip '${id}' on protected track '${tr}'`);
+    const off = s.range ? changedSpans(a, b, tracksA, tracksB, recorded || (!!b && moved.has(b.root))).find(([r0, r1]) => r0 < lo - eps || r1 > hi + eps) : undefined;
+    if (off) out.push(`it ${what} clip '${id}' where it plays at ${+off[0].toFixed(3)}-${+off[1].toFixed(3)} s, outside the allowed range ${lo}-${hi} s`);
+  }
+  const holds = (t: Track | undefined) => !!t && (tracks.has(t.id) || (t.clips || []).some((c) => clips.has(c.id)));
+  for (const id of new Set([...tracksA.keys(), ...tracksB.keys()])) {
+    const ta = tracksA.get(id), tb = tracksB.get(id);
+    const changed = !ta || !tb || fields(ta as unknown as Record<string, unknown>, tb as unknown as Record<string, unknown>, ["clips"]).length > 0;
+    if (!changed || !ta) { if (changed && tracks.has(id)) out.push(`it adds protected track '${id}'`); else if (moved.has(id) && tracks.has(id)) out.push(`it moves protected track '${id}' in the draw order`); continue; } // a new track changes nothing that plays; a moved one, its clips (above)
+    if (tracks.has(id) || holds(ta)) out.push(`it changes track '${id}', which is protected or holds a protected clip`);
+    else if (s.range) out.push(`it changes track '${id}': a track's settings apply to the whole timeline, outside the allowed range`);
+  }
+  if (!same(before.settings, after.settings)) out.push("it changes the project settings, which apply to the whole timeline");
+  if (s.range) {
+    const key = (m: unknown) => JSON.stringify(m), ma = new Set((before.markers ?? []).map(key)), mb = new Set((after.markers ?? []).map(key));
+    for (const m of [...(before.markers ?? []).filter((x) => !mb.has(key(x))), ...(after.markers ?? []).filter((x) => !ma.has(key(x)))])
+      if (!(Number(m.t) >= lo - eps && Number(m.t) <= hi + eps)) { out.push(`it changes a marker at ${m.t} s, outside the allowed range ${lo}-${hi} s`); break; }
+  }
+  return out;
+}
+
+/** throws out_of_scope (nothing is saved) when the edit leaves the scope */
+export function checkScope(before: Timeline, after: Timeline, s: Scope | undefined) {
+  if (!s) return;
+  const v = scopeViolations(before, after, s);
+  if (v.length) throw new EditError(`batch refused: ${v.slice(0, 5).join("; ")}${v.length > 5 ? `; and ${v.length - 5} more` : ""}; nothing was changed`, "out_of_scope",
+    "the person limited this chat's edits: change only clips inside the allowed range, never a protected clip or track (a change that moves later clips, e.g. a ripple on the main track, counts too); ask the person if the edit needs more", undefined, { scope: s });
+}

@@ -5,12 +5,12 @@
 // Run: bun tests/ui-browser.ts [--keep]   (needs ffmpeg; CHROME=/path/to/chrome is the only binary tried when set)
 // Chrome only ever starts through tests/chrome.ts, inside its sandbox-exec containment (no update helper, no network but loopback); on a host
 // that cannot give that containment this suite fails rather than starting Chrome uncontained.
-import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
-import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, until } from "./harness.ts";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, undoLatest, until } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
 import { t } from "../src/ui/i18n.ts";
 
@@ -98,15 +98,23 @@ const js = async (expr: string) => {
   return r.result.value;
 };
 /** polls the page expression `expr` until it is truthy or `ms` have passed; a timeout names `what` */
+const dumpTrace = async (why: string, sess = sessionId, base = ui.url) => { // on a failure: what the page saw (SSE events, requests) and what the server says now, so the cause is read, not guessed
+  try {
+    const r = await cdp("Runtime.evaluate", { expression: "JSON.stringify({now: Math.round(performance.now()), inflight: window.__frameInflight, trace: (window.__trace || []).slice(-60)})", returnByValue: true }, sess);
+    const srv = await Promise.all(["api/chat", "api/jobs"].map((p) => fetch(base + p).then((x) => x.text()).then((x) => x.slice(0, 400)).catch((e) => String(e))));
+    console.log("    TRACE[" + why + "] page " + r.result?.value + " server " + JSON.stringify(srv));
+  } catch (e) { console.log("    TRACE failed: " + e); }
+};
 const untilPage = async (what: string, expr: string, ms = 8000) => {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) { try { if (await js(expr)) return true; } catch { /* page not ready */ } await sleep(80); }
-  console.log(`    (timed out waiting for ${what})`);
+  console.log(`    (timed out waiting for ${what})`); await dumpTrace("timeout " + what);
   return false;
 };
 const untilFile = async (fn: (tl: any) => unknown, ms = 8000) => {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) { if (fn(load())) return true; await sleep(80); }
+  console.log("    (timed out waiting for project.json: " + String(fn).slice(0, 110) + ")"); await dumpTrace("file");
   return false;
 };
 /** real mouse input at the centre of the element (or of a point inside it), scrolled into view first as a person would (focusable lane headers let Tab scroll the timeline) */
@@ -131,7 +139,11 @@ const tabTo = async (cond: string, max = 80) => {
   for (let i = 0; i < max; i++) { await press("Tab", "Tab", 9); if (await js(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; }
   return false;
 };
-const viewport = (width: number, height = 900) => page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+/** the window at this size, once the page has seen it: the browser sends resize at its next frame, before that frame's animation callbacks */
+const viewport = async (width: number, height = 900) => {
+  await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  await js(`new Promise(function (ok) { requestAnimationFrame(function () { ok(true); }); })`);
+};
 // What the rows read of the page: its DOM. The header line "rev N · ..." is the revision it shows, the zoom slider the scale, the playhead's left edge the time,
 // the breadcrumb "timeline" alone means no compound is opened. A clip is found by its data-id (ids are free text, so no CSS selector is built from one).
 const shownRev = `+$("rev").textContent.split(" ")[1]`;
@@ -203,7 +215,13 @@ try {
     window.__off = function (id) { var n = document.getElementById(id); return !!n && (n.disabled === true || n.getAttribute("aria-disabled") === "true"); };
     window.__set = function (el, v) { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
     var ES = window.EventSource; window.__es = [];
-    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); return e; };
+    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); }); return e; };
+    (function () { var f0 = window.fetch; window.__trace = window.__trace || []; window.__frameInflight = 0; window.__frameDone = [];
+      window.fetch = function (u) { var s = String(u), k = s.indexOf("/api/"), lab = k >= 0 ? s.slice(k, k + 90) : "", t0 = Math.round(performance.now()), isFrame = lab.indexOf("/api/frame") === 0, r = f0.apply(this, arguments);
+        if (lab.indexOf("/api/state") === 0 || lab.indexOf("/api/jobs") === 0 || lab.indexOf("/api/chat") === 0 || lab.indexOf("/api/render") === 0 || lab.indexOf("/api/ops") === 0 || isFrame) { window.__trace.push([t0, "fetch", lab]); if (isFrame) window.__frameInflight++;
+          r.then(function (x) { window.__trace.push([Math.round(performance.now()), "done", x.status + " " + lab.slice(0, 40)]); }, function () { window.__trace.push([Math.round(performance.now()), "abort", lab.slice(0, 40)]); });
+          if (isFrame) { var t = +new URL(s, location.href).searchParams.get("t"); var end = function (ok) { window.__frameInflight--; if (ok) window.__frameDone.push(t); }; r.then(function (x) { end(x.ok); }, function () { end(false); }); } }
+        return r; }; })();
     var play = HTMLMediaElement.prototype.play; window.__cutPlays = 0;
     HTMLMediaElement.prototype.play = function () { var p = play.apply(this, arguments); if (window.__pauseAfterPlay) { window.__cutPlays++; this.pause(); } return p; };
     // a browser with no HEVC decoder (Chrome on a host without one) until a row says otherwise; every question about hvc1 is counted
@@ -254,11 +272,139 @@ try {
   check("a key deleted inside a nested field is removed from project.json", await untilFile((tl) => { const g = clipIn(tl, "vid1")?.color; return g?.exposure === 0.2 && !("contrast" in g); }), clipIn(load(), "vid1")?.color);
   await click(`[data-id="txt1"]`);
   check("txt1 selected again", await untilPage("reselect", `$("selinfo").textContent.indexOf("txt1") === 0 && $("kfadd") && !__off("kfadd") && ${atRev(load().revision)}`), await js(`$("selinfo").textContent`));
+  // Placement (Basic tab): a suggestion names the move and why, with a before|after picture; Apply is one undoable edit at the revision it measured
+  await applyLatest(dir, [{ op: "update_clip", id: "txt1", set: { y: "2%" } }]);
+  const revL = load().revision;
+  await untilPage("at revL", atRev(revL));
+  await click("#itab-basic");
+  await untilPage("placement", `!!$("placesuggest")`);
+  await click("#placesuggest");
+  check("Placement: Suggest shows the move, its reason and the before|after picture", await untilPage("suggested",
+    `!!document.querySelector('#placement .placerow[data-status="move"]') && $("placement").textContent.indexOf("title-safe") > 0 && !!$("placepic") && $("placepic").complete && $("placepic").naturalWidth > 0`, 20000),
+    await js(`$("placement") && $("placement").textContent`));
+  await click("#placeapply");
+  check("  Apply writes the suggested y as one revision", await untilFile((tl) => tl.revision === revL + 1 && /^\d+(\.\d+)?%$/.test(clipIn(tl, "txt1")?.y) && clipIn(tl, "txt1")?.y !== "2%"), clipIn(load(), "txt1"));
+  await undoLatest(dir, 2);
+  await untilPage("placement undone", atRev(load().revision));
+  await click("#itab-more");
+  await untilPage("more tab", `!!$("insp")`);
 
   console.log("viewer at the end of the timeline");
   await js(`$("vstat").textContent = ""`);
   await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5); // a click past the end seeks to the end
   check("the playhead at the duration shows the last frame, not an out-of-timeline error", await untilPage("end frame", `$("vstat").textContent.indexOf("ms/frame") > 0`), await js(`$("vstat").textContent`));
+
+  // A drag on the ruler shows pictures while the pointer is still down, however fast the moves come: one light request at a time, never cancelled
+  // by the next move, and the next asks for the newest time. The release shows the exact picture of where it ended. The DevTools Fetch domain holds
+  // this page's /api/frame requests, so the order of the answers is the row's, not the machine's.
+  console.log("viewer, scrubbing");
+  {
+    const held: { id: string; t: number; scale: number; rev: number; lightFlag: boolean }[] = [];
+    const listen = (m: MessageEvent) => {
+      const msg = JSON.parse(String(m.data));
+      if (msg.sessionId !== sessionId || msg.method !== "Fetch.requestPaused") return;
+      const u = new URL(msg.params.request.url);
+      held.push({ id: msg.params.requestId, t: Number(u.searchParams.get("t")), scale: Number(u.searchParams.get("scale")), rev: Number(u.searchParams.get("rev")), lightFlag: u.searchParams.get("light") === "1" });
+    };
+    // the exact picture is at the viewer's scale (frameScale, the square project in the stage box); a drag's is below it
+    const full = await js(`(function(){var b=$("stage").getBoundingClientRect();return Math.max(0.25,Math.min(1,Math.ceil(4*Math.min(b.width/1080,b.height/1080)*devicePixelRatio)/4))})()`) as number;
+    const light = (r: { scale: number }) => r.scale < full;
+    const go = async (r: { id: string }) => { await page("Fetch.continueRequest", { requestId: r.id }).catch(() => {}); };
+    const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:${zoomPps}}})()`);
+    const X = (s: number) => rb.x + s * rb.pps, total = parseFloat(await js(`$("dur").textContent`)), fps = load().settings.fps;
+    // the pointer keeps moving, every 25 ms (under the 32 ms pause the page once waited for), until stopped: a drag that is never still
+    let moving = false, mover: Promise<void> = Promise.resolve(), sent = 0;
+    const drag = (from: number, to: number) => {
+      moving = true; sent = 0;
+      mover = (async () => {
+        for (let i = 1; moving; i++, sent = i) {
+          const s = i <= 20 ? from + ((to - from) * i) / 20 : to + (i % 2 ? 1 / rb.pps : 0);
+          await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: X(s), y: rb.y, button: "left" });
+          await sleep(25);
+        }
+      })();
+    };
+    const stop = async () => { moving = false; await mover; };
+    const press = (s: number, type: "mousePressed" | "mouseReleased") => page("Input.dispatchMouseEvent", { type, x: X(s), y: rb.y, button: "left", clickCount: 1 });
+    const shownWidth = () => js(`$("frame").naturalWidth`) as Promise<number>;
+    ws!.addEventListener("message", listen);
+    try {
+      await page("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] });
+      // the moves as the page received them: a pause of STILL_MS (150 ms) is a rest, which rightly asks for the exact picture mid-drag, so a failure below names the longest one
+      await js(`window.__mv = []; document.addEventListener("mousemove", window.__mvf = function () { window.__mv.push(performance.now()); }, true); true`);
+      const restGap = () => js(`window.__mv.slice(1).reduce(function (m, x, i) { return Math.max(m, x - window.__mv[i]); }, 0)`) as Promise<number>;
+      await press(0.5, "mousePressed");
+      drag(0.5, 1.5);
+      const first = await until(() => held.some(light), 8000, 20);
+      await sleep(600); // the drag goes on; the held request is still unanswered
+      await until(() => sent > 22, 8000, 20); // and has reached its end (a loaded machine sends the moves late)
+      const asked = held.slice();
+      check("a drag asks for a light picture while the pointer moves, and only one while that one is unanswered (not one per move)",
+        first && asked.length === 1 && light(asked[0]), { asked, restGapMs: Math.round(await restGap()), sent });
+      if (asked[0]) await go(asked[0]);
+      const next = await until(() => held.length > 1, 8000, 20);
+      const lightShown = await untilPage("light picture", `$("frame").naturalWidth > 0 && $("frame").naturalWidth < ${1080 * full}`);
+      check("  its answer is shown during the drag, and the next request asks for the newest time, not the one the first was asked for",
+        next && lightShown && light(held[1]) && Math.abs(held[1].t - 1.5) < 0.02, { held, width: await shownWidth() });
+      await sleep(400);
+      check("  the request it waits on is not cancelled by the moves after it: still one more asked", held.length === 2, { held, longestGapMs: Math.round(await restGap()) });
+      await stop();
+      await js(`document.removeEventListener("mousemove", window.__mvf, true); true`);
+      const beforeRelease = held.length;
+      await press(2.5, "mouseReleased");
+      const exact = await until(() => held.some((r, i) => i >= beforeRelease && !light(r)), 8000, 20), fin = held.find((r, i) => i >= beforeRelease && !light(r));
+      const tNow = await nowT();
+      check("the release asks for the full picture of exactly where the playhead stopped", exact && !!fin && Math.abs(fin.t - tNow) < 1e-3 && Math.abs(tNow - 2.5) < 0.02, { fin, tNow });
+      check("  the drag's requests say they are light (an interactive picture); the release's does not", !!fin && !fin.lightFlag && beforeRelease > 0 && held.slice(0, beforeRelease).every((r) => r.lightFlag), held);
+      if (fin) await go(fin);
+      const sharp = await untilPage("full picture", `$("frame").naturalWidth === ${1080 * full}`);
+      for (const r of held.slice(1)) if (r !== fin) await go(r); // the light reply still on its way is answered last
+      await sleep(500);
+      check("  and a light reply answered after it does not replace it", sharp && (await shownWidth()) === 1080 * full, { width: await shownWidth(), held });
+
+      // a new revision while a light request is on its way: the release asks for the new revision's full picture; a reply of the old one never replaces it
+      held.length = 0;
+      await press(2.5, "mousePressed");
+      drag(2.5, 1);
+      await until(() => held.some(light), 8000, 20);
+      const rev0 = load().revision;
+      await applyLatest(dir, [{ op: "add_marker", t: 4.5, label: "scrub" }]);
+      await untilPage("revision during the drag", atRev(rev0 + 1));
+      await stop();
+      await press(1, "mouseReleased");
+      // (the new revision asks for its own exact picture when it lands; the release's is the one at 1 s)
+      const atRelease = (r: { t: number; scale: number; rev: number }) => r.rev > rev0 && !light(r) && Math.abs(r.t - 1) < 0.02;
+      const asked2 = await until(() => held.some(atRelease), 8000, 20), fin2 = held.find(atRelease);
+      if (fin2) await go(fin2);
+      await untilPage("new revision's picture", `$("frame").naturalWidth === ${1080 * full}`);
+      for (const r of held) if (r !== fin2) await go(r);
+      await sleep(500);
+      check("a revision that lands during a drag gets its own full picture at the release; the reply asked at the old revision does not replace it",
+        asked2 && (await shownWidth()) === 1080 * full, { held, width: await shownWidth() });
+
+      // a drag past the end: the release asks for the last frame, which the server answers
+      held.length = 0;
+      await press(total - 1, "mousePressed");
+      drag(total - 1, total + 1);
+      await until(() => held.some(light), 8000, 20);
+      await stop();
+      await js(`$("vstat").textContent = ""`);
+      await press(total + 1, "mouseReleased");
+      await until(() => held.some((r) => !light(r)), 8000, 20);
+      await page("Fetch.disable");
+      for (const r of held) await go(r);
+      const end = held.find((r) => !light(r));
+      check("a drag past the end asks for the last frame, and it is shown", !!end && Math.abs(end.t - (total - 1 / fps)) < 1e-3
+        && await untilPage("end picture", `$("vstat").textContent.indexOf("ms/frame") > 0 && $("frame").naturalWidth === ${1080 * full}`), { end, vstat: await js(`$("vstat").textContent`) });
+    } finally {
+      moving = false; await mover;
+      await page("Fetch.disable").catch(() => {});
+      for (const r of held) await go(r);
+      ws!.removeEventListener("message", listen);
+    }
+    await applyLatest(dir, [{ op: "clear_markers", match: "scrub" }]); // the rows below count the markers
+    await untilPage("marker removed", atRev(load().revision));
+  }
 
   console.log("keyframes");
   await seekTo(1);
@@ -394,6 +540,29 @@ try {
   await seekTo(2.5);
   // the playhead's edge is where the page puts the time; the "x.xx s" text is that time rounded
   check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.left]`));
+  await untilPage("the seek picture answered and no request in flight", `window.__frameInflight === 0 && window.__frameDone.some(function (x) { return Math.abs(x - 2.5) < 6e-4; })`);
+  // a click with no move between press and release asks for one picture, the exact one of where it landed: no light drag picture first
+  await js(`(function(){ var f = window.fetch; window.__clickFrames = []; window.fetch = function (u) { if (String(u).indexOf("/api/frame?") === 0) window.__clickFrames.push(+new URL(String(u), location.href).searchParams.get("scale")); return f.apply(this, arguments); }; window.__unclick = function () { window.fetch = f; }; })()`);
+  await seekTo(1.5);
+  await untilPage("click picture asked", `window.__clickFrames.length > 0 && !$("frame").classList.contains("none")`);
+  await sleep(300);
+  const clickFrames = await js(`window.__clickFrames`) as number[];
+  await js(`window.__unclick()`);
+  if (clickFrames.length !== 1) await dumpTrace("click row " + JSON.stringify(clickFrames));
+  check("  a click (press and release, no move) asks for one picture, not a light one before the exact one", clickFrames.length === 1, clickFrames);
+  {
+    // Chrome sends a mousemove at the same spot when the page under a still pointer changes: that is no move, so still one picture
+    await js(`window.__clickFrames = []; (function(){ var f = window.fetch; window.fetch = function (u) { if (String(u).indexOf("/api/frame?") === 0) window.__clickFrames.push(+new URL(String(u), location.href).searchParams.get("t")); return f.apply(this, arguments); }; window.__unclick = function () { window.fetch = f; }; })(); true`);
+    const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left + 2 * ${zoomPps},y:r.top+r.height/2}})()`);
+    await page("Input.dispatchMouseEvent", { type: "mousePressed", x: rb.x, y: rb.y, button: "left", clickCount: 1 });
+    await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: rb.x, y: rb.y, button: "left" });
+    await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: rb.x, y: rb.y, button: "left", clickCount: 1 });
+    await untilPage("still click picture asked", `window.__clickFrames.length > 0`);
+    await sleep(300);
+    const still = await js(`window.__clickFrames`) as number[];
+    await js(`window.__unclick()`);
+    check("  a click with a pointer event that does not move (Chrome's after a layout change) asks for one picture, of where it landed", still.length === 1 && Math.abs(still[0] - await nowT()) < 1e-3, { still, t: await nowT() });
+  }
 
   // the Apply-ops box: real clicks on the button, batches from the textarea
   const opsBox = async (text: string) => {
@@ -630,6 +799,43 @@ try {
   await untilPage("held play playing", `$("play").textContent === "Stop"`, 120_000);
   await click("#play");
   await untilPage("held play stopped", `$("play").textContent === "Play" && !__off("view-output")`);
+
+  // one Play intent at a time: an answer for a Play that was stopped, or moved off by a seek, never starts the video or moves the playhead
+  await js(`(function(){ var f = window.fetch; window.__hold = []; window.__plays = []; window.fetch = function (u, o) { var self = this, a = arguments;
+    if (String(u) === "/api/render" && JSON.parse(o.body).play) { window.__plays.push(JSON.parse(o.body)); if (window.__holdPlays) return new Promise(function (ok) { window.__hold.push(function () { ok(f.apply(self, a)); }); }); }
+    return f.apply(this, arguments); }; window.__holdPlays = true; return true; })()`);
+  await seekTo(0.5);
+  await click("#play");
+  await untilPage("stale play held", `window.__hold.length === 1`);
+  await click("#play"); // Stop while it is being prepared
+  const stopped = await untilPage("stopped before the answer", `$("play").textContent === "Play"`);
+  await js(`window.__holdPlays = false; window.__hold.splice(0).forEach(function (go) { go(); })`);
+  await sleep(1500);
+  check("a Play stopped while it is prepared does not start when its answer comes", stopped && await js(`$("play").textContent === "Play" && $("video").style.display === "none" && $("video").paused`) && Math.abs(await nowT() - 0.5) < 0.02,
+    await js(`[$("play").textContent, $("video").style.display, $("time").textContent]`));
+  await js(`window.__holdPlays = true`);
+  await click("#play");
+  await untilPage("second play held", `window.__hold.length === 1`);
+  await seekTo(1.5);
+  await js(`window.__holdPlays = false; window.__hold.splice(0).forEach(function (go) { go(); })`);
+  await sleep(1500);
+  check("a seek while a Play is prepared ends that Play: the playhead stays where the seek put it", await js(`$("play").textContent === "Play" && $("video").style.display === "none"`) && Math.abs(await nowT() - 1.5) < 0.02,
+    await js(`[$("play").textContent, $("time").textContent]`));
+  // a new revision while a Play is prepared: the Play starts again at the new revision, from where it was asked
+  await js(`window.__holdPlays = true; window.__plays = []`);
+  await click("#play");
+  await untilPage("third play held", `window.__hold.length === 1`);
+  await applyLatest(dir, [{ op: "add_marker", t: 0.7, label: "intent" }]);
+  const again = await untilPage("play asked again", `window.__plays.length === 2`);
+  const asked = await js(`window.__plays`);
+  await js(`window.__holdPlays = false; window.__hold.splice(0).forEach(function (go) { go(); })`);
+  check("a new revision while a Play is prepared asks again from the same time; the old answer is dropped",
+    again && asked[0].start === asked[1].start && await untilPage("restarted play plays", `$("play").textContent === "Stop"`, 120_000), asked);
+  await click("#play");
+  await untilPage("intent play stopped", `$("play").textContent === "Play"`);
+  await applyLatest(dir, [{ op: "clear_markers", match: "intent" }]);
+  await untilPage("intent marker gone", atRev(load().revision));
+  await js(`window.__holdPlays = false`);
   await applyLatest(dir, [{ op: "add_marker", t: 0.5 }]);
   await untilPage("marker seen", `${atRev(load().revision)} && !__off("undo")`);
   const rev0 = load().revision;
@@ -639,6 +845,12 @@ try {
   await SPACE();
   check("after that click, Space plays", await untilPage("play started", `$("play").textContent !== "Play" || $("video").style.display !== "none"`), await js(`[document.activeElement.id, $("play").textContent]`));
   check("  the play draft starts the video", await untilPage("playing", `$("play").textContent === "Stop"`, 120_000), await js(`[$("play").textContent, $("msg").textContent]`));
+  check("  and says its loudness is not the export's", await js(`!!$("vlevel") && $("vlevel").textContent === ${JSON.stringify(t("previewLevel"))}`), await js(`$("vlevel") && $("vlevel").textContent`));
+  // the stream running dry (the render behind the video) is said while it lasts, and goes when frames come again; nothing else changes
+  await js(`$("video").dispatchEvent(new Event("waiting"))`);
+  const starvedShown = await untilPage("starved", `!!$("vbuf") && $("vbuf").textContent === ${JSON.stringify(t("previewStarved"))} && $("play").textContent === "Stop"`);
+  await js(`$("video").dispatchEvent(new Event("playing"))`);
+  check("  a stall says the preview is waiting for the render, until the video plays again", starvedShown && await untilPage("unstarved", `!$("vbuf") && $("play").textContent === "Stop"`), await js(`[$("vbuf") && $("vbuf").textContent, $("play").textContent]`));
   await SPACE();
   check("  and Space stops it", await untilPage("stopped", `$("video").style.display === "none" && $("play").textContent === "Play"`), await js(`[$("video").style.display, $("play").textContent]`));
   // a stop right after the play started: play() is interrupted. The hook installed with the others pauses the video the moment play() is called (a real Play, a real draft).
@@ -703,6 +915,27 @@ try {
   check("with no clip focused, Alt/Cmd/Ctrl+Right stays the browser's: not cancelled, the playhead stays", onPage.every(([, cancelled]) => !cancelled) && Math.abs(await nowT() - 1) < 1e-3, [onPage, await js(`$("time").textContent`)]);
   await press("ArrowRight", "ArrowRight", 39);
   check("with no clip focused, Right still steps the playhead by a frame, and the page cancels the key (the browser does not also scroll the timeline)", Math.abs(await nowT() - (1 + 1 / 30)) < 1e-3 && await js(`window.freeArrows`) === 0, await js(`[$("time").textContent, window.freeArrows]`));
+
+  // a playhead-only change (frame steps, a ruler seek) redraws the playhead and the time, not the clips: nothing in the lanes is touched
+  await js(`(function(){ window.__laneRecs = []; if (window.__lo) window.__lo.disconnect(); window.__lo = new MutationObserver(function (l) { l.forEach(function (r) { var c = r.target.closest ? r.target.closest(".clip") : r.target.parentElement && r.target.parentElement.closest(".clip");
+    window.__laneRecs.push({ clip: c ? c.dataset.id : null, type: r.type, attr: r.attributeName }); }); }); window.__lo.observe($("lanes"), { subtree: true, attributes: true, childList: true, characterData: true }); return 1; })()`);
+  const tBefore = await nowT();
+  for (let i = 0; i < 5; i++) await press("ArrowRight", "ArrowRight", 39);
+  await seekTo(1.5);
+  await sleep(300);
+  const phRecs = await js(`window.__laneRecs.splice(0)`);
+  check("a playhead-only change (frame steps, a ruler seek) leaves the lanes untouched", phRecs.length === 0 && Math.abs(await nowT() - 1.5) < 0.02 && tBefore !== 1.5, phRecs.slice(0, 8));
+  // selecting a clip changes the two clips it concerns (the one that was selected and the new one), not the others
+  const before = await js(`[].map.call(document.querySelectorAll("#lanes .clip.sel"), function (n) { return n.dataset.id; })`) as string[];
+  const pickId = await js(`[].map.call(document.querySelectorAll("#lanes .clip"), function (n) { return n.dataset.id; })`) as string[];
+  const target = pickId.find((id) => !before.includes(id))!;
+  await clickClip(target);
+  await untilPage("clip selected", `!!document.querySelector("#lanes .clip.sel") && document.querySelector("#lanes .clip.sel").dataset.id === ` + JSON.stringify(target));
+  await sleep(200);
+  const selRecs = await js(`window.__laneRecs.splice(0)`) as { clip: string | null; type: string; attr: string }[];
+  await js(`window.__lo.disconnect()`);
+  const concerned = new Set([...before, target]);
+  check("selecting a clip touches only the clip that was selected and the one that is now", selRecs.length > 0 && selRecs.every((r) => r.clip !== null && concerned.has(r.clip) && r.type === "attributes"), { concerned: [...concerned], recs: selRecs.slice(0, 12) });
   const revZ = load().revision;
   check("Tab reaches Contact sheet", await tabTo(`e.id === "sheet"`), await js(`document.activeElement.id`));
   await press("z", "KeyZ", 90, undefined, 2);
@@ -730,6 +963,57 @@ try {
       f.w === w && f.inner > f.shown && f.scrollW <= f.w && f.render <= f.w && f.side <= f.w, f);
   }
 
+  console.log("a long timeline draws what is near its view");
+  {
+    const long = join(media, "late.wav"); // silent for 100 s, then a tone: the drawn bars must sit at the times they show
+    ff("-f", "lavfi", "-i", "aevalsrc=if(gt(t\\,100)\\,0.9*sin(2*PI*440*t)\\,0):s=8000:d=200", long);
+    await applyLatest(dir, [
+      { op: "add_clip", track: "vz", type: "color", color: "red", id: "vz0", at: 30, duration: 1 },
+      { op: "add_clip", track: "vz", type: "color", color: "blue", id: "vz1", at: 90, duration: 1 },
+      { op: "add_track", id: "aw", kind: "audio" },
+      { op: "add_clip", track: "aw", src: long, id: "lw", at: 0, duration: 200 },
+    ]);
+    await js(`$("scroll").scrollLeft = 0`);
+    await untilPage("long timeline", `${atRev(load().revision)} && !!${node("lw")}`);
+    const pps = await js(zoomPps) as number, box = await js(`$("scroll").clientWidth`) as number;
+    const dom = await js(`({ clips: [].map.call(document.querySelectorAll("#lanes .clip"), function (n) { return n.dataset.id; }), ticks: document.querySelectorAll("#ruler .tick").length, inner: $("inner").offsetWidth })`);
+    check("a clip far right of the view is not drawn; the ruler draws ticks near the view only; the timeline keeps its whole width",
+      !dom.clips.includes("vz1") && dom.ticks < (3 * box) / pps + 4 && dom.inner > 200 * pps, { dom, pps, box });
+    await clickClip("vz0");
+    await untilPage("vz0 selected", `$("selinfo").textContent.indexOf("vz0 on ") === 0`);
+    const scrolledTo = await js(`$("scroll").scrollLeft`) as number;
+    check("  Tab reaches the selected clip, the tab stop", await tabTo(`e.dataset && e.dataset.id === "vz0"`, 240), await js(`document.activeElement.dataset.id`)); // every lane header adds its toggles before the clips
+    const between = load().tracks.flatMap((t: any) => t.clips).filter((c: any) => Number(c.start ?? 0) > 30 && Number(c.start ?? 0) < 90).length;
+    await press("ArrowRight", "ArrowRight", 39);
+    check("  Right walks to the next clip in time order though it was not drawn: it is drawn, focused and scrolled into view",
+      between === 0 && await untilPage("vz1 focused", `document.activeElement.dataset.id === "vz1" && (function(){ var r = document.activeElement.getBoundingClientRect(), s = $("scroll").getBoundingClientRect(); return r.left >= s.left && r.right <= s.right; })()`),
+      await js(`[document.activeElement.dataset.id, $("scroll").scrollLeft, ` + scrolledTo + `]`));
+    await press("ArrowLeft", "ArrowLeft", 37);
+    check("  and Left walks back to the selected one, drawn where it is", await untilPage("vz0 focused", `document.activeElement.dataset.id === "vz0"`), await js(`document.activeElement.dataset.id`));
+    // the waveform near 100 s: bars left of 100 s are silent, bars right of it loud, at the scroll that shows 100 s
+    await js(`document.activeElement.blur(); $("scroll").scrollLeft = 100 * ${pps} - 300`);
+    const at100 = await untilPage("wave near 100 s", `(function(){ var n = ${node("lw")}, s = n && n.querySelector(".wave"); if (!s) return false; var x0 = parseFloat(s.style.left || "0"); return x0 > 0 && x0 < 100 * ${pps} && x0 + s.width.baseVal.value > 100 * ${pps}; })()`);
+    const bars = await js(`(function(){ var n = ${node("lw")}, s = n.querySelector(".wave"), x0 = parseFloat(s.style.left || "0");
+      return { x0: x0, w: s.width.baseVal.value, clip: parseFloat(n.style.width), bars: s.querySelector("path").getAttribute("d").match(/M[^M]+/g).map(function (m) { var p = m.slice(1).split(/[ V]/).map(Number); return [x0 + p[0], p[2] - p[1]]; }) }; })()`);
+    const quiet = bars.bars.filter(([x]: number[]) => x < 100 * pps - 4), loud = bars.bars.filter(([x]: number[]) => x > 100 * pps + 4);
+    check("  an audio clip far wider than the view draws its bars around the view only, each at the time it shows",
+      at100 && bars.bars.length < bars.clip / 2 && bars.w < bars.clip && quiet.length > 10 && loud.length > 10 && quiet.every(([, h]: number[]) => h <= 1.01) && loud.every(([, h]: number[]) => h > 10),
+      { x0: bars.x0, w: bars.w, clip: bars.clip, n: bars.bars.length, quiet: quiet.slice(-3), loud: loud.slice(0, 3) });
+    const drawn = await js(`document.querySelectorAll("#lanes .clip").length`) as number;
+    check("  scrolled there, the far clip is drawn and the clips near 0 s are not", await untilPage("vz1 drawn", `!!${node("vz1")}`) && drawn < load().tracks.flatMap((t: any) => t.clips).length, drawn);
+    const loudFile = join(media, "loud.wav");
+    ff("-f", "lavfi", "-i", "aevalsrc=0.9*sin(2*PI*440*t):s=8000:d=200", loudFile);
+    const lwAsset = load().tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "lw").asset;
+    await applyLatest(dir, [{ op: "relink_asset", id: lwAsset, path: loudFile }]);
+    check("  after relink_asset the waveform is the new file's: the bars before 100 s are loud now",
+      await untilPage("relinked wave", `${atRev(load().revision)} && (function(){ var n = ${node("lw")}, s = n && n.querySelector(".wave"); if (!s) return false; var x0 = parseFloat(s.style.left || "0");
+        return s.querySelector("path").getAttribute("d").match(/M[^M]+/g).map(function (m) { var p = m.slice(1).split(/[ V]/).map(Number); return [x0 + p[0], p[2] - p[1]]; }).filter(function (b) { return b[0] < 100 * ${pps} - 4; }).every(function (b) { return b[1] > 10; }); })()`),
+      await js(`${node("lw")}.querySelector(".wave path").getAttribute("d").slice(0, 60)`));
+    await js(`$("scroll").scrollLeft = 0`);
+    await applyLatest(dir, [{ op: "remove_track", id: "vz" }, { op: "remove_track", id: "aw" }]);
+    await untilPage("long timeline removed", atRev(load().revision));
+  }
+
   console.log("not_prepared");
   const fake = fakePath(join(tmp, "fake-uv")), holdFile = join(tmp, "helper-hold");
   // the helper starts only once `holdFile` is gone (a row creates it to look at the page while the helper has not reported a frame)
@@ -747,6 +1031,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   await applyLatest(dir, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 1, id: "rb1" }, { op: "remove_background", id: "rb1" }]);
   check("viewer shows not_prepared with its hint and a Prepare action", await untilPage("not_prepared", `$("vstat").textContent.indexOf("not prepared") >= 0 && $("vstat").textContent.indexOf("render_status") > 0 && $("prepare").style.display === ""`),
     await js(`[$("vstat").textContent, $("prepare") && $("prepare").style.display]`));
+  check("  the status line says the preview needs Prepare, with its own Prepare action", await untilPage("status needs prepare", `!!document.querySelector('#wstatus [data-state="needs-prepare"]') && !!$("st-prepare")`), await js(`$("wstatus").textContent`));
   await viewport(700); await js(`window.beforeReload = 1; location.reload()`);
   await untilPage("not prepared after a reload", `window.beforeReload === undefined && $("vstat").textContent.indexOf("not prepared") >= 0 && $("prepare").style.display === ""`);
   const np = await js(`(function(){
@@ -827,8 +1112,8 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       release();
       check("once the download has ended and the helper has not reported a frame, the button no longer reads Downloading", await untilPage("download text gone", `$("prepare").textContent.indexOf("Downloading") !== 0 && __off("prepare")`), await js(`$("prepare").textContent`));
       rmSync(holdFile, { force: true });
-      check("Confirm sends exactly one request with the flag, the model is fetched once from its pinned URL, and the prepare completes",
-        await untilPage("confirmed", `$("prepare").style.display === "none" && !$("consent").open`, 30_000) && JSON.stringify(await bodies()) === '[{},{},{},{"allow_download":true}]' && asked.join() === pinned.url, { bodies: await bodies(), asked });
+      check("Confirm sends exactly one request naming the model the dialog showed, the model is fetched once from its pinned URL, and the prepare completes",
+        await untilPage("confirmed", `$("prepare").style.display === "none" && !$("consent").open`, 30_000) && JSON.stringify(await bodies()) === '[{},{},{},{"allow_download":["u2net_human_seg"]}]' && asked.join() === pinned.url, { bodies: await bodies(), asked });
     } finally { release(); rmSync(holdFile, { force: true }); globalThis.fetch = realFetch; Object.assign(pin, pinned); }
   }
   // a timeline with no duration has no frame: the viewer asks the server for none. A second page, on a project with no clips, counts the /api/frame requests it makes.
@@ -863,6 +1148,106 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
       empty.server.closeAllConnections?.();
       await new Promise((ok) => empty.server.close(ok));
+    }
+  }
+  // The editorial findings of the Review tab: a page of its own on a project whose cut jumps from dark to light. A finding shows its confidence, basis and what the
+  // measure cannot tell, in both languages; its fix is one undo step at the reviewed revision; after another edit the button is disabled (stale), the list kept.
+  console.log("review, editorial findings");
+  {
+    const edDir = join(tmp, "editorial"), dark = join(media, "ed-dark.mp4"), light = join(media, "ed-light.mp4");
+    ff("-f", "lavfi", "-i", "color=c=0x303030:size=320x180:rate=30:duration=3", "-pix_fmt", "yuv420p", dark);
+    ff("-f", "lavfi", "-i", "color=c=0xe0e0e0:size=320x180:rate=30:duration=3", "-pix_fmt", "yuv420p", light);
+    api.create(edDir, { preset: "square" });
+    await applyLatest(edDir, [{ op: "import_media", path: dark, id: "dk" }, { op: "import_media", path: light, id: "lt" }]);
+    await applyLatest(edDir, [{ op: "add_clip", track: "main", asset: "dk", in: 0, duration: 2, id: "e1" }, { op: "add_clip", track: "main", asset: "lt", in: 0, duration: 2, id: "e2" }]);
+    await api.moments.index(edDir);
+    const ed = await startUi(edDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (expr: string, ms = 20_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } return false; };
+    const row = `document.querySelector('#findings li[data-type="continuity_light"]')`, doc = () => JSON.parse(readFileSync(join(edDir, "project.json"), "utf8"));
+    const el = (id: string) => `document.getElementById("${id}")`;
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Page.navigate", { url: ed.url }, sid);
+      await onUntil(`${el("rev")}.textContent.indexOf("rev ") === 0 && !!${el("tab-review")}`);
+      await on(`${el("tab-review")}.click()`);
+      await onUntil(`!!${el("runreview")}`);
+      await on(`${el("runreview")}.click()`);
+      const found = await onUntil(`!!${row}`);
+      const text = (await on(`${row} && ${row}.textContent`)) as string;
+      check("an editorial finding shows its confidence, its measure and what the measure cannot tell", found && /confidence \d+%/.test(text) && /jump/.test(text) && /Cannot tell: /.test(text) && /Apply: update_clip e2 color\.exposure/.test(text), text);
+      await on(`document.querySelector('#lang [data-value="vi"]').click()`);
+      const vi = await onUntil(`!!${row} && /độ tin cậy \\d+%/.test(${row}.textContent) && ${row}.textContent.indexOf("Không phân biệt được: ") >= 0 && ${row}.textContent.indexOf("Áp dụng: ") >= 0`);
+      check("  in Vietnamese too", vi, await on(`${row} && ${row}.textContent`));
+      await on(`document.querySelector('#lang [data-value="en"]').click()`);
+      const rev0 = doc().revision;
+      await on(`${row}.querySelector(".findfix").click()`);
+      let applied = false;
+      for (let i = 0; i < 100 && !applied; i++) { await sleep(100); const tl = doc(); applied = tl.revision === rev0 + 1 && tl.tracks.flatMap((x: any) => x.clips).find((c: any) => c.id === "e2")?.color?.exposure < 0; }
+      check("  its fix applies as one revision with the exposure the finding named", applied, doc().revision);
+      await onUntil(`!!${el("rerunreview")}`);
+      await on(`${el("runreview")}.click()`);
+      const gone = await onUntil(`!!${el("reviewfor")} && !${el("rerunreview")} && !${row}`);
+      check("  the corrected cut reviews without it", gone, await on(`${el("reviewfor")}.textContent`));
+      await applyLatest(edDir, [{ op: "update_clip", id: "e2", set: { color: { exposure: 0 } } }]);
+      await onUntil(`!!${el("rerunreview")}`);
+      await on(`${el("runreview")}.click()`);
+      const again = await onUntil(`!!${row} && !${el("rerunreview")}`);
+      await applyLatest(edDir, [{ op: "add_marker", t: 0.1, label: "other" }]);
+      const stale = await onUntil(`!!${el("rerunreview")} && !!${row} && (function (n) { return n.disabled === true || n.getAttribute("aria-disabled") === "true"; })(${row}.querySelector(".findfix"))`);
+      check("  after another edit the list is kept and its fix is disabled until the review runs again", again && stale, await on(`[!!${row}, !!${el("rerunreview")}]`));
+    } finally {
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      ed.server.closeAllConnections?.();
+      await new Promise((ok) => ed.server.close(ok));
+    }
+  }
+  // Directions on the Templates rail: a page of its own on a project with shots and a title. Clicking a direction is one apply_direction (one revision, the same clip ids),
+  // its name and description are shown in both languages, and one undo restores the cut.
+  console.log("directions");
+  {
+    const dDir = join(tmp, "directions"), src = join(media, "dir-a.mp4");
+    ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=8", "-pix_fmt", "yuv420p", src);
+    api.create(dDir, { preset: "square" });
+    await applyLatest(dDir, [{ op: "import_media", path: src, id: "da" }]);
+    await applyLatest(dDir, [{ op: "add_clip", track: "main", asset: "da", in: 0, duration: 3, id: "d1" }, { op: "add_clip", track: "main", asset: "da", in: 3, duration: 3, id: "d2" }, { op: "add_clip", track: "text", text: "Hello", attach_to: "d1", offset: 0.2, duration: 1, id: "dt" }]);
+    const ui2 = await startUi(dDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (expr: string, ms = 20_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } return false; };
+    const doc = () => JSON.parse(readFileSync(join(dDir, "project.json"), "utf8")), ids = (tl: any) => tl.tracks.flatMap((x: any) => x.clips).map((c: any) => c.id).join();
+    const el = (id: string) => `document.getElementById("${id}")`, card = (n: string) => `document.querySelector('[data-direction="${n}"]')`;
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Page.navigate", { url: ui2.url }, sid);
+      await onUntil(`${el("rev")}.textContent.indexOf("rev ") === 0 && !!${el("tab-templates")}`);
+      await on(`${el("tab-templates")}.click()`);
+      const shown = await onUntil(`!!${card("tender")} && !!${card("playful")} && !!${card("cinematic")}`);
+      const en = (await on(`${card("playful")}.textContent`)) as string;
+      check("the Templates rail lists the directions with their names and what they do", shown && /Playful/.test(en) && /quick cuts/.test(en), en);
+      await on(`document.querySelector('#lang [data-value="vi"]').click()`);
+      const vi = await onUntil(`/Vui nhộn/.test(${card("playful")}.textContent) && /cắt nhanh/.test(${card("playful")}.textContent)`);
+      check("  in Vietnamese too", vi, await on(`${card("playful")}.textContent`));
+      await on(`document.querySelector('#lang [data-value="en"]').click()`);
+      const rev0 = doc().revision, ids0 = ids(doc());
+      await on(`${card("playful")}.click()`);
+      let done = false;
+      for (let i = 0; i < 100 && !done; i++) { await sleep(100); const tl = doc(); done = tl.revision === rev0 + 1 && tl.tracks.find((x: any) => x.id === "main").clips.every((c: any) => c.color?.look === "vivid" && c.motion === "pulse"); }
+      check("clicking one is one revision that restyles the shots and keeps every clip id", done && ids(doc()) === ids0, [doc().revision, ids(doc())]);
+      const seen = await onUntil(`${el("rev")}.textContent.indexOf("rev " + ${doc().revision}) === 0 && !(${el("undo")}.disabled || ${el("undo")}.getAttribute("aria-disabled") === "true")`);
+      await on(`${el("undo")}.click()`);
+      let back = false;
+      for (let i = 0; i < 100 && !back; i++) { await sleep(100); const tl = doc(); back = tl.revision === rev0 + 2 && tl.tracks.find((x: any) => x.id === "main").clips.every((c: any) => !c.color && !c.motion); }
+      check("  and one undo takes the direction out", seen && back, [seen, doc().revision]);
+    } finally {
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      ui2.server.closeAllConnections?.();
+      await new Promise((ok) => ui2.server.close(ok));
     }
   }
   // The first picture goes first: until the viewer's first /api/frame has its answer, the page asks for no thumbnail (timeline strip or media pool); then they load,
@@ -900,7 +1285,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await cdp("Network.enable", {}, sid);
       await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] }, sid);
       await cdp("Page.navigate", { url: fu.url }, sid);
-      const shown = await onUntil(`document.querySelectorAll("#lanes .clip").length === 3 && document.querySelectorAll("#mlist .asset").length === 3`);
+      const shown = await onUntil(`[].map.call(document.querySelectorAll("#lanes .clip"), function (n) { return n.dataset.id; }).sort().join() === "fa,fp" && document.querySelectorAll("#mlist .asset").length === 3`); // far, 9600 px right of the view, is not drawn
       const frameHeld = await until(() => held.length > 0, 8000, 40);
       // a seek while that frame is on its way aborts it for a newer one: an aborted request is no answer, so the thumbnails still wait
       const rb = await on(`(function(){var r=document.getElementById("ruler").getBoundingClientRect();return {x:r.left+1*+document.getElementById("zoom").getAttribute("aria-valuenow"),y:r.top+r.height/2}})()`);
@@ -920,8 +1305,8 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
         && failing.every((u) => got.some((r) => r.url === u)), { loaded, got, vstat: await on(`document.getElementById("vstat").textContent`) });
       const still = await on(`[].map.call(document.querySelectorAll('[data-id="fp"] .clip-thumbs img'), function (i) { return new URL(i.src).searchParams.get("t"); }).join()`);
       check("  a still's strip asks for its one picture in every tile", still === "0.00,0.00", still);
-      const farTiles = await on(`document.querySelectorAll('[data-id="far"] .clip-thumbs img').length`);
-      check("  the strip of a clip far off screen is in the page but asks for no frame", farTiles > 0 && got.every((r) => !r.url.startsWith(`/api/thumb/${encodeURIComponent(farAsset)}?t=`) || r.url === pool), { farTiles, got: got.map((r) => r.url) });
+      const farTiles = await on(`document.querySelectorAll('[data-id="far"]').length`);
+      check("  a clip far off screen is not drawn and asks for no frame", farTiles === 0 && got.every((r) => !r.url.startsWith(`/api/thumb/${encodeURIComponent(farAsset)}?t=`) || r.url === pool), { farTiles, got: got.map((r) => r.url) });
     } finally {
       ws!.removeEventListener("message", listen);
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
@@ -943,8 +1328,38 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     const png = join(media, "imported.png");
     ff("-f", "lavfi", "-i", "color=c=orange:size=64x64", "-frames:v", "1", png);
     await js(`(function(){__set(document.querySelector("#mimport input"), ${JSON.stringify(png)}); document.querySelector("#mimport button").click();})()`);
-    check("Import with a path -> import_media of that file", await untilFile((tl) => Object.values(tl.assets).some((a: any) => a.path.endsWith("imported.png"))), Object.values(load().assets).map((a: any) => a.path));
+    check("Plan import with a path shows the plan: the file, ticked, and Import 1", await untilPage("plan", `!!document.querySelector('#plist .prow[data-name="imported.png"][data-status="new"] input:checked') && $("pimport").textContent === ${JSON.stringify(t("planImport", 1))}`)
+      && !Object.values(load().assets).some((a: any) => a.path.endsWith("imported.png")), await js(`$("mplan") && $("mplan").textContent`));
+    await click("#pimport");
+    check("  Import imports it as a job of the task center, and the plan row says imported", await untilFile((tl) => Object.values(tl.assets).some((a: any) => a.path.endsWith("imported.png")))
+      && await untilPage("row imported", `!!document.querySelector('#plist .prow[data-name="imported.png"][data-status="imported"]') && !!document.querySelector('#tasklist .task[data-kind="import"][data-status="done"]')`), await js(`$("mplan").textContent`));
     await untilPage("import seen", atRev(load().revision));
+    { // a folder: its files, with the ones already in the project and the ones AgentCut does not import named; unticking leaves a file out
+      const fold = join(tmp, "browser-folder");
+      mkdirSync(fold, { recursive: true });
+      copyFileSync(png, join(fold, "again.png"));
+      ff("-f", "lavfi", "-i", "color=c=green:size=64x64", "-frames:v", "1", join(fold, "one.png"));
+      ff("-f", "lavfi", "-i", "color=c=navy:size=64x64", "-frames:v", "1", join(fold, "two.png"));
+      writeFileSync(join(fold, "notes.txt"), "x");
+      const r0 = load().revision, n0 = Object.keys(load().assets).length;
+      await js(`(function(){__set(document.querySelector("#mimport input"), ${JSON.stringify(fold)}); document.querySelector("#mimport button").click();})()`);
+      check("a folder's plan lists each file: new ones ticked, a duplicate of an asset and a text file named with why", await untilPage("folder plan", `document.querySelectorAll("#plist .prow").length === 4
+        && !!document.querySelector('#plist .prow[data-name="again.png"][data-status="duplicate"]') && !!document.querySelector('#plist .prow[data-name="notes.txt"][data-status="unsupported"]')
+        && document.querySelectorAll("#plist .prow input:checked").length === 2`), await js(`$("mplan").textContent`));
+      await click('#plist .prow[data-name="two.png"] input');
+      await untilPage("one picked", `$("pimport").textContent === ${JSON.stringify(t("planImport", 1))}`);
+      await click("#pimport");
+      check("  Import brings in only the ticked file, in one revision", await untilFile((tl) => Object.keys(tl.assets).length === n0 + 1) && load().revision === r0 + 1
+        && Object.values(load().assets).some((a: any) => a.path.endsWith("one.png")) && !Object.values(load().assets).some((a: any) => a.path.endsWith("two.png"))
+        && await untilPage("skipped", `!!document.querySelector('#plist .prow[data-name="two.png"][data-status="skipped"]')`), await js(`$("mplan").textContent`));
+      await click("#pclose");
+      await untilPage("import 2 seen", `${atRev(load().revision)} && !$("mplan")`);
+    }
+    { // a Drive link: nothing is asked of the server until the person ticks the box that lets it read Google Drive
+      await js(`window.importBodies = []; (function(){ var f = window.fetch; window.fetch = function(u, o){ if (String(u).indexOf("/api/import") >= 0) window.importBodies.push(JSON.parse(o.body)); return f.apply(this, arguments); }; })()`);
+      await js(`(function(){__set(document.querySelector("#mdrive input[name=drive]"), "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND"); document.querySelector("#mdrive button").click();})()`);
+      check("a Drive link without the box ticked asks for the tick and sends nothing", await untilPage("drive tick", `$("msg").textContent === ${JSON.stringify(t("importNeedsNetwork"))}`) && await js(`window.importBodies.length === 0`), { msg: await js(`$("msg").textContent`), sent: await js(`window.importBodies`) });
+    }
     const before = Object.keys(load().assets).length;
     await js(`(async function(){
       var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();
@@ -987,6 +1402,93 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await untilPage("two listed", `${atRev(load().revision)} && !!$("tab-media")`);
       await click("#tab-media");
     }
+    // the import queue: a row per file with its bytes and state, the queue's count and bytes; a file already in the project waits for a choice;
+    // Cancel stops a file waiting or being sent (nothing lands, the scratch goes); a failed import retries without sending the file again; Resume sends the held ones
+    console.log("media import queue");
+    {
+      const scratch = () => (existsSync(join(dir, ".agentcut", "tmp")) ? readdirSync(join(dir, ".agentcut", "tmp")).filter((f) => f.startsWith("upload-")) : []);
+      const row = (n: string) => `document.querySelector('#qlist .qitem[data-name="${n}"]')`, stateOf = (n: string) => `(${row(n)} || {dataset:{}}).dataset.state`;
+      const paths = () => Object.values(load().assets).map((a: any) => String(a.path));
+      await js(`(function(){
+        window.__wav = function (name, n) { var b = new ArrayBuffer(44 + n), v = new DataView(b), s = function (o, x) { for (var i = 0; i < x.length; i++) v.setUint8(o + i, x.charCodeAt(i)); };
+          s(0, "RIFF"); v.setUint32(4, 36 + n, true); s(8, "WAVE"); s(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 48000, true);
+          v.setUint32(28, 96000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); s(36, "data"); v.setUint32(40, n, true); return new File([b], name, { type: "audio/wav" }); };
+        window.__drop = function (files) { var dt = new DataTransfer(); files.forEach(function (f) { dt.items.add(f); }); $("media").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true })); };
+      })()`);
+      // a file already in the project: same name, same size -> nothing sent until Import a copy, which lands beside it (never over it)
+      const revD = load().revision, droppedId = Object.entries(load().assets).find(([, a]: any) => /media[\\/]dropped\.jpg$/.test(a.path))![0];
+      await js(`(async function(){ var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(droppedId)})).then(function (r) { return r.blob(); }); __drop([new File([b], "dropped.jpg", { type: "image/jpeg" })]); })()`);
+      check("a dropped file already in the project (same name and size) is marked a duplicate, naming the asset, and nothing is sent", await untilPage("duplicate", `${stateOf("dropped.jpg")} === "duplicate" && ${row("dropped.jpg")}.textContent.indexOf(${JSON.stringify(droppedId)}) >= 0`)
+        && load().revision === revD && !existsSync(join(dir, "media", "dropped-1.jpg")), await js(`$("mqueue")?.textContent`));
+      await click('#qlist .qitem[data-name="dropped.jpg"] .qanyway');
+      check("  Import a copy copies it beside the first (dropped-1.jpg) and imports it as a new asset; the first file is untouched", await untilFile((tl) => tl.revision === revD + 1 && paths().some((p) => /media[\\/]dropped-1\.jpg$/.test(p)))
+        && existsSync(join(dir, "media", "dropped.jpg")) && await untilPage("copy done", `${stateOf("dropped.jpg")} === "done"`), { rev: load().revision, revD, paths: paths() });
+      await click("#qclear");
+      await untilPage("queue cleared", `!$("mqueue")`);
+      // three files sent slowly: the first shows its bytes, the second is cancelled while it waits, the third while it is being sent
+      await untilPage("current", atRev(load().revision));
+      const revQ = load().revision, SIZE = 1_000_000;
+      await page("Network.enable");
+      await page("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 500_000 });
+      try {
+        await js(`__drop([__wav("qa.wav", ${SIZE}), __wav("qb.wav", ${SIZE}), __wav("qc.wav", ${SIZE})])`);
+        check("a drop of three files lists each, the first being sent with its byte progress, the queue counting 0 of 3 and its bytes",
+          await untilPage("progress", `${stateOf("qa.wav")} === "uploading" && +${row("qa.wav")}.querySelector('[role="progressbar"]').getAttribute("aria-valuenow") > 0 && +${row("qa.wav")}.querySelector('[role="progressbar"]').getAttribute("aria-valuenow") < ${SIZE + 44}
+            && ${stateOf("qb.wav")} === "waiting" && ${stateOf("qc.wav")} === "waiting" && $("mqueue").textContent.indexOf(${JSON.stringify(t("qTitle", 0, 3))}) >= 0`, 10_000), await js(`$("mqueue")?.textContent`));
+        await click('#qlist .qitem[data-name="qb.wav"] .qcancel');
+        check("  Cancel on a waiting file drops it from the count", await untilPage("qb cancelled", `${stateOf("qb.wav")} === "cancelled" && $("mqueue").textContent.indexOf(${JSON.stringify(t("qTitle", 0, 2))}) >= 0`), await js(`$("mqueue")?.textContent`));
+        check("  the first is imported, then the third is sent", await untilPage("qc sending", `${stateOf("qa.wav")} === "done" && ${stateOf("qc.wav")} === "uploading" && +${row("qc.wav")}.querySelector('[role="progressbar"]').getAttribute("aria-valuenow") > 0`, 20_000),
+          await js(`$("mqueue")?.textContent`));
+        await click('#qlist .qitem[data-name="qc.wav"] .qcancel');
+        check("  Cancel while a file is being sent stops it: nothing lands in media/ and the server removes its scratch",
+          await untilPage("qc cancelled", `${stateOf("qc.wav")} === "cancelled"`) && await until(() => scratch().length === 0, 5000) && !existsSync(join(dir, "media", "qc.wav")) && !existsSync(join(dir, "media", "qb.wav")),
+          { scratch: scratch(), media: readdirSync(join(dir, "media")) });
+        check("  one import for the queue: qa.wav only", await untilFile((tl) => tl.revision === revQ + 1) && paths().some((p) => /media[\\/]qa\.wav$/.test(p)) && !paths().some((p) => /q[bc]\.wav$/.test(p)), { rev: load().revision, revQ, paths: paths() });
+      } finally { await page("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }); await page("Network.disable"); } // the rest of the run without the network domain, as before
+      await click("#qclear");
+      // a partial failure: the page is behind (its stream closed, an agent saved), so the first file's import is a conflict after its bytes landed. The file after it
+      // is held; Retry import (after Reload) imports the copy already in media/ without sending it again, and Resume sends the held one
+      await untilPage("current again", atRev(load().revision));
+      await js(`window.__es.forEach(function (e) { e.close(); })`);
+      await applyLatest(dir, [{ op: "add_marker", t: 0.5, label: "agent" }]);
+      const revP = load().revision;
+      await js(`__drop([__wav("qd.wav", 2000), __wav("qe.wav", 2000)])`);
+      check("an import refused as a conflict after its upload: the row is failed with Retry import, the next file held, its copy in media/ kept",
+        await untilPage("conflict row", `${stateOf("qd.wav")} === "failed" && !!${row("qd.wav")}.querySelector(".qretry") && ${row("qd.wav")}.querySelector(".qretry").textContent === ${JSON.stringify(t("qRetryImport"))} && ${stateOf("qe.wav")} === "held" && !!$("qresume")`)
+        && existsSync(join(dir, "media", "qd.wav")) && !existsSync(join(dir, "media", "qe.wav")) && load().revision === revP, await js(`[$("mqueue")?.textContent, $("msg").textContent]`));
+      await click("#st-reload");
+      await untilPage("reloaded", atRev(revP));
+      await click('#qlist .qitem[data-name="qd.wav"] .qretry');
+      check("  Retry import imports the copy already in media/: one asset, no second copy, the held file still held", await untilFile((tl) => tl.revision === revP + 1 && paths().some((p) => /media[\\/]qd\.wav$/.test(p)))
+        && !existsSync(join(dir, "media", "qd-1.wav")) && await untilPage("qd done", `${stateOf("qd.wav")} === "done" && ${stateOf("qe.wav")} === "held"`), { rev: load().revision, media: readdirSync(join(dir, "media")) });
+      await click("#qresume");
+      check("  Resume sends and imports the held file", await untilFile((tl) => tl.revision === revP + 2 && paths().some((p) => /media[\\/]qe\.wav$/.test(p))) && await untilPage("qe done", `${stateOf("qe.wav")} === "done" && $("mqueue").textContent.indexOf(${JSON.stringify(t("qTitle", 2, 2))}) >= 0`),
+        { rev: load().revision, q: await js(`$("mqueue")?.textContent`) });
+      await js(`location.reload()`);
+      await untilPage("following again", `${atRev(load().revision)} && !!$("tab-media")`);
+      await click("#tab-media");
+      // the type filter keeps the assets of one kind
+      await js(`$("mkind").querySelector('[data-value="audio"]').click()`);
+      const audio = Object.entries(load().assets).filter(([, a]: any) => a.kind === "audio").map(([id]) => id).sort().join();
+      check("the Audio filter lists exactly the audio assets", await untilPage("audio only", `[].map.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset; }).sort().join() === ${JSON.stringify(audio)}`), await names());
+      // Moments: Index measures the media as a task, a search lists source ranges with their frame, and Insert adds one as a clip
+      await js(`$("mkind").querySelector('[data-value="moments"]').click()`);
+      await untilPage("moments view", `!!$("mindex")`);
+      await click("#mindex");
+      check("Moments: Index runs as a task of the task center, then lists the media's moments", await untilPage("indexed", `!!document.querySelector('#tasklist .task[data-kind="moments"][data-status="done"]') && document.querySelectorAll("#mresults .moment").length > 0`, 120_000),
+        await js(`$("moments").textContent.slice(0, 300)`));
+      const vids = JSON.stringify(Object.entries(load().assets).filter(([, a]: any) => a.kind === "video").map(([id]) => id));
+      const first = await js(`(function(){ var m = [].filter.call(document.querySelectorAll("#mresults .moment"), function (n) { return ${vids}.indexOf(n.dataset.asset) >= 0; })[0]; m.setAttribute("data-pick", "1"); return { asset: m.dataset.asset, start: Number(m.dataset.start) }; })()`);
+      const nMain = load().tracks.find((t: any) => t.id === "main").clips.length;
+      await js(`document.querySelector('#mresults .moment[data-pick="1"] .minsert').click()`);
+      check("  Insert adds that range of the source to the timeline as one edit", await untilFile((tl) => tl.tracks.find((t: any) => t.id === "main")?.clips.length === nMain + 1
+        && tl.tracks.find((t: any) => t.id === "main").clips.at(-1).asset === first.asset && tl.tracks.find((t: any) => t.id === "main").clips.at(-1).in === first.start), first);
+      await js(`__set($("mquery"), "zzzz-nothing"); $("mfind").click()`);
+      check("  a search nothing matches says so and how matching works", await untilPage("none", `document.querySelectorAll("#mresults .moment").length === 0 && $("moments").textContent.indexOf(${JSON.stringify(t("momNoneHint"))}) >= 0`));
+      await js(`$("mkind").querySelector('[data-value="all"]').click()`);
+      await untilPage("all kinds", `document.querySelectorAll("#mlist .asset").length === ${Object.keys(load().assets).length}`);
+    }
+    await untilPage("the page shows the project as the Insert left it", atRev(load().revision)); // the drop below is stamped with the page's revision: a page still one behind gets a conflict
     await js(`(function(){
       var item = [].filter.call(document.querySelectorAll("#mlist .asset"), function (n) { return n.dataset.asset === ${JSON.stringify(jpgId)}; })[0], dt = new DataTransfer();
       item.dispatchEvent(new DragEvent("dragstart", { dataTransfer: dt, bubbles: true }));
@@ -995,7 +1497,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       lane.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: r.top + 5, bubbles: true, cancelable: true }));
     })()`);
     const onOverlay = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.find((c: any) => c.asset === jpgId);
-    check("an asset dragged onto a lane is added to that track at the drop time", await untilFile((tl) => !!onOverlay(tl) && Math.abs(Number(onOverlay(tl).start) - 1.5) < 0.02), load().tracks.find((t: any) => t.id === "overlay").clips);
+    check("an asset dragged onto a lane is added to that track at the drop time", await untilFile((tl) => !!onOverlay(tl) && Math.abs(Number(onOverlay(tl).start) - 1.5) < 0.02), [load().tracks.find((t: any) => t.id === "overlay").clips, await js(`$("msg").textContent`)]);
   }
   console.log("track headers and waveforms");
   {
@@ -1080,6 +1582,206 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await lang("vi"); await lang("en"); // a redraw: the page asks again
     check("  and in a browser that can, it offers View in editor", await untilPage("hevc playable", `!!$("view-output") && $("out").textContent.indexOf("does not support HEVC playback") < 0`),
       await js(`[!!$("view-output"), window.__hvcAsked]`));
+    // Portable copy: from the export dialog, a task that writes a new project folder in renders/ and shows its path
+    const pkgBefore = readdirSync(join(dir, "renders")).filter((n) => n.includes("-portable-"));
+    await click("#exportb");
+    await untilPage("export open for package", `$("export").open`);
+    await click("#epkg");
+    check("Portable copy in the export dialog runs as a task and shows the new folder in renders/", await untilPage("package done", `!$("export").open && !!document.querySelector('#tasklist .task[data-kind="package"][data-status="done"] .tfolder')`, 120_000)
+      && (() => { const made = readdirSync(join(dir, "renders")).filter((n) => n.includes("-portable-") && !pkgBefore.includes(n)); return made.length === 1 && existsSync(join(dir, "renders", made[0], "project.json")); })(),
+      await js(`[$("msg").textContent, document.querySelector('#tasklist') && $("tasklist").textContent.slice(0, 300)]`));
+  }
+  // The page's commands: one list (src/ui/actions.ts) behind the keys, the command palette (Cmd/Ctrl+K) and the shortcut list (?). J, K and L are the
+  // transport: L plays forwards (again: faster), J backwards (the still picture walked back, as a drag shows it), K stops. I and O mark the range Play
+  // and the export dialog use. A command that cannot run says why. A text field, a composition and an open dialog keep their keys.
+  console.log("commands and transport keys");
+  {
+    const lbl = (k: Parameters<typeof t>[0]) => JSON.stringify(t(k));
+    const off = (a: Parameters<typeof t>[0], why: Parameters<typeof t>[0]) => JSON.stringify(t("cmdOff", t(a), t(why)));
+    const key = (k: string, code: string, vk: number, mods = 0) => press(k, code, vk, k.length === 1 && !(mods & 6) ? k : undefined, mods);
+    const KEY = { i: ["i", "KeyI", 73], o: ["o", "KeyO", 79], j: ["j", "KeyJ", 74], k: ["k", "KeyK", 75], l: ["l", "KeyL", 76], s: ["s", "KeyS", 83], m: ["m", "KeyM", 77], f: ["f", "KeyF", 70] } as const;
+    const hit = (k: keyof typeof KEY) => { const [ch, code, vk] = KEY[k]; return key(ch, code, vk); };
+    const fps = load().settings.fps;
+    const stopped = `$("play").textContent === ${lbl("play")} && !$("vrate") && $("video").style.display === "none"`;
+    const opt = (id: string) => `document.querySelector('#palette [role=option] .cmd[data-id="${id}"]')`;
+    const palette = async (q: string, id: string) => {
+      await js(`document.activeElement.blur()`);
+      await key("k", "KeyK", 75, 2);
+      await untilPage("palette", `$("palette").open`);
+      await page("Input.insertText", { text: q });
+      return await untilPage(`${id} listed`, `!!${opt(id)}`) && (await press("ArrowDown", "ArrowDown", 40), untilPage(`${id} highlighted`, `document.activeElement.getAttribute("aria-activedescendant") === ${opt(id)}.closest("[role=option]").id`));
+    };
+    await applyLatest(dir, [{ op: "add_clip", track: "keys", type: "color", color: "red", id: "kc", at: 0, duration: 2 }]);
+    await untilPage("kc drawn", `${atRev(load().revision)} && !!${node("kc")}`);
+    await js(`$("scroll").scrollLeft = 0; document.activeElement.blur(); window.__rb = []; window.__ft = []; (function(){ var f = window.fetch; window.fetch = function (u, o) {
+      if (String(u) === "/api/render") window.__rb.push(JSON.parse(o.body)); if (String(u).indexOf("/api/frame?") === 0) window.__ft.push(+new URL(String(u), location.href).searchParams.get("t")); return f.apply(this, arguments); }; })()`);
+    // the shortcut list: ? opens it over a keyboard-focused button (? is not a button's key), Escape closes it and gives the focus back
+    await js(`$("tasksb").focus()`); // the Tab walk starts in the header, before the commands button
+    check("Tab reaches the commands button in the header", await tabTo(`e.id === "cmdb"`), await js(`document.activeElement.id`));
+    await key("?", "Slash", 191, 8);
+    check("? opens the keyboard shortcut list, grouped, each command with its key, each key named for assistive tech",
+      await untilPage("help open", `$("keyhelp").open && $("keyhelp").textContent.indexOf(${lbl("keysTitle")}) >= 0`)
+      && await js(`(function(){ var d = $("keyhelp"), k = d.querySelectorAll("dt [role=img]"); return k.length === 20 && [].every.call(k, function (x) { return !!x.getAttribute("aria-label"); })
+        && d.querySelectorAll("section h3").length === 5 && d.textContent.indexOf(${lbl("aReverse")}) >= 0 && d.textContent.indexOf(${lbl("aMarkIn")}) >= 0; })()`),
+      await js(`$("keyhelp").textContent.slice(0, 400)`));
+    await press("Escape", "Escape", 27);
+    check("  Escape closes it and the focus is back on the button", await untilPage("help closed", `!$("keyhelp").open && document.activeElement.id === "cmdb"`), await js(`document.activeElement.id`));
+    await lang("vi");
+    await untilPage("vi", `$("play").textContent === "Phát"`);
+    await js(`document.activeElement.blur()`);
+    await key("?", "Slash", 191, 8);
+    check("  in Vietnamese the list reads in Vietnamese", await untilPage("vi help", `$("keyhelp").open && $("keyhelp").textContent.indexOf("Phím tắt") >= 0 && $("keyhelp").textContent.indexOf("Phát lùi") >= 0`),
+      await js(`$("keyhelp").textContent.slice(0, 300)`));
+    await press("Escape", "Escape", 27);
+    await untilPage("vi help closed", `!$("keyhelp").open`);
+    // the palette: Ctrl+K (Cmd on a Mac) opens it with the query focused; a search finds a command by its name in the page's language; Enter runs it
+    await key("k", "KeyK", 75, 2);
+    check("Ctrl+K opens the command palette with its search field focused", await untilPage("palette", `$("palette").open && document.activeElement.getAttribute("role") === "combobox"`),
+      await js(`[$("palette").open, document.activeElement.outerHTML.slice(0, 120)]`));
+    await page("Input.insertText", { text: "phóng to" });
+    check("  a Vietnamese search finds Zoom in by its Vietnamese name, and lists only matching commands",
+      await untilPage("vi search", `!!${opt("zin")} && $("palette").querySelectorAll("[role=option]").length < 5`), await js(`$("palette").textContent.slice(0, 300)`));
+    await press("Escape", "Escape", 27);
+    await untilPage("palette closed", `!$("palette").open`);
+    await lang("en");
+    await untilPage("en", `$("play").textContent === "Play"`);
+    const pps0 = await js(zoomPps) as number, pps1 = Math.round(Math.min(400, pps0 * 1.5));
+    await palette("zoom in", "zin");
+    await ENTER();
+    check("  Down highlights the first match and Enter runs it: the palette closes and the timeline zooms in", await untilPage("zoomed", `!$("palette").open && ${zoomPps} === ${pps1}`),
+      await js(`[$("palette").open, ${zoomPps}, ${pps0}]`));
+    await key("-", "Minus", 189);
+    check("- zooms out", await untilPage("zoomed out", `!$("palette").open && ${zoomPps} === ${Math.round(pps1 / 1.5)}`), await js(zoomPps));
+    await key("=", "Equal", 187);
+    check("= (the + key) zooms in", await untilPage("zoomed in", `${zoomPps} > ${Math.round(pps1 / 1.5)}`), await js(zoomPps));
+    await key("Z", "KeyZ", 90, 8);
+    check("Shift+Z fits the whole timeline in view", await untilPage("fit", `$("scroll").scrollLeft === 0 && ${zoomPps} * parseFloat($("dur").textContent) <= $("scroll").clientWidth`),
+      await js(`[${zoomPps}, $("dur").textContent, $("scroll").clientWidth]`));
+    await zoomTo(100); // a whole number of px per second again: the rows read the time off the playhead's position
+    await palette("clear in", "clear");
+    check("  a command that cannot run now is listed with the reason", await js(`${opt("clear")}.dataset.off === "true" && ${opt("clear")}.textContent.indexOf(${lbl("offNoMarks")}) >= 0`), await js(`${opt("clear")}.textContent`));
+    await ENTER();
+    check("  and running it says why, and changes nothing", await untilPage("off said", `!$("palette").open && $("msg").className === "err" && $("msg").textContent === ${off("aClearMarks", "offNoMarks")}`),
+      await js(`$("msg").textContent`));
+    // I and O at their boundaries, then the range
+    await js(`document.activeElement.blur()`);
+    await seekTo(0);
+    await hit("o");
+    check("O at the very start is refused with the reason; no mark is set", await untilPage("out refused", `$("msg").textContent === ${off("aMarkOut", "offAtStart")} && !$("inout")`), await js(`$("msg").textContent`));
+    await seekTo(1);
+    await hit("i");
+    await seekTo(2);
+    await hit("o");
+    const range = await js(`$("inout") && [+$("inout").dataset.a, +$("inout").dataset.b]`) as number[] | null;
+    const [A, B] = range ?? [NaN, NaN];
+    check("I and O mark the range at the playhead, drawn over the ruler", Math.abs(A - 1) < 0.02 && Math.abs(B - 2) < 0.02 && await js(`$("msg").textContent.indexOf("Out at 00:02") === 0`), [range, await js(`$("msg").textContent`)]);
+    // Play with marks plays the range: from its in mark when the playhead is outside it
+    await seekTo(0.3);
+    await js(`window.__rb = []`);
+    await SPACE();
+    check("Space with a range plays the range: from the in mark (the playhead was before it) to the out mark",
+      await untilPage("range play asked", `window.__rb.length === 1`) && await js(`Math.abs(window.__rb[0].start - ${A}) < 1e-6 && Math.abs(window.__rb[0].end - ${B}) < 1e-6 && window.__rb[0].play === true`),
+      await js(`window.__rb`));
+    await hit("k");
+    check("  K stops it", await untilPage("k stopped", stopped), await js(`[$("play").textContent, !!$("vrate")]`));
+    // L plays forwards; L again is twice as fast, said on the viewer and given to the video; K stops it and the speed is 1x again
+    await js(`window.__rb = []`);
+    await hit("l");
+    await untilPage("l asked", `window.__rb.length === 1`);
+    await hit("l");
+    check("L plays forwards inside the range up to its out mark; L again doubles the speed and the viewer says so",
+      await untilPage("2x", `!!$("vrate") && $("vrate").textContent === ${JSON.stringify(t("rateFwd", 2))}`)
+      && await js(`window.__rb[0].start >= ${A} - 1e-6 && window.__rb[0].start < ${B} && Math.abs(window.__rb[0].end - ${B}) < 1e-6`),
+      await js(`[window.__rb, $("vrate") && $("vrate").textContent, $("play").textContent]`));
+    check("  the video plays at that speed", await untilPage("video 2x", `$("play").textContent === "Stop" && $("video").playbackRate === 2`, 120_000), await js(`[$("play").textContent, $("video").playbackRate]`));
+    await hit("k");
+    check("  K stops it, and the next Play is at 1x", await untilPage("k stopped", stopped) && await js(`!$("vrate")`), await js(`[$("play").textContent, $("video").playbackRate]`));
+    // J plays backwards from inside the range to its in mark: the playhead walks back, the viewer asks for the pictures on the way, then it stops at the mark
+    await js(`window.__ft = []`);
+    await seekTo(1.8);
+    // the click's own picture, asked on its release at the playhead's time (the request's t has 3 decimals): earlier requests may still be on their way
+    await untilPage("seek frame asked", `(function () { var t = (parseFloat($("ph").style.left) - parseFloat(getComputedStyle($("ruler")).marginLeft)) / ${zoomPps};
+      return Math.abs(t - 1.8) < 0.02 && window.__ft.some(function (x) { return Math.abs(x - t) < 6e-4; }); })()`);
+    // read and cleared in one step, so no request falls between; the playhead's time is the latest of them (the click's exact one may follow, at the same time)
+    const tJ = Math.max(await nowT(), ...(await js(`(function () { var a = window.__ft; window.__ft = []; return a; })()`) as number[]).filter((x) => Math.abs(x - 1.8) < 0.02));
+    await hit("j");
+    const samples: number[] = [];
+    for (let n = 0; n < 4; n++) { await sleep(120); samples.push(await nowT()); }
+    check("J plays backwards: the Play button reads Stop, the viewer says the speed, the playhead only moves back",
+      await js(`$("play").textContent === "Stop" && !!$("vrate") && $("vrate").textContent === ${JSON.stringify(t("rateBack", 1))}`) && samples[0] < tJ && samples.every((x, n) => n === 0 || x <= samples[n - 1]) && samples[3] > A,
+      { tJ, samples, rate: await js(`$("vrate") && $("vrate").textContent`) });
+    check("  it stops at the in mark and shows that frame", await untilPage("j stopped", stopped, 4000) && Math.abs(await nowT() - A) < 1e-3 && await untilPage("frame at in", `$("vstat").textContent.indexOf("ms/frame") > 0`),
+      { t: await nowT(), vstat: await js(`$("vstat").textContent`) });
+    const ft = await js(`window.__ft`) as number[];
+    check("  on the way the viewer asked for pictures going back in time, inside the range", ft.length >= 3 && ft.every((x) => x >= A - 1e-3 && x <= tJ + 1e-3) && ft[0] > ft[ft.length - 2], { ft, tJ, A });
+    await hit("j");
+    check("J at the in mark is refused with the reason, and nothing moves", await untilPage("j refused", `$("msg").textContent === ${off("aReverse", "offAtStart")}`) && await js(stopped) && Math.abs(await nowT() - A) < 1e-3,
+      await js(`$("msg").textContent`));
+    await seekTo(1.8);
+    await hit("j"); await hit("j");
+    check("J twice walks back twice as fast", await untilPage("j 2x", `!!$("vrate") && $("vrate").textContent === ${JSON.stringify(t("rateBack", 2))}`), await js(`$("vrate") && $("vrate").textContent`));
+    await SPACE();
+    check("  Space stops a backwards play too, the playhead on a frame", await untilPage("space stopped j", stopped) && Math.abs((await nowT()) * fps - Math.round((await nowT()) * fps)) < 1e-2, await nowT());
+    // the export dialog takes the range; with the marks cleared it is the whole timeline again
+    await click("#exportb");
+    check("Export… opened with a range set fills From and To with it", await untilPage("export range", `$("export").open && Math.abs(+$("efrom").value - ${A}) < 1e-6 && Math.abs(+$("eto").value - ${B}) < 1e-6`),
+      await js(`[$("efrom").value, $("eto").value]`));
+    await js(`window.__rb = []`);
+    await click("#ego");
+    check("  and the export renders that range: its request and the file's length", await untilPage("range exported", `!$("export").open && !!document.querySelector("#out a[download]") && !__off("render")`, 120_000)
+      && await js(`window.__rb.length === 1 && Math.abs(window.__rb[0].start - ${A}) < 1e-6 && Math.abs(window.__rb[0].end - ${B}) < 1e-6`)
+      && Math.abs(parseFloat(await js(`$("out").querySelector(".mut").textContent`)) - (B - A)) < 0.05,
+      await js(`[window.__rb, $("out").textContent.slice(0, 200)]`));
+    await palette("clear in", "clear");
+    await untilPage("clear runnable", `${opt("clear")}.dataset.off !== "true"`);
+    await ENTER();
+    check("Clear in and out from the palette removes the range", await untilPage("cleared", `!$("palette").open && !$("inout")`), await js(`$("msg").textContent`));
+    await click("#exportb");
+    check("  with the marks cleared, the dialog's range is the whole timeline again", await untilPage("export whole", `$("export").open && $("efrom").value === "" && $("eto").value === ""`), await js(`[$("efrom").value, $("eto").value]`));
+    await press("Escape", "Escape", 27);
+    await untilPage("export closed", `!$("export").open`);
+    // S splits the selected clip at the playhead, M adds a marker there; each is one undoable edit
+    await clickClip("kc");
+    await untilPage("kc selected", `$("selinfo").textContent.indexOf("kc on ") === 0`);
+    await seekTo(2.5);
+    const revS = load().revision, keysTrack = (tl: any) => tl.tracks.find((x: any) => x.id === "keys");
+    await hit("s");
+    check("S with the playhead outside the selected clip says so, and changes nothing", await untilPage("s refused", `$("msg").textContent === ${off("toolSplit", "offNotInside")}`) && load().revision === revS,
+      await js(`$("msg").textContent`));
+    await seekTo(0.5);
+    await hit("s");
+    check("S splits the clip clicked with the mouse at the playhead (a clicked clip keeps no letter keys)", await untilFile((tl) => tl.revision === revS + 1 && keysTrack(tl).clips.length === 2
+      && Math.abs(Number(keysTrack(tl).clips[1].start) - 0.5) < 0.02), keysTrack(load()));
+    await untilPage("split seen", atRev(load().revision));
+    const ours = (tl: any) => (tl.markers ?? []).filter((m: any) => Math.abs(m.t - 0.5) < 0.02 && m.label === "").length, mk0 = ours(load());
+    await hit("m");
+    check("M adds a marker at the playhead", await untilFile((tl) => tl.revision === revS + 2 && ours(tl) === mk0 + 1), load().markers);
+    await untilPage("marker seen", atRev(load().revision));
+    await key("z", "KeyZ", 90, 2);
+    check("  Ctrl+Z undoes it", await untilFile((tl) => tl.revision === revS + 3 && ours(tl) === mk0), { rev: load().revision, revS, markers: load().markers });
+    await untilPage("undo seen", atRev(load().revision));
+    // the keys stay out of text: a search field takes the letters, a composition is not a command; a keyboard-focused button keeps Space, not J
+    await js(`$("msearch").focus()`);
+    await hit("j");
+    check("in a text field J is typed, not run", await js(`$("msearch").value === "j" && ${stopped}`), await js(`[$("msearch").value, $("play").textContent]`));
+    await js(`__set($("msearch"), ""); $("msearch").blur()`);
+    const ime = await js(`(function(){ var e = new KeyboardEvent("keydown", { key: "l", isComposing: true, bubbles: true, cancelable: true }); document.body.dispatchEvent(e); return e.defaultPrevented; })()`);
+    await sleep(200);
+    check("a key that is part of a composition (IME) runs nothing", !ime && await js(`window.__rb.length === 1 && ${stopped}`), await js(`window.__rb.length`));
+    await seekTo(1.8);
+    check("Tab reaches Contact sheet", await tabTo(`e.id === "sheet"`), await js(`document.activeElement.id`));
+    await hit("j");
+    check("  on a keyboard-focused button J still plays backwards", await untilPage("j on button", `!!$("vrate") && document.activeElement.id === "sheet"`), await js(`[document.activeElement.id, $("vrate") && $("vrate").textContent]`));
+    await hit("k");
+    await untilPage("k stopped", stopped);
+    // F shows the viewer full screen, F again leaves it
+    await js(`document.activeElement.blur()`);
+    await hit("f");
+    check("F shows the viewer full screen", await untilPage("full", `document.fullscreenElement === $("stage")`), await js(`String(document.fullscreenElement && document.fullscreenElement.id)`));
+    await hit("f");
+    check("  and F again leaves full screen", await untilPage("unfull", `!document.fullscreenElement`));
+    await applyLatest(dir, [{ op: "remove_track", id: "keys" }]);
+    await untilPage("keys removed", atRev(load().revision));
   }
   console.log("review and history panels");
   {
@@ -1135,6 +1837,17 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await press("End", "End", 35);
     check("  End the last", await untilPage("rail end", `document.activeElement === document.querySelector("#rail [role=tab]:last-child")`), await js(`document.activeElement.id`));
     check("  the page is still drawn after the rail moved (no exception unmounted it)", await untilPage("still drawn", `!!$("zfit")`), consoleErrors.slice(-5));
+    // every tool's name is shown in full on the rail (a long one wraps, never cut off), in both languages
+    const railCut = `[].filter.call(document.querySelectorAll("#rail .rbtn span"), function (s) { var b = s.getBoundingClientRect(), r = $("rail").getBoundingClientRect(); return s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1 || b.left < r.left || b.right > r.right; }).map(function (s) { return s.textContent; })`;
+    const cutEn = await js(railCut) as string[];
+    const textTab = (label: string) => `$("tab-lib-text").querySelector("span").textContent === ${JSON.stringify(label)}`;
+    const shownEn = await untilPage("en rail", textTab(t("railText")));
+    await lang("vi");
+    const shownVi = await untilPage("vi rail", textTab("Văn bản"));
+    const cutVi = await js(railCut) as string[];
+    await lang("en");
+    const backEn = await untilPage("en rail again", textTab(t("railText")));
+    check("every rail label is shown in full, in English and Vietnamese", shownEn && shownVi && backEn && cutEn.length === 0 && cutVi.length === 0, { shownEn, shownVi, backEn, cutEn, cutVi });
     const ppsBefore = await js(zoomPps) as number;
     await js(`$("scroll").scrollLeft = 500`);
     await click("#zfit");
@@ -1151,15 +1864,483 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await applyLatest(dir, [{ op: "add_marker", t: 0.42, label: "p2" }]);
     await untilPage("markers seen", atRev(load().revision));
     await click("#tab-history");
-    check("the History tab lists the edits newest first, with their authors", await untilPage("history", `document.querySelectorAll("#hundo li").length >= 2 && document.querySelector("#hundo li button").textContent === "add_marker"`)
-      && await js(`document.querySelector("#hundo li .mut").textContent`) === "by test", await js(`$("history").textContent.slice(0, 200)`));
+    check("the History tab lists the edits newest first, with their authors", await untilPage("history", `document.querySelectorAll("#hundo > li").length >= 2 && document.querySelector("#hundo > li button.hu").textContent === "add_marker"`)
+      && await js(`document.querySelector("#hundo > li .mut").textContent`) === "by test", await js(`$("history").textContent.slice(0, 200)`));
     const revH = load().revision;
-    await js(`document.querySelectorAll("#hundo li button")[1].click()`);
+    await js(`document.querySelectorAll("#hundo > li button.hu")[1].click()`);
     check("  clicking the second newest undoes it and the newest in one step", await untilFile((tl) => tl.revision === revH + 2 && !(tl.markers ?? []).some((m: any) => m.label === "p1" || m.label === "p2")), load().markers);
-    await untilPage("redo listed", `${atRev(load().revision)} && document.querySelectorAll("#hredo li").length === 2`);
-    await js(`document.querySelectorAll("#hredo li button")[1].click()`);
+    await untilPage("redo listed", `${atRev(load().revision)} && document.querySelectorAll("#hredo > li").length === 2`);
+    await js(`document.querySelectorAll("#hredo > li button.hr")[1].click()`);
     check("  and the redo list brings both back", await untilFile((tl) => ["p1", "p2"].every((l) => (tl.markers ?? []).some((m: any) => m.label === l))), load().markers);
+    { // the History as the activity of everyone editing: an agent's edit beside a JSON draft, a removed clip, the comparison, the undo scope, the limit
+      const authorsText = (pairs: [number, string][]) => pairs.map(([n, a]) => t("nBy", n, a)).join(", ");
+      // on the top drawn track: the rows above left full-canvas colour clips over the text track at 1 s, and the comparison must show the clip
+      const topTrack = load().tracks.filter((tr: any) => tr.kind !== "audio" && !tr.hidden && !tr.locked && !tr.magnetic).at(-1).id;
+      await applyLatest(dir, [{ op: "add_clip", track: topTrack, type: "text", text: "Act B", at: 1, duration: 0.5, id: "actb" }], { author: "agent-x" });
+      await untilPage("actb seen", `${atRev(load().revision)} && !!${node("actb")}`);
+      await clickClip("actb");
+      await click("#itab-more");
+      await untilPage("actb json", `JSON.parse($("insp").value).id === "actb"`);
+      await js(`(function(){var c=JSON.parse($("insp").value); c.text="Mine"; $("insp").value=JSON.stringify(c,null,2);})()`);
+      await applyLatest(dir, [{ op: "update_clip", id: "actb", set: { opacity: 0.5 } }], { author: "agent-x" });
+      check("an agent's edit of the clip a JSON draft is open on keeps the draft and says the clip changed", await untilPage("drift", `${atRev(load().revision)} && !!$("inspdrift") && JSON.parse($("insp").value).text === "Mine"`),
+        await js(`[$("insp").value.slice(0, 80), !!$("inspdrift")]`));
+      await click("#applyc");
+      check("  Apply sends only the draft's own field: the agent's opacity stays", await untilFile((tl) => { const c = clipIn(tl, "actb"); return c?.text === "Mine" && c?.opacity === 0.5; }), clipIn(load(), "actb"));
+      await untilPage("drift gone", `!$("inspdrift")`);
+      await applyLatest(dir, [{ op: "remove_clip", id: "actb" }], { author: "agent-x" });
+      const revRm = load().revision;
+      await untilPage("rm seen", atRev(revRm));
+      await click("#tab-history");
+      const first = `document.querySelector("#hundo > li")`;
+      check("the newest entry names its author and the revision it changed", await untilPage("act top", `${first}.dataset.rev === "${revRm - 1}" && ${first}.querySelector(".arow .mut").textContent === ${JSON.stringify(t("by", "agent-x"))}`),
+        await js(`${first}.textContent`));
+      check("  the undo button of the third newest says it undoes three edits and whose they are (undo is sequential)",
+        await js(`document.querySelectorAll("#hundo > li button.hu")[2].title`) === t("undoScope", 3, authorsText([[2, "agent-x"], [1, "you"]])), await js(`document.querySelectorAll("#hundo > li button.hu")[2].title`));
+      await js(`${first}.querySelector(".aopen").click()`);
+      const removed = `${first}.querySelector('.achanges li[data-kind="removed"][data-id="actb"]')`;
+      check("  opened, it lists the removed clip with where it was", await untilPage("act removed", `!!${removed} && ${first}.querySelector(".aopen").getAttribute("aria-expanded") === "true"`, 15_000),
+        await js(`${first}.textContent.slice(0, 300)`));
+      const pics = await js(`(async function(){var im=[].slice.call(${first}.querySelectorAll(".acmp img")); await Promise.all(im.map(function(i){return i.decode().catch(function(){});}));
+        var b=await Promise.all(im.map(function(i){return fetch(i.src).then(function(r){return r.arrayBuffer();});}));
+        var same=b.length===2&&b[0].byteLength===b[1].byteLength&&new Uint8Array(b[0]).every(function(x,k){return x===new Uint8Array(b[1])[k];});
+        return {n:im.length, ok:im.every(function(i){return i.naturalWidth>0;}), same:same, src:im.map(function(i){return i.getAttribute("src");}), alt:im.map(function(i){return i.alt;})};})()`);
+      check("  and draws the picture before and after it at that time, each from its own revision, by the same renderer: they differ",
+        pics.n === 2 && pics.ok && !pics.same && pics.src[0].endsWith("revision=" + (revRm - 1)) && pics.src[1].endsWith("revision=" + revRm) && pics.alt[0] === t("actBefore", revRm - 1, "1.00"), { pics, topTrack });
+      await js(`${removed}.querySelector(".ajump").click()`);
+      check("  its jump puts the playhead where the removed clip was and marks the place on its track", await untilPage("jumped", `!!$("flash") && $("flash").dataset.kind === "removed" && $("flash").dataset.id === "actb"`)
+        && Math.abs(await nowT() - 1) < 0.02, [await nowT(), await js(`$("flash") && $("flash").outerHTML`)]);
+      const total = readdirSync(join(dir, ".agentcut", "history", "undo")).length, shown = Math.min(20, total);
+      check("  past the newest 20 the list says how many edits it does not show and the cap", total > 20
+        ? await js(`$("hlimit") && $("hlimit").textContent`) === t("histShown", shown, total, MAX_HISTORY) : !(await js(`!!$("hlimit")`)), { total, text: await js(`$("hlimit") && $("hlimit").textContent`) });
+      // the agent at work: the status line and the History say so while it runs
+      const bin = join(tmp, "act-chat-bin"), PATH = process.env.PATH;
+      fakeBin(bin, "claude", `await new Promise((r) => setTimeout(r, 1500));
+process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", session_id: "a1" }, { type: "result", subtype: "success", session_id: "a1", result: "ok" }].map((x) => JSON.stringify(x) + "\n").join(""))});`);
+      process.env.PATH = `${bin}${delimiter}${PATH}`;
+      try {
+        await js(`fetch("/api/chat", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({message:"tidy", cli:"claude", review:false})})`);
+        check("while the chat agent runs, the status line and the History say the agent is editing", await untilPage("agent busy", `!!document.querySelector('#wstatus [data-state="agent"]') && !!$("agentbusy")`, 5000),
+          await js(`$("wstatus").textContent`));
+        check("  and both stop saying it when it ends", await untilPage("agent done", `!document.querySelector('#wstatus [data-state="agent"]') && !$("agentbusy")`, 15_000), await js(`$("wstatus").textContent`));
+      } finally { process.env.PATH = PATH; }
+      // review -> seek -> fix -> export, from the History's links
+      await applyLatest(dir, [{ op: "add_clip", track: "text", text: "Bad", at: 2, duration: 0.5, id: "actr", opacity: 2 }], { author: "agent-x", allowInvalid: true });
+      const bad = await api.info(dir, "json");
+      check("an agent's invalid edit: the History's export link says export is blocked by its errors, and the review link that the last review is stale",
+        await untilPage("blocked", `${atRev(bad.revision)} && $("act-export").textContent === ${JSON.stringify(t("readyBlocked", bad.errors))} && $("act-review").textContent.indexOf(${JSON.stringify(t("revStale", 0).split("(")[0])}) === 0`),
+        await js(`[$("act-export").textContent, $("act-review").textContent]`));
+      await click("#act-export");
+      const issue = `document.querySelector('#issuelist li[data-level="error"]')`;
+      check("  the blocked link opens the review with the errors listed", await untilPage("issues", `!!$("review") && !!${issue} && ${issue}.textContent.indexOf("actr") >= 0`), await js(`$("review") && $("review").textContent.slice(0, 300)`));
+      await js(`${issue}.click()`);
+      check("  an error seeks to its clip and selects it", await untilPage("issue sel", `$("selinfo").textContent.indexOf("actr on ") === 0`) && Math.abs(await nowT() - 2) < 0.02, [await js(`$("selinfo").textContent`), await nowT()]);
+      check("  the stale review offers to run again on the current revision", await untilPage("rerun", `!!$("rerunreview") && $("rerunreview").textContent === ${JSON.stringify(t("rerunReview", bad.revision))}`), await js(`$("review").textContent.slice(0, 200)`));
+      await js(`(function(){var o=$("ops"); __set(o, JSON.stringify([{op:"update_clip",id:"actr",set:{opacity:1}}])); $("applyo").click();})()`);
+      await untilFile((tl) => clipIn(tl, "actr")?.opacity === 1);
+      const fixed = await api.info(dir, "json");
+      const ready = fixed.errors ? t("readyBlocked", fixed.errors) : fixed.warnings ? t("readyWarn", fixed.warnings) : t("readyOk");
+      await click("#rerunreview");
+      check("  fixed and reviewed again: the review is for the current revision and nothing offers a rerun", await untilPage("rerun done", `$("reviewfor").textContent.indexOf(${JSON.stringify(t("forRevision", fixed.revision))}) >= 0 && !$("rerunreview")`, 60_000),
+        await js(`$("reviewfor") && $("reviewfor").textContent`));
+      await click("#tab-history");
+      check("  and the History's export link reads ready and opens the export dialog", await untilPage("ready", `$("act-export").textContent === ${JSON.stringify(ready)}`) && (await click("#act-export"), await untilPage("export open", `$("export").open`)),
+        await js(`[$("act-export").textContent, !!($("export") && $("export").open)]`));
+      await press("Escape", "Escape", 27);
+      await untilPage("export closed", `!$("export").open`);
+      await applyLatest(dir, [{ op: "remove_clip", id: "actr" }]);
+      await untilPage("actr gone", atRev(load().revision));
+    }
     await click("#tab-media");
+  }
+  // The workspace: three dividers (drag, keys, double-click), panels shown or hidden, two focus modes, all kept in this browser only; and the status line
+  // in the header, which tells saving from saved, a refused (conflict) or failed write, a dropped stream and what the preview does, each with its way out.
+  console.log("workspace layout and status");
+  {
+    const W = (id: string) => `Math.round($(${JSON.stringify(id)}).getBoundingClientRect().width)`, H = (id: string) => `Math.round($(${JSON.stringify(id)}).getBoundingClientRect().height)`;
+    const state = `(document.querySelector("#wstatus [data-state]") || {}).dataset?.state`, stateIs = (s: string) => `!!document.querySelector('#wstatus [data-state="${s}"]')`;
+    const stored = `localStorage.getItem("agentcut.layout")`;
+    const centre = (id: string) => js(`(function(){var r=$(${JSON.stringify(id)}).getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+    const drag = async (id: string, dx: number, dy: number) => {
+      const c = await centre(id), m = (type: string, x: number, y: number) => page("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+      await m("mouseMoved", c.x, c.y); await m("mousePressed", c.x, c.y);
+      for (let i = 1; i <= 5; i++) await m("mouseMoved", c.x + dx * i / 5, c.y + dy * i / 5);
+      await m("mouseReleased", c.x + dx, c.y + dy);
+    };
+    await viewport(1440);
+    await js(`localStorage.removeItem("agentcut.layout"); location.reload()`);
+    await untilPage("fresh layout", `${atRev(load().revision)} && !!$("div-rw")`);
+    const fileBefore = readFileSync(join(dir, "project.json"), "utf8"), side0 = await js(W("side")), viewer0 = await js(W("viewer"));
+    await drag("div-rw", -100, 0);
+    const afterDrag = await js(`[${W("side")}, ${W("viewer")}, ${stored}]`);
+    check("dragging the inspector's divider 100 px left widens the inspector by 100 px and the viewer gives that room",
+      afterDrag[0] === side0 + 100 && afterDrag[1] === viewer0 - 100, { side0, viewer0, afterDrag });
+    check("  the arrangement is kept by this browser only: its storage has the width, project.json is unchanged",
+      JSON.parse(afterDrag[2] || "{}").rw === side0 + 100 && readFileSync(join(dir, "project.json"), "utf8") === fileBefore, afterDrag[2]);
+    const tl0 = await js(H("tl"));
+    await js(`$("div-th").focus()`);
+    await press("ArrowUp", "ArrowUp", 38);
+    await press("ArrowUp", "ArrowUp", 38, undefined, 8);
+    const keyed = await js(`[${H("tl")}, $("div-th").getAttribute("role"), +$("div-th").getAttribute("aria-valuenow"), $("div-th").getAttribute("aria-label"), document.activeElement === $("div-th")]`);
+    check("the timeline's divider is a named, focusable separator: Up grows the timeline 10 px, Shift+Up 50 px, and its value follows",
+      keyed[0] === tl0 + 60 && keyed[1] === "separator" && keyed[2] === keyed[0] && keyed[3] === t("resizeTimeline") && keyed[4], { tl0, keyed });
+    await SPACE(); await sleep(300);
+    check("  Space on the divider does not start playback", await js(`$("play").textContent === ${JSON.stringify(t("play"))} && $("video").style.display === "none"`), await js(`$("play").textContent`));
+    await press("Home", "Home", 36);
+    check("  Home takes it to its smallest height", await untilPage("home", `${H("tl")} === +$("div-th").getAttribute("aria-valuemin")`), await js(`[${H("tl")}, $("div-th").getAttribute("aria-valuemin")]`));
+    await press("ArrowUp", "ArrowUp", 38, undefined, 8);
+    const kept = await js(`[${W("side")}, ${H("tl")}]`);
+    await js(`location.reload()`);
+    await untilPage("reloaded layout", `${atRev(load().revision)} && !!$("div-rw")`);
+    check("a reload keeps the inspector's width and the timeline's height", await untilPage("kept", `${W("side")} === ${kept[0]} && ${H("tl")} === ${kept[1]}`), { kept, now: await js(`[${W("side")}, ${H("tl")}]`) });
+    await click("#div-rw", { count: 2 });
+    check("double-clicking the inspector's divider puts its width back to the default", await untilPage("dbl reset", `${W("side")} === ${side0}`), await js(W("side")));
+    await js(`$("div-lw").focus()`); await ENTER();
+    check("Enter on the tools divider hides the tools panel (the rail stays) and its button shows it hidden",
+      await untilPage("left hidden", `${W("left")} === 60 && $("lay-left").getAttribute("aria-pressed") === "false" && !$("lpanel").getBoundingClientRect().width`), await js(`[${W("left")}, $("lay-left").getAttribute("aria-pressed")]`));
+    await click("#tab-history");
+    check("  picking a tool on the rail shows the panel again", await untilPage("left back", `${W("left")} > 60 && $("lay-left").getAttribute("aria-pressed") === "true" && $("history").getBoundingClientRect().width > 0`), await js(W("left")));
+    await click("#tab-media");
+    await click("#lay-right");
+    check("the inspector's button hides the inspector and the viewer takes its room", await untilPage("right hidden", `!$("side").getBoundingClientRect().width && ${W("viewer")} > ${viewer0}`), await js(`[${W("side")}, ${W("viewer")}]`));
+    await click("#lay-right");
+    await untilPage("right back", `${W("side")} === ${side0}`);
+    await click("#focus-viewer");
+    check("viewer focus hides the tools panel, the inspector and the timeline's lanes; the stored layout is unchanged",
+      await untilPage("viewer focus", `$("app").dataset.focus === "viewer" && ${W("left")} === 60 && !$("side").getBoundingClientRect().width && !$("scroll").getBoundingClientRect().height && $("focus-viewer").getAttribute("aria-pressed") === "true"`)
+      && JSON.parse(await js(stored) || "{}").right !== false, await js(`[$("app").dataset.focus, ${W("left")}, ${W("side")}, ${stored}]`));
+    await js(`document.activeElement.blur()`);
+    await press("Escape", "Escape", 27);
+    check("  Escape leaves it and the panels come back", await untilPage("viewer focus off", `!$("app").dataset.focus && ${W("side")} === ${side0} && ${W("viewer")} === ${viewer0}`), await js(`[$("app").dataset.focus, ${W("side")}, ${W("viewer")}]`));
+    await click("#focus-tl");
+    check("timeline focus gives the timeline all the height but the viewer's 200 px", await untilPage("timeline focus", `$("app").dataset.focus === "timeline" && ${H("viewer")} >= 199 && ${H("viewer")} <= 202 && ${H("tl")} > ${kept[1]}`), await js(`[${H("viewer")}, ${H("tl")}]`));
+    await click("#focus-tl");
+    await untilPage("timeline focus off", `!$("app").dataset.focus`);
+    await click("#lay-reset");
+    check("Reset layout forgets this browser's arrangement and shows the defaults", await untilPage("layout reset", `${stored} === null && ${W("side")} === ${side0} && ${H("tl")} === ${tl0}`), await js(`[${stored}, ${W("side")}, ${H("tl")}]`));
+    // a layout stored in a wide window, opened in a small one: the viewer keeps 400 x 200 px, nothing leaves the window, and Reset layout is on screen
+    await js(`localStorage.setItem("agentcut.layout", JSON.stringify({ lw: 520, rw: 560, th: 900, left: true, right: true, tl: true }))`);
+    await viewport(800, 600); await js(`location.reload()`);
+    await untilPage("small window", `${atRev(load().revision)} && !!$("div-rw")`);
+    const small = await js(`(function(){var r=$("lay-reset").getBoundingClientRect(); return { viewer: ${W("viewer")}, viewerH: ${H("viewer")}, sw: document.documentElement.scrollWidth, iw: innerWidth, reset: r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0, tl: ${H("tl")} }})()`);
+    check("a large layout opened in an 800 x 600 window keeps the viewer at least 400 x 200 px inside the window, with Reset layout on screen",
+      small.viewer >= 400 && small.viewerH >= 199 && small.sw <= small.iw && small.reset && small.tl > 100, small);
+    await click("#lay-reset");
+    await untilPage("small reset", `${stored} === null`);
+    await viewport(1440);
+    await untilPage("wide again", `${W("side")} === ${side0}`);
+
+    // the status line
+    await untilPage("saved", `${atRev(load().revision)} && ${stateIs("saved")}`);
+    check("the status says Saved, and its title names the revision", await js(`$("wstatus").textContent.indexOf(${JSON.stringify(t("stSaved"))}) === 0 && document.querySelector('#wstatus [data-state="saved"]').title.indexOf("revision ${load().revision}") > 0`), await js(`$("wstatus").textContent`));
+    await lang("vi");
+    check("  in Vietnamese too", await untilPage("vi saved", `$("wstatus").textContent.indexOf("Đã lưu") === 0`), await js(`$("wstatus").textContent`));
+    await lang("en");
+    // an edit held on its way: the line says Saving until the server answers
+    await js(`(function(){ var f = window.fetch; window.__realFetch = f; window.__hold = new Promise(function (r) { window.__release = r; });
+      window.fetch = function (u, o) { if (String(u) === "/api/ops" && window.__hold) return window.__hold.then(function () { return f(u, o); }); return f.apply(this, arguments); }; })()`);
+    const revS = load().revision;
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 1.11, label: "held" }]));
+    check("while an edit is on its way the status says Saving", await untilPage("saving", stateIs("saving")), await js(state));
+    await js(`window.__release()`);
+    check("  and Saved once it is written", await untilPage("saved again", `${stateIs("saved")} && ${atRev(revS + 1)}`) && load().revision === revS + 1, await js(state));
+    await js(`window.fetch = window.__realFetch; window.__hold = null`);
+    await opsBox(JSON.stringify([{ op: "no_such_op" }]));
+    check("a refused edit says Not saved with a Details action", await untilPage("failed", `${stateIs("failed")} && !!$("st-details")`), await js(state));
+    await js(`$("msg").className = ""`);
+    await click("#st-details");
+    check("  Details shows the server's error", await untilPage("details", `$("msg").className === "err" && $("msg").textContent.indexOf("no_such_op") >= 0`), await js(`$("msg").textContent`));
+    // a stale page: its edit is a conflict, the line offers Reload, and Reload shows the project as it is
+    await js(`window.__es.forEach(function (e) { e.close(); })`);
+    const revC = load().revision;
+    await applyLatest(dir, [{ op: "add_marker", t: 1.22, label: "elsewhere" }]);
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 1.33, label: "stale" }]));
+    check("an edit from a stale page says Not saved: changed elsewhere, with Reload", await untilPage("conflict", `${stateIs("conflict")} && !!$("st-reload")`), await js(state));
+    check("  and nothing from the page was written", load().revision === revC + 1 && !(load().markers ?? []).some((m: any) => m.label === "stale"), load().markers);
+    await click("#st-reload");
+    check("  Reload shows the project as it is and the status is Saved again", await untilPage("reloaded state", `${atRev(revC + 1)} && ${stateIs("saved")}`), await js(`[$("rev").textContent, ${state}]`));
+    await js(`location.reload()`); // the stream closed above: a reload follows the project again
+    await untilPage("following again", `${atRev(load().revision)} && ${stateIs("saved")}`);
+    // the server drops the stream: the line says Reconnecting with a Reconnect action; an edit made meanwhile shows once it is back
+    ui.server.closeAllConnections();
+    check("a dropped event stream says Reconnecting, with Reconnect", await untilPage("reconnecting", `${stateIs("reconnecting")} && !!$("st-reconnect")`), await js(state));
+    await applyLatest(dir, [{ op: "add_marker", t: 1.44, label: "meanwhile" }]);
+    await js(`$("st-reconnect")?.click()`); // the browser may have reconnected by itself already: either way the page follows the project again
+    check("  Reconnect follows the project again: Saved, at the revision written meanwhile", await untilPage("reconnected", `${stateIs("saved")} && ${atRev(load().revision)}`, 10_000), await js(`[${state}, $("rev").textContent]`));
+    // a write with no answer may have been saved or not: the line says Not confirmed with Reload, never that nothing was saved, and the page reads the
+    // project again (here its stream is closed, so only that read can show the edit). Nothing is sent again by itself.
+    await js(`(function(){ var f = window.fetch; window.__realFetch = f; window.__opsSent = 0;
+      window.fetch = function (u, o) { if (String(u) === "/api/ops") { window.__opsSent++; return f.apply(this, arguments).then(function () { throw new TypeError("Failed to fetch"); }); } return f.apply(this, arguments); }; })()`);
+    await js(`window.__es.at(-1).close()`);
+    const revO = load().revision;
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 1.55, label: "answer lost" }]));
+    check("an edit saved whose answer was lost says Not confirmed with Reload (not that nothing was saved), and the page shows the revision it made, sent once",
+      await untilPage("unconfirmed write", `${stateIs("unconfirmed")} && !!$("st-reload") && $("msg").textContent.indexOf("may or may not have been saved") >= 0 && $("msg").textContent.indexOf("nothing was saved") < 0 && ${atRev(revO + 1)}`)
+      && load().revision === revO + 1 && await js(`window.__opsSent`) === 1, await js(`[${state}, $("msg").textContent, $("rev").textContent, window.__opsSent]`));
+    await js(`window.fetch = function (u, o) { if (String(u) === "/api/ops") return Promise.reject(new TypeError("Failed to fetch")); return window.__realFetch.apply(this, arguments); }`);
+    await opsBox(JSON.stringify([{ op: "add_marker", t: 1.6, label: "never sent" }]));
+    check("  one that never reached the server says the same, and the page still shows the project as saved", await untilPage("unsent write", `${stateIs("unconfirmed")} && ${atRev(revO + 1)}`) && load().revision === revO + 1,
+      await js(`[${state}, $("msg").textContent]`));
+    await js(`window.fetch = window.__realFetch`);
+    await click("#st-reload");
+    await untilPage("clean", stateIs("saved"));
+    await js(`location.reload()`); // the stream closed above: a reload follows the project again
+    await untilPage("following again", `${atRev(load().revision)} && ${stateIs("saved")}`);
+    await applyLatest(dir, [{ op: "clear_markers", match: "answer lost" }]);
+    await untilPage("marker gone", atRev(load().revision));
+    // the preview half of the line: a frame that takes long says Updating preview; a failed one says so with Retry, and Retry asks again
+    await js(`(function(){ var f = window.fetch; window.__realFetch = f; window.__hold = new Promise(function (r) { window.__release = r; });
+      window.fetch = function (u, o) { if (String(u).indexOf("/api/frame") === 0 && window.__hold) return window.__hold.then(function () { return f(u, o); }); return f.apply(this, arguments); }; })()`);
+    await seekTo(0.5);
+    check("a frame that has not come after 400 ms says Updating preview", await untilPage("preview busy", stateIs("preview")), await js(`$("wstatus").textContent`));
+    await js(`window.__release(); window.__hold = null`);
+    check("  and the line goes back to Saved alone once the picture is shown", await untilPage("preview idle", `!document.querySelector('#wstatus [data-state="preview"]') && document.querySelectorAll("#wstatus [data-state]").length === 1`), await js(`$("wstatus").textContent`));
+    await js(`window.fetch = function (u, o) { if (String(u).indexOf("/api/frame") === 0) return Promise.resolve(new Response(JSON.stringify({ ok: false, error: { code: "render_failed", message: "the frame could not be drawn" } }), { status: 500 })); return window.__realFetch.apply(this, arguments); }`);
+    await seekTo(0.7);
+    check("a frame the server could not draw says Preview failed, with Retry", await untilPage("preview failed", `${stateIs("preview-failed")} && !!$("st-retryPreview")`), await js(`$("wstatus").textContent`));
+    await js(`window.fetch = window.__realFetch`);
+    await click("#st-retryPreview");
+    check("  Retry asks again and the picture comes back", await untilPage("preview retried", `!document.querySelector('#wstatus [data-state="preview-failed"]') && !$("frame").classList.contains("none")`), await js(`$("wstatus").textContent`));
+    await applyLatest(dir, [{ op: "clear_markers" }]);
+    await untilPage("markers cleared", atRev(load().revision));
+  }
+  // The task center: this page's background jobs with progress, outcome and their controls. An export cancelled while its checks run keeps its file;
+  // a job another page started shows without a Cancel; a Play is left with Stop, never cancelled; after the stream comes back the page catches up.
+  console.log("task center");
+  {
+    const bin = join(tmp, "task-bin"), mark = join(tmp, "task-qa.mark"), R = join(dir, "renders"), files = () => (existsSync(R) ? readdirSync(R) : []);
+    fakeBin(bin, "ffmpeg", `${ARGS}if (args.join(" ").includes("freezedetect")) { fs.writeFileSync(${JSON.stringify(mark)}, ""); setTimeout(() => {}, 60000); }
+else ${passThrough(realBin("ffmpeg"))}`);
+    const was = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${was}`;
+    try {
+      const before = files();
+      await js(`(function(){ var f = window.fetch; window.__cancels = []; window.fetch = function (u, o) { if (String(u).slice(-7) === "/cancel") window.__cancels.push(String(u)); return f.apply(this, arguments); }; })()`);
+      await click("#render");
+      check("a quick render is a running task: the header counts it", await untilPage("task counted", `$("tasksb").textContent.indexOf(${JSON.stringify(t("tasksRunning", 1))}) >= 0`), await js(`$("tasksb").textContent`));
+      await click("#tasksb");
+      check("  the task center lists it as this page's export, with progress and Cancel", await untilPage("task row", `!!document.querySelector('#tasklist .task[data-kind="export"][data-status="running"] .tcancel') && !!document.querySelector('#tasklist .task[data-kind="export"] [role="progressbar"]')`),
+        await js(`$("taskpanel")?.outerHTML.slice(0, 600)`));
+      check("  its checks are under way (held)", await until(() => existsSync(mark), 60_000), files());
+      await click("#tasklist .tcancel");
+      check("cancel while the checks run: the export ends done, keeps its file, and the row says the checks were skipped",
+        await untilPage("cancel kept", `!!document.querySelector('#tasklist .task[data-kind="export"][data-status="done"] a.tfile') && document.querySelector('#tasklist .task[data-kind="export"] .tstate').textContent === ${JSON.stringify(t("taskDoneKept"))}`, 30_000)
+        && files().filter((f) => !before.includes(f) && f.endsWith(".mp4") && !f.includes(".part-")).length === 1 && !files().some((f) => f.includes(".part-")),
+        { files: files(), row: await js(`$("taskpanel")?.textContent`) });
+      check("  the viewer's output panel offers the same file, and the counter is back to Tasks", await js(`!!document.querySelector("#out a[download]") && $("tasksb").textContent.indexOf(${JSON.stringify(t("tasks"))}) >= 0 && $("tasksb").textContent.indexOf("(") < 0`));
+      // a late event for a task that ended changes nothing
+      const doneId = await js(`document.querySelector('#tasklist .task[data-kind="export"]').dataset.id`);
+      await js(`window.__es.at(-1).dispatchEvent(new MessageEvent("job", { data: JSON.stringify({ id: ${JSON.stringify(doneId)}, kind: "export", status: "running", progress: 0.3 }) }))`);
+      await sleep(200);
+      check("  a late running event for it leaves the row done", await js(`document.querySelector('#tasklist .task[data-id="${doneId}"]').dataset.status === "done" && !document.querySelector("#tasklist .tcancel")`));
+      // another page's export: shown while it runs, with no Cancel; it goes when it ends
+      rmSync(mark, { force: true });
+      const other = (await (await fetch(ui.url + "api/render", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ draft: true }) })).json()) as any;
+      check("an export another page started shows as another window's, with no Cancel or Retry", await untilPage("other row", `!!document.querySelector('#tasklist .task[data-id="${other.id}"][data-status="running"]') && !document.querySelector('#tasklist .task[data-id="${other.id}"] button.tcancel, #tasklist .task[data-id="${other.id}"] button.tretry')
+        && document.querySelector('#tasklist .task[data-id="${other.id}"]').textContent.indexOf(${JSON.stringify(t("taskOther"))}) >= 0`, 20_000), await js(`$("taskpanel")?.textContent`));
+      await until(() => existsSync(mark), 60_000);
+      // the stream drops while it runs and its end is sent to nobody here: after Reconnect the page catches up, and the ended job leaves the list
+      await js(`(function(){ var e = window.__es.at(-1); e.close(); e.dispatchEvent(new Event("error")); })()`);
+      await untilPage("offline", `!!$("st-reconnect")`);
+      const oc = (await (await fetch(ui.url + `api/jobs/${other.id}/cancel`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json()) as any;
+      check("  (the other page cancels it during its checks: done, file kept)", oc.status === "done" && existsSync(oc.result?.output ?? ""), oc);
+      await click("#st-reconnect");
+      check("  after Reconnect the page catches up: the other page's ended job is gone from the list, this page's done export stays",
+        await untilPage("caught up", `!document.querySelector('#tasklist .task[data-id="${other.id}"]') && !!document.querySelector('#tasklist .task[data-id="${doneId}"][data-status="done"]')`, 10_000), await js(`$("taskpanel")?.textContent`));
+      check("  this page sent one cancel, for its own export only", await js(`window.__cancels.length === 1 && window.__cancels[0].indexOf(${JSON.stringify(doneId)}) >= 0`), await js(`window.__cancels`));
+      if (!(await js(`$("taskpanel").checkVisibility()`))) await click("#tasksb"); // Reconnect, outside the panel, closed it
+      await click("#tasklist .task[data-id='" + doneId + "'] .tdismiss");
+      check("  Dismiss removes an ended task", await untilPage("dismissed", `!document.querySelector('#tasklist .task[data-id="${doneId}"]')`));
+    } finally { process.env.PATH = was; rmSync(mark, { force: true }); }
+    await press("Escape", "Escape", 27);
+    await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
+    // a Play is this page's task while it plays, offered Stop, never Cancel: Stop leaves it and sends no cancel
+    await js(`document.activeElement.blur(); window.__pauseAfterPlay = false`);
+    await click("#play");
+    await untilPage("playing", `$("play").textContent !== ${JSON.stringify(t("play"))}`, 30_000);
+    await click("#tasksb");
+    const playRow = await untilPage("play row", `!!document.querySelector('#tasklist .task[data-kind="play"] .tstop') && !document.querySelector('#tasklist .task[data-kind="play"] .tcancel')`, 30_000);
+    await click("#tasklist .tstop");
+    check("a Play shows as a task with Stop and no Cancel; Stop ends it here, leaves the list, and sends no cancel",
+      playRow && await untilPage("play left", `!document.querySelector('#tasklist .task[data-kind="play"]') && $("play").textContent === ${JSON.stringify(t("play"))}`) && await js(`window.__cancels.length === 1`),
+      await js(`[$("taskpanel")?.textContent, $("play").textContent, window.__cancels]`));
+    await press("Escape", "Escape", 27);
+    await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
+    // Storage in the task center: the sizes by owner, a preview of what Clean up removes, then the removal; the person's files stay
+    const stale = join(dir, "previews", "storage-old.jpg");
+    writeFileSync(stale, Buffer.alloc(30_000));
+    const mediaBefore = readdirSync(join(dir, "media")).length, rendersBefore = readdirSync(join(dir, "renders")).length;
+    await click("#tasksb");
+    const shown = await untilPage("storage shown", `!!$("sto-user") && !!$("sto-gen") && !!$("sto-preview") && !$("sto-preview").disabled`);
+    await click("#sto-preview");
+    const planned = await untilPage("storage plan", `!!$("sto-clean") && /\\d/.test($("sto-clean").textContent)`);
+    check("Storage in the task center shows the project's files by owner and previews what Clean up removes, removing nothing yet", shown && planned && existsSync(stale),
+      await js(`$("storage") && $("storage").textContent`));
+    await click("#sto-clean");
+    check("  Clean up removes the files AgentCut made that nothing uses now, says how much, and leaves media and exports", await untilPage("storage cleaned", `!!$("sto-preview") && $("msg").textContent.indexOf(${JSON.stringify(t("stoCleaned", 9, "").split("9")[0])}) === 0`)
+      && !existsSync(stale) && readdirSync(join(dir, "media")).length === mediaBefore && readdirSync(join(dir, "renders")).length === rendersBefore, await js(`[$("msg").textContent, $("storage").textContent]`));
+    await press("Escape", "Escape", 27);
+    await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
+  }
+  // Review regressions on a page of its own (a project and server of its own): a chat send in a review mode the page did not see is refused and the page
+  // shows the mode as it is (a late answer does not undo newer news); a prepare Retry asks for download consent again, also for a changed model; in and
+  // out marks past a shortened end; one export at a time whatever starts it; the jobs a reconnect catches up on are the ones waited on when it asked
+  console.log("review regressions");
+  {
+    const rrDir = join(tmp, "rr");
+    api.create(rrDir, { preset: "square" });
+    await applyLatest(rrDir, [{ op: "add_clip", track: "main", type: "color", color: "red", duration: 10, id: "long" }]);
+    const rr = await startUi(rrDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => { const r = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid); if (r.exceptionDetails) throw new Error(expr + ": " + (r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)); return r.result?.value; };
+    const onUntil = async (what: string, expr: string, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } console.log("    (timed out waiting for " + what + ")"); await dumpTrace("rr " + what, sid, rr.url); return false; };
+    const key = async (k: string, code: string, vk: number) => { for (const type of ["keyDown", "keyUp"]) await cdp("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: vk, ...(type === "keyDown" ? { text: k } : {}) }, sid); };
+    const rrLoad = () => JSON.parse(readFileSync(join(rrDir, "project.json"), "utf8"));
+    const rrAt = () => onUntil("rr revision", `$("rev").textContent.indexOf("rev ${rrLoad().revision} ") === 0`);
+    const post = (path: string, body: unknown) => fetch(rr.url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json() as any);
+    const bin = join(tmp, "rr-bin"), held = join(tmp, "rr-held"), runs = join(tmp, "rr-claude.runs"), PATH = process.env.PATH;
+    // a stand-in agent CLI that only counts its runs; ffmpeg waits while held exists, so a render (export or Play) keeps running
+    fakeBin(bin, "claude", `${ARGS}fs.appendFileSync(${JSON.stringify(runs)}, "run\n"); fs.readFileSync(0);`);
+    fakeBin(bin, "ffmpeg", `${ARGS}while (fs.existsSync(${JSON.stringify(held)})) await new Promise((r) => setTimeout(r, 50));
+${passThrough(realBin("ffmpeg"))}`);
+    process.env.PATH = `${bin}${delimiter}${PATH}`;
+    const realFetch = globalThis.fetch, asked: string[] = [];
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+      await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `(function () {
+        window.$ = function (id) { return document.getElementById(id); };
+        var ES = window.EventSource; window.__es = [];
+        window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); }); return e; };
+        var f = window.fetch; window.__renders = []; window.__plays = []; window.__preps = []; window.__hold = {};
+        window.fetch = function (u, o) {
+          var s = String(u);
+          if (s === "/api/render") { var b = JSON.parse(o.body); (b.play ? window.__plays : window.__renders).push(b); }
+          if (s === "/api/prepare") window.__preps.push(JSON.parse(o.body));
+          var r = f.apply(this, arguments), h = window.__hold[s];
+          return h ? r.then(function (res) { return h.then(function () { return res; }); }) : r;
+        };
+      })()` }, sid);
+      await cdp("Page.navigate", { url: rr.url }, sid);
+      await rrAt();
+
+      // A1: the page's stream is away while another page turns review on; its send names the mode it shows (off) and is refused, no run starts,
+      // and the panel shows review on. Then a late answer to its own toggle does not undo a newer change it heard of
+      await on(`$("tab-chat").click()`);
+      await onUntil("chat panel", `!!document.querySelector("#cform2 textarea") && !!$("creview")`);
+      await on(`window.__es.at(-1).close()`);
+      const turnedOn = await post("api/chat/review", { on: true });
+      await on(`(function(){var f=$("cform2"); var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set; s.call(f.elements.msg, "edit it"); f.elements.msg.dispatchEvent(new Event("input", { bubbles: true })); f.requestSubmit();})()`);
+      const resynced = await onUntil("mode resynced", `$("creview").checked && $("msg").textContent.indexOf("review mode is on now") >= 0`);
+      await sleep(400);
+      check("A1: a send from a page that missed a review-mode change is refused (conflict): no agent run starts, and the panel then shows the mode as it is",
+        turnedOn.review === true && resynced && !existsSync(runs) && (await (await fetch(rr.url + "api/chat")).json() as any).busy === false, { msg: await on(`$("msg").textContent`), checked: await on(`$("creview").checked`), ran: existsSync(runs) });
+      await on(`location.reload()`);
+      await onUntil("tab bar", `!!$("tab-chat")`); // the reloaded page opens on its default tab, not the one it had
+      await on(`$("tab-chat").click()`);
+      await onUntil("reloaded chat", `!!$("creview") && $("creview").checked`);
+      await on(`window.__hold["/api/chat/review"] = new Promise(function (r) { window.__releaseMode = r; }); true`); // a value, not the held promise: evaluate waits on a promise
+      await on(`$("creview").click()`); // off, its answer held
+      await sleep(300);
+      await post("api/chat/review", { on: true }); // another page turns it on again: this page hears it on its stream
+      await onUntil("newer mode heard", `$("creview").checked`);
+      await on(`window.__releaseMode(); window.__hold["/api/chat/review"] = null`);
+      await sleep(500);
+      const serverMode = (await (await fetch(rr.url + "api/chat")).json() as any).review;
+      check("  a toggle's answer that arrives after a newer change does not undo it: the panel shows what the server has (on)", serverMode === true && await on(`$("creview").checked`) === true,
+        { serverMode, checked: await on(`$("creview").checked`) });
+      await post("api/chat/review", { on: false });
+      await onUntil("review off", `!$("creview").checked`);
+
+      // A5: a prepare that failed after consent offers Retry, which asks again: the dialog opens with the model the project needs now (it changed), and nothing is fetched
+      globalThis.fetch = (async (u: any, init?: any) => { if (/^https:\/\//.test(String(u))) { asked.push(String(u)); return new Response("no", { status: 404 }); } return realFetch(u, init); }) as typeof fetch;
+      await applyLatest(rrDir, [{ op: "add_clip", track: "overlay", type: "color", color: "blue", duration: 1, id: "fg" }]);
+      await applyLatest(rrDir, [{ op: "add_clip", track: "overlay", src: join(media, "a.mp4"), duration: 1, id: "rbx", at: 2 }, { op: "remove_background", id: "rbx", model: "silueta" }]);
+      await rrAt();
+      await on(`$("prepare").style.display = ""; $("prepare").click()`);
+      await onUntil("consent", `$("consent").open && $("clist").textContent.indexOf("silueta") >= 0`);
+      await on(`$("cgo").click()`);
+      const failedDl = await onUntil("download failed", `$("msg").textContent.indexOf("model_download_failed") >= 0 || $("msg").textContent.indexOf("404") >= 0`, 20_000);
+      await applyLatest(rrDir, [{ op: "remove_background", id: "rbx", model: "isnet-general-use" }]);
+      await rrAt();
+      await on(`$("tasksb").click()`);
+      await onUntil("retry offered", `!!document.querySelector('#tasklist .task[data-kind="prepare"][data-status="failed"] .tretry')`);
+      await on(`document.querySelector('#tasklist .task[data-kind="prepare"] .tretry').click()`);
+      const askedAgain = await onUntil("consent again", `$("consent").open && $("clist").textContent.indexOf("isnet-general-use") >= 0`);
+      const stale = await post("api/prepare", { allow_download: ["silueta"] });
+      await sleep(800);
+      check("A5: Retry of a prepare that had download consent asks again (no flag sent), and the dialog names the model the project needs now; a stale consent fetches nothing",
+        failedDl && askedAgain && JSON.stringify(await on(`window.__preps`)) === '[{},{"allow_download":["silueta"]},{}]' && asked.length === 1 && /silueta/.test(asked[0]) && !!stale.id,
+        { preps: await on(`window.__preps`), asked, stale });
+      await on(`$("cno").click()`);
+      globalThis.fetch = realFetch;
+      await applyLatest(rrDir, [{ op: "remove_clip", id: "rbx" }, { op: "remove_clip", id: "fg" }]);
+      await rrAt();
+
+      // U4: In at 8, the timeline shortened to 5: the in mark goes; Play from the start asks for 0..5, and the export dialog has no range past the end
+      await on(`document.activeElement.blur(); $("scroll").scrollLeft = 0`);
+      const rb = await on(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:+$("zoom").getAttribute("aria-valuenow")}})()`);
+      const seek = async (s: number) => { for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: rb.x + s * rb.pps, y: rb.y, button: "left", clickCount: 1 }, sid); };
+      await seek(8);
+      await key("i", "KeyI", 73);
+      const marked = await onUntil("in at 8", `!!$("inout") && Math.abs(+$("inout").dataset.a - 8) < 0.05`);
+      await applyLatest(rrDir, [{ op: "trim_clip", id: "long", duration: 5 }]);
+      await rrAt();
+      await seek(0);
+      await on(`window.__plays = []; $("play").click()`);
+      const played = await onUntil("play asked", `window.__plays.length === 1`);
+      await on(`$("play").click()`);
+      await on(`$("exportb").click()`);
+      await onUntil("export dialog", `$("export").open`);
+      const fields = await on(`[$("efrom").value, $("eto").value]`);
+      check("U4: In at 8, then the timeline shortened to 5: the in mark goes, Play from the start asks for 0..5, the export dialog has no range past the end",
+        marked && played && await on(`!$("inout") && Math.abs(window.__plays[0].start) < 1e-6 && Math.abs(window.__plays[0].end - 5) < 1e-3`) && fields[0] === "" && fields[1] === "",
+        { plays: await on(`window.__plays`), fields, inout: await on(`$("inout") && $("inout").outerHTML`) });
+
+      // U3: one export at a time: while one runs, an export started from the History's link is refused with the reason
+      // (U4's Play, left unopened, is over first: held ffmpeg would keep it running into U1, which counts the running Plays)
+      await until(async () => !((await (await fetch(rr.url + "api/jobs")).json()) as any).jobs.some((j: any) => j.kind === "play" && j.status === "running"), 30_000, 100);
+      writeFileSync(held, "");
+      await on(`$("ego").click()`);
+      const running = await onUntil("export running", `window.__renders.length === 1 && !$("export").open`);
+      await on(`$("tab-history").click()`);
+      await onUntil("history", `!!$("act-export")`);
+      await on(`$("act-export").click()`);
+      const opened = await onUntil("dialog again", `$("export").open`);
+      await on(`$("ego").click()`);
+      await sleep(600);
+      const exports = (await (await fetch(rr.url + "api/jobs")).json() as any).jobs.filter((j: any) => j.kind === "export" && j.status === "running");
+      check("U3: an export started from the History's link while one runs is refused with the reason: one request, one export job",
+        running && opened && await on(`window.__renders.length`) === 1 && exports.length === 1 && await on(`$("msg").textContent`) === t("cmdOff", t("exportBtn"), t("offBusy")),
+        { renders: await on(`window.__renders`), exports: exports.length, msg: await on(`$("msg").textContent`) });
+
+      // U1: the stream drops and comes back; the job list it asks for answers late, after this page started a Play: that Play is not declared lost
+      await on(`window.__hold["/api/jobs"] = new Promise(function (r) { window.__releaseJobs = r; }); var e = window.__es.at(-1); e.close(); e.dispatchEvent(new Event("error")); true`);
+      await onUntil("offline", `!!$("st-reconnect")`);
+      const n0 = await on(`window.__es.length`);
+      await on(`$("st-reconnect").click()`);
+      await onUntil("reconnected", `window.__es.length > ${n0} && window.__es.at(-1).readyState === 1`);
+      await sleep(300); // the list was asked for (held in the page)
+      await seek(1); // from 1 s: U4 already rendered 0..5 at this revision, and a cached Play is done at once (nothing to wait on, nothing to lose)
+      await on(`window.__plays = []; $("play").click()`);
+      await onUntil("play started", `window.__plays.length === 1 && $("play").textContent !== "Play"`, 10_000);
+      await sleep(500);
+      const playing = ((await (await fetch(rr.url + "api/jobs")).json()) as any).jobs.filter((j: any) => j.kind === "play" && j.status === "running").length;
+      await on(`window.__releaseJobs(); window.__hold["/api/jobs"] = null`);
+      await sleep(800);
+      check("U1: a Play this page started after its catch-up asked for the job list is not declared lost when the older list arrives without it",
+        playing === 1 && !(await on(`$("msg").textContent`)).includes(t("jobLost")) && await on(`$("play").textContent !== "Play"`),
+        { playing, plays: await on(`window.__plays`), msg: await on(`$("msg").textContent`), play: await on(`$("play").textContent`) });
+      await on(`$("play").click()`);
+    } finally {
+      globalThis.fetch = realFetch;
+      rmSync(held, { force: true }); process.env.PATH = PATH;
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      rr.server.closeAllConnections?.();
+      await new Promise((ok) => rr.server.close(ok));
+    }
   }
   // The dashboard (`agentcut ui` on a folder of projects): cards for the projects; a click opens that project's editor in the same tab
   console.log("dashboard");
@@ -1202,6 +2383,324 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       const log = `[].map.call($("clog").children, function (n) { return n.className + ":" + n.textContent; }).join("|")`;
       check("a chat message shows as sent, then the agent's text, tool call and result, and the end; Send is back", await untilPage("chat done", `${log}.indexOf("Done.") >= 0 && !__off("csend")`, 10_000)
         && /^cuser:what revision\?\|cbot:Looking\.\|ctool:→ project_info \{\}\|ctool:← rev 1\|cbot:It is at rev 1\.\|mut:Done\.$/.test(await js(log)), await js(`${log} + " / " + $("msg").textContent`));
+    // review mode: the stand-in agent drives the real locked MCP server it was given; its batch waits in the panel until the person answers
+    {
+      const lines2 = (o: object) => "process.stdout.write(JSON.stringify(" + JSON.stringify(o).replace(/"@([\w.]+)@"/g, "$1") + ") + '\\n');";
+      fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8");
+const cfg = JSON.parse(after("--mcp-config")).mcpServers.agentcut;
+const ch = (await import("node:child_process")).spawn(cfg.command, cfg.args, { env: { ...process.env, ...cfg.env }, stdio: ["pipe", "pipe", "inherit"] });
+let buf = "", n = 0; const waits = new Map();
+ch.stdout.on("data", (c) => { buf += c; for (let i; (i = buf.indexOf("\\n")) >= 0;) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); waits.get(m.id)?.(m); } catch { /* not a JSON-RPC line: the server logs nothing else there */ } } });
+const rpc = (method, params) => new Promise((ok) => { const id = ++n; waits.set(id, ok); ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n"); });
+await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "chat-agent", version: "1" } });
+ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\\n");
+const rev = JSON.parse((await rpc("tools/call", { name: "project_info", arguments: {} })).result.content[0].text).revision;
+const ops = /say/.test(msg) ? [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy" }] : [{ op: "add_marker", t: 1, label: "rv" }];
+const alternatives = [{ label: "marker A", ops: [{ op: "add_marker", t: 1, label: "rvA" }] }, { label: "dark background", ops: [{ op: "set_settings", background: "#202020" }] }];
+const tool = /options/.test(msg) ? "propose_alternatives" : "apply_ops", input = tool === "apply_ops" ? { revision: rev, ops } : { revision: rev, alternatives }, toolName = "mcp__agentcut__" + tool;
+${lines2({ type: "system", subtype: "init", session_id: "s2" })}
+${lines2({ type: "assistant", message: { content: [{ type: "tool_use", name: "@toolName@", input: "@input@" }] } })}
+const r = (await rpc("tools/call", { name: tool, arguments: input })).result;
+${lines2({ type: "user", message: { content: [{ type: "tool_result", is_error: "@r.isError@", content: "@r.content@" }] } })}
+${lines2({ type: "result", subtype: "success", session_id: "s2", result: "ok" })}
+ch.stdin.end(); await new Promise((ok) => ch.on("close", ok));`);
+      await js(`$("creview").click()`);
+      check("review mode is off by default and turns on from the panel (a labelled checkbox)", await untilPage("review on", `$("creview").checked`) && (await (await fetch(ui.url + "api/chat")).json() as any).review === true);
+      const ask = async (msg: string) => { await js(`(function(){var f=$("cform2"); __set(f.elements.msg, ${JSON.stringify(msg)}); f.requestSubmit();})()`); return untilPage("proposal shown", `!!$("cprop") && !__off("capprove")`, 30_000); };
+      const r0 = load().revision, m0 = (load().markers ?? []).length;
+      const shown = await ask("mark it");
+      check("an agent edit waits in the panel: who, how many ops on which revision, its validation and the change it makes, the ops as sent; the status line says it waits; nothing saved",
+        shown && /chat-agent/.test(await js(`$("cprop-title").textContent`)) && await js(`$("cprop").querySelectorAll(".achanges li").length >= 1`) && /add_marker/.test(await js(`$("cprop").querySelector("pre").textContent`))
+        && await js(`!!document.querySelector('#wstatus [data-state="agent-review"]')`) && !await js(`!!$("cprop-speech")`) && load().revision === r0,
+        { prop: await js(`$("cprop") ? $("cprop").textContent : "none"`), log: await js(`$("clog").textContent.slice(-400)`), errors: consoleErrors.slice(-3) });
+      await click("#creject");
+      check("  Reject: the panel says nothing changed, the agent's call fails as rejected, project.json is untouched",
+        await untilPage("rejected", `!$("cprop") && !!document.querySelector("#clog .creview.rejected") && /✗/.test($("clog").textContent) && !__off("csend")`, 20_000) && load().revision === r0, await js(`$("clog").textContent.slice(-300)`));
+      await ask("mark it again");
+      await click("#capprove");
+      check("  Approve: the batch applies once, by the agent, and the page shows the new revision",
+        await untilPage("approved", `!$("cprop") && !!document.querySelector("#clog .creview.approved") && !__off("csend")`, 20_000) && await untilFile((tl) => tl.revision === r0 + 1 && (tl.markers ?? []).length === m0 + 1)
+        && await untilPage("page at the new revision", atRev(r0 + 1)), { rev: load().revision, log: await js(`$("clog").textContent.slice(-300)`) });
+      const spoken = await ask("say hello");
+      check("  a voiceover in a waiting edit: the panel says its length is estimated and the real speech is made only on approval",
+        spoken && /estimated/.test(await js(`$("cprop-speech") ? $("cprop-speech").textContent : ""`)) && /add_voiceover/.test(await js(`$("cprop").querySelector("pre").textContent`)),
+        await js(`$("cprop") ? $("cprop").textContent : "none"`));
+      await click("#creject");
+      await untilPage("voiceover rejected", `!$("cprop") && !__off("csend")`, 20_000);
+      // the stream drops after the edit is shown: the answer's own reply settles the panel (no stuck Approve), and the page follows again after Reconnect
+      {
+        const r1 = load().revision;
+        await ask("mark it once more");
+        await js(`(function(){ var e = window.__es.at(-1); e.close(); e.dispatchEvent(new Event("error")); })(); true`);
+        await untilPage("offline", `!!$("st-reconnect")`);
+        await click("#capprove");
+        check("  with the event stream gone, an approval the server confirms clears the panel and says so; it is applied once",
+          await untilPage("settled without the stream", `!$("cprop") && $("msg").textContent.indexOf("revision ${r1 + 1}") >= 0`, 20_000) && await untilFile((tl) => tl.revision === r1 + 1),
+          { prop: await js(`!!$("cprop")`), msg: await js(`$("msg").textContent`), rev: load().revision });
+        const left = (await (await fetch(ui.url + "api/chat")).json() as any).proposal; // a row that failed leaves no edit waiting for the rows after it
+        if (left) await fetch(ui.url + "api/chat/reject", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: left.id }) });
+        await js(`$("st-reconnect").click(); true`);
+        await untilPage("reconnected", `window.__es.at(-1).readyState === 1 && ${atRev(load().revision)} && !__off("csend")`, 20_000);
+      }
+      // a late read of the chat does not undo newer news: edit A is answered elsewhere while the stream is away; this page's Approve is refused and it reads the chat
+      // again, the answer held back until edit B has been shown on the stream: B stays, A does not come back, and nothing is applied twice
+      {
+        const heldG: string[] = [];
+        const holdG = (m: MessageEvent) => { // only the reads of the chat: a message sent meanwhile (POST /api/chat) goes on
+          const msg = JSON.parse(String(m.data));
+          if (msg.sessionId !== sessionId || msg.method !== "Fetch.requestPaused") return;
+          if (msg.params.request.method === "GET") heldG.push(msg.params.requestId); else page("Fetch.continueRequest", { requestId: msg.params.requestId }).catch(() => {});
+        };
+        ws!.addEventListener("message", holdG);
+        try {
+          await ask("mark it, take A");
+          const a = await js(`$("cprop").dataset.id`);
+          await js(`(function(){ var e = window.__es.at(-1); e.close(); e.dispatchEvent(new Event("error")); })(); true`);
+          await untilPage("offline", `!!$("st-reconnect")`);
+          await fetch(ui.url + "api/chat/reject", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: a }) });
+          await page("Fetch.enable", { patterns: [{ urlPattern: "*/api/chat", requestStage: "Response" }] });
+          await click("#capprove");
+          await until(() => heldG.length > 0, 8000, 20);
+          await js(`$("st-reconnect").click(); true`);
+          await untilPage("reconnected, A gone", `window.__es.at(-1).readyState === 1 && !$("cprop")`, 20_000);
+          const r2 = load().revision;
+          await untilPage("send back", `!__off("csend")`, 20_000);
+          await js(`(function(){var f=$("cform2"); __set(f.elements.msg, "mark it, take B"); f.requestSubmit();})()`);
+          await untilPage("B shown", `!!$("cprop") && $("cprop").dataset.id !== ${JSON.stringify(a)}`, 30_000);
+          const b = await js(`$("cprop").dataset.id`);
+          await page("Fetch.disable");
+          for (const id of heldG.splice(0)) await page("Fetch.continueRequest", { requestId: id }).catch(() => {});
+          await sleep(600);
+          check("  a read of the chat taken before edit B was shown, arriving after it, leaves B waiting in the panel (A not back); nothing applied",
+            await js(`!!$("cprop") && $("cprop").dataset.id === ${JSON.stringify(b)} && !__off("capprove")`) && load().revision === r2, await js(`$("cprop") ? $("cprop").dataset.id : "none"`));
+          const left = (await (await fetch(ui.url + "api/chat")).json() as any).proposal; // B is answered here whether or not the panel shows it
+          if (left) await fetch(ui.url + "api/chat/reject", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: left.id }) });
+          await untilPage("B rejected", `!$("cprop") && !__off("csend")`, 20_000);
+        } finally {
+          await page("Fetch.disable").catch(() => {});
+          for (const id of heldG.splice(0)) await page("Fetch.continueRequest", { requestId: id }).catch(() => {});
+          ws!.removeEventListener("message", holdG);
+        }
+      }
+      // alternatives side by side, in both languages: each option's picture beside the project's, its change, and a choice before Apply
+      for (const L of ["vi", "en"] as const) {
+        await js(`$("lang").querySelector('[data-value="${L}"]').click()`);
+        await untilPage(L, `$("lang").querySelector('[aria-checked="true"]').dataset.value === "${L}"`);
+        const ra = load().revision, offered = await (async () => { await js(`(function(){var f=$("cform2"); __set(f.elements.msg, "give me options"); f.requestSubmit();})()`); return untilPage("alternatives shown", `!!$("cprop") && document.querySelectorAll("#cprop .calt").length === 2`, 30_000); })();
+        const pics = await untilPage("pictures", `[].every.call(document.querySelectorAll("#cprop .calt-pics img"), function (i) { return i.complete && i.naturalWidth > 0; }) && document.querySelectorAll("#cprop .calt-pics img").length === 4`, 20_000);
+        const title = await js(`$("cprop-title").textContent`), apply0 = await js(`$("capprove").textContent`);
+        check(`alternatives (${L}): two options with their label, pictures (now and after) and change; Apply waits for a choice; nothing saved`,
+          offered && pics && (L === "vi" ? /2 phương án/.test(title) && /Chọn một phương án/.test(apply0) : /2 alternatives/.test(title) && /Choose an option/.test(apply0))
+          && await js(`__off("capprove") && /dark background/.test($("cprop").textContent) && $("cprop").querySelectorAll(".achanges li").length >= 2`) && load().revision === ra,
+          { title, apply0, text: await js(`$("cprop") ? $("cprop").textContent.slice(0, 400) : "none"`) });
+        await shot(`alternatives-${L}`);
+        { // watch whole versions: reached and started with the keyboard, drawn by the server, played with sound; nothing is saved by looking
+          const undos = () => readdirSync(join(dir, ".agentcut", "history", "undo")).length, u0 = undos();
+          await js(`$("cwatch").querySelector('.cwatch-b[data-alt="1"]').focus()`);
+          await ENTER();
+          const played = await untilPage("version video", `!!$("cwatch-video") && $("cwatch-video").readyState >= 2 && $("cwatch-video").duration > 0`, 90_000);
+          const info = await js(`(document.querySelector('#cwatch .cwatch-info[data-alt="1"]') || {textContent: ""}).textContent`), label = await js(`$("cwatch-video") ? $("cwatch-video").getAttribute("aria-label") : ""`);
+          const heard = await js(`(function(){ var v = $("cwatch-video"); return !!v && v.muted === false && v.controls === true; })()`);
+          check(`watch a version (${L}): the option's whole cut is drawn from the keyboard, plays as a video with sound on and controls, with its length, sound, loudness and checks named; every button stays; nothing is saved`,
+            played && heard && (L === "vi" ? /có tiếng|không tiếng/.test(info) && /độ ồn/.test(info) && /Xem phương án 2/.test(label) : /with sound|no sound/.test(info) && /loudness/.test(info) && /Watch option 2/.test(label))
+            && await js(`document.querySelectorAll("#cwatch .cwatch-b").length === 3 && document.querySelectorAll("#cprop .calt").length === 2`) && load().revision === ra && undos() === u0, { info, label, heard, rev: load().revision, ra });
+          await js(`$("cwatch").querySelector('.cwatch-b[data-alt="-1"]').click()`);
+          check(`  the project as it is is a version too, drawn on its own and shown beside the option's`, await untilPage("now version", `!!document.querySelector('#cwatch .cwatch-info[data-alt="-1"]') && !!document.querySelector('#cwatch .cwatch-info[data-alt="1"]')`, 90_000));
+          await shot(`watch-${L}`);
+          { // the stream is away while a version is drawn and ends meanwhile: after Reconnect the page catches up, no version stays busy for ever
+            const jobs = async () => ((await (await fetch(ui.url + "api/jobs")).json()) as any).jobs as any[];
+            await js(`(function(){ var e = window.__es.at(-1); e.close(); e.dispatchEvent(new Event("error")); })(); true`);
+            await untilPage("offline", `!!$("st-reconnect")`);
+            await js(`__set($("cwatch-a"), "0.25"); true`);
+            await js(`$("cwatch").querySelector('.cwatch-b[data-alt="1"]').click()`);
+            check("  a version asked for while the stream is away shows as drawing", await untilPage("drawing", `/(Drawing|Đang dựng) \\d+%/.test($("cwatch").querySelector('.cwatch-b[data-alt="1"]').textContent)`), await js(`$("cwatch").textContent`));
+            await until(async () => !(await jobs()).some((j) => j.kind === "audition" && j.status === "running"), 90_000, 100);
+            await js(`$("st-reconnect").click(); true`);
+            check("  after Reconnect the version that ended meanwhile is shown (no version left drawing, its length is told)", await untilPage("caught up", `window.__es.at(-1).readyState === 1 && !/(Drawing|Đang dựng) \\d+%/.test($("cwatch").textContent) && !!document.querySelector('#cwatch .cwatch-info[data-alt="1"]')`, 30_000), await js(`$("cwatch").textContent`));
+            await js(`__set($("cwatch-a"), ""); true`);
+          }
+        }
+        if (L === "en") {
+          const end = parseFloat(await js(`$("dur").textContent`));
+          await js(`(function(){var i=$("calt-t"); if (i) __set(i, String(${end} + 1));})()`);
+          check("  compared at a time past a version's end: each side says it has no picture there (no stand-in frame); a time inside it puts the pictures back",
+            await untilPage("past the end", `document.querySelectorAll("#cprop .calt-pics img").length === 0 && document.querySelectorAll("#cprop .calt-none").length === 4 && /ends at/.test($("cprop").textContent)`)
+            && (await js(`__set($("calt-t"), "0.5"); true`), await untilPage("pictures again", `document.querySelectorAll("#cprop .calt-pics img").length === 4`)),
+            await js(`$("cprop") ? $("cprop").textContent.slice(0, 300) : "none"`));
+        }
+        if (L === "vi") {
+          await click("#creject");
+          check("  Từ chối tất cả (vi): nothing applied", await untilPage("rejected all", `!$("cprop") && !__off("csend")`, 20_000) && load().revision === ra);
+          continue;
+        }
+        await click('#cprop .calts > .caltpick:nth-child(2) input');
+        if (!await untilPage("picked", `!__off("capprove") && /Apply option 2/.test($("capprove").textContent)`))
+          console.log("    pick:", await js(`(function(){var n=document.querySelector('#cprop .calts > .caltpick:nth-child(2) input'); if(!n) return "gone"; var r=n.getBoundingClientRect(), e=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2); return [n.checked,n.disabled,r.top,e&&e.outerHTML.slice(0,100),$("capprove").textContent].join(" | ")})()`));
+        await click("#capprove");
+        check("  choosing option 2 applies only it, as one revision; the log names the option and says the others were dropped",
+          await untilPage("chosen", `!$("cprop") && /Option 2 \\(dark background\\) applied/.test($("clog").textContent) && !__off("csend")`, 20_000)
+          && await untilFile((tl) => tl.revision === ra + 1 && tl.settings.background === "#202020" && !(tl.markers ?? []).some((m: any) => m.label === "rvA")),
+          { rev: load().revision, bg: load().settings.background, log: await js(`$("clog").textContent.slice(-200)`) });
+        await applyLatest(dir, [{ op: "set_settings", background: "#000000" }]);
+      }
+      await js(`$("creview").click()`);
+      await untilPage("review off", `!$("creview").checked`);
+      await applyLatest(dir, [{ op: "clear_markers", match: "rv" }]);
+    }
+    // limits that stop holding: a protected clip and track removed by another editor; the panel says so and Send is refused until they are removed (fail closed)
+    {
+      await applyLatest(dir, [{ op: "add_track", id: "tmpT", kind: "video" }, { op: "add_clip", track: "tmpT", type: "color", color: "blue", duration: 1, at: 0, id: "tmpP" }]);
+      await untilPage("tmp clip", atRev(load().revision));
+      await clickClip("tmpP");
+      await js(`(function(){ var d = $("climits"); if (d && !d.open) d.querySelector("summary").click(); })()`);
+      await click("#cprotect");
+      await click("#ctrack-tmpT");
+      await untilPage("protected tmp", `!!document.querySelector('#climits .cchip[data-id="tmpP"]') && $("ctrack-tmpT").checked`);
+      const users = await js(`document.querySelectorAll("#clog .cuser").length`);
+      await applyLatest(dir, [{ op: "remove_track", id: "tmpT" }]);
+      await untilPage("removed", atRev(load().revision));
+      await js(`(function(){var f=$("cform2"); __set(f.elements.msg, "anything"); f.requestSubmit();})()`);
+      check("limits: a protected clip and track removed elsewhere are named as gone; Send is off and a submit is refused, nothing sent",
+        await untilPage("lost", `!!$("climits-lost") && /tmpP/.test($("climits-lost").textContent) && /tmpT/.test($("climits-lost").textContent) && __off("csend") && $("msg").textContent.indexOf("no longer hold") >= 0`)
+        && await js(`document.querySelectorAll("#clog .cuser").length`) === users, await js(`[$("climits").textContent.slice(0, 300), $("msg").textContent]`));
+      await click('#climits .cchip[data-id="tmpP"]');
+      if (await js(`!!$("ctrack-tmpT")`)) await click("#ctrack-tmpT");
+      check("  removing them clears the warning and Send is back", await untilPage("cleared", `!$("climits-lost") && !__off("csend") && !$("ctrack-tmpT")`), await js(`$("climits").textContent.slice(0, 300)`));
+    }
+    // pointing with the keyboard: Esc cancels; arrows move the box, Shift+arrows resize it, Enter picks it and the consent box is next
+    {
+      await untilPage("the page shows the project as it is", atRev(load().revision));
+      await click("#cpoint");
+      await untilPage("pointer focused", `document.activeElement === $("vpoint") && $("vpoint").getAttribute("aria-label") === ${JSON.stringify(t("pointKeys"))}`);
+      await press("Escape", "Escape", 27);
+      check("keyboard point: Esc cancels and focus goes back to Point", await untilPage("cancelled", `!$("vpoint") && !$("cpointed") && document.activeElement === $("cpoint")`));
+      await press("Tab", "Tab", 9); await press("Tab", "Tab", 9, undefined, 8); // Point reached with the keyboard, as a keyboard user does
+      await untilPage("Point focused", `document.activeElement === $("cpoint")`);
+      await ENTER();
+      await untilPage("pointer again", `document.activeElement === $("vpoint") && $("vpointhint").textContent === ${JSON.stringify(t("pointHint"))}`);
+      await press("ArrowRight", "ArrowRight", 39);
+      await press("ArrowDown", "ArrowDown", 40, undefined, 8);
+      await ENTER();
+      const kbox = await untilPage("picked by keys", `!$("vpoint") && !!$("vpointed") && !!(document.activeElement && document.activeElement.closest("#cpointed"))`)
+        && await js(`(function(){ var i = $("frame"), r = i.getBoundingClientRect(), w = ${load().settings.width}, h = ${load().settings.height}, k = Math.min(r.width / w, r.height / h), x = r.left + (r.width - w * k) / 2, y = r.top + (r.height - h * k) / 2, b = $("vpointed").getBoundingClientRect();
+          return [(b.left - x) / (w * k), (b.top - y) / (h * k), b.width / (w * k), b.height / (h * k)]; })()`) as number[];
+      check("  the arrows put the box at x 0.30, y 0.25, 0.50 x 0.55 of the picture; Enter picks it and focus moves to the sharing box",
+        Array.isArray(kbox) && [0.3, 0.25, 0.5, 0.55].every((v, i) => Math.abs(kbox[i] - v) < 0.01), { kbox, page: await js(`({ focus: document.activeElement && (document.activeElement.id || document.activeElement.tagName), hint: $("vpointhint") ? $("vpointhint").textContent : null, pointed: $("cpointed") ? $("cpointed").textContent : null, box: !!$("vpointed"), inside: !!(document.activeElement && document.activeElement.closest("#cpointed")), time: $("time").textContent, vstat: $("vstat").textContent })`) });
+      if (await js(`!!$("cunpoint")`)) await click("#cunpoint");
+    }
+    // the point names the picture on screen: while the exact frame of a new playhead time has not arrived, the pointer waits for it and picks nothing;
+    // once it shows, the point is that time's; a later seek hides the box (the picture under it is another frame)
+    {
+      const heldF: string[] = [];
+      const holdF = (m: MessageEvent) => { const msg = JSON.parse(String(m.data)); if (msg.sessionId === sessionId && msg.method === "Fetch.requestPaused") heldF.push(msg.params.requestId); };
+      ws!.addEventListener("message", holdF);
+      const rev = load().revision;
+      try {
+        await page("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] });
+        await seekTo(1.5);
+        await until(() => heldF.length > 0, 8000, 20);
+        await click("#cpoint");
+        await untilPage("pointer", `!!$("vpoint")`);
+        const box = await js(`(function(){ var r = $("frame").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+        await page("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x - 40, y: box.y - 40, button: "left", clickCount: 1 });
+        await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x + 40, y: box.y + 40, button: "left", clickCount: 1 });
+        check("point while the new time's frame is on its way: the pointer says it waits and a box picks nothing",
+          await js(`!!$("vpoint") && !$("cpointed") && $("vpointhint").textContent === ${JSON.stringify(t("pointWait"))}`), await js(`[$("vpointhint") ? $("vpointhint").textContent : "no hint", !!$("cpointed")]`));
+        await page("Fetch.disable");
+        for (const id of heldF.splice(0)) await page("Fetch.continueRequest", { requestId: id }).catch(() => {});
+        await untilPage("exact frame shown", `$("vpointhint").textContent === ${JSON.stringify(t("pointHint"))}`);
+        await page("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x - 40, y: box.y - 40, button: "left", clickCount: 1 });
+        await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x + 40, y: box.y + 40, button: "left", clickCount: 1 });
+        check("  once it shows, the point is that frame: time 1.5 at this revision, drawn on the picture",
+          await untilPage("pointed", `!!$("cpointed") && !!$("vpointed") && $("cpointed").textContent.indexOf(${JSON.stringify(t("pointed", 1.5, rev))}) >= 0`), await js(`$("cpointed") ? $("cpointed").textContent : "none"`));
+        await page("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] });
+        await seekTo(2.5);
+        check("  a seek away hides the box at once (the picture is no longer the pointed one), with the point kept for the message",
+          await untilPage("box hidden", `!$("vpointed") && !!$("cpointed")`), await js(`[!!$("vpointed"), !!$("cpointed")]`));
+      } finally {
+        await page("Fetch.disable").catch(() => {});
+        for (const id of heldF.splice(0)) await page("Fetch.continueRequest", { requestId: id }).catch(() => {});
+        ws!.removeEventListener("message", holdF);
+      }
+      if (await js(`!!$("cunpoint")`)) await click("#cunpoint");
+      await seekTo(0);
+    }
+    // a drag that starts on one picture names that picture only: a revision from elsewhere that arrives mid-drag (its frame still on the way, or shown by the release)
+    // picks nothing, and the box is drawn again on the picture now shown
+    {
+      const heldF: string[] = [];
+      const holdF = (m: MessageEvent) => { const msg = JSON.parse(String(m.data)); if (msg.sessionId === sessionId && msg.method === "Fetch.requestPaused") heldF.push(msg.params.requestId); };
+      ws!.addEventListener("message", holdF);
+      const free = async () => { for (const id of heldF.splice(0)) await page("Fetch.continueRequest", { requestId: id }).catch(() => {}); };
+      const hint = JSON.stringify(t("pointHint"));
+      try {
+        await click("#cpoint");
+        await untilPage("pointer on the exact picture", `!!$("vpoint") && $("vpointhint").textContent === ${hint}`);
+        const box = await js(`(function(){ var r = $("frame").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+        const down = () => page("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x - 40, y: box.y - 40, button: "left", clickCount: 1 });
+        const up = async () => { await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x + 40, y: box.y + 40, button: "left" }); await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x + 40, y: box.y + 40, button: "left", clickCount: 1 }); };
+        await page("Fetch.enable", { patterns: [{ urlPattern: "*/api/frame*" }] });
+        await down();
+        await applyLatest(dir, [{ op: "add_marker", t: 0.2, label: "middrag" }]);
+        await until(() => heldF.length > 0, 8000, 20);
+        await up();
+        check("point: a drag released while a newer revision's picture is still on its way picks nothing",
+          await js(`!$("cpointed") && !!$("vpoint") && $("vpointhint").textContent === ${JSON.stringify(t("pointWait"))}`), await js(`[!!$("cpointed"), $("vpointhint") && $("vpointhint").textContent]`));
+        await page("Fetch.disable"); await free();
+        await untilPage("the new picture shown", `${atRev(load().revision)} && $("vpointhint").textContent === ${hint}`);
+        await down();
+        await applyLatest(dir, [{ op: "add_marker", t: 0.3, label: "middrag" }]);
+        await untilPage("another picture shown mid-drag", `${atRev(load().revision)} && $("vpointhint").textContent === ${hint}`);
+        await sleep(200);
+        await up();
+        check("  a drag started on one picture and released on the next (shown meanwhile) picks nothing: the box is drawn again on the picture shown",
+          await js(`!$("cpointed") && !!$("vpoint")`), await js(`[!!$("cpointed"), !!$("vpoint")]`));
+        await press("Escape", "Escape", 27);
+      } finally {
+        await page("Fetch.disable").catch(() => {}); await free();
+        ws!.removeEventListener("message", holdF);
+      }
+      await applyLatest(dir, [{ op: "clear_markers", match: "middrag" }]);
+      await untilPage("markers cleared", atRev(load().revision));
+      if (await js(`!!$("cunpoint")`)) await click("#cunpoint");
+    }
+    // limits and a pointed frame: the person marks the range and protects a clip, points at the picture with the mouse and agrees to share it; the
+    // stand-in agent records the message it got and its server's env, then exits
+    {
+      const got = join(tmp, "chat-limits.json");
+      fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(after("--mcp-config")).mcpServers.agentcut;
+fs.writeFileSync(${JSON.stringify(got)}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null }));
+process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s3", result: "ok" }) + "\\n");`);
+      const firstClip = load().tracks.find((t: any) => t.id === "main").clips[0].id;
+      await clickClip(firstClip);
+      await js(`(function(){ var d = $("climits"); if (d && !d.open) d.querySelector("summary").click(); })()`);
+      await click("#cprotect");
+      check("limits: Protect adds the selected clip; the summary names it", await untilPage("protected", `!!document.querySelector('#climits .cchip[data-id="${firstClip}"]') && $("climits").querySelector("summary").textContent.indexOf("${firstClip}") >= 0`));
+      await untilPage("the page shows the project as it is", atRev(load().revision)); // the last edit's revision: a frame pointed at before it arrives is of the older one
+      await click("#cpoint");
+      await untilPage("pointer on the exact picture", `!!$("vpoint") && $("vpointhint").textContent === ${JSON.stringify(t("pointHint"))}`);
+      const box = await js(`(function(){ var i = $("frame"), r = i.getBoundingClientRect(), w = ${load().settings.width}, h = ${load().settings.height}, k = Math.min(r.width / w, r.height / h);
+        return { x: r.left + (r.width - w * k) / 2, y: r.top + (r.height - h * k) / 2, w: w * k, h: h * k }; })()`);
+      const P = (u: number, v: number) => ({ x: box.x + u * box.w, y: box.y + v * box.h });
+      await page("Input.dispatchMouseEvent", { type: "mousePressed", ...P(0.25, 0.25), button: "left", clickCount: 1 });
+      await page("Input.dispatchMouseEvent", { type: "mouseMoved", ...P(0.5, 0.6), button: "left" });
+      await page("Input.dispatchMouseEvent", { type: "mouseReleased", ...P(0.75, 0.75), button: "left", clickCount: 1 });
+      const rev = load().revision;
+      check("point: a box dragged on the picture becomes the frame of this revision and time, drawn on the picture; Send waits for consent",
+        await untilPage("pointed", `!$("vpoint") && !!$("cpointed") && !!$("vpointed") && $("cpointed").textContent.indexOf("revision ${rev}") >= 0`) && await js(`__off("csend")`),
+        await js(`({ pointed: $("cpointed") ? $("cpointed").textContent : "none", box: !!$("vpointed"), pointer: !!$("vpoint"), sendOff: __off("csend"), rev: $("rev").textContent, playing: !!document.querySelector("#video") && $("video").style.display })`));
+      await click("#cconsent");
+      await untilPage("consent", `!__off("csend")`);
+      await js(`(function(){var f=$("cform2"); __set(f.elements.msg, "fix this"); f.requestSubmit();})()`);
+      check("  sent: the agent gets the message, the frame's revision, region (0..1 of the picture, the letterbox left out) and image, and the limits; the log shows the picture and the limits; the pointer is cleared",
+        await until(() => existsSync(got), 20_000) && await untilPage("sent", `!!document.querySelector("#clog .cuser .cframe img") && /${firstClip}/.test([].slice.call(document.querySelectorAll("#clog .cuser")).pop().querySelector(".cscope").textContent) && !$("cpointed") && !$("vpointed")`, 20_000)
+        && (() => { const g = JSON.parse(readFileSync(got, "utf8")); return g.msg.startsWith("fix this") && g.msg.includes(`of revision ${rev}`) && (() => { const m = /region x=([\d.]+), y=([\d.]+), w=([\d.]+), h=([\d.]+)/.exec(g.msg); return !!m && [0.25, 0.25, 0.5, 0.5].every((v, i) => Math.abs(Number(m[i + 1]) - v) <= 0.01); })() // mouse events land on whole pixels
+          && JSON.parse(g.scope).clips.join() === firstClip && /previews\/chat\/frame-r/.test(g.msg); })(),
+        { got: existsSync(got) ? readFileSync(got, "utf8").slice(0, 300) : "nothing sent", page: await js(`({ img: !!document.querySelector("#clog .cuser .cframe img"), scope: [].map.call(document.querySelectorAll("#clog .cuser .cscope"), function (n) { return n.textContent; }), pointed: !!$("cpointed"), box: !!$("vpointed"), last: $("clog").lastElementChild && $("clog").lastElementChild.className })`) });
+      await untilPage("run ended", `!__off("csend")`, 20_000);
+      await js(`[].forEach.call(document.querySelectorAll("#climits .cchip"), function (b) { b.click(); })`);
+      await untilPage("unprotected", `!document.querySelector("#climits .cchip")`);
+    }
     } finally { process.env.PATH = PATH; }
     await click("#tab-media");
   }
@@ -1213,11 +2712,17 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     // CapCut's Basic tab: a labelled number per property and a keyframe diamond beside each animatable one
     await untilPage("basic tab", `$("selinfo").textContent.indexOf("blink on ") === 0 && !!document.querySelector('#sidebody [data-prop="opacity"] .pnum')`);
     await viewport(700, 768);
+    // Reserve a classic scrollbar’s 15 px on hosts where scrollbars overlay the controls.
+    await js(`(() => { const body = $("sidebody"); body.style.marginRight = Math.max(0, 15 - (body.offsetWidth - body.clientWidth)) + "px"; })()`);
     check("the opacity slider has dragging room at 700 px", await js(`(() => {
       const row = document.querySelector('[data-prop="opacity"]');
       return row.querySelector(".astryx-slider-track").getBoundingClientRect().width > 2 * row.querySelector(".astryx-slider-thumb").getBoundingClientRect().width;
     })()`));
     await viewport(360, 768);
+    check("at 360 px the header wraps instead of widening the page: every header control is on screen", await js(`(() => {
+      const out = [].filter.call(document.querySelectorAll("#top button, #top input, #top [role=radio], #top #wstatus"), (n) => { const b = n.getBoundingClientRect(); return b.width > 0 && (b.left < 0 || b.right > innerWidth); });
+      return document.documentElement.scrollWidth <= innerWidth && out.length === 0;
+    })()`), await js(`[document.documentElement.scrollWidth, $("top").scrollWidth, $("top").getBoundingClientRect().height]`));
     check("at 360 px the preview keeps its width and the inspector scrolls into view", await js(`(() => {
       const main = $("main"), viewer = $("viewer");
       const track = document.querySelector('[data-prop="opacity"] .astryx-slider-track');
@@ -1227,7 +2732,9 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
         && track.getBoundingClientRect().width >= 40;
       main.scrollLeft = 0;
       return previewFits && inspectorFits;
-    })()`));
+    })()`), await js(`(() => { const r = (n) => n && [Math.round(n.getBoundingClientRect().left * 10) / 10, Math.round(n.getBoundingClientRect().width * 10) / 10];
+      return { viewer: r($("viewer")), main: r($("main")), track: r(document.querySelector('[data-prop="opacity"] .astryx-slider-track')), w: innerWidth, full: !!document.fullscreenElement, cols: getComputedStyle($("main")).gridTemplateColumns, ls: localStorage.getItem("agentcut.layout") }; })()`));
+    await js(`$("sidebody").style.marginRight = ""`);
     await viewport(1440);
     {
       // the inspector's six tabs fit its 300 px column in both languages, as CapCut's row does (no scroll arrows to reach Adjust and More)
@@ -1546,6 +3053,105 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
       { lens, now: mainOf(after).map((c: any) => c.duration), added, endS, music: music(after) });
     await untilPage("slideshow seen", atRev(load().revision));
     await click("#tab-media");
+  }
+  // Motion compositions: a rail tab of stills (one per composition), a dialog of the composition's params that adds it at the playhead in one undo step, and an Edit motion button that rebuilds its layers under the same ids
+  console.log("motion");
+  {
+    const item = (k: string) => `document.querySelector('[data-lib="motion/${k}"]')`;
+    const comps = (tl: any) => tl.tracks.flatMap((x: any) => x.clips).filter((c: any) => c.composition);
+    await click("#tab-lib-motion");
+    check("the Motion tab shows each composition with a rendered still", await untilPage("motion stills", `!!${item("kinetic_title")} && [].every.call(document.querySelectorAll("#library .litem img"), function (i) { return i.complete && i.naturalWidth === 320; })`, 60_000)
+      && await js(`document.querySelectorAll("#library .litem").length`) === 3, await js(`$("library") && $("library").textContent.slice(0, 120)`));
+    await shot("motion-library-en");
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5); // the end: the new clip lands past every other clip, so a click on it is not on a clip drawn over it
+    const rev0 = load().revision;
+    await js(`${item("lower_third")}.click()`);
+    check("clicking one opens its params dialog without changing the project", await untilPage("dialog", `$("mot").open && !!$("mot").querySelector('[name="name"]')`) && load().revision === rev0);
+    await click("#mgo");
+    check("  Add without a required param is refused by name inside the dialog, nothing changes, the dialog stays open", await untilPage("refused", `!!$("merr") && $("mot").contains($("merr")) && $("merr").textContent.indexOf("name") >= 0 && $("mot").open`) && load().revision === rev0, await js(`$("merr") && $("merr").textContent`));
+    await js(`__set($("mot").querySelector('[name="name"]'), "Nguyễn Thị Hương")`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "Huấn luyện viên")`);
+    await shot("motion-dialog-en");
+    await click("#mgo");
+    check("  with a name it adds one composition at the playhead in one step and closes the dialog", await untilFile((tl) => tl.revision === rev0 + 1 && comps(tl).length === 1 && comps(tl)[0].composition.params.name === "Nguyễn Thị Hương") && await untilPage("closed", `!$("mot").open`), comps(load()));
+    const id = comps(load())[0].id, layers0 = JSON.stringify(comps(load())[0].tracks[0].clips.map((c: any) => c.id));
+    await untilPage("motion seen", atRev(load().revision));
+    // the playhead sat inside an older title on the same lane, which is drawn over the new clip: move the new one past the lane's other clips so a click reaches it
+    const clear = Math.ceil(Math.max(...resolved(load()).tracks.find((x: any) => x.id === "text")!.clips.filter((c: any) => c.id !== id).map((c: any) => c.start + c.duration))) + 0.5;
+    await applyLatest(dir, [{ op: "update_clip", id, set: { start: clear } }]);
+    await untilPage("moved seen", atRev(load().revision));
+    await clickClip(id);
+    check("  the compound shows an Edit motion button", await untilPage("edit button", `$("motc").style.display === ""`));
+    await click("#motc");
+    check("  Edit motion opens the dialog with the stored params", await untilPage("edit dialog", `$("mot").open && $("mot").querySelector('[name="role"]').value === "Huấn luyện viên"`));
+    await js(`__set($("mot").querySelector('[name="role"]'), "Đạo diễn")`);
+    await click("#mgo");
+    check("  Save rebuilds the layers under the same ids with the new role", await untilFile((tl) => tl.revision === rev0 + 3 && comps(tl)[0].composition.params.role === "Đạo diễn" && JSON.stringify(comps(tl)[0].tracks[0].clips.map((c: any) => c.id)) === layers0), comps(load())[0]?.composition);
+    await untilPage("edit seen", atRev(load().revision));
+    await click("#undo");
+    check("  one undo puts the old role back", await untilFile((tl) => tl.revision === rev0 + 4 && comps(tl)[0].composition.params.role === "Huấn luyện viên"));
+    await untilPage("undo seen", atRev(load().revision));
+    await lang("vi");
+    check("in Vietnamese the tab, the hint and the dialog buttons are translated", await untilPage("vi", `$("tab-lib-motion").title === "Chuyển động" && $("library").textContent.indexOf("Chuyển động là chữ hoặc ảnh") === 0`));
+    await shot("motion-library-vi");
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("vi dialog", `$("mot").open`);
+    check("  the dialog's button reads Lưu", await js(`$("mgo").textContent`) === "Lưu", await js(`$("mgo").textContent`));
+    await shot("motion-dialog-vi");
+    await js(`$("mot").querySelector("button").click()`);
+    await lang("en");
+    // a locked track: the dialog's save is refused by the server with the same error as any edit
+    await applyLatest(dir, [{ op: "update_track", id: comps(load())[0] && "text", set: { locked: true } }]);
+    await untilPage("locked seen", atRev(load().revision));
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("dialog again", `$("mot").open`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "Khoá")`);
+    const revL = load().revision;
+    await click("#mgo");
+    check("on a locked track Save is refused as locked, inside the dialog, and the project is unchanged", await untilPage("locked", `!!$("merr") && /locked/.test($("merr").textContent)`) && load().revision === revL, await js(`$("merr") && $("merr").textContent`));
+    await js(`$("mot").querySelector("button").click()`);
+    await applyLatest(dir, [{ op: "update_track", id: "text", set: { locked: false } }]);
+    await untilPage("unlocked seen", atRev(load().revision));
+    // clearing an optional field in an edit removes what it made
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("clear dialog", `$("mot").open && $("mot").querySelector('[name="role"]').value === "Huấn luyện viên"`);
+    await js(`__set($("mot").querySelector('[name="role"]'), "")`);
+    await click("#mgo");
+    check("clearing the role in Edit motion removes the role layer and the param", await untilFile((tl) => { const c = comps(tl)[0]; return c.composition.params.role === undefined && !c.tracks[0].clips.some((l: any) => l.id.endsWith("_role")); }), JSON.stringify(comps(load())[0]?.composition));
+    await untilPage("cleared seen", atRev(load().revision));
+    // a dialog binds the revision it opened at: an edit saved meanwhile (an agent over MCP) makes Save a conflict, and nothing of it is overwritten
+    await clickClip(id);
+    await click("#motc");
+    await untilPage("stale dialog", `$("mot").open`);
+    await applyLatest(dir, [{ op: "update_composition", id, params: { name: "Agent đã sửa" } }]);
+    const revAgent = load().revision;
+    await js(`__set($("mot").querySelector('[name="role"]'), "Của trình duyệt")`);
+    await click("#mgo");
+    check("Save after an agent edited the same composition is a conflict shown in the dialog, and the agent's edit stays", await untilPage("conflict", `!!$("merr") && $("mot").open`) && load().revision === revAgent && comps(load())[0].composition.params.name === "Agent đã sửa" && comps(load())[0].composition.params.role === undefined, await js(`$("merr") && $("merr").textContent`));
+    await js(`$("mot").querySelector("button").click()`);
+    await untilPage("agent edit seen", atRev(load().revision));
+    // the photo picker names an imported image, and the composition is built from that asset
+    const imgId = Object.entries(load().assets).find(([, a]: any) => a.kind === "image")![0];
+    await seekTo(parseFloat(await js(`$("dur").textContent`)) + 0.5);
+    const revP = load().revision;
+    await js(`${item("photo_reveal")}.click()`);
+    await untilPage("photo dialog", `$("mot").open && !!$("mot").querySelector('[data-arg="src"] [role="combobox"]')`);
+    await pick(`$("mot").querySelector('[data-arg="src"] [role="combobox"]')`, "p.jpg");
+    await js(`__set($("mot").querySelector('[name="caption"]'), "Ảnh từ thư viện")`);
+    await click("#mgo");
+    check("photo_reveal from an imported asset picked in the dialog is added with that asset, no path", await untilFile((tl) => tl.revision === revP + 1 && comps(tl).some((c: any) => c.composition.name === "photo_reveal" && c.composition.params.src === imgId && c.tracks[0].clips.some((l: any) => l.asset === imgId))) && await untilPage("photo closed", `!$("mot").open`), JSON.stringify(comps(load()).map((c: any) => c.composition)));
+    await untilPage("photo seen", atRev(load().revision));
+    // Vietnamese: labels, help text and option names of the whole dialog
+    await lang("vi");
+    await js(`${item("kinetic_title")}.click()`);
+    await untilPage("vi title dialog", `$("mot").open && !!$("mot").querySelector('[name="unit"]')`);
+    const viText = await js(`$("mot").textContent`);
+    check("in Vietnamese the dialog's labels and instructions are Vietnamese, not English", /Tiêu đề chuyển động/.test(viText) && /Độ trễ/.test(viText) && !/rise into place|seconds between|text colour|The title/i.test(viText), viText.slice(0, 200));
+    await js(`$("mot").querySelector("button").click()`);
+    await lang("en");
   }
   // The transcript: a clip's words from the engine (a stand-in here); a click seeks, shift-click picks a run, Cut removes their stretch with one remove_range, undo puts it back
   console.log("transcript");

@@ -4,7 +4,7 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
-import { Boxes, Braces, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
+import { Boxes, Braces, Clapperboard, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
 import { ops } from "./api.ts";
 import { clipPatch, regroupIds } from "./edits.ts";
 import { t } from "./i18n.ts";
@@ -102,6 +102,19 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
   );
 }
 
+/** the JSON box holds an edit of a clip someone has changed since: the box keeps it (sync.ts never overwrites a draft); Apply sends only the fields
+ *  this draft changed, so the other edits stay. Discard takes the latest. */
+function InspDrift({ c }: { c: Clip }) {
+  const box = document.getElementById("insp") as HTMLTextAreaElement | null;
+  if (!box || box.value === st.inspBase || st.inspBase === JSON.stringify(c, null, 2)) return null;
+  return (
+    <div id="inspdrift" className="field-feedback" role="status">
+      <div>{t("inspDrift", c.id)}</div>
+      <button type="button" onClick={() => select(c.id)}>{t("fieldUseRemote")}</button>
+    </div>
+  );
+}
+
 export function Side() {
   const v = st.S ? V() : null, nested = !!v && v.nested, c = st.S && st.sel ? findClip(st.sel) : null, cmp = !!c && c.type === "compound";
   const g = st.S ? groupIds() : [];
@@ -123,11 +136,13 @@ export function Side() {
       <div className="isec" style={{ display: c && tab === "more" ? "" : "none" }}>
         <div className="ihead">{ico(Braces)} {t("jsonTab")}</div>
         <textarea id="insp" className="code" spellCheck={false} placeholder={t("clipJson")} readOnly={nested} />
+        {c && <InspDrift c={c} />}
         <div className="row"><Button id="applyc" size="sm" variant="primary" label={t("applyClip")} isDisabled={!c || nested} onClick={applyClip} /></div>
       </div>
       <div className="row wrap" id="cbtns">
         <Button id="delc" size="sm" variant="destructive" icon={ico(Trash2)} label={t("deleteClip")} style={{ display: c ? "" : "none" }} isDisabled={!c || nested} onClick={() => { ops([{ op: "remove_clip", id: st.sel }], "remove " + st.sel); }} />
         <Button id="openc" size="sm" icon={ico(FolderOpen)} label={t("openCompound")} style={{ display: cmp ? "" : "none" }} onClick={() => openPath(st.path.concat([st.sel!]))} />
+        <Button id="motc" size="sm" icon={ico(Clapperboard)} label={t("motEdit")} style={{ display: cmp && !nested && c?.composition ? "" : "none" }} onClick={() => { st.motion = { name: c!.composition.name, id: c!.id }; changed(); }} />
         <Button id="expc" size="sm" icon={ico(Ungroup)} label={t("expand")} style={{ display: cmp && !nested ? "" : "none" }} onClick={expand} />
         <Button id="group" size="sm" icon={ico(Group)} label={t("group", g.length)} style={{ display: g.length && !nested ? "" : "none" }} onClick={group} />
         <span id="regroups">{st.S && !nested && regroupIds(S().timeline.tracks).map((id) => <Button key={id} data-group={id} size="sm" icon={ico(Boxes)} label={t("regroup", id)} onClick={() => regroup(id)} />)}</span>

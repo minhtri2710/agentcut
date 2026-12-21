@@ -44,6 +44,18 @@ export function speedSampler(kfs: any[], tmax: number, step = 1 / 240): (t: numb
   };
 }
 
+/** The `reveal` field of a text clip: its units (graphemes or words) appear one after another, each rising into place. */
+export interface RevealSpec { unit?: "grapheme" | "word"; stagger?: number; duration?: number; ease?: string; rise?: number }
+export const REVEAL_DEFAULTS = { unit: "grapheme", stagger: 0.05, duration: 0.45, ease: "spring_out", rise: 24 } as const;
+/** How far each of n units has come at clip time t: opacity a (0..1) and a lift dy (px, 0 once it has landed). Both are rounded (a to 1/64, dy to 1/4 px) so the picture is a function of t and the drawn canvas can be cached by them. */
+export function revealStates(spec: RevealSpec, t: number, n: number): { a: number; dy: number }[] {
+  const s = { ...REVEAL_DEFAULTS, ...spec };
+  return Array.from({ length: n }, (_, i) => {
+    const p = ease(s.ease, (t - i * s.stagger) / s.duration);
+    return { a: Math.round(Math.min(1, Math.max(0, p * 2)) * 64) / 64, dy: Math.round((1 - p) * s.rise * 4) / 4 + 0 };
+  });
+}
+
 export class Mods {
   opacity = 1; dx = 0; dy = 0; scale = 1; sx = 1; sy = 1; rotation = 0; blur = 0;
   masks: any[] = [];

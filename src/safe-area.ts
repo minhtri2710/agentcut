@@ -76,3 +76,18 @@ export function ringPx(c: Dict, W: number, H: number, highlightBg?: string): num
 
 /** `max_width` (a percent of the width, rounded down) of a text that starts `left` px from the left edge and whose box carries `ring` px around the wrapped text: its box ends before the title area and the side UI zones. */
 export const safeWidth = (W: number, H: number, left: number, ring: number): string => `${Math.floor(((safeRight(W, H) - left - ring) / W) * 1e4) / 100}%`;
+
+/** A text box is over a face when their overlap is at least this share of the smaller box (a small label inside the face counts, and so does a wide
+ *  band across its chin). review (text_over_face) and suggest_layout share it. */
+export const FACE_COVER = 0.25;
+type Rect = readonly [number, number, number, number];
+/** px2 two [x, y, w, h] boxes share */
+export function overlap(a: Rect, b: Rect): number {
+  const w = Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]), h = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+/** the share of the face a text box covers when it counts as over it (FACE_COVER), else 0 */
+export function overFace(text: Rect, face: Rect): number {
+  const i = overlap(text, face);
+  return i > 0 && i >= FACE_COVER * Math.min(text[2] * text[3], face[2] * face[3]) ? i / (face[2] * face[3]) : 0;
+}

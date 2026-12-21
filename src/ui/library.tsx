@@ -1,6 +1,7 @@
 import { Item } from "@astryxdesign/core/Item";
-import { LayoutTemplate } from "lucide-react";
+import { Clapperboard, LayoutTemplate } from "lucide-react";
 import { ops } from "./api.ts";
+import { DIRECTIONS } from "../directions.ts";
 import { libEdit } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
@@ -15,6 +16,7 @@ export const LIB_DRAG = "application/x-agentcut-library";
 
 /** put a library item on clip c (null: nothing selected), or say it does not go there */
 export function applyLib(kind: LibraryKind, name: string, c: Clip | null) {
+  if (kind === "motion") { st.motion = { name }; changed(); return; }
   const op = libEdit(kind, name, c);
   if (!op) return fail({ code: "bad_target", message: t(c ? "libNotFor" : "libPick", name, c ? c.type : "") });
   ops([op], kind + " " + name + (c ? " on " + c.id : ""));
@@ -25,7 +27,7 @@ export function Library({ only, templates }: { only: LibraryKind[]; templates?: 
   const c = st.S && st.sel && !V().nested ? findClip(st.sel) : null, off = !st.S || V().nested;
   return (
     <div id="library" className="pbody">
-      <div className="mut">{templates ? t("tplHint") : t("libHint")}</div>
+      <div className="mut">{templates ? t("tplHint") : only[0] === "motion" ? t("motHint") : t("libHint")}</div>
       {only.map((kind) => (
         <div key={kind} className="lgrid">
           {LIB[kind].map((name) => (
@@ -37,6 +39,15 @@ export function Library({ only, templates }: { only: LibraryKind[]; templates?: 
           ))}
         </div>
       ))}
+      {templates && (
+        <div className="dirlist" aria-label={t("dirHead")}>
+          <div className="mut">{t("dirHint")}</div>
+          {Object.keys(DIRECTIONS).map((name) => (
+            <Item key={name} data-direction={name} density="compact" startContent={ico(Clapperboard)} label={t(("dir_" + name) as "dir_tender")} description={t(("dirDoc_" + name) as "dirDoc_tender")} descriptionLines={2}
+              isDisabled={off} onClick={() => { ops([{ op: "apply_direction", name }], "direction " + name); }} />
+          ))}
+        </div>
+      )}
       {templates && (
         <div className="tpllist">
           {Object.entries(TPL).map(([name, tp]) => (

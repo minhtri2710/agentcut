@@ -1,0 +1,183 @@
+// Storage: what a project and the user cache hold, by owner and kind (user data that is never removed; generated files that are made again when needed;
+// scratch), which generated files the timeline uses now and which are stale, a preview of what a cleanup frees, the cleanup itself, and the files a live
+// reader holds (this process or another) that no cleanup removes. Isolated fixtures only (a tmp AGENTCUT_CACHE and project).
+// Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fakePath, writeFake } from "./fake-bin.ts";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
+
+const tmp = makeTmp("storage");
+process.env.AGENTCUT_HOME = join(tmp, "home");
+const UC = join(tmp, "cache");
+process.env.AGENTCUT_CACHE = UC;
+const api = await import("./author-api.ts");
+const { holdFile, releaseFile } = await import("../src/holds.ts");
+const { playName } = await import("../src/preview-names.ts");
+const { closeFrameCache } = await import("../src/frame-cache.ts");
+const { VERSION } = await import("../src/version.ts");
+const t0 = performance.now();
+const rel = (P: string, f: string) => f.slice(P.length + 1).replaceAll("\\", "/");
+const tree = (d: string) => JSON.stringify(readdirSync(d, { recursive: true, withFileTypes: true })
+  .filter((e) => e.isFile() && e.name !== "lock").map((e) => join(e.parentPath, e.name)).sort()
+  .map((f) => [f, createHash("sha256").update(readFileSync(f)).digest("hex")]));
+
+const fake = fakePath(join(tmp, "fake-uv"));
+writeFake(fake, `import { spawnSync } from "node:child_process";
+const job = JSON.parse(process.argv.at(-1));
+if (job.cmd !== "matte") { process.stdout.write(JSON.stringify({ samples: [{ t: 0, x: 0.5, y: 0.5, kind: "face" }] })); process.exit(0); }
+const vf = "scale=" + job.w + ":" + job.h + ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,W/2),0,255)'";
+const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf", vf, "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { encoding: "utf8" });
+if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
+process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
+`);
+process.env.AGENTCUT_UV = fake;
+mkdirSync(join(UC, "models", "u2netp"), { recursive: true });
+writeFileSync(join(UC, "models", "u2netp", "u2netp.onnx"), Buffer.alloc(2048));
+
+const P = join(tmp, "proj");
+api.create(P, { width: 320, height: 180, fps: 24 });
+ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3", "-pix_fmt", "yuv420p", join(P, "media", "a.mp4"));
+ff("-f", "lavfi", "-i", "color=c=blue:s=320x180:rate=24:d=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(P, "media", "b.mp4"));
+writeFileSync(join(P, "fonts", "Mine.ttf"), Buffer.alloc(1000));
+await applyLatest(P, [{ op: "add_clip", track: "main", src: join(P, "media", "a.mp4"), id: "v1", duration: 2 }, { op: "add_clip", track: "main", src: join(P, "media", "b.mp4"), id: "v2", duration: 2 }]);
+await applyLatest(P, [{ op: "remove_background", id: "v1" }]);
+await api.prepare(P);
+const old = api.openProject(P).load();
+await applyLatest(P, [{ op: "add_marker", t: 1 }]);
+const p = api.openProject(P), tl = p.load();
+await api.render(P, { out: join(P, "renders", "cut.mp4"), workers: 1, sheet: false });
+const cache = join(P, ".agentcut", "cache"), pv = join(P, "previews");
+const matte = readdirSync(cache).find((n) => n.startsWith("matte-"))!;
+writeFileSync(join(cache, "subject-0123456789abcdef0123.json"), "{}".padEnd(3000));
+mkdirSync(join(pv, "ui", "library"), { recursive: true }); mkdirSync(join(pv, "ui", "transcripts")); mkdirSync(join(pv, "chat"));
+const playOld = join(pv, "ui", playName(p, old, 0, 24, true)), playNow = join(pv, "ui", playName(p, tl, 0, 24, true));
+for (const f of [playOld, playNow]) writeFileSync(f, Buffer.alloc(5000));
+writeFileSync(join(pv, "ui", "library", `look-warm-0.0.1.jpg`), Buffer.alloc(800));
+writeFileSync(join(pv, "ui", "library", `look-warm-${VERSION}.jpg`), Buffer.alloc(800));
+writeFileSync(join(pv, "ui", "transcripts", "0123456789abcdef01234567.json"), "{}");
+writeFileSync(join(pv, "chat", `frame-r${old.revision}-0.500-abcdef.jpg`), Buffer.alloc(700));
+writeFileSync(join(pv, "chat", `frame-r${tl.revision}-0.500-abcdef.jpg`), Buffer.alloc(700));
+await api.frame(P, 0.5);
+// the user cache: two proxies, a LUT, a model (above), the font list, and folders AgentCut does not own
+mkdirSync(join(UC, "proxies"), { recursive: true }); mkdirSync(join(UC, "luts")); mkdirSync(join(UC, "unrelated"));
+const prox = ["a", "b"].map((c) => join(UC, "proxies", c.repeat(40) + ".mp4"));
+prox.forEach((f, i) => { writeFileSync(f, Buffer.alloc(4096)); utimesSync(f, 1000 + i, 1000 + i); });
+writeFileSync(join(UC, "luts", "f".repeat(64) + ".cube"), "LUT");
+writeFileSync(join(UC, "unrelated", "keep.bin"), "mine");
+writeFileSync(join(UC, "proxies", "notes.txt"), "not a proxy");
+
+// ---------------------------------------------------------------- inventory
+console.log("inventory");
+const info: any = api.cache.info(P);
+check("user data is listed by kind and never reclaimable: media, exports, fonts, history", info.user.media.files === 2 && info.user.renders.files === 1 && info.user.fonts.files === 1 && info.user.history.files >= 3
+  && info.user.media.mb > 0, info.user);
+check("  generated files by kind: the matte the timeline uses, an analysis it does not", info.cache.kinds.matte.files === 1 && info.cache.kinds.matte.referenced === 1 && info.cache.kinds.subject.files === 1 && info.cache.kinds.subject.referenced === 0, info.cache.kinds);
+check("  previews by kind, with what is stale: a Play of an older revision, a library still of another version, a transcript of no current file, a chat frame of an older revision",
+  info.previews.kinds.play.files === 2 && info.previews.kinds.play.stale === 1 && info.previews.kinds.library.stale === 1 && info.previews.kinds.transcripts.stale === 1 && info.previews.kinds.chat.stale === 1
+  && info.previews.kinds.frames.files >= 1, info.previews.kinds);
+check("  the user cache: proxies (their budget), LUTs, models (downloads: never removed by a cleanup); other folders are not AgentCut's and not counted",
+  info.shared.proxies.files === 2 && info.shared.proxies.max_mb === 1024 && info.shared.luts.files === 1 && info.shared.models.files === 1 && info.shared.models.removable === false
+  && !JSON.stringify(info.shared).includes("unrelated"), info.shared);
+check("  ages: the oldest and newest file of each area", typeof info.cache.oldest_days === "number" && typeof info.previews.newest_days === "number");
+const dry: any = api.cache.prune(P, { dryRun: true });
+check("  reclaimable is what a cleanup would remove now: everything generated the timeline does not use", info.reclaimable.files === dry.removed.files && info.reclaimable.files === info.cache.files + info.previews.files - 1, { reclaimable: info.reclaimable, dry: dry.removed });
+
+// ---------------------------------------------------------------- preview, then cleanup
+console.log("preview and cleanup");
+const before = tree(P), ucBefore = tree(UC);
+const prev: any = api.cache.prune(P, { maxMb: 0, dryRun: true });
+check("a dry run lists what would go (stale first) and removes nothing", prev.dry_run === true && prev.removed.files > 0 && tree(P) === before && tree(UC) === ucBefore
+  && prev.files.includes(rel(P, playOld)) && prev.files.indexOf(rel(P, playOld)) < prev.files.indexOf(rel(P, playNow)), prev);
+const frames0 = await Promise.all([0.5, 2.5].map(async (t) => (await api.frameImage(P, t, { format: "png", reuse: true })).data as Buffer));
+const heldRun: any = api.cache.prune(P, { maxMb: 0 });
+check("a cleanup leaves the matte a cached picture reader holds (and says so)", existsSync(join(cache, matte)) && heldRun.held.includes(rel(P, join(cache, matte))), heldRun);
+await closeFrameCache(P);
+const all: any = api.cache.prune(P, { maxMb: 0 });
+check("  once the reader is closed it goes too; user data stays: media, exports, fonts, history, project.json", !existsSync(join(cache, matte)) && all.removed_referenced >= 1
+  && readdirSync(join(P, "media")).length === 2 && existsSync(join(P, "renders", "cut.mp4")) && existsSync(join(P, "fonts", "Mine.ttf")) && api.cache.info(P).user.history.files === info.user.history.files, all);
+check("  the user cache is not touched by a project cleanup", tree(UC) === ucBefore);
+const nf: any = await api.frameImage(P, 0.5).catch((e) => e);
+await api.prepare(P);
+const frames1 = await Promise.all([0.5, 2.5].map(async (t) => (await api.frameImage(P, t, { format: "png" })).data as Buffer));
+check("  what it removed is made again: prepare rebuilds the matte and the pictures are the same bytes", nf.code === "not_prepared" && frames1.every((f, i) => f.equals(frames0[i])));
+
+// ---------------------------------------------------------------- other processes
+console.log("files other processes hold");
+const holder = (files: string[]) => {
+  const ch = spawn(process.execPath, ["-e", `const h = await import(${JSON.stringify(resolve(import.meta.dir, "../src/holds.ts"))}); for (const f of ${JSON.stringify(files)}) h.holdFile(f); console.log("held"); setInterval(() => {}, 1000);`],
+    { env: { ...process.env }, stdio: ["ignore", "pipe", "inherit"] });
+  const ready = new Promise<void>((ok) => ch.stdout!.on("data", (d) => { if (String(d).includes("held")) ok(); }));
+  return { ch, ready };
+};
+const m2 = readdirSync(cache).find((n) => n.startsWith("matte-"))!;
+const h1 = holder([join(cache, m2)]), h2 = holder([join(cache, m2)]);
+await Promise.all([h1.ready, h2.ready]);
+const r1: any = api.cache.prune(P, { maxMb: 0 });
+h1.ch.kill("SIGKILL"); await new Promise((ok) => h1.ch.once("exit", ok));
+const r2: any = api.cache.prune(P, { maxMb: 0 });
+check("a file two other processes hold stays while either is alive", existsSync(join(cache, m2)) && r1.held.length === 1 && r2.held.length === 1, { r1: r1.held, r2: r2.held });
+h2.ch.kill("SIGKILL"); await new Promise((ok) => h2.ch.once("exit", ok));
+const r3: any = api.cache.prune(P, { maxMb: 0 });
+check("  once both are gone (killed: no release) it is removed, and their lists with it", !existsSync(join(cache, m2)) && r3.held.length === 0 && readdirSync(join(UC, "held")).length === 0, { r3, held: readdirSync(join(UC, "held")) });
+holdFile(prox[1]);
+const px: any = api.cache.prune(P, { area: "proxies", dryRun: true });
+const pr: any = api.cache.prune(P, { area: "proxies" });
+releaseFile(prox[1]);
+check("proxies: a cleanup of the shared proxies removes those no reader holds, never other files there", px.dry_run && existsSync(prox[0]) === false && existsSync(prox[1]) && pr.removed.files === 1
+  && existsSync(join(UC, "proxies", "notes.txt")) && existsSync(join(UC, "unrelated", "keep.bin")) && existsSync(join(UC, "models", "u2netp", "u2netp.onnx")), { px, pr });
+
+// ---------------------------------------------------------------- changed and missing files
+console.log("changed and missing files");
+await api.prepare(P);
+const mOld = readdirSync(cache).find((n) => n.startsWith("matte-"))!;
+ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3", "-vf", "negate", "-pix_fmt", "yuv420p", join(P, "media", "a.mp4"));
+const ch1: any = api.cache.info(P);
+check("a source changed in place: its old matte is no longer used (reclaimable), and a picture asks for prepare", ch1.cache.kinds.matte.referenced === 0 && ch1.reclaimable.files >= 1
+  && (await api.frameImage(P, 0.5).catch((e) => e)).code === "not_prepared", ch1.cache.kinds);
+await api.prepare(P);
+check("  prepare makes the new one beside it; a cleanup then takes only the old one", readdirSync(cache).filter((n) => n.startsWith("matte-")).length === 2
+  && (api.cache.prune(P), readdirSync(cache).filter((n) => n.startsWith("matte-")).length === 1 && !existsSync(join(cache, mOld))));
+writeFileSync(join(pv, "gone-soon.jpg"), "x");
+const racing = api.cache.prune(P, { dryRun: true });
+rmSync(join(pv, "gone-soon.jpg"));
+const after: any = api.cache.prune(P);
+check("a file removed between the preview and the cleanup is skipped, not an error", racing.files.includes("previews/gone-soon.jpg") && !after.files.includes("previews/gone-soon.jpg"));
+
+// ---------------------------------------------------------------- no full scans on the edit path, bounded sessions
+console.log("bounded long sessions");
+{
+  const many = join(pv, "many");
+  mkdirSync(many);
+  for (let i = 0; i < 20000; i++) writeFileSync(join(many, `f${i}.jpg`), "x");
+  const { capPreviews } = await import("../src/cache.ts");
+  capPreviews(p, join(pv, "seed.jpg")); // the first write after start counts the folder once
+  const ms: number[] = [];
+  for (let i = 0; i < 30; i++) { const f = join(pv, `w${i}.jpg`); writeFileSync(f, "y"); const a = performance.now(); capPreviews(p, f); ms.push(performance.now() - a); }
+  ms.sort((a, b) => a - b);
+  check("the previews cap after a write does not walk previews/ while it is under budget (20000 files: median under 1 ms, n=30)", ms[15] < 1, { median: ms[15], p95: ms[28] });
+  rmSync(many, { recursive: true });
+  process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.05";
+  for (let i = 0; i < 40; i++) { const f = join(pv, `big${i}.bin`); writeFileSync(f, Buffer.alloc(4000)); capPreviews(p, f); }
+  const left = readdirSync(pv, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).reduce((n, d) => n + statSync(join(d.parentPath, d.name)).size, 0);
+  delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
+  check("  and still caps it: a session writing past the budget stays under it", left <= 0.05 * (1 << 20), { left });
+  const rss0 = process.memoryUsage().rss;
+  for (let i = 0; i < 150; i++) await api.frame(P, (i % 30) / 10, { scale: 0.25 });
+  const grown = (process.memoryUsage().rss - rss0) / (1 << 20);
+  check("  150 previews in one process: the memory it keeps grows by less than 64 MB", grown < 64, { grown });
+}
+
+// ---------------------------------------------------------------- CLI
+console.log("CLI");
+const env = { AGENTCUT_CACHE: UC, AGENTCUT_UV: fake };
+const ci = runCli(["cache", "info", "-p", P], { author: undefined, env }).json;
+const cd = runCli(["cache", "prune", "--dry-run", "-p", P], { author: undefined, env }).json;
+const ca = runCli(["cache", "prune", "--area", "nowhere", "-p", P], { author: undefined, env }).json;
+check("CLI cache info, cache prune --dry-run (removes nothing), a bad --area is bad_value", ci.ok && ci.user && cd.ok && cd.dry_run === true && ca.error?.code === "bad_value", { ci: !!ci.user, cd, ca });
+
+console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
+if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
+process.exit(failures() ? 1 : 0);

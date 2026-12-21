@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:f
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { C, canvasLoaded, queueFontDir } from "./canvas.ts";
-import { EditError, suggest } from "./model.ts";
+import { EditError, FONT_FILE, suggest } from "./model.ts";
 import { own } from "./own.ts";
 import { ensureDir, writeFile } from "./safe-write.ts";
 
@@ -62,8 +62,6 @@ export function registerFontDir(dir: string) {
   refreshFonts();
 }
 
-/** a font spec that names a file rather than a family */
-export const FONT_FILE = /\.(ttf|otf|ttc|woff2?)$/i;
 
 export interface FontSpec { family: string; weight: number; italic: boolean; stack: string[] }
 

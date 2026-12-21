@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { basename, delimiter, join } from "node:path";
 import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS } from "./video-facts.ts";
-import { applyLatest, check, CLI_TS, failures, ff, makeTmp, probeJson, probeValue, removeTmp, sleep, SRC_CLI } from "./harness.ts";
+import { applyLatest, check, CLI_TS, failures, ff, makeTmp, probeJson, probeValue, removeTmp, rewriteInPlace, sleep, SRC_CLI } from "./harness.ts";
 
 const tmp = makeTmp("codecs");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -423,6 +423,15 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("output QA names each stream that differs from what was asked: sound, size, frame rate, length",
     await qa({ has_audio: true }) === "missing_audio" && await qa({ width: W + 2 }) === "size_mismatch" && await qa({ fps: 30 }) === "fps_mismatch" && await qa({ duration: 3 }) === "duration_mismatch",
     [await qa({ has_audio: true }), await qa({ width: W + 2 }), await qa({ fps: 30 }), await qa({ duration: 3 })]);
+  {
+    // a sound that stops seconds before the picture is a mix that lost its tail; the encoder's delay, the container's rounding and trailing silence (padded: the stream is as long) are not
+    const [qw, qh] = [W, H], mk = (name: string, a: string, extra: string[] = []) => { ff("-f", "lavfi", "-i", `testsrc2=size=${qw}x${qh}:rate=24:duration=6`, "-f", "lavfi", "-i", a, "-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p", "-c:a", "aac", ...extra, so(name)); return so(name); };
+    const q6 = async (f: string, dur = 6) => (await outputQa(f, { duration: dur, width: qw, height: qh, fps: 24, has_audio: true }, [], 0)).issues.map((i: any) => i.type).join();
+    const full = mk("qa-full.mp4", "sine=f=330:d=6"), short = mk("qa-short.mp4", "sine=f=330:d=2"), silentTail = mk("qa-tail.mp4", "sine=f=330:d=6", ["-af", "volume=enable='gt(t,2)':volume=0"]);
+    const late = mk("qa-late.mp4", "sine=f=330:d=6", ["-af", "adelay=60:all=1"]);
+    const res = { full: await q6(full), short: await q6(short), silentTail: await q6(silentTail), late: await q6(late) };
+    check("output QA: a 2 s sound under a 6 s picture is audio_short; a full-length sound, a silent tail and a sound that starts 60 ms late are fine", res.short === "audio_short" && !res.full && !res.silentTail && !res.late, res);
+  }
   // an output in previews/ and its sheet are capped together: neither evicts the other, the older sheets go
   process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.001";
   try {
@@ -1380,42 +1389,387 @@ console.log("colour: a source with no matrix tag is read as BT.709 when it is HD
   check("non-YUV formats never acquire a YUV matrix, named or inferred", ["rgb24", "rgba", "pal8", "gbrp", "gray", "xyz12le"].every((fmt) => !matrixOf(fmt) && !matrixOf(fmt, "bt709")));
   check("planar and packed YUV formats retain matrix selection", ["yuv420p", "yuva444p10le", "nv12", "p010le", "yuyv422", "ayuv64le"].every((fmt) => matrixOf(fmt)));
 
-  // PQ, HLG and BT.2020 with an SDR curve are converted to BT.709 before anything else: six flat patches of known SDR colour are authored into each
-  // (SDR RGB -> linear light -> BT.2020 primaries -> the curve, from the published formulas; 8-bit signal in a 10-bit 4:4:4 ProRes file), and each comes back as the colour it was made from.
+  // PQ, HLG and BT.2020 with an SDR curve are converted to BT.709 before anything else: flat patches of known colour are authored into each
+  // (SDR RGB -> linear light -> BT.2020 primaries -> the curve, from the published formulas; 8-bit signal in a 10-bit 4:4:4 ProRes file).
+  // BT.2020 with an SDR curve comes back as the colour it was made from. PQ and HLG come back as BT.2100's HLG display mapping for a 203-nit SDR display
+  // gives them, computed here from the published formulas, not from the code under test: HLG's display-adaptive OOTF (system gamma 1.2 + 0.42 log10(203/1000))
+  // on the luminance, PQ rolled into 1000 nit by the BT.2390 EETF (nothing below 600 nit moves) and then mapped as 1000-nit HLG; then BT.709 primaries and gamma 2.4.
   const PATCHES = [[0xc0, 0x30, 0x30], [0x30, 0xa0, 0x60], [0x30, 0x50, 0xe0], [0x80, 0x80, 0x80], [0xff, 0xff, 0xff], [0x20, 0x20, 0x20]];
   const TO2020 = [[0.627404, 0.329283, 0.043313], [0.069097, 0.919540, 0.011362], [0.016391, 0.088013, 0.895595]]; // linear BT.709 to BT.2020 (BT.2087)
+  const TO709 = [[1.660491, -0.587641, -0.07285], [-0.12455, 1.1329, -0.008349], [-0.018151, -0.100579, 1.11873]];
+  const mul = (m: number[][], v: number[]) => m.map((r) => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]), Y2020 = [0.2627, 0.678, 0.0593];
   const pqInv = (nit: number) => { const y = (nit / 10000) ** 0.1593017578125; return ((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375; };
   const hlgOetf = (e: number) => (e <= 1 / 12 ? Math.sqrt(3 * e) : 0.17883277 * Math.log(12 * e - 0.28466892) + 0.55991073);
   const TRC = { pq: "smpte2084", hlg: "arib-std-b67", sdr: "bt709" };
-  const signal = (kind: keyof typeof TRC, rgb: number[]) => {
-    const lin = TO2020.map((r) => r.reduce((s, v, j) => s + v * (rgb[j] / 255) ** 2.4, 0)), nit = lin.map((v) => v * 203); // 1.0 = SDR white = 203 nit
+  /** the signal of linear BT.2020 light, where 1 is WHITE nit (an HLG camera puts 1000 nit at its peak: BT.2100's 1000-nit OOTF, inverted) */
+  const encode = (kind: keyof typeof TRC, lin: number[], white = 203) => {
     if (kind === "sdr") return lin.map((v) => v ** (1 / 2.4));
+    const nit = lin.map((v) => v * white);
     if (kind === "pq") return nit.map(pqInv);
-    const k = 1000 * ((0.2627 * nit[0] + 0.678 * nit[1] + 0.0593 * nit[2]) / 1000) ** (0.2 / 1.2); // BT.2100: display light = 1000 * Ys^0.2 * Es (Y from the BT.2020 luma weights), inverted
+    const k = 1000 * (Math.max(mul([Y2020], nit)[0], 1e-9) / 1000) ** (0.2 / 1.2);
     return nit.map((n) => hlgOetf(n / k));
   };
-  const authored = (kind: keyof typeof TRC) => {
-    const f = join(m, `patches-${kind}.mov`), box = PATCHES.map((p, i) => `drawbox=x=${i * 16}:y=0:w=16:h=32:c=0x${signal(kind, p).map((v) => Math.round(Math.min(Math.max(v, 0), 1) * 255).toString(16).padStart(2, "0")).join("")}:t=fill`).join(",");
-    ff("-f", "lavfi", "-i", `color=c=black:s=96x32:r=24:d=1,format=gbrp,${box}`, "-vf", `scale=out_color_matrix=bt2020:out_range=tv,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=${TRC[kind]}:range=tv,format=yuv444p10le`, "-c:v", "prores_ks", "-profile:v", "4", f);
-    return f;
+  const signal = (kind: keyof typeof TRC, rgb: number[]) => encode(kind, mul(TO2020, rgb.map((v) => (v / 255) ** 2.4)));
+  /** what a 203-nit SDR display shows for linear BT.2020 light of WHITE nit at 1 (both PQ and HLG land on HLG at 1000 nit, so one formula serves) */
+  const gamma = 1.2 + 0.42 * Math.log10(203 / 1000);
+  const shown = (lin: number[], white = 203) => {
+    const nit = lin.map((v) => v * white), y = mul([Y2020], nit)[0] / 1000;
+    return mul(TO709, nit.map((v) => (v / 1000) * y ** ((gamma - 1.2) / 1.2))).map((v) => Math.round(Math.min(Math.max(v, 0), 1) ** (1 / 2.4) * 255));
   };
+  const expected = (kind: keyof typeof TRC) => PATCHES.map((p) => (kind === "sdr" ? p : shown(mul(TO2020, p.map((v) => (v / 255) ** 2.4))))) as number[][];
+  const author = (name: string, colours: number[][]) => {
+    const f = join(m, name + ".mov"), box = colours.map((s, i) => `drawbox=x=${i * 16}:y=0:w=16:h=32:c=0x${s.map((v) => Math.round(Math.min(Math.max(v, 0), 1) * 255).toString(16).padStart(2, "0")).join("")}:t=fill`).join(",");
+    return (trc: string) => { ff("-f", "lavfi", "-i", `color=c=black:s=${colours.length * 16}x32:r=24:d=1,format=gbrp,${box}`, "-vf", `scale=out_color_matrix=bt2020:out_range=tv,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=${trc}:range=tv,format=yuv444p10le`, "-c:v", "prores_ks", "-profile:v", "4", f); return f; };
+  };
+  const authored = (kind: keyof typeof TRC) => author(`patches-${kind}`, PATCHES.map((p) => signal(kind, p)))(TRC[kind]);
   const bandsOf = async (f: string, facts: Record<string, unknown> = {}) => {
-    const src = new FrameSource({ path: f, kind: "video", srcW: 96, srcH: 32, rate: 24, fit: "fill", box: [96, 32], facts: { ...(await api.probe(f)), ...facts } as any });
-    try { const b = await src.readAt(0); return PATCHES.map((_, i) => [0, 1, 2].map((c) => b[(16 * 96 + i * 16 + 8) * 4 + c])); } finally { src.close(); }
+    const info = await api.probe(f), w = info.width, n = w / 16;
+    const src = new FrameSource({ path: f, kind: "video", srcW: w, srcH: 32, rate: 24, fit: "fill", box: [w, 32], facts: { ...info, ...facts } as any });
+    try { const b = await src.readAt(0); return Array.from({ length: n }, (_, i) => [0, 1, 2].map((c) => b[(16 * w + i * 16 + 8) * 4 + c])); } finally { src.close(); }
   };
-  const off = (got: number[][]) => Math.max(...got.flatMap((p, i) => p.map((v, c) => Math.abs(v - PATCHES[i][c]))));
+  const off = (got: number[][], want: number[][]) => Math.max(...got.flatMap((p, i) => p.map((v, c) => Math.abs(v - want[i][c]))));
   const files = { pq: authored("pq"), hlg: authored("hlg"), sdr: authored("sdr") };
   check("the probe records PQ, HLG and BT.2020 primaries as the file tags them", `${(await api.probe(files.pq)).color_primaries}/${(await api.probe(files.pq)).color_transfer}` === "bt2020/smpte2084"
     && `${(await api.probe(files.hlg)).color_primaries}/${(await api.probe(files.hlg)).color_transfer}` === "bt2020/arib-std-b67" && `${(await api.probe(files.sdr)).color_primaries}/${(await api.probe(files.sdr)).color_transfer}` === "bt2020/bt709");
   for (const [kind, what] of [["pq", "PQ"], ["hlg", "HLG"], ["sdr", "BT.2020 with an SDR curve"]] as const) {
-    const got = await bandsOf(files[kind]), raw = await bandsOf(files[kind], { color_primaries: "unknown", color_transfer: "unknown" });
-    check(`a ${what} source is read as the BT.709 colours it was made from (within 6 per channel); with its tags unknown it is not (the same file, off by tens)`, off(got) <= 6 && off(raw) > 20, { got, off: off(got), unconverted: off(raw) });
+    const want = expected(kind), got = await bandsOf(files[kind]), raw = await bandsOf(files[kind], { color_primaries: "unknown", color_transfer: "unknown" });
+    check(`a ${what} source is read as ${kind === "sdr" ? "the BT.709 colours it was made from" : "BT.2100's 203-nit display mapping of its colours"} (within 6 per channel); with its tags unknown it is not (the same file, off by tens)`,
+      off(got, want) <= 6 && off(raw, want) > 20, { got, want, off: off(got, want), unconverted: off(raw, want) });
+  }
+  // highlights: a white and a saturated orange at 203, 300, 500, 1000 nit (and PQ beyond, to 4000): each step is brighter than the one below it and
+  // none clips to a plateau below white (an orange brighter than white is scaled down whole, so its red reaches 255 and holds there); the orange keeps
+  // its hue (its green and blue stay the same fraction of its red, in linear light) all the way up
+  const LADDER = { hlg: [203, 300, 500, 1000], pq: [203, 300, 500, 1000, 2000, 4000] }, ORANGE = [1, 0.5, 0.2];
+  for (const kind of ["hlg", "pq"] as const) {
+    const steps = LADDER[kind], lights = [...steps.map((n) => [mul(TO2020, [1, 1, 1]), n] as const), ...steps.map((n) => [mul(TO2020, ORANGE), n] as const)];
+    const f = author(`ladder-${kind}`, lights.map(([lin, n]) => encode(kind, lin, n)))(TRC[kind]), got = await bandsOf(f);
+    const white = got.slice(0, steps.length).map((p) => p[1]), orange = got.slice(steps.length), ratios = orange.map((p) => [p[1] / p[0], p[2] / p[0]].map((r) => +((r ** 2.4).toFixed(3))));
+    const rising = white.every((v, i) => i === 0 || v > white[i - 1]) && orange.every((p, i) => i === 0 || p[0] > orange[i - 1][0] || orange[i - 1][0] === 255);
+    const hue = ratios.every(([g, b]) => Math.abs(g - ORANGE[1]) <= 0.06 && Math.abs(b - ORANGE[2]) <= 0.04);
+    check(`  ${kind.toUpperCase()} highlights from 203 to ${steps.at(-1)} nit rise step by step with no plateau below white, and a saturated orange keeps its hue`,
+      rising && white.at(-2)! < 255 && hue, { white, orange, ratios });
   }
   const keyOf = (color_space: string, color_primaries: string, color_transfer: string) =>
     new FrameSource({ path: hd709, kind: "video", srcW: 1920, srcH: 1080, rate: 24, fit: "fill", box: [64, 64], facts: { ...VIDEO_FACTS, color_space, color_primaries, color_transfer } as any }).pixelKey;
   const keys = [keyOf("bt2020nc", "bt2020", "smpte2084"), keyOf("bt2020nc", "bt2020", "arib-std-b67"), keyOf("bt2020nc", "bt2020", "bt709"), keyOf("bt2020nc", "bt709", "smpte2084"), keyOf("bt2020nc", "unknown", "unknown")];
   check("the pixel key follows the conversion: PQ, HLG, BT.2020 with an SDR curve and PQ on BT.709 primaries differ from each other and from an unconverted source; PQ and HLG with no primaries tag are read as BT.2020; an SDR BT.709 source and an untagged one share a key",
     new Set(keys).size === 5 && keyOf("bt2020nc", "unknown", "smpte2084") === keys[0] && keyOf("bt2020nc", "unknown", "arib-std-b67") === keys[1] && keyOf("bt709", "bt709", "bt709") === keyOf("bt709", "unknown", "unknown"), keys.map((k) => k.length));
+  // PQ and HLG convert through a LUT generated into the user cache (never the project), named by the sha256 of its text: the pixel key names that file, so a
+  // changed curve is another key; a file there whose bytes do not hash to its name (damaged, or put there by anything else) is written again before it is read
+  const { lutFile, lutSha, lutText, conversionStamp } = await import("../src/hdr-lut.ts");
+  const hlgLut = lutFile("hlg+2020"), luts = join(tmp, "cache", "luts");
+  check("  a PQ or HLG conversion reads its LUT from the user cache's luts folder, named by its sha256, and the pixel key names it; BT.2020 SDR reads none",
+    hlgLut === join(luts, `${lutSha("hlg+2020")}.cube`) && readFileSync(hlgLut, "utf8") === lutText("hlg+2020") && keys[1].includes(lutSha("hlg+2020")!) && keys[0].includes(lutSha("pq+2020")!)
+    && !keys[2].includes("lut3d") && readdirSync(luts).every((n) => /^[0-9a-f]{64}\.cube$/.test(n)), { hlgLut, files: readdirSync(luts) });
+  writeFileSync(hlgLut, "LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n");
+  const { lutFile: freshLutFile } = await import(`../src/hdr-lut.ts?fresh=${Date.now()}`); // a new process: nothing remembered about the file
+  check("  a LUT file whose bytes do not hash to its name is written again before it is read", freshLutFile("hlg+2020") === hlgLut && readFileSync(hlgLut, "utf8") === lutText("hlg+2020"));
+  // the same process: the file it already trusted is replaced by one that is valid-looking but another curve (black), the same size or not: it is checked again before it is read
+  const black = lutText("hlg+2020").replace(/^[-0-9.e]+ [-0-9.e]+ [-0-9.e]+$/gm, "0 0 0");
+  writeFileSync(hlgLut, black);
+  check("  a LUT file replaced during this process by a valid-looking black one is written again before the next read (a stat per use, bytes read only after a change)", lutFile("hlg+2020") === hlgLut && readFileSync(hlgLut, "utf8") === lutText("hlg+2020"));
+  const t0 = performance.now(); for (let i = 0; i < 2000; i++) lutFile("hlg+2020");
+  check("  and an unchanged file costs a stat, not a hash: 2000 uses in " + (performance.now() - t0).toFixed(0) + " ms", performance.now() - t0 < 500);
+  const stamp = (t: string) => conversionStamp({ a: { kind: "video", color_primaries: "bt2020", color_transfer: t }, b: { kind: "image", color_primaries: "bt2020", color_transfer: "smpte2084" } });
+  check("  the HDR LUTs a timeline's assets convert through are named for the cache names that hold converted pixels (a Play, a darkness memo); SDR and images name none",
+    stamp("arib-std-b67").includes(lutSha("hlg+2020")!.slice(0, 16)) && stamp("smpte2084").includes(lutSha("pq+2020")!.slice(0, 16)) && stamp("bt709") === "" && stamp("unknown") === "");
+}
+
+console.log("an interactive read (quick Play, a drag) converts HDR and grades after the resize where that is safe, and only then");
+{
+  const { FrameSource, MATTE_FACTS } = await import("../src/media.ts");
+  // a 1280x720 frame of smooth colour ramps (a fixed seed: unseeded, the ramps differ per run) and a skin tone patch, graded with a look that is a per-pixel colour map
+  const ramp = join(m, "ramp720.mp4");
+  ff("-f", "lavfi", "-i", "gradients=s=1280x720:r=24:d=1:c0=0x203040:c1=0xe0b090:c2=0x30a060:c3=0xc04030:n=4:seed=1,drawbox=x=520:y=280:w=240:h=160:c=0xd9a184:t=fill", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "12", ramp);
+  const facts = await api.probe(ramp), teal = { look: "teal_orange" };
+  const src = (o: Record<string, unknown>) => new FrameSource({ path: ramp, kind: "video", srcW: 1280, srcH: 720, srcFps: 24, rate: 24, fit: "fill", box: [320, 180], facts, ...o } as any);
+  const chain = (o: Record<string, unknown>) => (JSON.parse(src(o).pixelKey)[0] as string[]).join(",");
+  const exact = chain({ color: teal }), quick = chain({ color: teal, interactive: true });
+  check("an interactive read of a graded SDR video made smaller grades after the resize, kept YUV 4:4:4; the exact read grades first",
+    /colorbalance.*scale=320:180/.test(exact) && /scale=320:180:flags=bicubic,format=yuv444p,colorbalance=/.test(quick) && exact !== quick, { exact, quick });
+  const same = (label: string, o: Record<string, unknown>) => [label, chain(o) === chain({ ...o, interactive: true })] as const;
+  const kept = [
+    same("no grade", {}), same("a clip filter (blur)", { color: teal, filters: [{ type: "blur", radius: 4 }] }), same("a LUT", { color: teal, filters: [{ type: "lut", path: join(m, "x.cube") }] }),
+    same("alpha", { color: teal, alpha: true }), same("a background-removal matte", { color: teal, facts: MATTE_FACTS }),
+    same("a resize that does not make it smaller", { color: teal, box: [1280, 720] }), same("an image", { color: teal, kind: "image" }),
+  ].filter(([, ok]) => !ok).map(([l]) => l);
+  check("  and nothing else is read differently for an interactive caller: no grade, a clip filter, a LUT, alpha, a matte, no shrink, an image", kept.length === 0, kept);
+  // HDR: the same file read as HLG. Its conversion is a per-pixel colour map too, so a picture made smaller converts after the resize; the scaler goes straight to the
+  // conversion's 16-bit RGB, so the chroma is not halved first. The exact read converts first, and so does an interactive one with a clip filter, alpha or no shrink
+  const hlg = { ...facts, color_space: "bt2020nc", color_primaries: "bt2020", color_transfer: "arib-std-b67" };
+  const hdrExact = chain({ facts: hlg }), hdrQuick = chain({ facts: hlg, interactive: true }), hdrGraded = chain({ facts: hlg, color: teal, interactive: true });
+  check("  an interactive read of an HDR video made smaller converts after the resize (and grades after that); the exact read converts first",
+    /lut3d=.*scale=320:180/.test(hdrExact) && /scale=320:180:flags=bicubic,format=gbrp16le,lut3d=/.test(hdrQuick) && /scale=320:180:flags=bicubic,format=gbrp16le,lut3d=[^,]*,colorbalance=/.test(hdrGraded)
+    && [{ filters: [{ type: "blur", radius: 4 }] }, { alpha: true }, { box: [1280, 720] }].every((o) => chain({ facts: hlg, ...o }) === chain({ facts: hlg, ...o, interactive: true })), { hdrExact, hdrQuick, hdrGraded });
+  const pixels = async (o: Record<string, unknown>) => { const s = src(o); try { return await s.readAt(0.5); } finally { s.close(); } };
+  const [a, b] = [await pixels({ color: teal }), await pixels({ color: teal, interactive: true })];
+  // the patch is 130..190 x 70..110 at this size: its edge (4 px either side) is where a resize before or after the grade differs most
+  let smooth = 0, edge = 0, sum = 0, n = 0;
+  for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) for (let c = 0; c < 3; c++) {
+    const i = (y * 320 + x) * 4 + c, d = Math.abs(a[i] - b[i]), nearEdge = x >= 126 && x <= 194 && y >= 66 && y <= 114 && !(x >= 134 && x <= 186 && y >= 74 && y <= 106);
+    if (nearEdge) edge = Math.max(edge, d); else smooth = Math.max(smooth, d);
+    sum += d; n++;
+  }
+  check("  its pixels are within 8 of 255 of the exact read's on the ramps and inside the skin tone, within 24 at the patch's hard edge, mean under 1",
+    a.length === b.length && a.length === 320 * 180 * 4 && smooth <= 8 && edge <= 24 && sum / n < 1, { smooth, edge, mean: sum / n });
+  const [ha, hb] = [await pixels({ facts: hlg, color: teal }), await pixels({ facts: hlg, color: teal, interactive: true })];
+  let hSmooth = 0, hEdge = 0, hSum = 0;
+  for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) for (let c = 0; c < 3; c++) {
+    const i = (y * 320 + x) * 4 + c, d = Math.abs(ha[i] - hb[i]), nearEdge = x >= 126 && x <= 194 && y >= 66 && y <= 114 && !(x >= 134 && x <= 186 && y >= 74 && y <= 106);
+    if (nearEdge) hEdge = Math.max(hEdge, d); else hSmooth = Math.max(hSmooth, d);
+    hSum += d;
+  }
+  check("  and an HDR one converted after the resize is within 8 of 255 of the exact read on the ramps and the skin tone, within 24 at the hard edge, mean under 1",
+    ha.length === hb.length && hSmooth <= 8 && hEdge <= 24 && hSum / n < 1, { smooth: hSmooth, edge: hEdge, mean: hSum / n });
+}
+
+console.log("an interactive read of a large source reads its proxy once it is built, and shows the same source frame at every slot");
+{
+  const { FrameSource, MATTE_FACTS } = await import("../src/media.ts");
+  const { proxyBuilding, stopProxyBuild, PROXY_MAX_SECONDS } = await import("../src/proxy.ts");
+  const proxies = join(tmp, "cache", "proxies"), list = () => (existsSync(proxies) ? readdirSync(proxies).sort() : []);
+  // every frame a flat grey of its own (frame n: luma 20 + 6n): the slot's level names the source frame it shows. Made small and scaled up: a large source is what is proxied
+  const big = (name: string, extra: string[] = [], vf = "") => {
+    const f = join(m, name);
+    ff("-f", "lavfi", "-i", "nullsrc=s=64x36:r=30:d=1.2", "-vf", `geq=lum='20+6*N':cb=128:cr=128,scale=2560:1440${vf}`, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "30", "-crf", "18", ...extra, f);
+    return f;
+  };
+  const files = { cfr: big("big-cfr.mp4"), offset: big("big-offset.mp4", ["-output_ts_offset", "1.3"]), vfr: big("big-vfr.mkv", ["-fps_mode", "vfr"], ",setpts='N/30/TB+if(gte(N\\,10)\\,0.05\\,0)/TB'") };
+  const rot = join(m, "big-rot.mp4");
+  ff("-display_rotation", "90", "-i", files.cfr, "-c", "copy", rot);
+  const src = async (path: string, o: Record<string, unknown> = {}) => { const f = await api.probe(path); return new FrameSource({ path, kind: "video", srcW: f.width, srcH: f.height, srcFps: f.fps, rate: 30, fit: "fill", box: [480, 270], srcDuration: f.video_duration ?? f.duration, codec: f.codec, alpha: f.alpha, facts: f, ...o } as any); };
+  const keyOf = async (path: string, o: Record<string, unknown> = {}) => { const s = await src(path, o); try { return JSON.parse(s.pixelKey).at(-1) as string | null; } finally { await s.close(); } };
+  /** the source frame a read shows, from its grey (full-range RGB of TV-range luma) */
+  const frameOf = (b: Buffer) => { let s = 0; for (let i = 0; i < b.length; i += 4) s += b[i + 1]; return Math.round(((s / (b.length / 4)) * 219 / 255 + 16 - 20) / 6); };
+  const frames = async (path: string, us: number[], o: Record<string, unknown>, identify = frameOf) => { const s = await src(path, o); try { const out: number[] = []; for (const u of us) out.push(identify(await s.readAt(u))); return out; } finally { await s.close(); } };
+  const first = await keyOf(files.cfr, { interactive: true }), building = proxyBuilding();
+  check("a first interactive read of a large source reads the source and starts its proxy's build; an exact read starts none", first === null && !!building && (await keyOf(files.cfr)) === null, first);
+  await building;
+  const ready = list();
+  check("  the proxy is one file in the user cache's proxies folder, and the next interactive read of the source reads it (its pixel key names it); the exact read does not",
+    ready.length === 1 && /^[0-9a-f]{40}\.mp4$/.test(ready[0]) && (await keyOf(files.cfr, { interactive: true })) === join(proxies, ready[0]) && (await keyOf(files.cfr)) === null, ready);
+  const us = [0, 0.1, 7 / 30, 0.5, 0.6, 1.1, 1.3, 0.2]; // forward, a jump, past the end, back
+  const rows: Record<string, unknown>[] = [];
+  for (const [name, path, o] of [["cfr", files.cfr, {}], ["cfr in 0.37", files.cfr, { srcIn: 0.37 }], ["cfr crop", files.cfr, { crop: { left: 0.1, top: 0.2 } }], ["offset start", files.offset, {}], ["vfr", files.vfr, {}], ["rotated", rot, {}],
+    ["loop", files.cfr, { loop: true, srcIn: 0.8 }], ["reverse", files.cfr, { reverse: true, segLen: 1 }]] as const) {
+    if ((await keyOf(path, { ...o, interactive: true })) === null) await proxyBuilding();
+    const proxied = (await keyOf(path, { ...o, interactive: true })) !== null;
+    rows.push({ name, proxied, exact: await frames(path, us, o), quick: await frames(path, us, { ...o, interactive: true }) });
+  }
+  check("  each slot shows the source frame the exact read shows: in-point, crop, a container that starts late, variable rate, a rotated source, loop and reverse",
+    rows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(r.quick)), rows);
+  // sound from 0 s, the picture from 0.4 s (the container starts with the sound): the proxy keeps only the picture, so its own start is the picture's
+  const late = join(m, "big-late-picture.mp4");
+  ff("-f", "lavfi", "-i", "sine=f=440:d=2", "-itsoffset", "0.4", "-i", files.cfr, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-c:a", "aac", "-shortest", late);
+  const lateFacts = await api.probe(late);
+  if ((await keyOf(late, { interactive: true })) === null) await proxyBuilding();
+  const fresh = async (path: string, o: Record<string, unknown>) => { const out: number[] = []; for (const u of us) out.push((await frames(path, [u], o))[0]); return out; }; // each slot a new read: a seek, not a read forward
+  const lateRow = { proxied: (await keyOf(late, { interactive: true })) !== null, video_start: lateFacts.video_start, exact: await frames(late, us, {}), quick: await frames(late, us, { interactive: true }),
+    exactSought: await fresh(late, {}), quickSought: await fresh(late, { interactive: true }) };
+  check("  a source whose sound starts before its picture: the proxy shows the source frame the exact read shows at every slot, read on or sought to",
+    lateFacts.video_start > 0.3 && lateRow.proxied && JSON.stringify(lateRow.exact) === JSON.stringify(lateRow.quick) && JSON.stringify(lateRow.exactSought) === JSON.stringify(lateRow.quickSought)
+    && JSON.stringify(lateRow.exact) === JSON.stringify(lateRow.exactSought), lateRow);
+  // the geometry: a detailed picture, cropped off-centre and rotated, is drawn where the exact read draws it (a crop in the wrong pixels, or a rotation applied twice, is off by tens)
+  const detail = join(m, "big-detail.mp4"), detailRot = join(m, "big-detail-rot.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=30:d=0.5", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "18", detail);
+  ff("-display_rotation", "90", "-i", detail, "-c", "copy", detailRot);
+  const geo: Record<string, number> = {};
+  for (const [name, path, o] of [["crop", detail, { crop: { left: 0.3, top: 0.1, right: 0.05 } }], ["rotated + crop", detailRot, { crop: { left: 0.1, bottom: 0.25 }, box: [270, 480] }]] as const) {
+    if ((await keyOf(path, { ...o, interactive: true })) === null) await proxyBuilding();
+    const read = async (q: Record<string, unknown>) => { const s = await src(path, q); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
+    const [a, b] = [await read(o), await read({ ...o, interactive: true })];
+    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
+    geo[name] = (await keyOf(path, { ...o, interactive: true })) !== null && a.length === b.length ? d / (a.length * 0.75) : Infinity;
+  }
+  check("  a cropped and a rotated source are drawn from the proxy where the exact read draws them (mean difference under 4 of 255)", Object.values(geo).every((v) => v < 4), geo);
+  const kept = [
+    ["an alpha source", { alpha: true }], ["a clip filter", { filters: [{ type: "blur", radius: 4 }] }], ["a matte", { facts: MATTE_FACTS }],
+    ["a picture larger than the proxy", { box: [1280, 720] }],
+    ["a small source", { srcW: 1280, srcH: 720 }], [`a picture longer than ${PROXY_MAX_SECONDS} s`, { srcDuration: PROXY_MAX_SECONDS + 1 }],
+  ] as const;
+  const used: string[] = [];
+  for (const [label, o] of kept) if ((await keyOf(files.cfr, { ...o, interactive: true })) !== null) used.push(label);
+  check("  an alpha source, a clip filter, a matte, a picture larger than the proxy, a small source and a long one are read from the source", used.length === 0 && !proxyBuilding(), used);
+
+  // real codecs, not stand-in facts: an HEVC and a ProRes 422 source are proxied and show the exact read's frame at every slot; a real PQ HEVC is proxied
+  // with its conversion to BT.709 applied, and a ProRes 4444 with alpha is read from the source
+  const enc = (name: string, args: string[]) => { const f = join(m, name); ff("-i", files.cfr, ...args, f); return f; };
+  const real = { hevc: enc("big-hevc.mp4", ["-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]),
+    prores: enc("big-prores.mov", ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"]) };
+  const codecRows: Record<string, unknown>[] = [];
+  for (const [name, path] of Object.entries(real)) {
+    if ((await keyOf(path, { interactive: true })) === null) await proxyBuilding();
+    codecRows.push({ name, codec: (await api.probe(path)).codec, proxied: (await keyOf(path, { interactive: true })) !== null, exact: await frames(path, us, {}), quick: await frames(path, us, { interactive: true }) });
+  }
+  check("  a real HEVC and ProRes 422 source: proxied, and each slot shows the source frame the exact read shows",
+    codecRows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(r.quick)), codecRows);
+  const pq = enc("big-pq.mp4", ["-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le"]);
+  const alphaSrc = join(m, "big-alpha.mov");
+  ff("-f", "lavfi", "-i", "color=c=red@0.5:s=2560x1440:r=30:d=0.5,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", alphaSrc);
+  {
+    const f = await api.probe(alphaSrc);
+    const key = await keyOf(alphaSrc, { interactive: true }), building = proxyBuilding();
+    await building; // a wrong build would leave a file for the rows after this one to count
+    check("  a ProRes 4444 with alpha is read from the source: no proxy used or built", f.alpha === true && key === null && !building, { alpha: f.alpha, key, building: !!building });
+  }
+  const proxyDiff = async (path: string) => {
+    const read = async (interactive: boolean) => { const s = await src(path, { interactive }); try { return Buffer.from(await s.readAt(0.2)); } finally { await s.close(); } };
+    const [a, b] = [await read(false), await read(true)];
+    let d = 0; for (let i = 0; i < a.length; i++) if (i % 4 !== 3) d += Math.abs(a[i] - b[i]);
+    return a.length === b.length ? d / (a.length * 0.75) : Infinity;
+  };
+  {
+    const pf = await api.probe(pq);
+    if ((await keyOf(pq, { interactive: true })) === null) await proxyBuilding();
+    const pqKey = await keyOf(pq, { interactive: true });
+    const hlg = { facts: { ...pf, color_transfer: "arib-std-b67" } };
+    if ((await keyOf(pq, { ...hlg, interactive: true })) === null) await proxyBuilding();
+    const hlgKey = await keyOf(pq, { ...hlg, interactive: true });
+    const row = { transfer: pf.color_transfer, pqKey, hlgKey, exactKey: await keyOf(pq), diff: await proxyDiff(pq) };
+    check("  a real PQ HEVC: an interactive read draws from a proxy converted to BT.709 (mean difference to the exact read under 4 of 255), another conversion is another proxy, the exact read opens none",
+      row.transfer === "smpte2084" && row.pqKey !== null && row.hlgKey !== null && row.pqKey !== row.hlgKey && row.exactKey === null && row.diff < 4, row);
+  }
+  {
+    // Set tags before encoding: a bitstream filter alone leaves the MOV without a colr atom for FFmpeg 8 to probe.
+    const prores = (file: string, trc: string) => ff("-f", "lavfi", "-i", `testsrc2=s=1920x1080:r=30:d=0.5,format=yuv422p10le,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=${trc}`, "-c:v", "prores_ks", "-profile:v", "3", file);
+    const pr = join(m, "hd-hlg.mov");
+    prores(pr, "arib-std-b67");
+    const f = await api.probe(pr);
+    if ((await keyOf(pr, { interactive: true })) === null) await proxyBuilding();
+    const key = await keyOf(pr, { interactive: true });
+    const row = { codec: f.codec, transfer: f.color_transfer, primaries: f.color_primaries, tags: key && tagsOf(key), exactKey: await keyOf(pr), diff: await proxyDiff(pr) };
+    check("  a 1080p HLG ProRes reads its BT.709 proxy as SDR (mean difference to the exact read under 4 of 255); the exact read opens none",
+      row.codec === "prores" && row.transfer === "arib-std-b67" && row.primaries === "bt2020" && row.tags === BT709 && row.exactKey === null && row.diff < 4, row);
+    const wide = join(m, "hd-wide.mov");
+    prores(wide, "bt709");
+    const wf = await api.probe(wide), wideKey = await keyOf(wide, { interactive: true }), building = proxyBuilding();
+    await building;
+    check("  a 1080p ProRes with BT.2020 primaries but SDR transfer uses no LUT: no proxy used or built",
+      wf.color_primaries === "bt2020" && wf.color_transfer === "bt709" && wideKey === null && !building,
+      { primaries: wf.color_primaries, transfer: wf.color_transfer, wideKey, building: !!building });
+  }
+  {
+    const hd = join(m, "hd-pq.mp4");
+    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=0.5", "-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-crf", "18", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le", hd);
+    if ((await keyOf(hd, { interactive: true })) === null) await proxyBuilding();
+    const row = { key: await keyOf(hd, { interactive: true }), h264: await keyOf(hd, { interactive: true, codec: "h264" }), diff: await proxyDiff(hd) };
+    check("  a coloured 1080p PQ HEVC is read from its converted proxy (colours within 4 of 255 of the exact read); a 1080p converted H.264 is not proxied",
+      row.key !== null && row.h264 === null && row.diff < 4, row);
+  }
+
+  { // 1080p SDR: a long-GOP H.264 or HEVC source is proxied (its seeks decode from a keyframe up to seconds back) and shows the exact read's frame at every slot; an intra-only ProRes is not
+    // Six black/white bars spell the frame number. A few levels of YUV-to-RGB rounding can change a grey ramp's ID, not a bit.
+    const hd = (name: string, args: string[]) => { const f = join(m, name); ff("-f", "lavfi", "-i", "nullsrc=s=60x36:r=30:d=1.2", "-vf", "geq=lum='32+180*mod(floor(N/pow(2,floor(X/10))),2)':cb=128:cr=128,scale=1920:1080", ...args, f); return f; };
+    const id = (b: Buffer) => {
+      let n = 0;
+      for (let bit = 0; bit < 6; bit++) if (b[(135 * 480 + bit * 80 + 40) * 4 + 1] > 128) n |= 1 << bit;
+      return n;
+    };
+    const expected = us.map((t) => Math.min(35, Math.round(t * 30)));
+    const rows: Record<string, unknown>[] = [];
+    for (const [name, path] of [["h264", hd("hd-h264.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "30", "-crf", "18"])], ["hevc", hd("hd-hevc.mp4", ["-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", "-tag:v", "hvc1"])]] as const) {
+      if ((await keyOf(path, { interactive: true })) === null) await proxyBuilding();
+      rows.push({ name, proxied: (await keyOf(path, { interactive: true })) !== null, exact: await frames(path, us, {}, id), quick: await frames(path, us, { interactive: true }, id) });
+    }
+    const pr = hd("hd-prores.mov", ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"]), prKey = await keyOf(pr, { interactive: true }), prBuilding = proxyBuilding();
+    await prBuilding;
+    check("  a 1080p SDR H.264 and HEVC are proxied and show the exact read's frame at every slot; a 1080p ProRes is read from the source",
+      rows.every((r) => r.proxied && JSON.stringify(r.exact) === JSON.stringify(expected) && JSON.stringify(r.exact) === JSON.stringify(r.quick)) && prKey === null && !prBuilding, { rows, prKey, prBuilding: !!prBuilding });
+  }
+
+  // a source rewritten in place (its path, size, mtime and inode kept): the proxy of its old bytes is not read for it, and a new one shows its new frames
+  const swapped = big("big-swap.mp4"), next = readFileSync(big("big-swap-next.mp4", [], ",negate")), sec = Math.floor(Date.now() / 1000) - 60;
+  const size = Math.max(statSync(swapped).size, next.length), padded = (b: Buffer) => Buffer.concat([b, Buffer.alloc(size - b.length)]); // zeros after the last box: one size for both
+  writeFileSync(swapped, padded(readFileSync(swapped))); utimesSync(swapped, sec, sec);
+  if ((await keyOf(swapped, { interactive: true })) === null) await proxyBuilding();
+  const oldProxy = await keyOf(swapped, { interactive: true }), oldFrame = (await frames(swapped, [0.5], { interactive: true }))[0], was = await rewriteInPlace(swapped, () => writeFileSync(swapped, padded(next)), sec);
+  const now0 = statSync(swapped), same = now0.size === was.size && now0.mtimeMs === was.mtimeMs && now0.ino === was.ino;
+  const fresh0 = await keyOf(swapped, { interactive: true }); await proxyBuilding();
+  const newProxy = await keyOf(swapped, { interactive: true }), swapRow = { same, oldProxy, fresh0, newProxy, oldFrame, exact: (await frames(swapped, [0.5], {}))[0], quick: (await frames(swapped, [0.5], { interactive: true }))[0] };
+  check("  a source rewritten in place with its size, mtime and inode kept: its old proxy is not read, a new one is built and shows the frame the exact read shows",
+    same && oldProxy !== null && fresh0 === null && newProxy !== null && newProxy !== oldProxy && swapRow.quick === swapRow.exact && swapRow.exact !== oldFrame, swapRow);
+
+  // abort: a stopped build leaves no file, and the next read builds it again
+  const built = list(), other = big("big-other.mp4", [], ",hue=h=30");
+  await keyOf(other, { interactive: true });
+  await stopProxyBuild();
+  const stopped = list();
+  await keyOf(other, { interactive: true }); await proxyBuilding();
+  check("  a stopped build leaves no file behind, and the next interactive read builds it again", JSON.stringify(stopped) === JSON.stringify(built) && list().length === built.length + 1 && list().every((n) => !n.includes(".part-"))
+    && (await keyOf(other, { interactive: true })) !== null, { built, stopped, now: list() });
+  // the cap: over it, the least recently used proxies no open read holds go (another process's, and this one's once their reads closed); the one just built and those an open read holds stay
+  const stale = join(proxies, `${"0".repeat(40)}.mp4`);
+  writeFileSync(stale, Buffer.alloc(4096)); utimesSync(stale, new Date(0), new Date(0));
+  const holder = await src(files.cfr, { interactive: true }), held = basename(JSON.parse(holder.pixelKey).at(-1));
+  await holder.readAt(0.2); // its decoder reads the proxy, and a later seek opens it again
+  const closed = list().filter((n) => n !== basename(stale) && n !== held);
+  process.env.AGENTCUT_PROXY_MAX_MB = "0.001";
+  await keyOf(big("big-third.mp4", [], ",negate"), { interactive: true }); await proxyBuilding();
+  delete process.env.AGENTCUT_PROXY_MAX_MB;
+  const now = list(), after = frameOf(await holder.readAt(1.0));
+  await holder.close();
+  check("  over the cap a new build evicts the proxies no open read holds (also ones read earlier and closed), keeps the one an open read holds (it seeks on), and is kept itself",
+    closed.length > 0 && !now.includes(basename(stale)) && closed.every((n) => !now.includes(n)) && now.includes(held) && now.length === 2 && after === 30, { closed, held, now, after });
+}
+
+console.log("image files: the picture FFmpeg composes (EXIF orientation, HEIC and AVIF tile grids, alpha pairs)");
+{
+  const { FrameSource } = await import("../src/media.ts");
+  // a JPEG whose EXIF Orientation is 6 (shown turned 90 degrees clockwise): an APP1 segment put right after SOI, as a phone writes it
+  const oriented = (src: string, dst: string, o: number) => {
+    const b = readFileSync(src), tiff = Buffer.alloc(26);
+    tiff.write("MM\0*", 0, "latin1"); tiff.writeUInt32BE(8, 4); tiff.writeUInt16BE(1, 8);
+    tiff.writeUInt16BE(0x0112, 10); tiff.writeUInt16BE(3, 12); tiff.writeUInt32BE(1, 14); tiff.writeUInt16BE(o, 18); tiff.writeUInt32BE(0, 22);
+    const app1 = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), tiff]), len = Buffer.alloc(2);
+    len.writeUInt16BE(app1.length + 2);
+    writeFileSync(dst, Buffer.concat([b.subarray(0, 2), Buffer.from([0xff, 0xe1]), len, app1, b.subarray(2)]));
+  };
+  const at = (b: Buffer, w: number, x: number, y: number) => Array.from(b.subarray((y * w + x) * 4, (y * w + x) * 4 + 4));
+  const near = (p: number[], q: number[], tol = 40) => p.every((v, i) => Math.abs(v - q[i]) <= tol);
+  const read = async (f: string, box: [number, number]) => {
+    const i: any = await api.probe(f);
+    const s = new FrameSource({ path: f, kind: "image", srcW: i.width, srcH: i.height, rate: 24, fit: "fill", box, alpha: i.alpha, streamGroup: i.stream_group });
+    try { return { i, b: await s.readAt(0) }; } finally { await s.close(); }
+  };
+  // left half red, right half blue, 160x90: turned clockwise it is 90x160, red on top
+  const plain = join(m, "halves.jpg"), turned = join(m, "turned.jpg");
+  ff("-f", "lavfi", "-i", "color=c=red:s=80x90,format=yuvj444p", "-f", "lavfi", "-i", "color=c=blue:s=80x90,format=yuvj444p", "-filter_complex", "[0][1]hstack", "-frames:v", "1", "-q:v", "2", plain);
+  oriented(plain, turned, 6);
+  {
+    const { i, b } = await read(turned, [90, 160]);
+    check("a JPEG with EXIF orientation 6 probes at the size it is shown (90x160), as FFmpeg turns it when it decodes", i.kind === "image" && i.width === 90 && i.height === 160, i);
+    check("  its picture is turned: red on top, blue below", near(at(b, 90, 45, 20), [255, 0, 0, 255]) && near(at(b, 90, 45, 140), [0, 0, 255, 255]), [at(b, 90, 45, 20), at(b, 90, 45, 140)]);
+    const TP = join(tmp, "turned-proj");
+    api.create(TP, { width: 90, height: 160, fps: 24 });
+    await applyLatest(TP, [{ op: "add_clip", track: "main", src: turned, duration: 1, fit: "contain" }]);
+    const f = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { input: (await api.frameImage(TP, 0, { scale: 1, format: "png" })).data, maxBuffer: 1 << 24 }).stdout as Buffer;
+    check("  a clip of it fills a canvas of its own shape (no bars, not squashed)", near(at(f, 90, 45, 4), [255, 0, 0, 255]) && near(at(f, 90, 45, 155), [0, 0, 255, 255]), [at(f, 90, 45, 4), at(f, 90, 45, 155)]);
+  }
+  // HEIC and AVIF from macOS sips: a picture past 512 px is a grid of 512 px tiles, and one with transparency a colour and alpha pair
+  const sips = process.platform === "darwin" && spawnSync("sips", ["--help"]).status === 0;
+  if (!sips) console.log("  SKIPPED (no macOS sips to write HEIC and AVIF): tile grid and alpha pair rows");
+  else {
+    const big = join(m, "big.png"), bigAlpha = join(m, "big-alpha.png"), small = join(m, "small-alpha.png");
+    ff("-f", "lavfi", "-i", "testsrc2=size=1600x1200", "-frames:v", "1", big);
+    // opaque red on the left, red at alpha 64 on the right
+    const alphaSrc = (size: string, f: string) => ff("-f", "lavfi", "-i", `color=c=red:s=${size},format=rgba,geq=r=255:g=0:b=0:a='if(lt(X,W/2),255,64)'`, "-frames:v", "1", f);
+    alphaSrc("1600x1200", bigAlpha); alphaSrc("128x96", small);
+    const conv = (src: string, fmt: string) => { const out = src.replace(/\.png$/, "." + fmt); spawnSync("sips", ["-s", "format", fmt, src, "--out", out]); return out; };
+    const ref = (await read(big, [160, 120])).b;
+    for (const fmt of ["heic", "avif"]) {
+      const g = conv(big, fmt), { i, b } = await read(g, [160, 120]);
+      let diff = 0;
+      for (let k = 0; k < b.length; k += 4) for (let c = 0; c < 3; c++) diff += Math.abs(b[k + c] - ref[k + c]);
+      diff /= (b.length / 4) * 3;
+      check(`a ${fmt.toUpperCase()} tile grid probes at the whole picture's size (1600x1200), not one tile's`, i.width === 1600 && i.height === 1200 && Number.isInteger(i.stream_group), i);
+      check(`  its picture is the whole grid: it matches the PNG it was made from (mean difference ${diff.toFixed(1)} of 255)`, diff < 8, diff);
+      for (const [name, src, w] of [["grid", bigAlpha, 160], ["single picture", small, 128]] as const) {
+        const a = conv(src, fmt), h = (w * 3) / 4, r = await read(a, [w, h]);
+        check(`  a ${fmt.toUpperCase()} ${name} with transparency probes with alpha and keeps it: opaque left, 64 right`,
+          r.i.alpha === true && Math.abs(at(r.b, w, w / 4, h / 2)[3] - 255) <= 2 && Math.abs(at(r.b, w, (3 * w) / 4, h / 2)[3] - 64) <= 3, { i: r.i, l: at(r.b, w, w / 4, h / 2), r: at(r.b, w, (3 * w) / 4, h / 2) });
+      }
+    }
+  }
 }
 
 console.log("the JPEG side limit render.ts refuses at");

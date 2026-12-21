@@ -2,11 +2,14 @@
 // AgentCut MCP server (stdio). Tools mirror the CLI; preview tools return real images so the agent can SEE.
 // Claude Code: claude mcp add agentcut -- agentcut-mcp
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { request } from "node:http";
 import { basename, dirname, extname, join, resolve as presolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as api from "./api.ts";
+import { PRUNE_AREAS } from "./cache.ts";
+import { parseScope, type Scope, scopeText } from "./changes.ts";
 import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
 import { FEEDBACK_GUIDE, recordCall, SEVERITIES } from "./feedback.ts";
 import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
@@ -16,7 +19,7 @@ import type { DownloadProgress } from "./prepare.ts";
 import { EditError, presetsDoc } from "./model.ts";
 import { own } from "./own.ts";
 import { installComplete } from "./proc.ts";
-import { declaredAuthor } from "./project.ts";
+import { declaredAuthor, requireRevision } from "./project.ts";
 import { removeLiveTemps } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
@@ -62,6 +65,27 @@ function canonicalPath(p: string): string {
 // the signal is the call's own (see registerTool in buildServer); `extra` is typed optional only because the SDK calls a tool without an inputSchema with one argument
 const wrap = <A>(f: (a: A, signal: AbortSignal) => any) => async (a: A, extra?: { signal: AbortSignal }) => { try { return ok(await f(a, extra!.signal)); } catch (e) { return fail(e); } };
 const image = (path: string): Content => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: own(IMAGE_MIME, extname(path).toLowerCase()) ?? "image/png" });
+/** A batch sent for review (the editor's POST /api/chat/proposal): the reply comes when the person approved it (the apply's result) or rejected it,
+ *  or the proposal expired; the call waits without holding the project. Anything but the editor's answer fails closed: nothing is applied here. */
+async function propose(review: { url: string; token: string }, body: Record<string, unknown>, signal: AbortSignal) {
+  // node:http, not fetch: a person may take minutes, and fetch gives up on an answer after 300 s (bun, undici)
+  const answer = await new Promise<{ status: number; text: string }>((ok, no) => {
+    const rq = request(review.url, { method: "POST", agent: false, headers: { "content-type": "application/json" }, signal }, (res) => {
+      let text = "";
+      res.setEncoding("utf8").on("data", (c) => { text += c; }).on("end", () => ok({ status: res.statusCode ?? 0, text })).on("error", no);
+    });
+    rq.on("error", no);
+    rq.end(JSON.stringify({ ...body, token: review.token }));
+  }).catch((e: any) => {
+    signal.throwIfAborted();
+    throw new EditError(`the editor that reviews this chat's edits cannot be reached: ${e?.message ?? e}`, "review_unavailable", "nothing was changed: the editor's server stopped");
+  });
+  let j: any = null;
+  try { j = JSON.parse(answer.text); } catch { /* below: not the editor's answer */ }
+  if (j?.ok === true) { const { ok: _, ...r } = j; return r; }
+  const { code, message, hint, path, ...rest } = j?.error ?? {};
+  throw new EditError(message ?? `the editor answered ${answer.status}`, code ?? "review_unavailable", hint ?? "nothing was changed", path, rest);
+}
 /** view_image serves picture files only, within MAX_VIEW_IMAGE_BYTES, and inside lockedRoot when locked. */
 function viewable(path: string, lockedRoot: string | null) {
   if (!own(IMAGE_MIME, extname(path).toLowerCase())) throw new EditError(`not an image file: ${path}`, "bad_request", `view_image shows ${Object.keys(IMAGE_MIME).join(", ")} files`);
@@ -88,6 +112,20 @@ export function buildServer() {
   // a lock without a project must not start an unlocked server
   if (locked && !state.project) throw new EditError("AGENTCUT_LOCK_PROJECT=1 needs AGENTCUT_PROJECT", "usage", "set AGENTCUT_PROJECT to the project folder the session is locked to");
   const lockedRoot = locked ? canonicalPath(state.project!) : null;
+  // the UI chat's review mode: this session's edits are proposals that the editor applies only when the person approves them (ui.ts startChat)
+  const review = process.env.AGENTCUT_REVIEW_URL ? { url: process.env.AGENTCUT_REVIEW_URL, token: process.env.AGENTCUT_REVIEW_TOKEN ?? "" } : null;
+  if (review && !lockedRoot) throw new EditError("AGENTCUT_REVIEW_URL needs AGENTCUT_LOCK_PROJECT=1", "usage", "review mode is for a session locked to the editor's project");
+  // the UI chat's limits for this run (ui.ts startChat): every batch is checked against them (api.ts apply), and the writes that bypass a batch are refused
+  let scope: Scope | undefined;
+  try { scope = parseScope(process.env.AGENTCUT_SCOPE ? JSON.parse(process.env.AGENTCUT_SCOPE) : undefined); }
+  catch (e: any) { throw new EditError(`AGENTCUT_SCOPE is not a scope: ${e?.message ?? e}`, "usage", "it is set by the editor's chat"); }
+  if (scope && !lockedRoot) throw new EditError("AGENTCUT_SCOPE needs AGENTCUT_LOCK_PROJECT=1", "usage", "a scope is for a session locked to the editor's project");
+  const scoped = (tool: string) => {
+    if (scope) throw new EditError(`${tool} is not available while this chat's edits are limited (${scopeText(scope)})`, "forbidden", "edit with apply_ops inside the limits, or ask the person to run it");
+  };
+  const reviewed = (tool: string) => {
+    if (review) throw new EditError(`${tool} is not available while the person reviews this chat's edits`, "forbidden", "edits go through apply_ops as proposals the person approves or rejects in the editor (a batch that reverses an edit undoes it); files, downloads and cache pruning are the person's to start: say what they should run");
+  };
   const runner = new JobRunner();
   runners.add(runner);
   if (stopping) runner.abortAll();
@@ -164,10 +202,19 @@ export function buildServer() {
     description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
       revision: REV },
-  }, wrap((a, signal) => api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal })));
+  }, wrap((a, signal) => review && !a.dry_run
+    ? propose(review, { ops: a.ops, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who() }, signal)
+    : api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal, scope })));
+  s.registerTool("propose_alternatives", {
+    description: "Review mode only (the UI chat with Review on): offer 2 to 4 labelled batches on the same revision instead of one. The person sees each one's change, validation and pictures side by side, can watch and hear each whole version as a preview video with its length, loudness and checks, chooses one, and only that one applies (one undo step); the others are dropped. Returns the applied result with chosen {alternative, label}, or fails as rejected/expired/conflict. Each batch is checked first (invalid or out_of_scope fails the call, naming the alternative).",
+    inputSchema: { alternatives: z.array(z.object({ label: z.string(), ops: z.array(z.record(z.string(), z.any())) })), project: P, allow_invalid: z.boolean().default(false), revision: REV },
+  }, wrap((a, signal) => {
+    if (!review) throw new EditError("propose_alternatives is for the editor's review mode, where a person chooses", "forbidden", "apply one batch with apply_ops, or ask the person to turn Review on in the chat panel");
+    return propose(review, { alternatives: a.alternatives, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who() }, signal);
+  }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
-  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.undo(proj(a.project), a.steps, a.revision, who())));
-  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.redo(proj(a.project), a.steps, a.revision, who())));
+  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => { reviewed("undo"); scoped("undo"); return api.undo(proj(a.project), a.steps, a.revision, who()); }));
+  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => { reviewed("redo"); scoped("redo"); return api.redo(proj(a.project), a.steps, a.revision, who()); }));
 
   s.registerTool("preview_frame", {
     description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16).",
@@ -190,9 +237,14 @@ export function buildServer() {
     inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().optional(), pad: z.number().optional() },
   }, async (a) => { try { const r = await api.motion(proj(a.project), { start: a.start, end: a.end, frames: a.frames, pad: a.pad }); return { content: [...r.images.map(image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("review", {
-    description: "Editorial lint before rendering: findings with times for text outside the safe area / under 9:16 app UI, text too short to read (chars/s), shots too short/long, cuts off the beat (beats='music' analyses music tracks, or a list of seconds; default: markers named 'beat*'), black frames, text or captions covering a face (text_over_face; read from a cached subject analysis: analyze_subject or auto_reframe; checked.faces lists the clips it could not check), plus validation warnings (e.g. clips past their media). Fix, then run again.",
+    description: "Editorial lint before rendering: findings with times for text outside the safe area / under 9:16 app UI, text too short to read (chars/s), shots too short/long, cuts off the beat (beats='music' analyses music tracks, or a list of seconds; default: markers named 'beat*'), black frames, text or captions covering a face (text_over_face; read from a cached subject analysis: analyze_subject or auto_reframe; checked.faces lists the clips it could not check), plus validation warnings (e.g. clips past their media). Editorial findings (repetitive_shot, pacing_monotone, continuity_light, text_unreadable, original_sound_muted) are read from the cached moment catalog (index_moments first; nothing is decoded) and carry confidence, basis (measure and threshold), limits (what the measure cannot tell) and fix.ops to apply with apply_ops at the revision reviewed: measurements to look at, not a verdict of taste. Fix, then run again.",
     inputSchema: { project: P, beats: z.union([z.literal("music"), z.array(z.number())]).optional(), min_shot: z.number().optional(), max_shot: z.number().optional(), cps: z.number().optional(), black_frames: z.boolean().optional() },
   }, wrap((a, signal) => api.review(proj(a.project), { beats: a.beats, minShot: a.min_shot, maxShot: a.max_shot, cps: a.cps, black: a.black_frames, signal })));
+
+  s.registerTool("suggest_layout", {
+    description: "Where each text/captions clip can sit (vertical or landscape): clear of the subject read from cached subject analyses (analyze_subject / auto_reframe first; nothing is computed here; a face box from a human-face detector, which may miss or misfire on an animal, else the most salient point), of protected regions and app UI, readable on the picture (WCAG contrast of the fill, unless it has its own box or outline), one place per clip (never per frame; a small gain never moves a text). Writes nothing: returns per clip status ok|move|no_fit|skipped with reason, notes on uncertainty and what was not checked, and ops, the update_clip batch to apply_ops (one undo step) at the returned revision. preview=true writes before|after pictures of each move.",
+    inputSchema: { project: P, ids: z.array(z.string()).optional(), protect: z.array(z.object({ region: z.array(z.number().min(0).max(1)).length(4), start: z.number().optional(), end: z.number().optional() }).strict()).optional(), preview: z.boolean().default(false), out: z.string().optional() },
+  }, wrap((a, signal) => api.suggestLayout(proj(a.project), { ids: a.ids, protect: a.protect as any, preview: a.preview, out: a.out, signal })));
 
   const noJob = (id: string) => ({ content: [text({ ok: false, error: new EditError(`no job ${id}`, "not_found", `jobs live in the server process: they are lost when it restarts, and only the newest ${JOBS_KEPT} finished ones are kept; a finished render's output file stays where it was written; re-run prepare (cached, idempotent) or render`).toJSON() })], isError: true });
   /** a job's state as the tool reply; `ok` is false for a job that failed or was cancelled unless the caller asked for the cancel */
@@ -225,7 +277,7 @@ export function buildServer() {
     inputSchema: { project: P, output: z.string().optional(), start: z.number().optional(), end: z.number().optional(), draft: z.boolean().default(false), quality: z.enum(QUALITIES).optional(), scale: SCALE.optional(), fast: z.boolean().optional().describe("hardware encode (default: on for draft, off otherwise)"), codec: z.enum(CODEC_NAMES).optional(), alpha: z.boolean().optional().describe("keep transparency (default: on when background is transparent and the codec supports it)"), subtitles: z.boolean().default(false).describe(`also embed the captions clips as a soft subtitle track (${subtitlesDoc()})`), wait_seconds: z.number().default(55) },
   }, async (a, { signal }) => {
     let project: string, output: string | undefined;
-    try { project = proj(a.project); output = confine(a.output, "render output"); } catch (e) { return fail(e); }
+    try { reviewed("render"); project = proj(a.project); output = confine(a.output, "render output"); } catch (e) { return fail(e); }
     const id = startJob("render", project, (progress, signal) => api.render(project, { out: output, start: a.start, end: a.end, draft: a.draft, quality: a.quality, scale: a.scale, fast: a.fast, codec: a.codec, alpha: a.alpha, subtitles: a.subtitles, progress, signal }));
     return waitJob(id, a.wait_seconds, signal);
   });
@@ -234,25 +286,58 @@ export function buildServer() {
     inputSchema: { project: P, status_only: z.boolean().default(false), allow_download: z.boolean().default(false), wait_seconds: z.number().default(30) },
   }, async (a, { signal }) => {
     let project: string;
-    try { project = proj(a.project); if (a.status_only) return ok(api.prepareStatus(project)); } catch (e) { return fail(e); }
+    try { project = proj(a.project); if (a.status_only) return ok(api.prepareStatus(project)); reviewed("prepare"); scoped("prepare"); } catch (e) { return fail(e); }
     const author = who();
     return waitJob(startJob("prepare", project, (progress, signal) => api.prepare(project, { progress, signal, allowDownload: a.allow_download, author })), a.wait_seconds, signal);
   });
+  s.registerTool("import_files", {
+    description: "Import many files at once: files and folders (paths), or a public Google Drive folder (drive: its link; read only with allow_network=true, from drive.google.com, no sign-in). plan_only=true lists every file and what would happen to it (new, in_project, duplicate, downloaded, unsupported or failed, with the reason) and writes nothing. Otherwise the new files (or select: names from the plan) are downloaded, probed and imported as one batch (one undo step; needs revision); a file that fails is reported and left out. Runs as a job like render (render_status, cancel_job); copy=true copies local files into media/.",
+    inputSchema: { project: P, paths: z.array(z.string()).optional(), drive: z.string().optional(), plan_only: z.boolean().default(false), select: z.array(z.string()).optional(), copy: z.boolean().default(false),
+      allow_network: z.boolean().default(false), revision: REV, wait_seconds: z.number().default(30) },
+  }, async (a, { signal }) => {
+    let project: string;
+    try {
+      project = proj(a.project);
+      for (const x of a.paths ?? []) confine(x, "import_files path");
+      if (a.drive !== undefined && lockedRoot) throw new EditError("import_files cannot read Google Drive while this MCP session is locked to the open project", "forbidden", "ask the person to import the Drive folder in the editor or with the CLI");
+      if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths, drive: a.drive, allowNetwork: a.allow_network, signal }));
+      reviewed("import_files"); scoped("import_files");
+      requireRevision(a.revision); // before the job starts: a call with no revision does nothing
+    } catch (e) { return fail(e); }
+    const author = who();
+    return waitJob(startJob("import", project, (progress, signal) => api.importFiles(project, { paths: a.paths, drive: a.drive, select: a.select, copy: a.copy, allowNetwork: a.allow_network, revision: a.revision, author, signal, progress })), a.wait_seconds, signal);
+  });
+  s.registerTool("package_project", {
+    description: "A portable copy of the project: a NEW folder (output; outside the project, or under its renders/) holding the current timeline and every file it uses (media, font, subtitle and LUT files, fonts/, cached mattes and stems) under relative paths, so it opens, plays, renders and edits on another machine with the originals gone. The current state only: revision 0, no undo history. The original is only read. Assets no clip uses are left out unless include_unused. Result: files, bytes, shared (the same bytes named twice, copied once), omitted [{kind, name, reason}] (missing files are named, never skipped silently), warnings, pending, system_fonts (font families the copy needs installed). When locked to a project, output must be under its renders/.",
+    inputSchema: { project: P, output: z.string(), revision: REV, include_unused: z.boolean().default(false) },
+  }, wrap((a, signal) => { reviewed("package_project"); requireRevision(a.revision); return api.packageProject(proj(a.project), { out: confine(a.output, "package output")!, revision: a.revision, includeUnused: a.include_unused, signal }); }));
+  s.registerTool("index_moments", {
+    description: "Build the moment catalog of the project's media as a background job (render_status / cancel_job): one decode per file version measures shot boundaries, sharpness, motion, light, contrast, sound level and near-duplicates every 0.25 s; a file already indexed at its version is skipped. words=true also transcribes sound with no kept transcript (needs a transcription engine); subjects=true finds faces (uv and the face model already downloaded). Nothing in the timeline changes. Then find_moments.",
+    inputSchema: { project: P, assets: z.array(z.string()).optional(), words: z.boolean().default(false), subjects: z.boolean().default(false), wait_seconds: z.number().default(30) },
+  }, async (a, { signal }) => {
+    let project: string;
+    try { project = proj(a.project); } catch (e) { return fail(e); }
+    return waitJob(startJob("moments", project, (progress, signal) => api.moments.index(project, { assets: a.assets, words: a.words, subjects: a.subjects, signal, progress })), a.wait_seconds, signal);
+  });
+  s.registerTool("find_moments", {
+    description: "Search the moment catalog (index_moments first). query words match moment labels (annotate_moment), transcript words, file names and measured tags (EN or VI: face/mặt, static/tĩnh, moving, fast/nhanh, dark/tối, bright/sáng, sharp/nét, blurry/mờ, quiet/yên lặng, loud, speech/lời nói, duplicate, annotated, and of the sound: transient/tiếng động, tonal, noise/tiếng ồn, rhythm/nhịp, clipped/vỡ tiếng); there is no visual or sound concept model, so a thing nobody labelled or said (an animal, an action, a bark) matches nothing: label it with annotate_moment. A detected sound onset is a moment of kind 'sound' (confidence from its rise), never identified as a source; sound.speech is heard, none heard or unchecked (no transcript: never assume no speech). Each result: asset, source start/end, quality 0..1, confidence, tags, exclusions (dark, overexposed, flat, blurry, duplicate, short: left out unless include_excluded or asked for by tag), the measured signals and sound, provenance, where the timeline already shows it (on_timeline), the add_clip op that inserts it and, for sound on the timeline, a keep_sound op that keeps only that sound on that clip.",
+    inputSchema: { project: P, query: z.string().optional(), tags: z.array(z.string()).optional(), asset: z.string().optional(), min_quality: z.number().min(0).max(1).optional(), include_excluded: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(20) },
+  }, wrap((a) => api.moments.find(proj(a.project), { query: a.query, tags: a.tags, asset: a.asset, minQuality: a.min_quality, includeExcluded: a.include_excluded, limit: a.limit })));
   s.registerTool("cache", {
-    description: "Project cache (.agentcut/cache: vision analyses + mattes) and previews/ (frames, sheets, strips): action=info sizes (and the render scratch in .agentcut/tmp, apart from the total); action=prune deletes unreferenced files first (max_mb: until the total fits, then referenced ones too - prepare rebuilds them; older_than: e.g. '7d'); it also removes render scratch a gone process left in .agentcut/tmp. Files open in another process (Windows) are left and listed in in_use. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
-    inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional() },
-  }, wrap((a) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than }) : api.cache.info(proj(a.project)))));
+    description: "Storage: action=info lists what the project and the user cache hold by owner and kind - user (media, renders, fonts, history: never removed), cache (.agentcut/cache: analyses, mattes, stems, scan memos), previews (frames, sheets, Play drafts, transcripts, library stills, chat frames), tmp (render scratch), shared (the user cache: proxies, removable; LUTs, models, analyses, not) - with referenced (the timeline needs it now), stale (nothing asks for it again), ages, and reclaimable (what a plain prune frees). action=prune deletes generated files: stale first, then unreferenced, oldest first (max_mb: until the total fits, then referenced ones too - prepare rebuilds them; older_than: e.g. '7d'; area: cache, previews or proxies; dry_run: list, remove nothing). A file an open reader holds (a cached picture's matte, a Play being shown, a proxy) is left and listed in held; files open in another process (Windows) in in_use. It also removes render scratch a gone process left in .agentcut/tmp. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
+    inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional(), area: z.enum(PRUNE_AREAS).optional(), dry_run: z.boolean().default(false) },
+  }, wrap((a) => (a.action === "prune" ? (a.dry_run || reviewed("cache prune"), api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run })) : api.cache.info(proj(a.project)))));
   s.registerTool("export_timeline", {
     description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
     inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional() },
-  }, wrap((a) => api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") })));
+  }, wrap((a) => { reviewed("export_timeline"); return api.exportTimeline(proj(a.project), { format: a.format, out: confine(a.output, "export output") }); }));
   s.registerTool("export_captions", {
     description: `Write the captions clips as a subtitle file (${extsOf(SUB_FORMATS, " or ")}) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.`,
     inputSchema: { project: P, output: z.string().optional().describe(`${extsOf(SUB_FORMATS, " or ")} path`), format: z.enum(SUB_NAMES).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },
-  }, wrap((a) => api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids })));
-  s.registerTool("render_status", { description: "Status/result of a background job: render or prepare (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
+  }, wrap((a) => { reviewed("export_captions"); return api.exportCaptions(proj(a.project), { out: confine(a.output, "captions output"), format: a.format, ids: a.ids }); }));
+  s.registerTool("render_status", { description: "Status/result of a background job: render, prepare, import or index_moments (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
-    description: `Stop a running render or prepare job and wait until it has stopped: its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
+    description: `Stop a running render, prepare, import or index_moments job and wait until it has stopped (an import keeps the Drive files it already downloaded into media/, and the next plan lists them as downloaded): its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
     inputSchema: { job_id: z.string() },
   }, async (a) => {
     const m = runner.cancel(a.job_id, "the job was cancelled");
@@ -269,11 +354,11 @@ export function buildServer() {
   s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().optional() } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
   s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().optional(), min_silence: z.number().optional() } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));
   s.registerTool("measure_loudness", { description: "EBU R128 integrated loudness (LUFS), range and true peak.", inputSchema: { path: z.string() } }, wrap((a, signal) => api.analyze.loudness(a.path, signal)));
-  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().optional(), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project)));
+  s.registerTool("analyze_subject", { description: "Subject centre over time (a face found by YuNet, with a confidence score per sample, else the most salient region; x/y 0..1 of the frame). The result says what it followed: subject = face|saliency|mixed|none, plus warnings when it is unsure. Needs uv; cached. With a project open (project arg, or the one create_project / open_project remembered) the result is cached in that project, and auto_reframe on a clip covering the same range at the same fps reuses it; with none it is cached in the user cache. The 0.23 MB face model is downloaded only with allow_download=true; without it a missing model fails with code model_not_cached. Usually you want op auto_reframe / track_to instead.", inputSchema: { path: z.string(), fps: z.number().optional(), allow_download: z.boolean().default(false), project: z.string().optional() } }, wrap((a) => (a.allow_download && reviewed("analyze_subject with allow_download"), api.analyze.subject(a.path, a.fps, a.allow_download, a.project ? proj(a.project) : state.project))));
   s.registerTool("transcribe", { description: "Word-level transcript (needs whisper.cpp + AGENTCUT_WHISPER_MODEL, or openai-whisper). model: a ggml model file (whisper.cpp) or a model name (openai-whisper), instead of AGENTCUT_WHISPER_MODEL. start/end (seconds of the media; start defaults to 0, end to the media end) transcribe only that stretch: pass the speech only, since whisper may invent text over a long music-only stretch; word times stay in media seconds, within start/end. Silences are left out before whisper (skipped_leading = seconds left out at the start); a music lead-in is not silence and still needs start.",
     inputSchema: { path: z.string(), language: z.string().optional(), model: z.string().optional(), start: TIME.optional(), end: TIME.optional() } }, wrap((a, signal) => api.analyze.transcribe(a.path, a.language, a.model, a.start, a.end, signal)));
   s.registerTool("tts", { description: "Text-to-speech into an audio file (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>'; see list_voices). rate: words/min. The output may not replace the project's own files. Returns path, duration and each sentence's [start, end]. To put speech on the timeline use op add_voiceover.",
-    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, confine(a.output, "tts output"), a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal)));
+    inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => (reviewed("tts"), api.analyze.tts(a.text, confine(a.output, "tts output"), a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal))));
   s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().optional() } }, wrap((a) => api.fonts(a.query)));
   s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a) => api.voices(a.lang)));
   s.registerTool("report_feedback", {

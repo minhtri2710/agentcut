@@ -1,9 +1,10 @@
 // Audio mix: one FFmpeg filter graph (trim, tempo, reverse, processing, fades, automation, ducking) + 2-pass loudness.
-import { statSync, unlinkSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { inp } from "./ffinput.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
 import { type Clip, EditError, hasSound, isRetimed, isSpeech, parseTime, resolve, soundPeriod, type Timeline, totalDuration, type Track, visibleSpan } from "./model.ts";
@@ -68,18 +69,18 @@ function rememberMeasure(key: string, value: number | null) {
   measureCache.set(key, value);
 }
 async function measuredFloor(path: string, start: number, len: number, signal?: AbortSignal) {
-  let st;
-  try { st = statSync(path); } catch { return noiseFloor(path, start, len, signal); }
-  const key = JSON.stringify(["floor", path, st.size, st.mtimeMs, start, len]);
+  const st = fileStamp(path);
+  if (!st) return noiseFloor(path, start, len, signal);
+  const key = JSON.stringify(["floor", path, st, start, len]);
   if (measureCache.has(key)) return measureCache.get(key)!;
   const value = await noiseFloor(path, start, len, signal);
   rememberMeasure(key, value);
   return value;
 }
 async function measuredLoudness(path: string, input: string[], af: string, signal?: AbortSignal) {
-  let st;
-  try { st = statSync(path); } catch { return loudness(input, af, signal); }
-  const key = JSON.stringify(["loud", path, st.size, st.mtimeMs, input, af]);
+  const st = fileStamp(path);
+  if (!st) return loudness(input, af, signal);
+  const key = JSON.stringify(["loud", path, st, input, af]);
   if (measureCache.has(key)) return measureCache.get(key)!;
   const value = await loudness(input, af, signal);
   rememberMeasure(key, value);
@@ -93,7 +94,9 @@ const STEREO = "aformat=sample_fmts=fltp:channel_layouts=stereo";
 // volume='expr':eval=frame holds one gain per audio frame (decoder frames are 85-93 ms). The duck ramp is linear in amplitude, so its dB error is steep near the ramp's end:
 // 256 samples (5.3 ms) keep the music within 0.25 dB of the ducked level in the first 30 ms of the voice (worst of 7 onset offsets; 128: 0.10, 480: 1.07, 1024: 4.0 dB)
 // and a fast keyframe drop within 0.02 dB (1024: 9.4 dB). Cost, user CPU on 85 voice intervals x 4 music clips vs unframed: n=128 +15%, n=256 +7%, n=480 +4..11% (within noise). Only chains with such an expression use it.
-const EVAL_FRAME = "asetnsamples=n=256:p=0", REFRAME = "asetnsamples=n=4096:p=0"; // REFRAME: back to decoder-sized frames so amix does not poll its inputs every 256 samples
+/** the loudness master's true-peak ceiling, dBTP */
+const MASTER_TP = -1.5;
+const GAIN_FRAME = 256, EVAL_FRAME = `asetnsamples=n=${GAIN_FRAME}:p=0`, REFRAME = "asetnsamples=n=4096:p=0"; // REFRAME: back to decoder-sized frames so amix does not poll its inputs every 256 samples
 export function kfExpr(kfs: any[], v = "t"): string {
   const pts = parseKfs(kfs), tail = `${pts[pts.length - 1][1]}`;
   // first segment i with v < t[i+1] (times are sorted, so that test is monotone in i): binary search keeps the nesting at ~log2(N), as ffmpeg rejects expressions nested ~100 deep
@@ -165,11 +168,26 @@ export function audioSources(tl: Timeline) {
   return out;
 }
 
-/** The spans voice/dialogue clips cover: what ducking ducks against. */
+/** The spans voice/dialogue clips are heard in: what ducking ducks against. A clip whose volume keyframes silence part of it (keep_sound) is heard only in the rest. */
 export function voiceSpans(tl: Timeline): [number, number][] {
   const out: [number, number][] = [];
-  for (const { track: tr, clip: c } of flatClips(tl.tracks))
-    if (isSpeech(tr.role) && (c.type === "audio" || c.type === "video")) { const s = parseTime(c.start ?? 0); out.push([s, s + parseTime(c.duration)]); }
+  for (const { track: tr, clip: c } of flatClips(tl.tracks)) {
+    if (!isSpeech(tr.role) || (c.type !== "audio" && c.type !== "video")) continue;
+    const s = parseTime(c.start ?? 0), d = parseTime(c.duration);
+    for (const [a, b] of c.keyframes?.volume ? audible(parseKfs(c.keyframes.volume), d) : [[0, d]]) out.push([s + a, s + b]);
+  }
+  return out;
+}
+/** the parts of [0, d] where a piecewise-linear gain is above silence */
+function audible(pts: [number, number, ...unknown[]][], d: number): [number, number][] {
+  const EPS = 1e-3, out: [number, number][] = [], add = (a: number, b: number) => { a = Math.max(0, a); b = Math.min(d, b); if (b <= a) return; const l = out.at(-1); if (l && a <= l[1] + 1e-9) l[1] = Math.max(l[1], b); else out.push([a, b]); };
+  if (pts[0][1] > EPS) add(0, pts[0][0]);
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const [t0, v0] = pts[i], [t1, v1] = pts[i + 1];
+    if (v0 > EPS && v1 > EPS) add(t0, t1);
+    else if (v0 > EPS || v1 > EPS) { const x = t0 + ((EPS - v0) / (v1 - v0)) * (t1 - t0); if (v0 > EPS) add(t0, x); else add(x, t1); }
+  }
+  if (pts[pts.length - 1][1] > EPS) add(pts[pts.length - 1][0], d);
   return out;
 }
 
@@ -193,14 +211,53 @@ function rampRuns(kfs: any[], dur: number, fps: number, sr: number) {
   return runs;
 }
 
-/** `signal` stops the running ffmpeg and rejects with signal.reason. */
-export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal): Promise<string> {
+/** What a bounded mix (the UI's quick Play) leaves out. preroll: seconds of the timeline mixed before t0 and dropped, so a track bus (its compressor
+ *  above all) enters t0 with the state the whole mix has; a compressor that remembers longer (audiofx.ts compressorMemory) lengthens it to its memory; a clip that starts before that is cut at the origin only when the cut plays the same samples (fromOrigin).
+ *  master false: the loudness pass measures the whole programme, so it is left out; in its place a fixed limiter at its true-peak ceiling keeps the
+ *  headroom (the same at every time, so pieces join with no step). The preview says its level is not the export's. */
+export interface MixBounds { preroll: number; master: false }
+/** The quick Play's pieces (encode.ts feedMix): seconds of the first and the longest, and the least preroll (a slower compressor's memory lengthens it). */
+export const PREVIEW_MIX = { first: 2, longest: 16, bounds: { preroll: 10, master: false } satisfies MixBounds };
+
+const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+/** The step (project samples) a bounded mix cuts a clip's head by: whole gain frames that are also a whole number of source samples, so the source is resampled from
+ *  the phase the whole mix resamples it from (a cut between two source samples shifts a high tone: -12 dB of error at 9 kHz, 44.1 kHz into 48 kHz). The source's rate
+ *  unknown (a video's sound, a stem): whole seconds, a whole number of samples at any rate. */
+function cutUnit(sr: number, srcRate: number | undefined): number {
+  if (srcRate && Number.isInteger(srcRate) && srcRate > 0) return GAIN_FRAME * (sr / gcd(GAIN_FRAME * srcRate, sr));
+  return (GAIN_FRAME * sr) / gcd(GAIN_FRAME, sr);
+}
+
+/** A clip that starts before a bounded mix's origin, cut to start there. The origin is MixBounds.preroll before the played range, so the cut's short-lived
+ *  filter state (EQ, tempo windows, a compressor's release) has settled again by then. Kept whole when the cut would change what is played: a level measured
+ *  over the clip (denoise floor, normalize), a loop period, a speed ramp, a reverse, a tempo change (atempo's windows land elsewhere when it starts later:
+ *  measured up to -0.5 dB of error on a tone), or a fade-in that is not over at the origin. A fade-out is never cut into: the cut stops where it begins
+ *  (afade's curve runs from its own start, so a fade cut short would start again at full level). */
+function fromOrigin(c: Clip, tr: Track, O: number, sr: number, srcRate: number | undefined): Clip {
+  // cut a whole number of gain frames into the clip (its automation steps on a grid from its own start); the rest up to O is trimmed after adelay's place
+  const s = parseTime(c.start ?? 0), fadeAt = Math.round((parseTime(c.duration) - Number(c.fade_out ?? 0)) * sr), speed = Number(c.speed ?? 1) || 1, unit = cutUnit(sr, srcRate);
+  const head = (unit * Math.floor(Math.min(O - Math.round(s * sr), fadeAt) / unit)) / sr;
+  if (head <= 0 || c.loop || c.reverse || c.keyframes?.speed || c._span !== undefined || FX.denoiseStrength(c.denoise ?? tr.denoise) || FX.normalizeTarget(c.normalize ?? tr.normalize) !== null
+    || speed !== 1 || Number(c.pitch ?? tr.pitch ?? 0) || Number(c.fade_in ?? 0) > head) return c;
+  const m: Clip = { ...c, start: s + head, duration: parseTime(c.duration) - head, in: parseTime(c.in ?? 0) + head * speed };
+  delete m.fade_in;
+  if (c.keyframes?.volume) m.keyframes = { ...c.keyframes, volume: parseKfs(c.keyframes.volume).map(([t, v, e]) => [t - head, v, e]) };
+  return m;
+}
+
+/** `signal` stops the running ffmpeg and rejects with signal.reason. bounded: mix only the clips heard in [t0 - preroll, t1] (see MixBounds); the output is [t0, t1). */
+export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal, bounded?: MixBounds): Promise<string> {
   (await needFfmpeg());
   resolve(tl);
   const T = Math.max(0.04, totalDuration(tl));
   t1 ??= T;
   const sr = Number(tl.settings.sample_rate ?? 48000), fps = Number(tl.settings.fps);
-  const srcs = audioSources(tl);
+  // the mix's origin in samples: 0 for the whole mix; a bounded mix starts preroll before t0 and holds only the clips heard from there to t1
+  // on the grid of EVAL_FRAME's 256-sample gain frames, so ducking and volume automation step at the samples they step at in the whole mix
+  const pre = bounded ? Math.max(bounded.preroll, ...[...tl.tracks, ...audioSources(tl).map((x) => x.clip)].map((x) => FX.compressorMemory(x.compressor))) : 0;
+  const O = bounded ? GAIN_FRAME * Math.floor((Math.max(0, t0 - pre) * sr) / GAIN_FRAME) : 0, off = O / sr, len = bounded ? Math.round(t1 * sr) - O : 0;
+  const srcs = audioSources(tl).filter((x) => !bounded || (parseTime(x.clip.start ?? 0) < t1! && parseTime(x.clip.start ?? 0) + parseTime(x.clip.duration) > off))
+    .map((x) => (bounded ? { ...x, clip: fromOrigin(x.clip, x.track, O, sr, x.path === tl.assets[x.clip.asset]?.path ? tl.assets[x.clip.asset]?.sample_rate : undefined) } : x));
   const voice = voiceSpans(tl).sort((a, b) => a[0] - b[0]);
   const merged: [number, number][] = [];
   for (const [s, e] of voice) { const l = merged[merged.length - 1]; if (l && s - l[1] < 0.5) l[1] = Math.max(l[1], e); else merged.push([s, e]); }
@@ -211,7 +268,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     const r = 0.25, near = merged.filter(([a0, a1]) => a1 + r > from && a0 - r < to);
     if (!track.duck || !near.length || isSpeech(track.role)) return [];
     const g = 10 ** (Number(track.duck) / 20);
-    const terms = near.map(([a0, a1]) => `clip(min((t-${(a0 - r).toFixed(3)})/${r},(${(a1 + r).toFixed(3)}-t)/${r}),0,1)`);
+    const terms = near.map(([a0, a1]) => `clip(min((t-${(a0 - r - off).toFixed(3)})/${r},(${(a1 + r - off).toFixed(3)}-t)/${r}),0,1)`); // t counts from the mix's origin
     const maxOf = (xs: string[]): string => (xs.length === 1 ? xs[0] : `max(${maxOf(xs.slice(0, xs.length >> 1))},${maxOf(xs.slice(xs.length >> 1))})`); // balanced: ffmpeg rejects expressions nested ~100 deep
     return [EVAL_FRAME, `volume='1-${(1 - g).toFixed(4)}*${maxOf(terms)}':eval=frame`, REFRAME];
   };
@@ -221,8 +278,11 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     const c = s.clip, tr = s.track;
     const fx = (k: (typeof FX.PER_CLIP_KEYS)[number]) => c[k] ?? tr[k];
     const period = c.loop ? soundPeriod(tl, c) : null; // the picture's length for a video and its detached audio; null: the container loops in the demuxer
-    const input = [...(c.loop && period === null ? ["-stream_loop", "-1"] : []), ...inp(s.path)];
-    const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0), dur = parseTime(c.duration), start = parseTime(c.start ?? 0);
+    const speed = Number(c.speed ?? 1) || 1, cin0 = parseTime(c.in ?? 0), dur = parseTime(c.duration), start = parseTime(c.start ?? 0);
+    // a bounded mix seeks the input to a whole second some way before the clip's in-point, so a piece late in a long file does not decode all of it first;
+    // the decoder's accurate seek drops the samples before it (checked sample for sample against the whole mix, tests/audio.ts)
+    const seek = bounded && !c.loop && !c.reverse && !c.keyframes?.speed && cin0 >= 4 ? Math.floor(cin0 - 2) : 0, cin = cin0 - seek;
+    const input = [...(c.loop && period === null ? ["-stream_loop", "-1"] : []), ...(seek ? ["-ss", String(seek)] : []), ...inp(s.path)];
     // a ramped clip follows keyframes.speed alone (as render.ts does; `speed` is not read); the runs rebuild its time map before the chain below
     // reversed, the segment is duration*speed long whatever the ramp consumes: render.ts reads that segment backwards
     const runs = c.keyframes?.speed ? rampRuns(c.keyframes.speed, dur, fps, sr) : null, span = runs && !c.reverse ? runs[runs.length - 1].u1 : c._span ?? dur * speed;
@@ -236,7 +296,7 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (fx("pitch")) ch.push("apad=pad_dur=0.1", ...FX.pitchFilters(fx("pitch"), sr), `atrim=duration=${dur}`); // padding lets atempo flush the clip's last samples
     const dn = FX.denoiseStrength(fx("denoise"));
     if (dn) {
-      const floor = await measuredFloor(s.path, cin, span, signal);
+      const floor = await measuredFloor(s.path, cin0, span, signal);
       if (floor !== null) ch.push(...FX.denoiseFilters(dn, floor, sr));
     }
     ch.push(...FX.eqFilters(c.eq), ...FX.compressorFilter(c.compressor), ...FX.panFilter(c.pan));
@@ -250,7 +310,9 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (c.fade_in) ch.push(`afade=t=in:st=0:d=${Number(c.fade_in)}`);
     if (c.fade_out) ch.push(`afade=t=out:st=${Math.max(0, dur - Number(c.fade_out))}:d=${Number(c.fade_out)}`);
     // adelay stamps its lead-in silence from an unset pts when its first input frame is late (an in-point > 0 drops the first decoded frames), so a later atrim or amix drops it: restamp by sample count
-    ch.push(`adelay=${Math.round(start * sr)}S:all=1`, "asetpts=N/SR/TB");
+    // a clip that starts before a bounded mix's origin runs from its own start and is cut there, so its fades, envelopes and processing match the whole mix
+    const lead = Math.round(start * sr) - O;
+    ch.push(lead >= 0 ? `adelay=${lead}S:all=1` : `atrim=start_sample=${-lead}`, "asetpts=N/SR/TB");
     const onBus = bus(tr).length > 0;
     if (!onBus) ch.push(...duck(tr, start, start + dur));
     const lines: string[] = [];
@@ -290,8 +352,10 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     graph.push(`${ls.join("")}amix=inputs=${ls.length}:duration=longest:normalize=0,${[...bus(tr), ...duck(tr, lo, hi)].join(",")}[b${k}]`);
     labels.push(`[b${k}]`);
   });
-  if (labels.length) graph.push(`${labels.join("")}amix=inputs=${labels.length}:duration=longest:normalize=0,apad=whole_dur=${T},atrim=0:${T}[out]`);
-  else { args.push("-f", "lavfi", "-i", `anullsrc=r=${sr}:cl=stereo`); graph.push(`[0:a]atrim=0:${T}[out]`); }
+  // in samples, not seconds: a time-based pad (whole_dur) sometimes ended the whole mix seconds short of the timeline when many inputs ended early (FFmpeg 9.1)
+  const all = Math.round(T * sr), fit = `apad=whole_len=${bounded ? len : all},atrim=end_sample=${bounded ? len : all}`;
+  if (labels.length) graph.push(`${labels.join("")}amix=inputs=${labels.length}:duration=longest:normalize=0,${fit}[out]`);
+  else { args.push("-f", "lavfi", "-i", `anullsrc=r=${sr}:cl=stereo`); graph.push(`[0:a]${bounded ? `atrim=end_sample=${len}` : `atrim=0:${T}`}[out]`); }
   const raw = outWav + ".raw.wav", argv = [...args, "-filter_complex", graph.join(";"), "-map", "[out]", "-ac", "2", "-ar", String(sr), "-c:a", "pcm_f32le", raw];
   const { of, max } = ARGV_LIMITS[process.platform] ?? ARGV_LIMITS.other, size = of === "filter" ? argv[argv.indexOf("-filter_complex") + 1].length : argv.join(" ").length;
   if (size > max) {
@@ -304,15 +368,17 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
     if (r.status !== 0) throw new EditError(`audio mix failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
     const post: string[] = [];
     const lufs = tl.settings.loudness === undefined ? -14 : tl.settings.loudness;
-    if (lufs !== null && labels.length) {
-      const target = `I=${Number(lufs)}:TP=-1.5:LRA=11`;
+    if (lufs !== null && labels.length && bounded) post.push(`alimiter=limit=${(10 ** (MASTER_TP / 20)).toFixed(4)}:level=false:latency=true`);
+    else if (lufs !== null && labels.length) {
+      const target = `I=${Number(lufs)}:TP=${MASTER_TP}:LRA=11`;
       const m = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(raw), "-af", `loudnorm=${target}:print_format=json`, "-f", "null", "-"], { signal });
       const js = m.stderr.match(/\{[^{}]*\}/g);
       const meas = js ? JSON.parse(js[js.length - 1]) : null;
       if (meas && meas.input_i !== "-inf" && Number(meas.input_i) > -70)
-        post.push(`loudnorm=${target}:measured_I=${meas.input_i}:measured_TP=${meas.input_tp}:measured_LRA=${meas.input_lra}:measured_thresh=${meas.input_thresh}:offset=${meas.target_offset}:linear=true,aresample=${sr}`);
+        // loudnorm (linear) holds back about 60 ms at the end of its input, which would cut the last sound of the mix: it is given silence to flush, and the trim below ends the mix where the timeline does
+        post.push("apad=pad_dur=0.5", `loudnorm=${target}:measured_I=${meas.input_i}:measured_TP=${meas.input_tp}:measured_LRA=${meas.input_lra}:measured_thresh=${meas.input_thresh}:offset=${meas.target_offset}:linear=true,aresample=${sr}`);
     }
-    post.push(`atrim=start=${t0}:end=${t1},asetpts=PTS-STARTPTS`);
+    post.push(bounded ? `atrim=start_sample=${Math.round(t0 * sr) - O}:end_sample=${len},asetpts=PTS-STARTPTS` : `atrim=start_sample=${Math.round(t0 * sr)}:end_sample=${Math.round(t1 * sr)},asetpts=PTS-STARTPTS`);
     r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), "-ac", "2", "-ar", String(sr), "-c:a", "pcm_s16le", outWav], { signal });
     if (r.status !== 0) throw new EditError(`audio loudness pass failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
   } finally {

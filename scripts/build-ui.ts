@@ -13,6 +13,7 @@ import { GRADE_FIELDS, GRADE_RANGES, LOOKS } from "../src/color.ts";
 import { FIELD_SECTION_NAMES } from "../src/field-sections.ts";
 import { CODECS, MP4_FAMILY, QUALITIES, RENDER_EXTS, SUBTITLED } from "../src/formats.ts";
 import { LIBRARY } from "../src/library.ts";
+import { COMPOSITIONS } from "../src/motion.ts";
 import { TEMPLATES } from "../src/presets.ts";
 import * as M from "../src/model.ts";
 
@@ -76,6 +77,7 @@ export async function buildPage(): Promise<{ html: string; assets: Record<string
   const res = await Bun.build({
     entrypoints: [join(ui, "main.tsx")], target: "browser", format: "iife", minify: true, sourcemap: "none", metafile: true,
     define: { "process.env.NODE_ENV": '"production"', __FORM__: JSON.stringify(FORM), __OUT__: JSON.stringify(OUT), __LIB__: JSON.stringify(LIBRARY),
+      __MOT__: JSON.stringify(Object.fromEntries(Object.entries(COMPOSITIONS).map(([k, v]) => [k, { doc: v.doc, track: v.track, duration: v.duration, params: v.params }]))),
       __TPL__: JSON.stringify(Object.fromEntries(Object.entries(TEMPLATES).map(([k, v]) => [k, { doc: v.doc, args: v.args }]))) },
   }).finally(() => process.chdir(from));
   if (!res.success) throw new Error(res.logs.map(String).join("\n"));

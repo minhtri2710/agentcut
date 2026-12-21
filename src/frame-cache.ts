@@ -1,8 +1,13 @@
-// Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale),
-// evicts on timeline or asset stat change, caps active Renderers at 2, and closes idle ones after 30 s.
-import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
-import { frameTime } from "./layout.ts";
+// Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale, light or exact),
+// evicts on a timeline change or a changed file (file-stamp.ts), caps active Renderers at 2, and closes idle ones after 30 s.
+import { fileStamps, timelineStamps } from "./file-stamp.ts";
+import { frameStore, stillStore } from "./frame-store.ts";
+import { clearReadCost } from "./media.ts";
+import { frameTime, resolve, totalDuration } from "./layout.ts";
+import { allClips, clone } from "./schema.ts";
+
+/** the prepared outputs (`_matte`, `_stem`) a drawable timeline adds to the files its saved timeline names */
+const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._stem].filter((x): x is string => typeof x === "string"));
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
@@ -12,6 +17,8 @@ interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
   scale: number;
+  /** a drag's picture, not the exact one: drawn by an interactive Renderer, which is cached apart from the exact one */
+  light: boolean;
   /** the frame's time, checked against the timeline only once that is known valid (an invalid timeline is reported as such, not as a bad time) */
   t: number | string;
   guides: boolean;
@@ -24,6 +31,8 @@ interface FrameReuseOpts {
 interface FrameCacheEntry {
   fp: string;
   validFp: string;
+  /** the duration of the timeline validFp names */
+  T: number;
   r: Renderer;
   queue: Promise<unknown>;
   timer?: ReturnType<typeof setTimeout>;
@@ -34,24 +43,6 @@ interface FrameCacheEntry {
 const frameCache = new Map<string, FrameCacheEntry>();
 const closingFrames = new Map<FrameCacheEntry, Promise<void>>();
 const FRAME_CACHE_IDLE_MS = 30_000;
-
-function frameAssetStats(value: unknown): string {
-  const paths = new Set<string>();
-  const walk = (x: unknown) => {
-    if (typeof x === "string") { if (isAbsolute(x)) paths.add(x); }
-    else if (Array.isArray(x)) x.forEach(walk);
-    else if (x && typeof x === "object") Object.values(x).forEach(walk);
-  };
-  walk(value);
-  return [...paths].sort().map((path) => {
-    try {
-      const st = statSync(path, { throwIfNoEntry: false });
-      return `${path}|${st ? `${st.mtimeMs}|${st.size}` : "missing"}`;
-    } catch (e) {
-      return `${path}|error:${(e as NodeJS.ErrnoException).code ?? "?"}`;
-    }
-  }).join("\n");
-}
 
 function closeFrameEntry(entry: FrameCacheEntry): Promise<void> {
   let closing = closingFrames.get(entry);
@@ -83,35 +74,35 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
   o.signal?.throwIfAborted();
-  const { p, tl, scale, guides, format, drawable, renderMod } = o;
-  const rawAssetStats = frameAssetStats(p.absolutized(tl));
-  const validFp = `${JSON.stringify(tl)}\n${rawAssetStats}`;
-  const key = `${p.root}|${scale}`;
+  const { p, tl, scale, light, guides, format, drawable, renderMod } = o;
+  const stamps = timelineStamps(p, tl), validFp = `${JSON.stringify(tl)}\n${stamps}`;
+  const key = `${p.root}|${scale}|${light ? "light" : "exact"}`;
   const candidate = frameCache.get(key);
-  if (!candidate || candidate.validFp !== validFp) {
-    p.requireValid(tl);
-    if (candidate) candidate.validFp = validFp;
-  }
-  const tt = frameTime(tl, o.t, "t");
+  const known = candidate?.validFp === validFp ? candidate.T : undefined;
+  if (known === undefined) p.requireValid(tl);
+  const T = known ?? totalDuration(resolve(clone(tl)));
+  if (candidate) { candidate.validFp = validFp; candidate.T = T; }
+  const tt = frameTime(tl, o.t, "t", T);
   const { Renderer, encodeStill } = await renderMod();
   o.signal?.throwIfAborted();
   const dt = drawable(p, tl);
-  const fp = `${JSON.stringify(dt)}\n${frameAssetStats(dt)}`;
+  // the drawable timeline adds only prepared outputs (mattes, stems) to the files the saved one names: stamped here, the rest is `stamps`
+  const fp = `${JSON.stringify(dt)}\n${stamps}\n${fileStamps(preparedFiles(dt))}`;
   let entry = frameCache.get(key);
   if (entry && entry.fp !== fp) {
     retireFrameEntry(key, entry);
     entry = undefined;
   }
   if (!entry) {
-    const r = new Renderer(dt, scale);
-    entry = { fp, validFp, r, queue: Promise.resolve(), root: p.root, failed: false };
+    const r = new Renderer(dt, scale, false, light, true);
+    entry = { fp, validFp, T, r, queue: Promise.resolve(), root: p.root, failed: false };
     if (frameCache.size >= 2) {
       const oldest = frameCache.keys().next().value!;
       retireFrameEntry(oldest, frameCache.get(oldest)!);
     }
     frameCache.set(key, entry);
   } else {
-    entry.validFp = validFp;
+    entry.validFp = validFp; entry.T = T;
     frameCacheTouch(key, entry);
   }
   if (entry.timer) clearTimeout(entry.timer);
@@ -128,7 +119,6 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     }
     try {
       const canvas = await cur.r.frame(tt, guides);
-      for (const L of cur.r.layers) if (tt < L.start - 1 || tt > L.end + 1) L.close();
       return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format) };
     } catch (e) {
       if (!cur.failed) {
@@ -158,6 +148,7 @@ export async function closeFrameCache(root?: string): Promise<void> {
     closing.push(closeFrameEntry(entry));
   }
   await Promise.all(closing);
+  if (root === undefined || frameCache.size === 0) { frameStore.clear(); stillStore.clear(); clearReadCost(); } // a project's close leaves other projects' frames to the cap
 }
 
 export const frameCacheSize = (root?: string) => [...frameCache.values()].filter((entry) => root === undefined || entry.root === root).length;

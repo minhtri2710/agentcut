@@ -59,7 +59,7 @@ function rangeIssues(obj: Dict, path: string, issues: Issue[], keys = Object.key
 }
 
 const jtype = (v: unknown) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
-import { parseColor } from "./schema.ts";
+import { parseColor, revealIssues } from "./schema.ts";
 
 function colorIssue(v: unknown, path: string, issues: Issue[]) {
   try { parseColor(v); }
@@ -157,6 +157,11 @@ export function validate(tl: Timeline, o: ValidateOpts = {}): Issue[] {
     for (const [k, [ok, what]] of Object.entries(ASSET_NUMBERS))
       if (typeof a[k] === "number" && !(Number.isFinite(a[k]) && ok(a[k]))) issues.push({ level: "error", path: `${ap}.${k}`, message: `${k} must be ${what}` });
     if (o.exists && typeof a.path === "string" && a.path && !o.exists(a.path)) issues.push({ level: "error", path: `${ap}.path`, message: `file not found: ${a.path}`, hint: `restore the file, or relink_asset id=${aid} path=<new path>` });
+    if (Array.isArray(a.moments)) a.moments.forEach((m: any, k: number) => {
+      const ok = m && typeof m === "object" && typeof m.label === "string" && m.label.trim() && m.label.length <= 200 && typeof m.by === "string" && Number.isFinite(m.start) && Number.isFinite(m.end) && m.start >= 0 && (m.end > m.start || (a.kind === "image" && m.end === m.start))
+        && Object.keys(m).every((x) => ["start", "end", "label", "by"].includes(x));
+      if (!ok) issues.push({ level: "error", path: `${ap}.moments[${k}]`, message: "a moment label is {start, end, label, by}: source seconds 0 <= start < end, a label of 1-200 characters and its author", hint: `remove_moment asset=${aid} start=${m?.start}, then annotate_moment again` });
+    });
     const miss = a.kind === "video" ? missingFacts(a) : [];
     if (miss.length) issues.push({ level: "error", path: ap, message: `video asset '${aid}' has no ${miss.join(", ")}: the frame a clip shows depends on them`, hint: `relink_asset id=${aid} path=${a.path} probes the file again and records them` });
   }
@@ -212,7 +217,9 @@ export function pastEnd(issues: Issue[], p: string, aid: string, len: number, ne
 function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds: Map<string, string>, root: string, flow: Flow) {
   const assets = tl.assets || {};
   const ids = new Map<string, string>();
-  const clips = tl.tracks.flatMap((x) => x.clips ?? []), byId = (id: string) => clips.find((x) => x.id === id);
+  const first = new Map<string, Clip>(); // the first clip with each id, as a search in track order finds it
+  for (const tr of tl.tracks) for (const x of tr?.clips ?? []) if (x && typeof x === "object" && !first.has(x.id)) first.set(x.id, x);
+  const byId = (id: string) => first.get(id);
   const dup = (id: string) => ids.get(id) ?? clipIds.get(id);
   tl.tracks.forEach((tr, ti) => {
     const tp = `${root}.tracks[${ti}]`;
@@ -296,6 +303,10 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           issues.push({ level: "error", path: `${p}.${key}`, message: `invalid ${key} '${c[key]}'`, hint: s ? `did you mean '${s}'?` : `options: ${opts.join(", ")}` });
         }
       if (typeof c.margin === "string" && !MARGIN.test(c.margin.trim())) issues.push({ level: "error", path: `${p}.margin`, message: `invalid margin ${JSON.stringify(c.margin)}`, hint: "one length ('8%', '40px', 40) or 'x y' (left/right, then top/bottom)" });
+      if (c.reveal !== undefined && c.reveal !== null) {
+        if (c.type !== "text") issues.push({ level: "error", path: `${p}.reveal`, message: "reveal is for text clips" });
+        else for (const i of revealIssues(c.reveal)) issues.push({ level: "error", path: `${p}.reveal${i.path}`, message: i.message, hint: i.hint });
+      }
       if (c.mask) checkName(typeof c.mask === "string" ? c.mask : c.mask.shape, MASKS, `${p}.mask`, issues, "mask shape");
       (Array.isArray(c.filters) ? c.filters : []).forEach((f: any, fi: number) => {
         const ft = typeof f === "string" ? f : f?.type;

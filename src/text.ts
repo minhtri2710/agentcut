@@ -63,6 +63,10 @@ const graphemes = (s: string) => [...segmenter.segment(s)].map((g) => g.segment)
 // brackets, commas, full stops, colons, ?!, and the middle dot of the CJK punctuation blocks), so a mark stays with the character it follows/precedes.
 const CJK = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}\u3000-\u303f\uff00-\uffef]/u;
 const NO_LINE_START = new Set([..."、。，．・：；？！）］｝」』】〕〉》〗〙〛"]);
+// A grapheme reveal draws a word of these scripts whole and shows each grapheme as a band of it: their letters join their neighbours (Arabic, Syriac, N'Ko,
+// Mandaic, Adlam, Hanifi Rohingya, Mongolian, Phags-pa) or run right to left (Hebrew, Thaana, Samaritan too), which a grapheme drawn alone does not show.
+const RTL_LETTER = /^[\p{scx=Arab}\p{scx=Hebr}\p{scx=Syrc}\p{scx=Thaa}\p{scx=Nkoo}\p{scx=Samr}\p{scx=Mand}\p{scx=Adlm}\p{scx=Rohg}]/u;
+const SHAPED = /[\p{scx=Arab}\p{scx=Hebr}\p{scx=Syrc}\p{scx=Thaa}\p{scx=Nkoo}\p{scx=Samr}\p{scx=Mand}\p{scx=Adlm}\p{scx=Rohg}\p{scx=Mong}\p{scx=Phag}]/u;
 const NO_LINE_END = new Set([..."（［｛「『【〔〈《〖〘〚"]);
 
 /** Greedy pieces of one word that each fit maxWidth (a single glyph wider than that stands alone). The first piece may only use `room` (what is left on the
@@ -120,19 +124,70 @@ export function layout(text: string, style: TextStyle, maxWidth: number) {
   return { lines, width: Math.max(1, ...lines.map((l) => l.w)), lh, asc, glyphH: asc + desc, count: idx };
 }
 
-interface TextOpts { visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
+/** One unit of a staggered reveal: opacity and lift in px at the drawing scale. */
+export interface RevealUnit { a: number; dy: number }
+/** How many units a reveal of `text` has: graphemes without the white space between words (so a letter with its marks is one unit, composed or decomposed), or words. */
+export const revealCount = (text: string, unit: "grapheme" | "word", uppercase = false) => {
+  const t = uppercase ? text.toUpperCase() : text;
+  return unit === "word" ? splitWords(t).length : splitWords(t).reduce((n, w) => n + graphemes(w).length, 0);
+};
+interface TextOpts { room?: number; units?: { unit: "grapheme" | "word"; states: RevealUnit[] }; visibleChars?: number | null; visibleWords?: number | null; activeWord?: number | null; highlightColor?: string; highlightBg?: string }
 
 
 /** canvas px of the widest word of `text` (as renderText cases it) that layout keeps whole: a wrap width below it breaks that word (CJK breaks anyway) */
 export const widestWord = (text: string, style: TextStyle) =>
   Math.max(0, ...splitWords(style.uppercase ? text.toUpperCase() : text).filter((w) => !CJK.test(w)).map((w) => measure(style, w)));
 
+/** Where each grapheme of a word whose left edge is at canvas x `x0` sits as the canvas draws it (a left-to-right line): [left, right] in canvas px. A simple bidi
+ *  resolution: right-to-left letters are level 1; digits after one are level 2 (read left to right inside it), a separator between two digits (2.5, 10:30, ٢٫٥)
+ *  and a percent or currency sign beside one with them; other letters, and digits at the start or after a left-to-right letter, are level 0; punctuation between two right-to-left sides is level 1, else 0.
+ *  Each level-1+ block is laid out from its right edge. Bands meet at whole canvas pixels (no seam where two half-covered pixels meet), and the outer two reach
+ *  past the word (its stroke, glow and overhang). */
+function graphemeBands(style: TextStyle, gs: string[], x0: number): [number, number][] {
+  const cls = gs.map((g) => (/^\p{Nd}/u.test(g) ? "D" : /^\p{L}/u.test(g) ? (RTL_LETTER.test(g) ? "R" : "L") : "N"));
+  cls.forEach((c, i) => { if (c === "N" && /^[.,:\u066b\u066c]$/u.test(gs[i]) && cls[i - 1] === "D" && cls[i + 1] === "D") cls[i] = "D"; });
+  const sign = (i: number) => cls[i] === "N" && /^[%\u2030\u066a\p{Sc}]$/u.test(gs[i]); // a percent or currency sign next to a number goes with it (50%, $50)
+  for (let i = 0; i < gs.length; i++) if (cls[i] === "D") { for (let k = i - 1; sign(k); k--) cls[k] = "D"; for (let k = i + 1; sign(k); k++) cls[k] = "D"; }
+  const lv = cls.map(() => 0);
+  let strong = "L";
+  cls.forEach((c, i) => { if (c === "R") { lv[i] = 1; strong = "R"; } else if (c === "L") strong = "L"; else if (c === "D") lv[i] = strong === "R" ? 2 : 0; });
+  for (let i = 0; i < gs.length; i++) {
+    if (cls[i] !== "N") continue;
+    let j = i; while (j < gs.length && cls[j] === "N") j++;
+    if (i > 0 && j < gs.length && lv[i - 1] > 0 && lv[j] > 0) for (let k = i; k < j; k++) lv[k] = 1;
+    i = j - 1;
+  }
+  const w = (a: number, b: number) => (b > a ? measure(style, gs.slice(a, b).join("")) : 0), out: [number, number][] = [];
+  for (let i = 0; i < gs.length; ) {
+    let j = i; while (j < gs.length && (lv[j] > 0) === (lv[i] > 0)) j++;
+    const x0 = w(0, i) + (i ? style.letterSpacing : 0);
+    if (!lv[i]) for (let k = i; k < j; k++) out[k] = [x0 + w(i, k), x0 + w(i, k + 1)];
+    else {
+      let right = x0 + w(i, j);
+      for (let s = i; s < j; ) {
+        let e = s; while (e < j && lv[e] === lv[s]) e++;
+        const r = right, l = right - w(s, e);
+        for (let k = s; k < e; k++) out[k] = lv[s] === 2 ? [l + w(s, k), l + w(s, k + 1)] : [r - w(s, k + 1), r - w(s, k)];
+        right = l; s = e;
+      }
+    }
+    i = j;
+  }
+  const order = out.map((_, k) => k).sort((a, b) => out[a][0] - out[b][0]);
+  order.forEach((k, n) => {
+    const prev = order[n - 1], cut = prev === undefined ? -Infinity : Math.round(x0 + (out[prev][1] + out[k][0]) / 2);
+    out[k][0] = cut; if (prev !== undefined) out[prev][1] = cut;
+  });
+  if (order.length) out[order.at(-1)!][1] = Infinity;
+  return out;
+}
+
 export function renderText(text: string, style: TextStyle, maxWidth: number, o: TextOpts = {}): Canvas {
   if (style.uppercase) text = text.toUpperCase();
   const L = layout(text, style, maxWidth);
   const bg = style.bg, bpad = bgPad(style);
   const sh = style.shadow, gl = style.glow;
-  const margin = textMargin(style, o.highlightBg);
+  const margin = textMargin(style, o.highlightBg) + Math.ceil(o.room ?? 0); // room: the lift of a reveal, so a unit below its place is not cut off
   const textH = L.lh * (L.lines.length - 1) + L.glyphH;
   const W = Math.ceil(L.width + 2 * margin + 2), H = Math.ceil(textH + 2 * margin + 2);
   const cv = createCanvas(W, H);
@@ -160,7 +215,8 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
   const hlC = o.highlightColor ? css(o.highlightColor) : null;
   const hlBg = o.highlightBg ? css(o.highlightBg) : null;
   // collect glyph runs once, then draw passes (shadow/glow -> stroke -> fill)
-  const runs: { s: string; x: number; y: number; color: any; word: Word }[] = [];
+  const runs: { s: string; x: number; y: number; color: any; word: Word; a?: number; dy?: number; clip?: [number, number] }[] = [];
+  let unitAt = 0;
   let charsLeft = o.visibleChars ?? null;
   L.lines.forEach((line, li) => {
     const ox = style.align === "left" ? margin : style.align === "right" ? margin + L.width - line.w : margin + (L.width - line.w) / 2;
@@ -185,17 +241,33 @@ export function renderText(text: string, style: TextStyle, maxWidth: number, o: 
         }
         if (hlC) color = hlC;
       }
-      runs.push({ s, x: ox + w.x, y, color, word: w });
+      if (o.units?.unit === "grapheme") {
+        // a word whose graphemes are all in one state is drawn as the plain word (a settled reveal is the static text). Otherwise a word of a joining or
+        // right-to-left script is shaped whole and each grapheme shows its band of it (letter spacing draws a word letter by letter, left to right, so not then);
+        // any other word draws each grapheme alone, placed by the width of what precedes it, so its outline and glow are whole
+        const gs = graphemes(s), sts = gs.map(() => o.units!.states[unitAt++] ?? { a: 1, dy: 0 });
+        if (sts.every((u) => u.a === sts[0].a && u.dy === sts[0].dy)) runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[0] });
+        else if (SHAPED.test(s) && !style.letterSpacing) {
+          graphemeBands(style, gs, ox + w.x).forEach((clip, j) => runs.push({ s, x: ox + w.x, y, color, word: w, ...sts[j], clip }));
+        } else gs.forEach((g, j) => runs.push({ s: g, x: ox + w.x + (j ? measure(style, gs.slice(0, j).join("")) + style.letterSpacing : 0), y, color, word: w, ...sts[j] }));
+      } else if (o.units) { const st = o.units.states[w.i] ?? { a: 1, dy: 0 }; runs.push({ s, x: ox + w.x, y, color, word: w, a: st.a, dy: st.dy }); }
+      else runs.push({ s, x: ox + w.x, y, color, word: w });
     }
   });
   const drawRuns = (mode: "fill" | "stroke", colorOverride?: string) => {
     for (const r of runs) {
+      if (r.a === 0) continue;
+      ctx.globalAlpha = r.a ?? 1;
       if (mode === "fill") ctx.fillStyle = colorOverride ?? r.color; else ctx.strokeStyle = colorOverride ?? style.strokeC!;
-      if (style.letterSpacing) {
+      const ry = r.y + (r.dy ?? 0);
+      if (r.clip) { ctx.save(); ctx.beginPath(); ctx.rect(Math.max(0, r.clip[0]), 0, Math.min(W, r.clip[1]) - Math.max(0, r.clip[0]), H); ctx.clip(); }
+      if (style.letterSpacing && [...r.s].length > 1) { // a word of a reveal is spaced like any other word: its letters one by one
         let x = r.x;
-        for (const ch of r.s) { mode === "fill" ? ctx.fillText(ch, x, r.y) : ctx.strokeText(ch, x, r.y); x += ctx.measureText(ch).width + style.letterSpacing; }
-      } else mode === "fill" ? ctx.fillText(r.s, r.x, r.y) : ctx.strokeText(r.s, r.x, r.y);
+        for (const ch of r.s) { mode === "fill" ? ctx.fillText(ch, x, ry) : ctx.strokeText(ch, x, ry); x += ctx.measureText(ch).width + style.letterSpacing; }
+      } else mode === "fill" ? ctx.fillText(r.s, r.x, ry) : ctx.strokeText(r.s, r.x, ry);
+      if (r.clip) ctx.restore();
     }
+    ctx.globalAlpha = 1;
   };
   ctx.lineWidth = style.strokeW * 2;
   if (gl) {

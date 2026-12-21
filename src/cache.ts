@@ -1,20 +1,49 @@
-// Project cache management: .agentcut/cache (vision analyses and mattes, the black-frame scan's darkness memos) and
-// previews/ (frames, sheets, strips, UI play drafts). "Referenced" = still needed by the current timeline (mattes of
-// remove_background clips, stems of separate_audio clips, analyses of pending vision requests); everything else can be rebuilt and is pruned first.
+// What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
+// made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, moment catalogs; previews/: frames, sheets, strips, the
+// UI's Play drafts, transcripts, library stills and chat frames; the shared source proxies) and scratch (.agentcut/tmp). "Referenced" = needed by the
+// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests); "stale" = a generated file
+// the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the other
+// unreferenced ones, oldest first, and referenced ones (prepare rebuilds them) only when a size asks for it; never a file a live reader holds (holds.ts).
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
+import { heldFiles } from "./holds.ts";
 import { EditError, type Timeline } from "./model.ts";
 import { missingFor } from "./prepare.ts";
 import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
+import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transcriptName } from "./preview-names.ts";
 import type { Project } from "./project.ts";
+import { proxyInfo, pruneProxies } from "./proxy.ts";
 import { alive } from "./reaper.ts";
 import { IN_USE_WAIT_MS, partPid, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
+import { userCache } from "./user-cache.ts";
 import { cacheDir, outputFiles } from "./vision.ts";
 
 const MB = 1 << 20;
 const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
-interface Entry { area: "cache" | "previews"; root: string; path: string; bytes: number; mtime: number; referenced: boolean }
+type Area = "cache" | "previews";
+export const PRUNE_AREAS = ["cache", "previews", "proxies"] as const;
+/** real: the file's real path (its area's real root + its path below it: areas are never reached through a link), as holds.ts lists held files */
+interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; referenced: boolean; stale: boolean }
+
+const cacheKind = (name: string) => /^(matte|stems|subject|track|dark|moments)-/.exec(name)?.[1] ?? "other";
+/** the kind of a file in previews/, by where the UI or a command puts it (rel: its path below previews/) */
+function previewKind(rel: string) {
+  const [top, next] = rel.split(sep);
+  if (top === "ui") return next?.startsWith("play-") && !rel.slice(3).includes(sep) ? "play" : next === "library" ? "library" : next === "transcripts" ? "transcripts" : "ui";
+  return top === "chat" && rel.includes(sep) ? "chat" : "frames";
+}
+
+/** Which previews the current timeline would not ask for again (by kind and file name); nothing is stale when the project cannot be read. */
+function staleness(p: Project): (kind: string, name: string) => boolean {
+  try {
+    const tl = p.load(), namer = playNamer(p, tl);
+    const paths = Object.values(tl.assets ?? {}).flatMap((a) => (a?.path ? [p.abs(a.path)] : []));
+    const words = new Set(paths.map(transcriptName)), catalogs = new Set(paths.map(catalogName));
+    return (kind, name) => kind === "play" ? playStale(name, namer) : kind === "library" ? libraryStale(name)
+      : kind === "transcripts" ? !words.has(name) : kind === "chat" ? chatFrameStale(name, tl.revision) : kind === "moments" ? !catalogs.has(name) : false;
+  } catch (e) { if (e instanceof EditError) return () => false; throw e; }
+}
 
 /** temp output of a write that is still running (pid in the name: safe-write.ts partPid) */
 const inFlight = (f: string) => { const pid = partPid(f); return pid !== null && alive(pid); };
@@ -42,7 +71,7 @@ function pendingFiles(p: Project, tl: Timeline) {
   try { return collectAnalyses(() => missingFor(p, tl))[1].flatMap(outputFiles); } catch (e) { if (e instanceof EditError) return []; throw e; }
 }
 
-function entries(p: Project, area?: "cache" | "previews"): Entry[] {
+function entries(p: Project, area?: Area): Entry[] {
   let ref = new Set<string>(); // previews are never referenced: skip the timeline walk for the automatic preview cap
   if (area !== "previews") {
     const tl = p.load();
@@ -50,26 +79,52 @@ function entries(p: Project, area?: "cache" | "previews"): Entry[] {
     ref = new Set([...[...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => outputFiles(m.job)), ...pendingFiles(p, tl)]);
   }
   const out: Entry[] = [];
+  let stale: ReturnType<typeof staleness> | undefined;
   for (const [a, dir] of [["cache", cacheDir(p.root)], ["previews", join(p.root, "previews")]] as const) {
     if (area && a !== area) continue;
     const root = areaRoot(p, dir);
     if (root) for (const f of files(dir)) {
       const st = lstatSync(f, { throwIfNoEntry: false });
-      if (st?.isFile() && !inFlight(f)) out.push({ area: a, root, path: f, bytes: st.size, mtime: st.mtimeMs, referenced: ref.has(f) });
+      if (!st?.isFile() || inFlight(f)) continue;
+      const below = relative(dir, f), kind = a === "cache" ? cacheKind(basename(f)) : previewKind(below);
+      const named = a === "previews" || kind === "moments"; // what made it is in its name
+      if (named) stale ??= staleness(p);
+      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind, referenced: ref.has(f), stale: named && stale!(kind, basename(f)) });
     }
   }
   return out;
 }
 
 const sum = (es: { bytes: number }[]) => ({ files: es.length, mb: +(es.reduce((n, e) => n + e.bytes, 0) / MB).toFixed(2) });
+const days = (ms: number) => +((Date.now() - ms) / 864e5).toFixed(2);
+/** regular files under dir, summed (no area checks: the dir is only read) */
+const sizeOf = (dir: string) => sum(files(dir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })));
 
+/** What the project and the user cache hold, by owner and kind, and what a cleanup (cache prune with no size) would free now. Reads only. */
 export function cacheInfo(p: Project) {
   const es = entries(p), area = (a: string) => es.filter((e) => e.area === a);
-  const detail = (a: string) => ({ ...sum(area(a)), referenced: sum(area(a).filter((e) => e.referenced)),
-    oldest_days: area(a).length ? +((Date.now() - Math.min(...area(a).map((e) => e.mtime))) / 864e5).toFixed(2) : null });
+  const kinds = (list: Entry[]) => Object.fromEntries([...new Set(list.map((e) => e.kind))].sort().map((k) => {
+    const of = list.filter((e) => e.kind === k);
+    return [k, { ...sum(of), referenced: of.filter((e) => e.referenced).length, stale: of.filter((e) => e.stale).length }];
+  }));
+  const detail = (a: string) => {
+    const list = area(a), times = list.map((e) => e.mtime);
+    return { ...sum(list), referenced: sum(list.filter((e) => e.referenced)), stale: sum(list.filter((e) => e.stale)), kinds: kinds(list),
+      oldest_days: list.length ? days(Math.min(...times)) : null, newest_days: list.length ? days(Math.max(...times)) : null };
+  };
   // render scratch dirs: not pruned by size or age (a render may be using them); `cache prune` and each render or prepare remove those of a process that is gone (sweepStale), so they are counted apart from `total`
   const tmpDir = scratchRoot(p.root), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
-  return { project: p.root, total: sum(es), cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) } };
+  const hold = heldFiles(), reclaim = es.filter((e) => !e.referenced && !hold.has(e.real));
+  const uc = userCache();
+  return {
+    project: p.root, total: sum(es), reclaimable: sum(reclaim),
+    cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) },
+    /** the person's files: counted, never removed by a cleanup */
+    user: { media: sizeOf(join(p.root, "media")), renders: sizeOf(join(p.root, "renders")), fonts: sizeOf(join(p.root, "fonts")), history: sizeOf(join(p.root, ".agentcut", "history")) },
+    /** the user cache every project shares: proxies are removable (cache prune area=proxies), downloads and the HDR LUTs are not removed by AgentCut */
+    shared: { dir: uc, proxies: { ...proxyInfo(), removable: true }, luts: { ...sizeOf(join(uc, "luts")), removable: false },
+      models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: { ...sizeOf(join(uc, "vision")), removable: false } },
+  };
 }
 
 /** "7d", "12h", "30m", "90s" or plain seconds -> ms */
@@ -122,18 +177,28 @@ export function sweepStale(p: Project) {
   return sum(swept);
 }
 
-/** Delete cache/preview files. Only files older than olderThan (if given) are eligible. Without maxMb: every eligible
- *  unreferenced file. With maxMb: eligible files until the total is <= maxMb - unreferenced first, oldest first, and
- *  referenced ones (rebuilt by prepare) only if that is not enough. A file another process holds open (Windows: its delete fails EBUSY)
- *  is waited for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. */
-export function prune(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: "cache" | "previews"; keep?: string[]; waitMs?: number } = {}) {
+/** Delete generated files of the project (area: cache or previews; both by default), or the shared source proxies (area proxies). Only files older than
+ *  olderThan (if given) are eligible. Without maxMb: every eligible unreferenced file. With maxMb: eligible files until the total is <= maxMb - stale first,
+ *  then the other unreferenced ones, oldest first, and referenced ones (rebuilt by prepare) only if that is not enough. A file a live reader holds (holds.ts:
+ *  a cached picture's matte, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
+ *  for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. dryRun: the same choice, nothing removed. User data is never in an area. */
+export function prune(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; waitMs?: number; dryRun?: boolean } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
-  const es = entries(p, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity;
-  const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path)).sort((a, b) => Number(a.referenced) - Number(b.referenced) || a.mtime - b.mtime);
+  if (o.area !== undefined && !PRUNE_AREAS.includes(o.area)) throw new EditError(`unknown cache area ${JSON.stringify(o.area)}`, "bad_value", `one of ${PRUNE_AREAS.join(", ")}`);
+  if (o.area === "proxies") { if (o.maxMb !== undefined || o.olderThan !== undefined) throw new EditError("the proxies are pruned whole: max_mb and older_than are for the project's areas", "bad_value", "AGENTCUT_PROXY_MAX_MB bounds them as they are made"); return pruneProxies(!!o.dryRun); }
+  return pruneEntries(p, { ...o, area: o.area }).result;
+}
+
+function pruneEntries(p: Project, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; waitMs?: number; dryRun?: boolean }) {
+  const es = entries(p, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity, hold = heldFiles();
+  const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path))
+    .sort((a, b) => Number(a.referenced) - Number(b.referenced) || Number(b.stale) - Number(a.stale) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
-  const removed: Entry[] = [], held: Entry[] = [], until = Date.now() + (o.waitMs ?? IN_USE_WAIT_MS);
+  const removed: Entry[] = [], held: Entry[] = [], kept: Entry[] = [], until = Date.now() + (o.waitMs ?? IN_USE_WAIT_MS);
   for (const e of eligible) {
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
+    if (hold.has(e.real)) { kept.push(e); continue; }
+    if (o.dryRun) { total -= e.bytes; removed.push(e); continue; }
     // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use.
     // Containment is rechecked on every attempt inside whileHeld so a directory swapped for a symlink during a retry wait is refused.
     let deleted = false;
@@ -149,11 +214,14 @@ export function prune(p: Project, o: { maxMb?: number; olderThan?: string | numb
     removed.push(e);
   }
   const rel = (e: Entry) => relative(p.root, e.path).split(sep).join("/");
-  const hint = [removed.some((e) => e.referenced) && "referenced files were removed: run prepare before the next preview/render",
+  const hint = [removed.some((e) => e.referenced) && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
+    kept.length && "the files in held are in use by an open reader (a cached picture, a Play): close it, then prune again",
     held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
-  return { removed: sum(removed), removed_referenced: removed.filter((e) => e.referenced).length,
-    files: removed.slice(0, 50).map(rel), in_use: held.map(rel), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) },
+  if (!o.dryRun) for (const k of counted.keys()) if (k.startsWith(p.root + "|")) counted.delete(k);
+  const result = { ...(o.dryRun ? { dry_run: true } : {}), removed: sum(removed), removed_referenced: removed.filter((e) => e.referenced).length, removed_stale: removed.filter((e) => e.stale).length,
+    files: removed.slice(0, 50).map(rel), held: kept.map(rel), in_use: held.map(rel), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) },
     ...(hint ? { hint } : {}) };
+  return { result, left: total };
 }
 
 // ------------------------------------------------------------------ darkness memo of the black-frame scan
@@ -189,9 +257,21 @@ export function saveDarkMemo(root: string, key: string, frames: Map<number, numb
   catch (e: any) { if (!(e instanceof EditError && ["not_writable", "unsafe_path", "unsupported_fs"].includes(e.code))) throw e; }
 }
 
-/** Automatic bound on previews/ after writing `written` (AGENTCUT_PREVIEWS_MAX_MB, default 200; 0 disables): oldest
- *  previews go first, the files just written stay. Outputs elsewhere (-o) are not touched. Non-blocking on busy files (waitMs: 0). */
+/** previews/ bytes this process counted, by project root and budget, and when: a write adds its own size, so the cap walks the folder at most once per RECOUNT_MS
+ *  while it is under budget (what other processes put there meanwhile is counted at the next walk; they cap it too). Any prune of the project forgets the count. */
+const counted = new Map<string, { bytes: number; at: number }>();
+const RECOUNT_MS = 5000;
+
+/** Automatic bound on previews/ after writing `written` (AGENTCUT_PREVIEWS_MAX_MB, default 200; 0 disables): stale previews first, then the oldest; the files
+ *  just written and those a reader holds stay. Outputs elsewhere (-o) are not touched. Non-blocking on busy files (waitMs: 0). */
 export function capPreviews(p: Project, ...written: string[]) {
-  const max = PREVIEWS_MAX_MB(), dir = join(p.root, "previews");
-  if (max > 0 && written.some((w) => w.startsWith(dir + sep))) prune(p, { maxMb: max, area: "previews", keep: written, waitMs: 0 });
+  const max = PREVIEWS_MAX_MB(), dir = join(p.root, "previews"), mine = written.filter((w) => w.startsWith(dir + sep));
+  if (!(max > 0) || !mine.length) return;
+  const key = `${p.root}|${max}`, c = counted.get(key), now = Date.now();
+  if (c && now - c.at < RECOUNT_MS) {
+    c.bytes += mine.reduce((n, w) => n + (lstatSync(w, { throwIfNoEntry: false })?.size ?? 0), 0);
+    if (c.bytes <= max * MB) return;
+  }
+  const { left } = pruneEntries(p, { maxMb: max, area: "previews", keep: written, waitMs: 0 });
+  counted.set(key, { bytes: left, at: now });
 }

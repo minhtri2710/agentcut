@@ -43,14 +43,16 @@ function computeOnce(d: V.Derived, onFrames: (n: number) => void, signal?: Abort
   return job;
 }
 
-/** The one gate for model downloads (matte models and the face model): before any job runs, a model that is not in <user cache>/models needs `allow_download`. */
-function requireModels(jobs: V.Derived[]) {
+/** The one gate for model downloads (matte models and the face model): before any job runs, a model that is not in <user cache>/models needs `allow_download`:
+ *  true, or the list of models the person agreed to (the UI's dialog); one missing model outside the list refuses them all, so a new consent names each */
+function requireModels(jobs: V.Derived[], allowed: boolean | readonly string[] = false) {
+  if (allowed === true) return;
   const need = V.modelsToDownload(jobs);
-  if (need.length) throw V.modelNotCached(need);
+  if (need.some((n) => allowed === false || !allowed.includes(n.model))) throw V.modelNotCached(need);
 }
 
 /** author: who the pending requests are applied for; the history entry records it (api.prepare checks it before anything runs, Project.save again). */
-export async function prepare(p: Project, o: { progress?: (done: number, total: number, download?: DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean; author?: string } = {}) {
+export async function prepare(p: Project, o: { progress?: (done: number, total: number, download?: DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean | readonly string[]; author?: string } = {}) {
   const computed: Dict[] = [];
   let applied: Dict[] = [], revision = p.load().revision, dropped = 0;
   // a round computes what is missing now; a pending track_to on a pending reframe only shows its job in the next round
@@ -74,12 +76,12 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
       throw new EditError("prepare made no progress", "internal", "this is an AgentCut bug; please report_feedback(kind='bug')");
     }
     V.requireUv(jobs); // every job here must run, so uv comes before the model gate, as in compute
-    if (!o.allowDownload) requireModels(jobs);
+    requireModels(jobs, o.allowDownload);
     const total = jobs.reduce((n, d) => n + d.frames, 0);
     let base = 0;
     for (const d of jobs) {
       const t0 = performance.now();
-      const r = await computeOnce(d, (n) => o.progress?.(base + Math.min(n, d.frames), total), o.signal, o.allowDownload,
+      const r = await computeOnce(d, (n) => o.progress?.(base + Math.min(n, d.frames), total), o.signal, !!o.allowDownload, // past the gate: what it downloads was agreed to
         (model, bytes, total_bytes) => o.progress?.(base, total, { model, bytes, total_bytes }));
       base += d.frames;
       o.progress?.(base, total);

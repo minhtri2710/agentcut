@@ -9,8 +9,8 @@ import { descendants, procTable } from "./proc-table.ts";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** every suite, in run order. platforms: the only OSes it runs on by default (absent: every OS) */
 const SUITES: { name: string; platforms?: NodeJS.Platform[] }[] = [
-  { name: "ffmpeg-version" }, { name: "smoke" }, { name: "mcp" }, { name: "edit-ops" }, { name: "compound" }, { name: "codecs" }, { name: "frames" }, { name: "export" },
-  { name: "ui" }, { name: "audio" }, { name: "color-tts" }, { name: "verify" }, { name: "writes" }, { name: "vision" }, { name: "review" }, { name: "jobs" },
+  { name: "ffmpeg-version" }, { name: "smoke" }, { name: "ingest" }, { name: "portable" }, { name: "mcp" }, { name: "edit-ops" }, { name: "compound" }, { name: "codecs" }, { name: "frames" }, { name: "retained" }, { name: "export" },
+  { name: "ui" }, { name: "audio" }, { name: "color-tts" }, { name: "verify" }, { name: "writes" }, { name: "vision" }, { name: "review" }, { name: "jobs" }, { name: "storage" }, { name: "moments" }, { name: "editorial" }, { name: "motion" }, { name: "direction" }, { name: "sound" }, { name: "compose" },
   { name: "ui-browser", platforms: ["darwin"] }, // real Chrome inside macOS sandbox-exec (tests/chrome.ts); without it the suite fails
   { name: "realmedia", platforms: ["darwin"] }, // macOS `say` with the Vietnamese voice Linh
   { name: "launchers" }, { name: "runner" },

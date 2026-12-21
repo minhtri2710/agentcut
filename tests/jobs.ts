@@ -1836,6 +1836,52 @@ c.once("exit", () => setTimeout(() => process.exit(0), 2500)); // past terminate
   if (grand > 0 && isAlive(grand)) try { process.kill(grand, "SIGKILL"); } catch { /* gone */ }
   check("terminate of a child started with group: a process it started is stopped with it, though the child leaves on SIGTERM and that process ignores it", gone, { grand, status: r.status, err: r.stderr.slice(-300) });
 }
+{ // a pipe to a child's fd 3 (the quick Play's audio into ffmpeg) is ended with endPipe: the child always sees EOF. Bun left such a descriptor open after end() finished
+  // about once in a thousand runs on macOS, and ffmpeg then waited for the sound forever. 12 readers at a time, each with a deadline; a hung one is killed and counted
+  const script = join(tmp, "end-pipe.ts");
+  writeFileSync(script, `import { spawn } from "node:child_process";
+import { endPipe } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+let hung = 0, seen = 0;
+const one = () => new Promise<void>((done) => {
+  const ch = spawn("/bin/sh", ["-c", "exec wc -c <&3"], { stdio: ["ignore", "pipe", "ignore", "pipe"] }); // one process (exec): killing it leaves no grandchild
+  let out = ""; ch.stdout.on("data", (d) => (out += d));
+  const timer = setTimeout(() => { hung++; ch.stdio[3].destroy(); ch.stdout.destroy(); ch.kill("SIGKILL"); done(); }, 5000);
+  ch.once("close", () => { clearTimeout(timer); if (out.trim() === "12800") seen++; done(); });
+  const sink = ch.stdio[3];
+  sink.write(Buffer.alloc(12800, 1));
+  endPipe(sink);
+});
+for (let r = 0; r < 300; r++) await Promise.all(Array.from({ length: 12 }, one));
+console.log(JSON.stringify({ hung, seen }));
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 120_000 }), j = (() => { try { return JSON.parse(r.stdout); } catch { return undefined; } })();
+  check("endPipe: 3600 pipes to a child's fd 3, each ended after one write: every child reads all of it and sees EOF within its deadline", j?.hung === 0 && j.seen === 3600, { status: r.status, out: r.stdout.slice(-300), err: r.stderr.slice(-300) });
+}
+{ // a child that never reads its fd 3: endPipe waits on the flush (1 MiB is far past the pipe's buffer), and a cancellation (the child killed) settles it, with no process left behind
+  const script = join(tmp, "end-pipe-stuck.ts");
+  writeFileSync(script, `import { spawn } from "node:child_process";
+import { endPipe } from ${JSON.stringify(resolve(import.meta.dir, "../src/proc.ts"))};
+const ch = spawn("/bin/sh", ["-c", "exec sleep 30.25"], { stdio: ["ignore", "ignore", "ignore", "pipe"] }); // never reads
+const sink = ch.stdio[3];
+sink.on("error", () => {});
+sink.write(Buffer.alloc(1 << 20, 1));
+let settled = false;
+const done = endPipe(sink).then(() => { settled = true; });
+await new Promise((ok) => setTimeout(ok, 700));
+const waiting = !settled;
+const exited = new Promise((ok) => ch.once("exit", ok));
+ch.kill("SIGKILL");
+await exited;
+const t0 = performance.now();
+await Promise.race([done, new Promise((ok) => setTimeout(ok, 5000))]);
+console.log(JSON.stringify({ pid: ch.pid, waiting, settled, ms: Math.round(performance.now() - t0), destroyed: sink.destroyed }));
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 30_000 }), j = (() => { try { return JSON.parse(r.stdout); } catch { return undefined; } })();
+  const left = j?.pid > 0 && isAlive(j.pid);
+  if (left) try { process.kill(j.pid, "SIGKILL"); } catch { /* gone */ }
+  check("endPipe of a pipe its child never reads: it waits for the flush, and settles (sink destroyed) within its deadline once the child is cancelled; the child is gone", j?.waiting === true && j.settled === true && j.destroyed === true && j.ms < 2000 && !left, { status: r.status, j, left, err: r.stderr.slice(-300) });
+}
 { // a group that is empty before the grace ends is not sent the SIGKILL, and a terminate of a child that has exited sends nothing: an empty group's
   // id is free for another process to take. The script records every process.kill it makes
   const script = join(tmp, "group-empty.ts");
