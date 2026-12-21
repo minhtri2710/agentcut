@@ -602,7 +602,8 @@ export async function transcribe(path: string, language?: string, model?: string
 
 // ------------------------------------------------------------------ analyses inside apply_ops
 // Ops are synchronous, so an op that needs transcribe, tts, silence or beats asks the Project's memo (`analysis`). A miss throws NeedsAnalysis;
-// api.apply computes it (`compute`, async, with the call's signal), keeps the outcome in the memo and re-runs the batch from a fresh load.
+// the batch runs on past the op that missed to collect the misses of the ops after it (ops.ts opSteps), then api.apply computes them all (`compute`,
+// async, with the call's signal), keeps the outcomes in the memo and re-runs the batch from a fresh load: one round per level of analyses that need each other.
 // A failed analysis is kept as its EditError, so the re-run throws it from the same op and the batch error names that op as before.
 type Request =
   | { kind: "transcribe"; path: string; language?: string; range?: [number, number] }
@@ -623,17 +624,17 @@ async function cachedBeats(path: string, signal?: AbortSignal) {
   return value;
 }
 
-/** Thrown by an op on a memo miss. Not an EditError: it never leaves api.apply (any other caller of applyOps gets this internal error). */
+/** Thrown by an op on a memo miss, and by applyOps with every miss of the batch. Not an EditError: it never leaves api.apply (any other caller of applyOps gets this internal error). */
 export class NeedsAnalysis extends Error {
-  constructor(readonly req: Request) { super(`internal: the ${req.kind} analysis must be computed before the op runs; only api.apply does that`); }
+  constructor(readonly reqs: Request[]) { super(`internal: the ${reqs.map((r) => r.kind).join(", ")} analysis must be computed before the op runs; only api.apply does that`); }
 }
 
-const keyOf = (r: Request) => JSON.stringify(r);
+export const keyOf = (r: Request) => JSON.stringify(r);
 
 /** The result of `r` from this call's memo. */
 export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]] {
   const hit = p.analyses.get(keyOf(r));
-  if (!hit) throw new NeedsAnalysis(r);
+  if (!hit) throw new NeedsAnalysis([r]);
   if (hit.error) throw hit.error;
   return hit.value as Answers[R["kind"]];
 }
