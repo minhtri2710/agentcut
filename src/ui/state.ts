@@ -6,7 +6,7 @@ import { findIn, viewOf, type View } from "./view.ts";
 export const LABEL = 156, LANE = 40, MAIN_LANE = 56; // px: the lane label column, a lane's height, the main (magnetic) lane's height
 
 /** what the box under the batch shows: a render's progress, its result (with the file's URL), a contact sheet */
-export type Out = { progress?: number; result?: Dict; url?: string; sheet?: string };
+export type Out = { progress?: number; result?: Dict; url?: string; sheet?: string; coverage?: Dict };
 
 /** The page's state, in one place: what the server last sent (S) and what only this page knows. Components read it; a change calls changed(). */
 export const st = {

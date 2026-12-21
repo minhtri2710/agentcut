@@ -48,6 +48,282 @@ async function expectError(f: () => Promise<unknown>) {
   try { await f(); return null; } catch (e: any) { return e; }
 }
 
+{
+  const dir = join(tmp, "sheet-story"), ids = ["a", "b", "c", "d"];
+  api.create(dir, { width: W, height: H, fps: 30, empty: true });
+  await applyLatest(dir, [
+    { op: "add_track", id: "bg" }, { op: "add_track", id: "story", magnetic: true },
+    { op: "add_clip", track: "bg", type: "color", color: "black", duration: 4 },
+    ...ids.map((id) => ({ op: "add_clip", track: "story", type: "color", id, color: "red", duration: 1 })),
+  ]);
+  const r = await api.sheet(dir);
+  check("sheet covers the magnetic story above a free background regardless of track names", !r.uncovered.length
+    && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
+}
+{
+  const dir = join(tmp, "sheet-empty-main"), ids = ["a", "b", "c", "d"];
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_track", id: "story", magnetic: true },
+    ...ids.map((id) => ({ op: "add_clip", track: "story", type: "color", id, color: "red", duration: 1 })),
+  ]);
+  const r = await api.sheet(dir);
+  check("an empty default main does not hide the populated magnetic story", !r.uncovered.length
+    && ids.every((id, i) => r.tiles.some((x) => x.t > i && x.t < i + 1 && x.clips.includes(id) && x.reason.includes("shot"))), r);
+  await applyLatest(dir, [
+    { op: "set_settings", duration: 4 },
+    { op: "add_clip", track: "main", type: "gap", duration: 5 },
+    { op: "add_clip", track: "main", type: "color", color: "blue", duration: 1 },
+  ]);
+  const trimmed = await api.sheet(dir);
+  check("a picture beyond the project duration does not take over the story", trimmed.duration === 4
+    && !trimmed.uncovered.length && ids.every((id) => trimmed.tiles.some((x) => x.clips.includes(id) && x.reason.includes("shot"))), trimmed);
+}
+{
+  const dir = join(tmp, "sheet-reveal");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "black", duration: 2.4 },
+    { op: "add_clip", track: "text", id: "reveal", at: 1, duration: 1, style: "reveal", font_size: 32,
+      words: [{ text: "One", start: 0, end: 0.2 }, { text: "Two", start: 0.2, end: 0.9 }] },
+  ]);
+  const r = await api.sheet(dir), tile = r.tiles.find((x) => x.reason.includes("text") && x.clips.includes("reveal"));
+  const frame = async (t: number) => (await api.frameImage(dir, t, { scale: 1, format: "png" })).data;
+  const partial = await frame(36 / 30), full = await frame(37 / 30);
+  check("stable caption tile actually shows both words when the shot midpoint is just before the local reveal", !partial.equals(full)
+    && tile && full.equals(await frame(tile.t)) && !r.uncovered.length, r);
+}
+{
+  const dir = join(tmp, "sheet-midpoint");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: "crossfade" },
+  ]);
+  const manual = await api.sheet(dir, { times: [0.875, 1.75, 2.625] }), grid = await api.sheet(dir, { count: 1 });
+  check("an explicit off-grid crossfade midpoint counts on both manual and count sheets", [manual, grid].every((r) =>
+    r.tiles.some((x) => x.t === 1.75 && x.clips.join() === "a,b" && x.reason.includes("transition"))
+    && !r.uncovered.some((x) => x.reason === "transition")), { manual, grid });
+}
+{
+  const dir = join(tmp, "sheet-crossfade-start");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    ...Array.from({ length: 64 }, (_, i) => ({ op: "add_clip", track: "main", id: "shot" + i, type: "color", color: "black", duration: 1 })),
+    { op: "add_clip", track: "overlay", id: "red", type: "color", color: "red", at: 0, duration: 15 },
+    { op: "add_clip", track: "overlay", id: "blue", type: "color", color: "blue", at: 15, duration: 2 },
+    { op: "add_transition", to: "blue", type: "crossfade", duration: 0.5 },
+  ]);
+  const sheet = await api.sheet(dir), early = await api.sheet(dir, { times: [14.51] });
+  for (const [r, t] of [[sheet, 14.5], [early, 14.51]] as const) {
+    const i = r.times.indexOf(t), tile = r.tiles[i];
+    const x = (i % 4) * (W + 4) + W / 2, y = Math.floor(i / 4) * (H + 4) + H / 2;
+    const pixel = spawnSync("ffmpeg", ["-v", "error", "-i", r.image, "-vf", `format=rgb24,crop=1:1:${x}:${y}`, "-f", "rawvideo", "-"]).stdout;
+    check("a red-only tile at " + t + "s cannot cover the crossfade into blue", pixel[0] > 200 && pixel[2] < 40
+      && tile && !tile.reason.includes("transition") && r.uncovered.some((u) => u.id === "blue" && u.reason === "transition"),
+      { tile, pixel: [...pixel], uncovered: r.uncovered });
+  }
+}
+function tilePixels(image: string, i: number) {
+  const crop = `crop=${W}:${H}:${(i % 4) * (W + 4)}:${Math.floor(i / 4) * (H + 4)}`;
+  const p = spawnSync("ffmpeg", ["-v", "error", "-i", image, "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+  if (p.status || p.stdout.length !== W * H * 3) throw new Error(`tile decode failed: ${p.stderr}`);
+  return p.stdout;
+}
+
+for (const type of ["dip_black", "dip_white", "flash"]) for (const fps of [24, 30]) {
+  const dir = join(tmp, "sheet-overlay-" + type + fps);
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: { type, duration: 1 } },
+  ]);
+  const r = await api.sheet(dir), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const mid = await api.sheet(dir, { times: [1.5] });
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const chosen = centre(tilePixels(r.image, i)), opaque = centre(tilePixels(mid.image, 0));
+  await applyLatest(dir, [
+    { op: "update_clip", id: "a", set: { duration: 1.5 } },
+    { op: "update_clip", id: "b", set: { transition: null, duration: 1.5 } },
+  ]);
+  const cut = centre(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  const differs = (p: number[]) => chosen.some((v, j) => Math.abs(v - p[j]) > 10);
+  check(`${type} at ${fps} fps shows picture and overlay, not the solid midpoint or a cut`, !r.uncovered.length && differs(opaque) && differs(cut)
+    && !mid.tiles[0].reason.includes("transition") && mid.uncovered.some((x) => x.id === "b" && x.reason === "transition"),
+    { tile: r.tiles[i], chosen, opaque, cut, mid: mid.tiles[0] });
+}
+{
+  const dir = join(tmp, "sheet-spin");
+  api.create(dir, { width: W, height: H, fps: 24 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", color: "green", duration: 2, transition: "spin" },
+  ]);
+  const r = await api.sheet(dir, { out: join(dir, "spin.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const chosen = tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "update_clip", id: "a", set: { opacity: 0 } }]);
+  const incoming = tilePixels((await api.sheet(dir, { times: r.times, out: join(dir, "incoming.png") })).image, i);
+  check("spin leaves some of the outgoing shot visible", !r.uncovered.length && !chosen.equals(incoming), r.tiles[i]);
+}
+
+// A wash that is almost opaque can still show a side; media, blends and embedded alpha are not judged by the probe's stand-in colour.
+{
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const far = (p: number[], q: number[]) => p.some((v, j) => Math.abs(v - q[j]) > 10);
+  const media = join(tmp, "sheet-wash-media");
+  mkdirSync(media, { recursive: true });
+  const png = (name: string, colour: string, alpha = 1) => { const f = join(media, name); ff("-f", "lavfi", "-i", `color=c=${colour}:s=${W}x${H},format=rgba,colorchannelmixer=aa=${alpha}`, "-frames:v", "1", f); return f; };
+  const cases: [string, number, object[], (p: number[]) => boolean][] = [
+    ["a short dip_white off the frame grid", 24, [
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "red", duration: 2.02 },
+      { op: "add_clip", track: "main", id: "b", type: "color", color: "blue", duration: 2, transition: { type: "dip_white", duration: 0.3 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["brightened media under dip_white", 30, [
+      { op: "add_clip", track: "main", id: "a", src: png("red.png", "red"), duration: 2, effects: [{ type: "brightness", amount: 2 }] },
+      { op: "add_clip", track: "main", id: "b", src: png("blue.png", "blue"), duration: 2, effects: [{ type: "brightness", amount: 2 }], transition: { type: "dip_white", duration: 0.5 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["a difference blend over a yellow canvas under dip_white", 30, [
+      { op: "set_settings", background: "#ffff00" },
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "white", duration: 2 },
+      { op: "add_clip", track: "main", id: "b", type: "color", color: "white", duration: 2, blend: "difference", transition: { type: "dip_white", duration: 0.5 } },
+    ], (p) => far(p, [255, 255, 255])],
+    ["half-transparent media over a small shot in a circle reveal", 24, [
+      { op: "add_clip", track: "main", id: "a", type: "color", color: "red", size: [80, 80], duration: 2 },
+      { op: "add_clip", track: "main", id: "b", src: png("half.png", "blue", 0.5), duration: 2, transition: { type: "circle", duration: 0.5 } },
+    ], (p) => p[0] > 40 && p[2] > 40],
+  ];
+  for (const [name, fps, ops, shows] of cases) {
+    const dir = join(tmp, "sheet-wash-" + name.replace(/\W+/g, "-"));
+    api.create(dir, { width: W, height: H, fps });
+    await applyLatest(dir, ops);
+    const r = await api.sheet(dir, { out: join(dir, "sheet.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+    const p = i < 0 ? [] : centre(tilePixels(r.image, i));
+    check(`${name}: credited on a tile that shows it`, i >= 0 && !r.uncovered.length && shows(p), { tile: r.tiles[i], p, uncovered: r.uncovered });
+  }
+}
+
+// A wash only needs to leave some picture: ranking takes the thinnest overlay and never compares colours, so white ink and short H.264 shots under a white wash stay credited.
+{
+  const centre = (p: Buffer) => [...p.subarray((H / 2 * W + W / 2) * 3, (H / 2 * W + W / 2) * 3 + 3)];
+  const media = join(tmp, "sheet-thin-wash");
+  mkdirSync(media, { recursive: true });
+  const clip = (name: string, colour: string, seconds: number) => { const f = join(media, name); ff("-f", "lavfi", "-i", `color=c=${colour}:s=${W}x${H}:r=24:d=${seconds}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", f); return f; };
+  const cases: [string, number, object[], number, (p: Buffer, solid: Buffer) => boolean][] = [];
+  for (const type of ["dip_white", "flash"]) cases.push([`two white titles under ${type}`, 30, [
+    { op: "add_clip", track: "text", id: "first", text: "FIRST", at: 0, duration: 2, font_size: 60 },
+    { op: "add_clip", track: "text", id: "second", text: "SECOND", at: 2, duration: 2, font_size: 60 },
+    { op: "add_transition", to: "second", type, duration: 0.5 },
+  ], 1.75, (p, solid) => { let n = 0; for (let i = 0; i < p.length; i++) if (Math.abs(p[i] - solid[i]) > 10) n++; return n > 200; }]);
+  cases.push(["a 2.021 s H.264 shot under a 0.3 s dip_white at 24 fps", 24, [
+    { op: "add_clip", track: "main", id: "a", src: clip("red.mp4", "red", 2.021), duration: 2.021 },
+    { op: "add_clip", track: "main", id: "b", src: clip("blue.mp4", "blue", 2), duration: 2, transition: { type: "dip_white", duration: 0.3 } },
+  ], 1.871, (p) => centre(p).some((v) => Math.abs(v - 255) > 10)]);
+  for (const [name, fps, ops, solidAt, shows] of cases) {
+    const dir = join(tmp, "sheet-thin-" + name.replace(/\W+/g, "-"));
+    api.create(dir, { width: W, height: H, fps });
+    await applyLatest(dir, ops);
+    const r = await api.sheet(dir, { out: join(dir, "sheet.png") }), i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+    const solid = tilePixels((await api.sheet(dir, { times: [solidAt], out: join(dir, "solid.png") })).image, 0);
+    check(`${name}: credited on a tile that is not solid wash`, i >= 0 && !r.uncovered.length && shows(tilePixels(r.image, i), solid), { tile: r.tiles[i], uncovered: r.uncovered });
+  }
+}
+
+// One transition per edit. Replay the same tiles without it, keeping labels and JPEG placement identical.
+for (const [type, fps] of [["glitch", 30], ["glitch", 24], ["crossfade", 30], ["wipe_left", 30], ["captions", 30], ["slide-title", 30], ["slide-caption", 30], ["slide-padding", 30]] as const) {
+  const dir = join(tmp, "sheet-visible-" + type + fps), overflow = type === "crossfade" || type === "wipe_left";
+  const cut = type === "crossfade" ? 15 - 1 / fps : 14.99;
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, overflow ? [
+    ...Array.from({ length: 64 }, (_, i) => ({ op: "add_clip", track: "main", id: "shot" + i, type: "color", color: "black", duration: 1 })),
+    { op: "add_clip", track: "overlay", id: "a", at: 0, type: "color", color: "red", duration: cut },
+    { op: "add_clip", track: "overlay", id: "b", at: cut, type: "color", color: "blue", duration: 2 },
+    { op: "add_transition", to: "b", type, duration: 0.5 },
+  ] : type === "glitch" ? [
+    { op: "add_clip", track: "main", id: "a", type: "color", gradient: { colors: ["red", "yellow"], angle: 45 }, duration: 2 },
+    { op: "add_clip", track: "main", id: "b", type: "color", gradient: { colors: ["blue", "green"], angle: 135 }, duration: 2, transition: type },
+  ] : [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "text", id: "a", at: 0, text: "Hello", font_size: 32, duration: 2 },
+    { op: "add_clip", track: "text", id: "b", at: 2, font_size: type === "slide-padding" ? 40 : 32, duration: 2,
+      ...(type === "slide-title" || type === "slide-padding" ? { text: "Blue", position: "bottom" } : { words: [{ text: "Blue", start: 0.3, end: 1.5 }] }) },
+    { op: "add_transition", to: "b", type: type === "captions" ? "crossfade" : "slide_up", duration: 0.5 },
+  ]);
+  const r = await api.sheet(dir), missed = r.uncovered.some((x) => x.id === "b" && x.reason === "transition");
+  const credited = r.tiles.filter((x) => x.reason.includes("transition"));
+  // When there is no usable frame, audit the inactive instant explicitly too.
+  const probe = overflow ? 14.5 : type === "slide-caption" || type === "slide-padding" ? 1.8 : 53 / 30;
+  const sample = !credited.length && !overflow ? await api.sheet(dir, { times: [probe] }) : r;
+  const tile = credited[0] ?? sample.tiles.find((x) => x.t === probe);
+  if (!tile) throw new Error("missing comparison tile");
+  const i = sample.tiles.indexOf(tile);
+  const before = tilePixels(sample.image, i);
+  await applyLatest(dir, type === "glitch" ? [
+    { op: "update_clip", id: "a", set: { duration: 1.75 } },
+    { op: "update_clip", id: "b", set: { transition: null, duration: 1.75 } },
+  ] : [{ op: "update_clip", id: "b", set: { transition: null, ...(overflow ? { start: cut } : type === "captions" ? {} : { start: 2 }) } }]);
+  const control = await api.sheet(dir, { times: sample.times }), changed = !before.equals(tilePixels(control.image, i));
+  const expectBlend = fps === 24 || type === "captions";
+  check(`${type} at ${fps} fps: only a visible transition earns coverage`, expectBlend
+    ? changed && !missed && credited.length === 1 && tile.clips.includes("b")
+    : !changed && missed && !credited.length && !tile.reason.includes("transition"), { tile, missed, changed });
+}
+// Replay the hidden frame (and any replacement) without the incoming layer, with identical labels and tile placement.
+for (const [type, fps, hidden, incoming] of [
+  ["wipe_left", 24, 1.75, { type: "color", color: "blue", x: "100%" }],
+  ["slide_left", 30, 1.8, { text: "Blue", font_size: 32, position: "top_right", mask: "circle" }],
+  ["crossfade", 30, 53 / 30, { text: "Blue", font_size: 32, position: "top_right", effects: [{ type: "strobe", freq: 3 }] }],
+] as const) {
+  const dir = join(tmp, "sheet-hidden-" + type);
+  api.create(dir, { width: W, height: H, fps });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "overlay", id: "a", at: 0, duration: 2, ...(type === "wipe_left" ? { type: "color", color: "red" } : { text: "Hello", font_size: 32 }) },
+    { op: "add_clip", track: "overlay", id: "b", at: 2, duration: 2, ...incoming },
+    { op: "add_transition", to: "b", type, duration: 0.5 },
+  ]);
+  const r = await api.sheet(dir), probe = await api.sheet(dir, { times: [hidden] });
+  const i = r.tiles.findIndex((x) => x.reason.includes("transition"));
+  const missed = r.uncovered.some((x) => x.id === "b" && x.reason === "transition");
+  const before = tilePixels(probe.image, 0), chosen = i < 0 ? null : tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "remove_clip", id: "b" }]);
+  const identical = before.equals(tilePixels((await api.sheet(dir, { times: [hidden] })).image, 0));
+  const changed = chosen && !chosen.equals(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  check(type + ": a hidden incoming layer cannot cover a transition", identical && !probe.tiles[0].reason.includes("transition")
+    && probe.uncovered.some((x) => x.id === "b" && x.reason === "transition")
+    && (type === "wipe_left" ? changed && !missed && r.times[i] === 43 / 24 : missed && i < 0),
+    { probe: probe.tiles[0], identical, chosen: r.tiles[i], changed, missed });
+}
+// A stable title is credited only on a frame where its pixels are on canvas; a hidden midpoint looks like no title at all.
+for (const [label, keyframes] of [["opacity", { opacity: [[0, 0], [2.5, 0], [3, 1]] }], ["offcanvas", { x: [[0, -400], [3, -400], [3.5, 160]] }]] as const) {
+  const dir = join(tmp, "sheet-hidden-text-" + label);
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", type: "color", color: "navy", duration: 4 },
+    { op: "add_clip", track: "text", id: "title", at: 0, duration: 4, text: "Title", font_size: 40, keyframes },
+  ]);
+  const r = await api.sheet(dir), probe = await api.sheet(dir, { times: [2] });
+  const i = r.tiles.findIndex((x) => x.clips.includes("title") && x.reason.includes("text"));
+  const before = tilePixels(probe.image, 0), chosen = i < 0 ? null : tilePixels(r.image, i);
+  await applyLatest(dir, [{ op: "remove_clip", id: "title" }]);
+  const hidden = before.equals(tilePixels((await api.sheet(dir, { times: [2] })).image, 0));
+  const shown = !!chosen && !chosen.equals(tilePixels((await api.sheet(dir, { times: r.times })).image, i));
+  check(label + ": a title is credited only where it draws", hidden && !probe.tiles[0].reason.includes("text") && probe.uncovered.some((x) => x.id === "title")
+    && shown && !r.uncovered.length, { probe: probe.tiles[0], hidden, chosen: r.tiles[i], shown, uncovered: r.uncovered });
+}
+{
+  const dir = join(tmp, "sheet-range");
+  api.create(dir, { width: W, height: H, fps: 30 });
+  await applyLatest(dir, [
+    { op: "add_clip", track: "main", id: "before", type: "color", color: "red", duration: 0.05 },
+    { op: "add_clip", track: "main", id: "after", type: "color", color: "blue", duration: 1 },
+  ]);
+  const r: any = await api.render(dir, { out: join(dir, "renders", "short.mp4"), workers: 1, end: 0.05 });
+  const pixel = spawnSync("ffmpeg", ["-v", "error", "-i", r.contact_sheet, "-vf", "format=rgb24,crop=1:1:1062:330", "-f", "rawvideo", "-"]).stdout;
+  check("a final sheet ending between ticks shows only the two encoded red frames, even on its last tile", r.frames === 2
+    && r.tiles.length === 8 && r.tiles.every((x: any, i: number) => x.t === (i < 4 ? 0 : 1 / 30) && x.clips.join() === "before")
+    && pixel[0] > 200 && pixel[2] < 40, { r, pixel });
+}
+
 const m = join(tmp, "media");
 mkdirSync(m);
 console.log("media ->", tmp);
@@ -340,6 +616,9 @@ console.log("timeline without an audible clip: no audio track");
     const rs: any = await api.render(SP, { out, draft: true, start, end: start + 1 / 24, workers: 1 });
     const times = Array.from({ length: 8 }, (_, i) => +(start + (rs.duration * (i + 0.5)) / 8).toFixed(3));
     const expected = await draftSheet(openProject(SP).load(), out, times, start, 1, 24);
+    const labelled = await draftSheet(openProject(SP).load(), out, Array(8).fill(start), start, 1, 24);
+    check("draft labels match the mapped frame start even for repeated frames", rs.tiles.length === 8
+      && rs.tiles.every((x: any) => x.t === start) && readFileSync(rs.contact_sheet).equals(labelled), rs.tiles);
     check("draft keeps output QA and a labelled eight-tile sheet from the encoded range, even when all tiles sample one frame",
       rs.frames === 1 && rs.qa?.ok === true && typeof rs.contact_sheet === "string" && readFileSync(rs.contact_sheet).equals(expected), rs);
   }

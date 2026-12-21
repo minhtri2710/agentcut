@@ -33,6 +33,12 @@ function rng(seed: number) {
   return () => ((s = (s ^ (s << 13)) >>> 0, s = (s ^ (s >>> 17)) >>> 0, s = (s ^ (s << 5)) >>> 0) / 4294967296);
 }
 
+/** Intermittent glitch: null when off, otherwise the generator continues after the activation draw. */
+export function glitchRng(t: number, fps: number, intensity: number) {
+  const r = rng(Math.floor(t * fps / 2) + 13);
+  return r() > 0.35 + 0.5 * (1 - intensity) ? r : null;
+}
+
 // Grain = signed noise: random white or black pixels with random alpha, composited source-over
 // (5x cheaper than an 'overlay' blend on Skia's raster backend, visually equivalent).
 let grainTile: Canvas | null = null;
@@ -146,9 +152,8 @@ export function applyEffects(src: Canvas, effects: Dict[], t: number, fps: numbe
     switch (kind) {
       case "rgb_split": cur = rgbSplit(cur, Number(f.amount ?? 12) * k * (f.p ?? 1), slot); slot += 2; break;
       case "glitch": {
-        const step = Math.floor(t * fps / 2);
-        const r = rng(step + 13);
-        if (r() > 0.35 + 0.5 * (1 - I)) { // glitch is intermittent
+        const r = glitchRng(t, fps, I);
+        if (r) {
           const out = scratch(w, h, slot++);
           const c = out.getContext("2d");
           c.drawImage(cur, 0, 0);

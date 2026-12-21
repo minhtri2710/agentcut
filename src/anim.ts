@@ -60,7 +60,8 @@ export class Mods {
   opacity = 1; dx = 0; dy = 0; scale = 1; sx = 1; sy = 1; rotation = 0; blur = 0;
   masks: any[] = [];
   chars: number | null = null; words: number | null = null;
-  fx: { type: string; p: number }[] = []; // transient transition effects (flash, glitch, zoom_blur)
+  fx: { type: string; p: number }[] = []; // transient transition effects (glitch, zoom_blur)
+  cut?: "from" | "to"; // only this side shows under the incoming transition
 }
 
 const DEFAULT_EASE: Record<string, string> = { pop: "back_out", drop: "bounce_out", bounce: "elastic_out", typewriter: "linear", words: "linear" };
@@ -93,31 +94,41 @@ export const ENTER_EXIT_SECONDS = 0.5;
 /** The enter or exit animation of `c`, its length defaulted, or null. */
 export const enterExitOf = (c: Clip, key: "enter" | "exit") => normAnim(c[key], ENTER_EXIT_SECONDS);
 
+export function animationDuration(c: Clip, key: "enter" | "exit", D: number, spec = enterExitOf(c, key)) {
+  if (!spec) return 0;
+  const auto = (spec.type === "typewriter" || spec.type === "words") && !(typeof c[key] === "object" && "duration" in c[key]);
+  return Math.max(1e-3, Math.min(auto ? Math.min(1.5, D * 0.6) : spec.duration, D));
+}
+
 export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H: number) {
   for (const key of ["enter", "exit"] as const) {
     const spec = enterExitOf(c, key);
     if (!spec) continue;
     const kind = spec.type as EnterExit;
-    let d = spec.duration;
-    if ((kind === "typewriter" || kind === "words") && !(typeof c[key] === "object" && "duration" in c[key])) d = Math.min(1.5, D * 0.6);
-    d = Math.max(1e-3, Math.min(d, D));
+    const d = animationDuration(c, key, D, spec);
     const e = spec.ease || own(DEFAULT_EASE, kind) || "ease_out";
     if (key === "enter" && tl < d) applyAnim(kind, ease(e, tl / d), m, W, H);
     else if (key === "exit" && tl > D - d) applyAnim(kind, ease(["back_out", "bounce_out", "elastic_out"].includes(e) ? "ease_in_out" : e, (D - tl) / d), m, W, H);
   }
 }
 
-/** Modify incoming B and outgoing A at eased progress p. Returns a solid overlay [rgb, alpha] or null. */
+export const OPACITY_EPS = 0.001;
+export const transitionProgress = (curve: string | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
+
+/** Modify incoming B and outgoing A at eased progress p. */
 export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {
   const q = 1 - p, mn = Math.min(W, H);
   switch (kind) {
     case "crossfade": mB.opacity *= p; break;
-    case "dip_black": case "dip_white":
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - Math.abs(2 * p - 1)];
-    case "flash":
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      return [[255, 255, 255], Math.max(0, 1 - Math.abs(2 * p - 1) * 1.6)];
+    case "dip_black": case "dip_white": case "flash": case "glitch": {
+      mB.cut = p < 0.5 ? "from" : "to";
+      const hidden = mB.cut === "from" ? mB : mA, shown = mB.cut === "from" ? mA : mB;
+      if (hidden) hidden.opacity = 0;
+      const distance = Math.abs(2 * p - 1);
+      if (kind === "glitch") { shown?.fx.push({ type: "glitch", p: 1 - distance }); break; }
+      if (kind === "flash") return [[255, 255, 255], Math.max(0, 1 - distance * 1.6)];
+      return [kind === "dip_black" ? [0, 0, 0] : [255, 255, 255], 1 - distance];
+    }
     case "slide_left": case "slide_right": case "slide_up": case "slide_down":
     case "push_left": case "push_right": case "push_up": case "push_down": {
       const d = kind.split("_")[1];
@@ -131,12 +142,6 @@ export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods |
     case "circle": mB.masks.push({ kind: "circle", p }); break;
     case "blur": mB.blur += q * 0.04 * mn; mB.opacity *= p; if (mA) mA.blur += p * 0.04 * mn; break;
     case "spin": mB.rotation += q * 180; mB.scale *= 0.3 + 0.7 * p; mB.opacity *= Math.min(1, p * 2); if (mA) { mA.rotation -= p * 180; mA.scale *= 1 - 0.7 * p; } break;
-    case "glitch": {
-      if (p < 0.5) mB.opacity = 0; else if (mA) mA.opacity = 0;
-      const amt = 1 - Math.abs(2 * p - 1);
-      mB.fx.push({ type: "glitch", p: amt }); mA?.fx.push({ type: "glitch", p: amt });
-      break;
-    }
     case "zoom_blur":
       mB.opacity *= p; mB.fx.push({ type: "zoom_blur", p: q }); mB.scale *= 1 + 0.2 * q;
       if (mA) { mA.fx.push({ type: "zoom_blur", p }); mA.scale *= 1 + 0.2 * p; }

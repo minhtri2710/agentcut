@@ -299,7 +299,7 @@ const scaleOf = (v: number | undefined, dflt: number) => {
   if (!(typeof v === "number" && v > 0 && v <= MAX_SCALE)) throw new M.EditError(`scale must be a number above 0 and at most ${MAX_SCALE}, got ${JSON.stringify(v)}`, "bad_value", "0.5 is half size, 1 is the timeline size");
   return v;
 };
-const MAX_SCALE = 4, MAX_SHEET_TILES = 64; // the sheet already stopped `every` at 64 tiles
+const MAX_SCALE = 4, MAX_SHEET_TILES = 64;
 const MOTION_FRAMES = [2, 24] as const, TILE_WIDTH = [16, 4096] as const;
 
 /** A number argument that must lie in [lo, hi] (above lo when `open`), a whole number when `whole`; undefined is the default. Refused, never clamped. */
@@ -389,24 +389,35 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   p.requireValid(tl);
   const T = M.totalDuration(M.resolve(tl));
   if (!(T > 0)) throw M.emptyTimeline("a sheet has no frames to show");
-  let ts: number[];
-  if (o.every !== undefined && !(o.every > 0)) throw new M.EditError(`every must be a number above 0, got ${JSON.stringify(o.every)}`, "bad_value");
+  M.refuseUnknown(Object.keys(o), ["times", "every", "count", "cols", "tileWidth", "guides", "out"], "sheet");
+  if (o.guides !== undefined && typeof o.guides !== "boolean") throw new M.EditError("guides must be boolean", "bad_value");
+  let ts: number[] | undefined;
+  const millis = (t: number) => { const rounded = +t.toFixed(3); return rounded < T ? rounded : t; };
+  inRange("every", o.every, 0, Infinity, { open: true });
   if (o.count !== undefined && !(Number.isInteger(o.count) && o.count >= 1 && o.count <= MAX_SHEET_TILES)) throw new M.EditError(`count must be a whole number from 1 to ${MAX_SHEET_TILES}, got ${JSON.stringify(o.count)}`, "bad_value");
   inRange("cols", o.cols, 1, MAX_SHEET_TILES, { whole: true });
   inRange("tile_width", o.tileWidth, ...TILE_WIDTH, { whole: true });
-  if (o.times) {
+  if (o.times !== undefined) {
     const list = typeof o.times === "string" ? o.times.split(",") : o.times;
+    if (!Array.isArray(list) || !list.length) throw new M.EditError("times needs a nonempty list", "bad_value");
     if (list.length > MAX_SHEET_TILES) throw new M.EditError(`times lists ${list.length} frames; a sheet holds at most ${MAX_SHEET_TILES}`, "bad_value", "split it into several sheets");
     ts = list.map((x) => M.parseTime(x));
     const bad = ts.filter((t) => !(t >= 0 && t < T));
     if (bad.length) throw M.outsideTimeline(tl, T, `times ${bad.join(", ")} ${bad.length > 1 ? "are" : "is"} outside the timeline (the duration is ${+T.toFixed(3)}s)`, "each time");
-  } else if (o.every) { ts = []; for (let t = 0; t < T && ts.length < 64; t += o.every) ts.push(+t.toFixed(3)); }
-  else { const n = Math.max(1, o.count ?? 12); ts = Array.from({ length: n }, (_, i) => +((T * (i + 0.5)) / n).toFixed(3)); }
-  const { contactSheet } = await renderMod();
+    ts.sort((a, b) => a - b);
+  } else if (o.every) {
+    ts = [];
+    for (let t = 0; t < T && ts.length < MAX_SHEET_TILES; t += o.every) ts.push(millis(t));
+  } else if (o.count) {
+    const n = o.count;
+    ts = Array.from({ length: n }, (_, i) => millis(T * (i + 0.5) / n));
+  }
+  const { contactSheet, planSheet } = await renderMod();
+  const draw = drawable(p, tl), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
-  const png = await contactSheet(drawable(p, tl), ts, o.cols ?? 4, o.tileWidth ?? 320, !!o.guides, stillFmt(out));
+  const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
   writeOut(p, out, png);
-  return { image: out, times: ts, duration: T };
+  return { image: out, duration: T, ...plan };
 }
 
 const inspectMod = async () => { await loadCanvas(); return import("./inspect.ts"); };
@@ -594,10 +605,11 @@ export async function render(project: string | undefined, o: {
       cues = SUB.captionCues(p.absolutized(M.resolve(M.clone(tl))));
       if (!cues.length) throw new M.EditError("subtitles=true but the timeline has no captions clips", "empty", "add captions first, or drop subtitles");
     }
-    const { contactSheet, draftSheet } = await renderMod();
+    const { contactSheet, draftSheet, planSheet } = await renderMod();
     const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
-    const res: M.Dict = await renderVideo(FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl), p.root, out, {
+    const draw = FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl);
+    const res: M.Dict = await renderVideo(draw, p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
       preview: o.preview, onPart: o.onPart,
@@ -630,13 +642,18 @@ export async function render(project: string | undefined, o: {
       try {
         o.signal?.throwIfAborted();
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
-        const png = o.draft && !res.alpha
+        const draft = !!o.draft && !res.alpha;
+        // Draft decoding and the tile map both snap these requests to encoded frame starts.
+        const plan = await planSheet(draw, 300, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames, scale: draft ? scale : undefined });
+        const png = draft
           ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
-          : await contactSheet(drawable(p, tl), ts, 4, 300);
+          : await contactSheet(draw, plan.times, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
         res.contact_sheet = sp;
+        res.tiles = plan.tiles;
+        res.uncovered = plan.uncovered;
       } catch (e: any) { res.contact_sheet_error = o.signal?.aborted ? skipped : e.message; }
       await qa;
       if (loud) {
