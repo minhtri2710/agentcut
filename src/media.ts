@@ -11,7 +11,7 @@ import { holdFile, releaseFile } from "./holds.ts";
 import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
 import { lutFile } from "./hdr-lut.ts";
 import { usesLut } from "./color.ts";
-import { COLOR_SPACES, conversionChain, conversionFor, EditError, FILTER_SPECS, filterParam, matrixFor, missingFacts, NO_LENGTH_HINT, NO_MATRIX, seeksBefore, type VideoFacts } from "./model.ts";
+import { COLOR_SPACES, conversionChain, EditError, FILTER_SPECS, filterParam, missingFacts, NO_LENGTH_HINT, NO_MATRIX, pictureColour, seeksBefore, type VideoFacts } from "./model.ts";
 
 export const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".avif"]);
 export const AUDIO_EXT = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aiff", ".aif"]);
@@ -300,6 +300,12 @@ export async function probe(path: string): Promise<any> {
         Object.assign(info, { container_start: cStart, video_start: Math.max(0, vStart), format: String(j.format?.format_name), reorder: Number(v.has_b_frames) || 0, pix_fmt: String(v.pix_fmt ?? "unknown"), color_space: cs,
           color_primaries: String(v.color_primaries ?? "unknown"), color_transfer: String(v.color_transfer ?? "unknown") });
         if (!seeksBefore(info.format)) info.key_gap = (await keyGap(path, dur));
+      } else {
+        // a still that tags its primaries or transfer keeps its colour tags (a matrix the pipeline reads, else none): a PQ, HLG or BT.2020 one is then converted and warned about
+        // as a video is. A matrix alone (every JPEG names bt470bg) changes nothing for a still, so it records nothing.
+        const cs = String(v.color_space ?? "unknown"), prim = String(v.color_primaries ?? "unknown"), trc = String(v.color_transfer ?? "unknown");
+        if ((COLOR_SPACES.includes(cs) || NO_MATRIX.includes(cs)) && [prim, trc].some((x) => !NO_MATRIX.includes(x)))
+          Object.assign(info, { pix_fmt: String(v.pix_fmt ?? "unknown"), color_space: cs, color_primaries: prim, color_transfer: trc });
       }
     } else if (a || AUDIO_EXT.has(ext)) {
       if (!(dur > 0) && a) dur = (await measured());
@@ -565,7 +571,8 @@ export class FrameSource {
     const cw = Math.max(2, Math.round(o.srcW * (1 - cl - cr))), ch = Math.max(2, Math.round(o.srcH * (1 - ct - cb)));
     // the picture is tagged with the matrix it is read with first (the asset's own name, else bt2020nc for an untagged one converted from BT.2020, else bt709 for an untagged HD one), so every conversion after it (a filter's own `format=rgba` included) uses that matrix;
     // PQ, HLG and BT.2020 primaries are then converted to BT.709 (conversionChain; PQ and HLG through their LUT in the user cache), before crop, the clip's filters and the grade
-    let convert = o.kind === "video" ? conversionFor(o.facts!.color_primaries, o.facts!.color_transfer) : undefined, matrix = o.kind === "video" ? matrixFor(o.facts!.color_space, o.srcW, o.srcH, convert, o.facts!.pix_fmt) : undefined;
+    // a still goes the same way when its probe recorded tags that need a conversion (pictureColour)
+    let { convert, matrix } = o.facts ? pictureColour({ ...o.facts, kind: o.kind }, o.srcW, o.srcH) : {};
     let conversion = convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : [];
     const vf: string[] = matrix ? [`setparams=colorspace=${matrix}`] : [];
     const grade = gradeChain(o.color);

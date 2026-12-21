@@ -857,9 +857,10 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
       // the conversion a source needs (PQ, HLG, BT.2020 primaries with an SDR curve) reaches the helper's job as `convert` and is part of the cache key; a source that needs none carries nothing
       const pq = mj(1920, 1080, "bt2020nc", "video", ["bt2020", "smpte2084"]), hlg = mj(1920, 1080, "bt2020nc", "video", ["bt2020", "arib-std-b67"]), wide = mj(1920, 1080, "bt2020nc", "video", ["bt2020", "bt709"]);
       const sdr = mj(1920, 1080, "bt709", "video", ["bt709", "bt709"]), plain = mj(1920, 1080, "bt709"), still = mj(1920, 1080, "unknown", "image", ["bt2020", "smpte2084"]);
-      check("matte job: PQ, HLG and BT.2020 primaries with an SDR curve each carry their own `convert` and cache file; an SDR BT.709 source, an untagged one and an image carry none and share the file",
+      check("matte job: PQ, HLG and BT.2020 primaries with an SDR curve each carry their own `convert` and cache file, a PQ-tagged still too; an SDR BT.709 source and an untagged one carry none and share the file, as untagged images do",
         new Set([pq, hlg, wide].map((d) => d.job.convert)).size === 3 && [pq, hlg, wide].every((d) => typeof d.job.convert === "string") && new Set([pq.file, hlg.file, wide.file, plain.file]).size === 4
-        && !("convert" in sdr.job) && !("convert" in plain.job) && !("convert" in still.job) && sdr.file === plain.file && still.file === mj(1920, 1080, "unknown", "image").file,
+        && !("convert" in sdr.job) && !("convert" in plain.job) && sdr.file === plain.file
+        && still.job.convert === "pq+2020" && still.job.matrix === "bt2020nc" && still.file !== mj(1920, 1080, "unknown", "image").file && mj(1920, 1080, "bt709", "image").file === mj(1920, 1080, undefined, "image").file,
         { pq: pq.job.convert, hlg: hlg.job.convert, wide: wide.job.convert, sdr: sdr.job.convert });
       // a PQ or HLG conversion runs through a generated LUT: its hash is in the job (so in the cache key), and a changed curve is another file; the exact BT.2020 SDR one has none
       const { lutSha } = await import("../src/hdr-lut.ts");

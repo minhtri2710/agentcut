@@ -6,7 +6,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { fileStamp } from "./file-stamp.ts";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { conversionCube, conversionFor, usesLut } from "./color.ts";
+import { conversionCube, conversionOf, usesLut } from "./color.ts";
 import { writeFile } from "./safe-write.ts";
 
 const userCache = () => resolve(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"));
@@ -41,7 +41,7 @@ export function lutFile(key: string): string {
 export function conversionStamp(assets: Record<string, any> | undefined): string {
   const keys = new Set<string>();
   for (const a of Object.values(assets ?? {})) {
-    const key = a?.kind === "video" && typeof a.color_primaries === "string" && typeof a.color_transfer === "string" ? conversionFor(a.color_primaries, a.color_transfer) : undefined;
+    const key = conversionOf(a);
     if (key && usesLut(key)) keys.add(key);
   }
   return [...keys].sort().map((k) => `${k}:${lutSha(k)!.slice(0, 16)}`).join(",");

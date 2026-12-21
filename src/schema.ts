@@ -169,15 +169,15 @@ export const ASSET_FIELDS: Record<string, [string[], string]> = {
   fps: [["number"], "a number > 0 (null: a still or unknown)"], has_audio: [["boolean"], "has an audio stream"], alpha: [["boolean"], "has an alpha channel"],
   stream_group: [["number"], "image file: the HEIC/AVIF stream group (tile grid, alpha pair) its picture is composed from, an integer >= 0 (absent: its first picture stream)"],
   codec: [["string"], "video codec name"], sample_rate: [["number"], "Hz, a positive integer"], channels: [["number"], "audio channels, a positive integer"],
-  pix_fmt: [["string"], "video pixel format from ffprobe; only YUV formats use the source matrix rule; relink older assets to record it"],
+  pix_fmt: [["string"], "pixel format from ffprobe (a video, or an image that carries colour tags); only YUV formats use the source matrix rule; relink older assets to record it"],
   container_start: [["number"], "video file: seconds the container starts at (ffprobe format start_time); `in` counts from it"],
   video_start: [["number"], "video file: seconds from the container start to the first picture, a number >= 0"],
   format: [["string"], "video file: the demuxer's format name (ffprobe format_name)"],
   reorder: [["number"], "video file: frames the decoder holds back before output (has_b_frames), an integer >= 0"],
   key_gap: [["number"], "video file in a format whose seek may land after the target: the longest stretch between keyframes, seconds, a number > 0"],
-  color_space: [["string"], "video file: the matrix its picture is read with, as ffprobe names it, one of COLOR_SPACES; 'unknown' or 'reserved' when the file has no tag (then bt2020nc when its primaries are converted from BT.2020, else HD is read as bt709, smaller as the decoder's default); import_media records the file's own tag, a name set by hand replaces it"],
-  color_primaries: [["string"], "video file: the primaries the picture is tagged with, as ffprobe names it ('unknown' when untagged); bt2020 is converted to BT.709, and so is unknown under a PQ or HLG transfer (both are defined on BT.2020 primaries)"],
-  color_transfer: [["string"], "video file: the transfer curve the picture is tagged with, as ffprobe names it ('unknown' when untagged); smpte2084 (PQ) and arib-std-b67 (HLG) are converted to BT.709"],
+  color_space: [["string"], "video file (an image file when it carries colour tags): the matrix its picture is read with, as ffprobe names it, one of COLOR_SPACES; 'unknown' or 'reserved' when the file has no tag (then bt2020nc when its primaries are converted from BT.2020, else HD is read as bt709, smaller as the decoder's default); import_media records the file's own tag, a name set by hand replaces it"],
+  color_primaries: [["string"], "video file (an image file when it carries colour tags): the primaries the picture is tagged with, as ffprobe names it ('unknown' when untagged); bt2020 is converted to BT.709, and so is unknown under a PQ or HLG transfer (both are defined on BT.2020 primaries)"],
+  color_transfer: [["string"], "video file (an image file when it carries colour tags): the transfer curve the picture is tagged with, as ffprobe names it ('unknown' when untagged); smpte2084 (PQ) and arib-std-b67 (HLG) are converted to BT.709"],
   moments: [["array"], "labelled ranges of the media, [{start, end, label, by}] in source seconds (annotate_moment; find_moments searches them)"],
 };
 const posInt = [(n: number) => Number.isInteger(n) && n > 0, "a positive integer"] as const;
@@ -603,7 +603,7 @@ export function schemaDoc() {
     timeline: {
       version: SCHEMA_VERSION, revision: "integer, +1 on every save (optimistic concurrency: a write based on a stale revision fails with code conflict)",
       settings: f(SETTINGS_FIELDS),
-      assets: "{asset_id: {path, kind: video|image|audio|lottie, duration, video_duration (only when the sound outlasts the picture), width, height, fps, has_audio, alpha; a video also container_start, video_start, format, reorder, color_space (the matrix its picture is read with: a name from COLOR_SPACES, or unknown or reserved), color_primaries and color_transfer (as the file tags them, or unknown), key_gap (only for a format whose seek may land after the target)}} - filled by import_media; a video asset without them fails validation until relink_asset probes it again",
+      assets: "{asset_id: {path, kind: video|image|audio|lottie, duration, video_duration (only when the sound outlasts the picture), width, height, fps, has_audio, alpha; a video also container_start, video_start, format, reorder, color_space (the matrix its picture is read with: a name from COLOR_SPACES, or unknown or reserved), color_primaries and color_transfer (as the file tags them, or unknown), key_gap (only for a format whose seek may land after the target); an image that carries colour tags also pix_fmt, color_space, color_primaries and color_transfer, converted and warned about as a video's}} - filled by import_media; a video asset without them fails validation until relink_asset probes it again",
       tracks: "list; index 0 is drawn FIRST (bottom), later tracks on top",
       markers: "[{t, label}]",
     },
