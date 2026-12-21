@@ -287,7 +287,7 @@ export function ttsVoices() {
 }
 
 /** Runs f(0..count-1) with at most n at once; results by index. After a failure no new task starts, the running ones settle, and the lowest-index error is thrown. */
-async function pool<T>(n: number, count: number, f: (i: number) => Promise<T>): Promise<T[]> {
+export async function pool<T>(n: number, count: number, f: (i: number) => Promise<T>): Promise<T[]> {
   const results = new Array<T>(count), errors: { index: number; error: unknown }[] = [];
   let next = 0, stopped = false;
   const worker = async () => {

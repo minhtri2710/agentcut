@@ -531,6 +531,20 @@ console.log("a clip with an in-point > 0 sounds from its own start: the mix keep
     fs.some((f: any) => f.type === "silence" && f.start === 0 && Math.abs(f.end - 3) < 0.05) && fs.some((f: any) => f.type === "cut_off" && f.id === "late" && f.t === 6), fs);
 }
 
+console.log("audio_check on a 45-minute project, with a Node-sized stack (bun's own is larger and hid a spread over 135000 windows)");
+{
+  const L = join(tmp, "long-check"), long = join(m, "long45.wav");
+  ff("-f", "lavfi", "-i", "sine=f=440:r=8000:d=2700", "-c:a", "pcm_s16le", long);
+  api.create(L, { width: 64, height: 64, fps: 10 });
+  await applyLatest(L, [{ op: "add_clip", track: "music", src: long, at: 0, duration: 2700 }]);
+  const js = `const api = await import(${JSON.stringify(join(import.meta.dir, "author-api.ts"))});
+try { const r = await api.audioCheck(${JSON.stringify(L)}, { out: ${JSON.stringify(join(tmp, "long-check.png"))} }); console.log(JSON.stringify({ lanes: r.lanes })); }
+catch (e) { console.log(JSON.stringify({ error: String(e) })); }`;
+  const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8", env: { ...process.env, BUN_JSC_maxPerThreadStackUsage: "1000000" } });
+  let out: any; try { out = JSON.parse(r.stdout.trim().split("\n").at(-1) ?? ""); } catch { out = { stdout: r.stdout.slice(-300), stderr: r.stderr.slice(-300) }; }
+  check("audio_check reports a 45-minute music lane and the mix with no RangeError", out?.lanes?.length === 2 && out.lanes.every((l: any) => Number.isFinite(l.peak_dbfs)), out);
+}
+
 console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
 {
   let ticks = 0;
