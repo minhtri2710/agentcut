@@ -888,6 +888,35 @@ process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: af
     j?.errCode === "not_writable" && j.redoDirDuringWrite === false && j.redoAfter === 1, { j, status: r.status, err: r.stderr.slice(-300) });
 }
 
+console.log("history: why");
+{
+  const p = await project("why"), rev = async () => (await api.info(p)).revision;
+  await applyLatest(p, [{ op: "add_marker", t: 1 }], { why: "  the hook was late  " });
+  await applyLatest(p, [{ op: "add_marker", t: 2 }]);
+  const h0 = api.history(p).undo.slice(-2) as any[];
+  check("an explicit why is stored trimmed and listed by history; an edit without one lists none", h0[0].why === "the hook was late" && h0[1].why === undefined && !("why" in h0[1]), h0);
+  const u: any = await undoLatest(p, 2);
+  check("undo reports each entry's why", u.undone[0].why === undefined && u.undone[1].why === "the hook was late", u.undone);
+  check("  and the redo stack keeps it", (api.history(p).redo as any[]).some((e) => e.why === "the hook was late"), api.history(p).redo);
+  const r: any = await redoLatest(p, 2);
+  check("redo reports it again and the undo stack lists it", r.redone.some((e: any) => e.why === "the hook was late") && (api.history(p).undo as any[]).some((e) => e.why === "the hook was late"), r.redone);
+  const n = api.history(p).undo.length, before = await rev();
+  for (const [what, why] of [["empty", ""], ["blank", "   "], ["not text", 5], ["with a line break", "a\nb"], ["too long", "x".repeat(501)]] as const) {
+    const c = await code(() => applyLatest(p, [{ op: "add_marker", t: 3 }], { why: why as any }));
+    check(`a why that is ${what} is bad_value and saves nothing`, c === "bad_value" && api.history(p).undo.length === n && (await rev()) === before, { c });
+  }
+  const emoji = await code(() => applyLatest(p, [{ op: "add_marker", t: 3.5 }], { why: "keep the ❤️‍🔥 beat, שלום\u200F" }));
+  check("a why with a joined emoji and a direction mark is kept; a bell or a lone surrogate is bad_value", emoji === "ok" && (api.history(p).undo.at(-1) as any).why === "keep the ❤️‍🔥 beat, שלום\u200F"
+    && (await code(() => applyLatest(p, [{ op: "add_marker", t: 3.6 }], { why: "a\u0007b" }))) === "bad_value" && (await code(() => applyLatest(p, [{ op: "add_marker", t: 3.7 }], { why: "a\ud800b" }))) === "bad_value", emoji);
+  { // the text the program makes (a finding's message, a clip id) is cleaned into a valid why: what the review Fix button sends
+    const { cleanWhy } = await import("../src/why.ts"), { checkWhy } = await import("../src/project.ts");
+    const messy = "text \"❤️‍🔥\u0007\" is\n too\tshort \ud800" + "😀".repeat(600), c = cleanWhy(messy)!;
+    check("cleanWhy drops control characters and lone surrogates, keeps joined emoji, cuts at 500 code points without splitting a pair, and the result passes checkWhy",
+      c.includes("❤️‍🔥") && !/[\p{Cc}\p{Cs}]/u.test(c) && [...c].length === 500 && c.endsWith("…") && checkWhy(c) === c && cleanWhy(" \n\u0007 ") === undefined, c.slice(0, 60));
+  }
+  check("a why of exactly 500 characters is kept", (await code(() => applyLatest(p, [{ op: "add_marker", t: 4 }], { why: "y".repeat(500) }))) === "ok" && (api.history(p).undo.at(-1) as any).why.length === 500);
+}
+
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall write checks passed");
 process.exit(failures() ? 1 : 0);

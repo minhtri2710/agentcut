@@ -85,6 +85,11 @@ check("export_timeline to a file with no extension is refused naming the file, n
 await writeLatest(call, "apply_ops", { ops: [{ op: "add_captions", words: [{ text: "Hi", start: 0.2, end: 0.8 }] }] });
 const ec = await call("export_captions", { output: join(tmp, "subs.vtt") });
 check("export_captions vtt", ec.json.ok && ec.json.cues === 1 && readFileSync(join(tmp, "subs.vtt"), "utf8").startsWith("WEBVTT"), ec.json);
+const mw = await writeLatest(call, "apply_ops", { ops: [{ op: "add_marker", t: 5 }], why: "pin the beat" });
+const mwu = await writeLatest(call, "undo");
+check("apply_ops takes a why that undo then reports", mw.json.ok === true && mwu.json.undone?.[0]?.why === "pin the beat", [mw.json, mwu.json]);
+await writeLatest(call, "redo");
+check("  a blank why is bad_value", (await writeLatest(call, "apply_ops", { ops: [{ op: "add_marker", t: 6 }], why: " " })).json.error?.code === "bad_value");
 const mu = await writeLatest(call, "undo");
 check("undo reports the name the client declared when it connected, as the edit's author and as who undid it", mu.json.undone?.[0]?.author === "agentcut-test" && mu.json.undone[0].movedBy === "agentcut-test" && typeof mu.json.undone[0].label === "string", mu.json);
 { // a client whose declared name is empty or reserved is recorded as "mcp", not refused: it cannot change the name it declared
@@ -625,7 +630,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     check("  a dry run still answers at once and writes nothing", dry.json.ok === true && dry.json.dry_run === true && disk().revision === r0 && (await chat()).proposal === null, dry.json);
 
     // reject: the call answers 'rejected', nothing changed; the same id answered again is a conflict
-    const ask = (ops: unknown[], revision: number) => agent.callTool({ name: "apply_ops", arguments: { ops, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+    const ask = (ops: unknown[], revision: number, why?: string) => agent.callTool({ name: "apply_ops", arguments: { ops, revision, ...(why === undefined ? {} : { why }) } }).then((r: any) => JSON.parse(r.content[0].text));
     const shown = async () => { await until(async () => (await chat()).proposal, 20_000); return (await chat()).proposal; };
     let wait = ask([{ op: "update_clip", id: "c1", set: { color: "#ff0000" } }], r0);
     let v = await shown();
@@ -646,10 +651,11 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       rej.j.ok && rejected.ok === false && rejected.error.code === "rejected" && again.status === 409 && late.status === 409 && disk().revision === r0 && undoCount() === u0 && (await chat()).proposal === null, { rejected, again: again.j, late: late.j });
 
     // approve: applied once, on the revision it was reviewed against, as the agent, one undo step
-    wait = ask([{ op: "update_clip", id: "c1", set: { color: "#00ff00" } }, { op: "add_clip", track: "text", text: "HI", at: 0, duration: 1 }], r0);
+    wait = ask([{ op: "update_clip", id: "c1", set: { color: "#00ff00" } }, { op: "add_clip", track: "text", text: "HI", at: 0, duration: 1 }], r0, "the red clashed with the title");
     v = await shown();
     const ap = await post("/api/chat/approve", { id: v.id }), applied = await wait, twice = await post("/api/chat/approve", { id: v.id });
     const h = (await (await fetch(ed.url + "api/state")).json() as any).history.undo.at(-1); // oldest first
+    check("  the agent's why waits with the proposal and is recorded with the approved batch", h.why === "the red clashed with the title", h);
     check("approved: the exact batch applies once as one undo step by the agent, and both the page and the agent get the new revision; a second approve is a conflict",
       ap.j.ok && ap.j.revision === r0 + 1 && applied.ok === true && applied.revision === r0 + 1 && disk().revision === r0 + 1 && undoCount() === u0 + 1 && h.author === "chat-agent" && h.label === "update_clip, add_clip"
       && /00ff00/i.test(JSON.stringify(disk().tracks)) && twice.status === 409 && disk().revision === r0 + 1, { ap: ap.j, applied, h, twice: twice.j });

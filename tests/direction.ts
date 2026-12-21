@@ -339,6 +339,28 @@ const nb = await applyLatest(bare, [{ op: "apply_direction", name: "playful", id
 const bt = (await api.info(bare, "json")).timeline as any, u1 = bt.tracks.find((x: any) => x.id === "main").clips;
 check("without a catalog a cut shot keeps its head, says so and names index_moments; without music the beats are said unused; ids limits the shots", u1[0].in === 2 && u1[0].duration <= 1.6 && /not indexed/.test(nb.results[0].shots[0].length) && /index_moments/.test(nb.results[0].hint) && /no music bed/.test(nb.results[0].beats) && !u1[1].color && u1[1].duration === 1, [u1, nb.results[0]]);
 
+console.log("history: why");
+{
+  const was = digest(await tl());
+  await applyLatest(P, [{ op: "apply_direction", name: "tender" }]);
+  const auto = (api.history(P).undo.at(-1) as any).why;
+  check("apply_direction records why when none is given: the direction and what the beats did", typeof auto === "string" && auto.includes("tender") && auto.length <= 500, auto);
+  await applyLatest(P, [{ op: "apply_direction", name: "playful" }], { why: "the client wants it lively" });
+  check("an explicit why replaces the automatic one", (api.history(P).undo.at(-1) as any).why === "the client wants it lively", api.history(P).undo.at(-1));
+  await applyLatest(P, [{ op: "add_marker", t: 1 }]);
+  check("a plain edit records no why", (api.history(P).undo.at(-1) as any).why === undefined, api.history(P).undo.at(-1));
+  { // a clip id with a bell and a joined emoji reaches the automatic why: it is cleaned, never a refusal of a valid direction
+    const odd = "nhạc❤️‍🔥\u0007";
+    await applyLatest(P, [{ op: "add_clip", track: "music", asset: "bed", at: 0, until_end: true, id: odd }]);
+    const ok = await applyLatest(P, [{ op: "apply_direction", name: "cinematic" }]).then(() => true, (e: any) => e);
+    const w = (api.history(P).undo.at(-1) as any).why;
+    check("an id with a control character and a joined emoji does not make apply_direction fail: its why drops the control character and keeps the emoji", ok === true && typeof w === "string" && w.includes("cinematic") && w.includes("❤️‍🔥") && !/\p{Cc}/u.test(w), [ok, w]);
+    await undoLatest(P, 2);
+  }
+  await undoLatest(P, 3);
+  check("  guard: the three steps undone leave the cut as it was", digest(await tl()) === was);
+}
+
 const failed = failures();
 console.log(failed ? "FAILED - " + failed + " check(s) failed" : "OK - all checks passed in " + ((performance.now() - t0) / 1000).toFixed(1) + "s  (" + tmp + ")");
 if (!process.argv.includes("--keep") && !failed) await removeTmp(tmp);

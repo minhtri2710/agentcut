@@ -198,19 +198,20 @@ export function buildServer() {
     wrap(async (a) => { requireUnlocked("open_project"); const r = await api.info(a.path); state.project = r.project; return r; })); // a failed open keeps the remembered project
   s.registerTool("project_info", { description: "Compact text summary of the timeline (tracks bottom->top, clip ids/times) + validation counts. include_json returns the full JSON.", inputSchema: { project: P, include_json: z.boolean().default(false) } },
     wrap((a) => api.info(proj(a.project), a.include_json ? "both" : "summary")));
+  const WHY = z.string().optional().describe("Why this batch is made (one line, up to 500 characters): kept beside the edit in the undo history and shown with it to the person and to other agents. apply_direction and apply_template record their own when you give none; say why for any other edit that is not obvious from its ops.");
   s.registerTool("apply_ops", {
     description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
-      revision: REV },
+      revision: REV, why: WHY },
   }, wrap((a, signal) => review && !a.dry_run
-    ? propose(review, { ops: a.ops, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who() }, signal)
-    : api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), signal, scope })));
+    ? propose(review, { ops: a.ops, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who(), why: a.why }, signal)
+    : api.apply(proj(a.project), a.ops, { dryRun: a.dry_run, allowInvalid: a.allow_invalid, revision: a.revision, author: who(), why: a.why, signal, scope })));
   s.registerTool("propose_alternatives", {
     description: "Review mode only (the UI chat with Review on): offer 2 to 4 labelled batches on the same revision instead of one. The person sees each one's change, validation and pictures side by side, can watch and hear each whole version as a preview video with its length, loudness and checks, chooses one, and only that one applies (one undo step); the others are dropped. Returns the applied result with chosen {alternative, label}, or fails as rejected/expired/conflict. Each batch is checked first (invalid or out_of_scope fails the call, naming the alternative).",
-    inputSchema: { alternatives: z.array(z.object({ label: z.string(), ops: z.array(z.record(z.string(), z.any())) })), project: P, allow_invalid: z.boolean().default(false), revision: REV },
+    inputSchema: { alternatives: z.array(z.object({ label: z.string(), ops: z.array(z.record(z.string(), z.any())) })), project: P, allow_invalid: z.boolean().default(false), revision: REV, why: WHY },
   }, wrap((a, signal) => {
     if (!review) throw new EditError("propose_alternatives is for the editor's review mode, where a person chooses", "forbidden", "apply one batch with apply_ops, or ask the person to turn Review on in the chat panel");
-    return propose(review, { alternatives: a.alternatives, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who() }, signal);
+    return propose(review, { alternatives: a.alternatives, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who(), why: a.why }, signal);
   }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
   s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => { reviewed("undo"); scoped("undo"); return api.undo(proj(a.project), a.steps, a.revision, who()); }));

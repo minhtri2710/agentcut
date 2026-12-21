@@ -11,6 +11,7 @@ import {
 import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
 import { alive } from "./reaper.ts";
+import { WHY_BAD, WHY_MAX } from "./why.ts";
 import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, sleepSync, whileHeld, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
@@ -82,7 +83,8 @@ const AUTHOR_TEXT = /^(?! )[\p{L}\p{M}\p{N} ._:@/+-]+(?<! )$/u;
 export const UI_AUTHOR = "you";
 export const UNKNOWN_AUTHOR = "unknown";
 /** What history, undo and redo report per entry: who made the edit, and (once it was undone or redone) who last moved it between the stacks. */
-export interface HistoryEntry { label: string; author: string; movedBy?: string }
+/** why: the reason the batch was made (checkWhy), absent when nobody gave one */
+export interface HistoryEntry { label: string; author: string; movedBy?: string; why?: string }
 /** What history() lists per entry: also the revision of the state the entry holds (its id: every state has its own) and when it was stored (ms) */
 export interface ListedEntry extends HistoryEntry { revision: number; time?: number }
 const authorRule = `1 to ${AUTHOR_MAX} characters: letters (accented ones too), digits, spaces and . _ - : @ / + (no leading or trailing space)`;
@@ -91,6 +93,13 @@ export function checkAuthor(v: unknown): string {
   if (v === undefined || v === null) throw new EditError("no author: every history entry records who made the change", "missing_author", "pass the caller's name as the author (CLI --author NAME or $AGENTCUT_AUTHOR; MCP and the page declare one themselves)");
   if (typeof v !== "string" || v.length > AUTHOR_MAX || !AUTHOR_TEXT.test(v)) throw new EditError(`author must be ${authorRule}, got ${JSON.stringify(typeof v === "string" ? v.slice(0, 40) : v)}${typeof v === "string" && v.length > 40 ? ` (${v.length} characters)` : ""}`, "bad_author", authorRule);
   return v;
+}
+/** The reason a batch was made, recorded beside its history entry: absent stays absent; else one line of plain text, trimmed, 1 to WHY_MAX characters (bad_value). */
+export function checkWhy(v: unknown): string | undefined {
+  if (v === undefined) return undefined;
+  const hint = `one line of plain text, 1 to ${WHY_MAX} characters: what the edit is for`;
+  if (typeof v !== "string" || !v.trim() || [...v.trim()].length > WHY_MAX || WHY_BAD.test(v.trim())) throw new EditError(`why must be ${hint}, got ${JSON.stringify(typeof v === "string" ? v.slice(0, 40) : v)}${typeof v === "string" && v.length > 40 ? ` (${v.length} characters)` : ""}`, "bad_value", hint);
+  return v.trim();
 }
 /** An author the CLI or an MCP client declared: checkAuthor, and neither the page's word nor the old-entry word, so it cannot pass as the person at the page or as an entry from before the field. */
 export function declaredAuthor(v: unknown): string {
@@ -330,16 +339,16 @@ export class Project {
 
   /** Write tl if it is based on the revision on disk (else EditError "conflict"); returns the new revision, and how many of the oldest undo entries
    *  the cap removed (dropped). `author` is who made the change: the history entry records it (missing_author / bad_author otherwise). */
-  save(tl: Timeline, label: string, author: string | undefined): { revision: number; dropped: number } {
+  save(tl: Timeline, label: string, author: string | undefined, why?: string): { revision: number; dropped: number } {
     checkVersion(tl, "the timeline to save", "save only a timeline loaded from the project");
-    const by = checkAuthor(author);
+    const by = checkAuthor(author), because = checkWhy(why);
     resolve(tl);
     return this.locked(() => {
       const cur = readFileSync(this.file, "utf8");
       const disk = revisionOf(parse(cur), () => this.highestStored());
       this.checkRevision(revisionOf(tl), disk);
       this.entries("undo"); this.entries("redo"); // both stacks verified before the first write
-      const pushed = this.push("undo", cur, disk, label, by);
+      const pushed = this.push("undo", cur, disk, label, by, undefined, because);
       tl.revision = disk + 1;
       // invariant: after a save the redo stack is empty, or the save did not happen. The stack is moved aside before the write (a failure there throws with nothing
       // written), put back if the write fails (history stays as it was), and removed afterwards; a removal that fails leaves an unread dir, never a replayable stack.
@@ -394,10 +403,10 @@ export class Project {
   }
   /** The next name is one more than the highest in the stack (padded to 19 digits): the order is the numeric value and never depends on the clock. Returns the new path.
    *  `revision` is the revision of the state `content` holds (for a project.json with no valid revision, the number it is taken to have): the field is written here and read only in readEntry. */
-  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string) {
+  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string, why?: string) {
     const last = this.entries(name).reduce((m, f) => { const n = BigInt(basename(f, ".json")); return n > m ? n : m; }, 0n);
     const file = join(this.stack(name), `${(last + 1n).toString().padStart(19, "0")}.json`);
-    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), timeline: content }), this.root);
+    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), ...(why === undefined ? {} : { why }), timeline: content }), this.root);
     return file;
   }
   /** Drop the oldest entries above the cap; returns how many went, which the call reports (history_dropped), so the loss is never silent. Called only after the project
@@ -411,14 +420,15 @@ export class Project {
   /** A history entry (label, author, revision, timeline text, and who last moved it between the stacks); an entry that is not valid JSON, has no revision that is a
    *  whole number >= 0, or names an author that is not plain text, is a named error. The one place that reads an entry without an author as UNKNOWN_AUTHOR,
    *  and the only reader of an entry's revision (never its timeline text). `beside`: the state of project.json the hint may speak of (see entryFix); only a read that knows the file is fine, or never looked, says "sound". */
-  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; timeline: string; revision: number; time?: number } {
+  private static readEntry(file: string, stack: string, beside: Beside = "sound"): { label: string; author: string; movedBy?: string; why?: string; timeline: string; revision: number; time?: number } {
     const at = `${stack}/${basename(file)}`, hint = entryFix(at, beside);
     let d: any;
     try { d = JSON.parse(readFileSync(file, "utf8")); }
     catch (e: any) { throw new EditError(`history snapshot ${at} is not valid JSON: ${e.message}`, "bad_json", hint); }
     if (typeof d !== "object" || d === null || !Number.isInteger(d.revision) || d.revision < 0) throw new EditError(`history snapshot ${at} has no valid revision (got ${JSON.stringify(d?.revision)})`, "bad_json", hint);
     const who = (field: string, v: unknown) => { try { return checkAuthor(v); } catch (e: any) { throw new EditError(`history snapshot ${at} has an invalid ${field}: ${e.message}`, "bad_json", hint); } };
-    return { ...d, author: d.author === undefined ? UNKNOWN_AUTHOR : who("author", d.author), ...(d.movedBy === undefined ? {} : { movedBy: who("movedBy", d.movedBy) }) };
+    const reason = (v: unknown) => { try { return checkWhy(v); } catch (e: any) { throw new EditError(`history snapshot ${at} has an invalid why: ${e.message}`, "bad_json", hint); } };
+    return { ...d, author: d.author === undefined ? UNKNOWN_AUTHOR : who("author", d.author), ...(d.movedBy === undefined ? {} : { movedBy: who("movedBy", d.movedBy) }), ...(d.why === undefined ? {} : { why: reason(d.why) }) };
   }
   /** The highest revision any entry of either stack holds; undefined when there is none (an empty history and a deleted one look the same). Creates nothing.
    *  The hint (`strict` off) never throws: an unreadable entry or stack is skipped, and the hint gives the number of the rest. The undo over a damaged project.json
@@ -447,11 +457,11 @@ export class Project {
       if (rev !== undefined) { requireRevision(base); this.checkRevision(base, rev); }
       else if (from !== "undo") throw damage; // an unreadable project.json has no revision to name, and only undo may run there (it is the way out); redo fails with the file's own error
       // every snapshot this call will use is read and version-checked before anything is written: all or nothing
-      const e = this.entries(from), snaps: { file: string; label: string; author: string; tl: Timeline }[] = [];
+      const e = this.entries(from), snaps: { file: string; label: string; author: string; why?: string; tl: Timeline }[] = [];
       const beside: Beside = rev === undefined ? "undo" : "sound";
       for (let i = 0; i < steps && i < e.length; i++) {
         const file = e[e.length - 1 - i], d = Project.readEntry(file, from, beside);
-        snaps.push({ file, label: d.label, author: d.author, tl: parse(d.timeline, `${from}/${basename(file)}`, beside) });
+        snaps.push({ file, label: d.label, author: d.author, why: d.why, tl: parse(d.timeline, `${from}/${basename(file)}`, beside) });
       }
       if (!snaps.length) throw damage ?? new EditError(`nothing to ${from}`, "empty_history"); // nothing to restore from: the file's own error is the useful one
       // the damaged file is taken to have the number the hint gives (the history's highest + 1), and the entry that keeps it records that number: the undone state lands on the next one
@@ -459,14 +469,14 @@ export class Project {
       this.entries(to); // the stack this call writes to is verified before the first write
       let dropped = 0;
       for (const sn of snaps) {
-        const pushed = this.push(to, cur, rev, sn.label, sn.author, by);
+        const pushed = this.push(to, cur, rev, sn.label, sn.author, by, sn.why);
         sn.tl.revision = ++rev;
         try { this.write(sn.tl); } catch (err) { rmSync(pushed, { force: true }); throw err; } // the snapshot stays where it was until the project file is written
         unlinkSync(sn.file);
         dropped += this.prune(to);
         cur = readFileSync(this.file, "utf8");
       }
-      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by })), revision: rev, requested: steps, done: snaps.length, dropped };
+      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by, ...(sn.why === undefined ? {} : { why: sn.why }) })), revision: rev, requested: steps, done: snaps.length, dropped };
     });
   }
   /** base: the revision the caller saw, required (missing_revision), except for an undo while project.json is unreadable (a redo there fails with the file's error); any other revision on disk is a conflict. `author` is who undoes or redoes: the moved entry keeps its own author and records this one as movedBy. */
@@ -495,8 +505,8 @@ export class Project {
           }
           entry = Project.readEntry(p, n, beside);
         }
-        const { label, author, movedBy, revision, time } = entry;
-        meta = { label, author, ...(movedBy === undefined ? {} : { movedBy }), revision, ...(typeof time === "number" ? { time } : {}) };
+        const { label, author, movedBy, why, revision, time } = entry;
+        meta = { label, author, ...(movedBy === undefined ? {} : { movedBy }), ...(why === undefined ? {} : { why }), revision, ...(typeof time === "number" ? { time } : {}) };
         if (key !== undefined) this.historyCache.set(p, { key, meta });
       }
       return { ...meta };
@@ -522,7 +532,7 @@ export class Project {
       if (!d) throw new EditError(`the ${stack} history holds no state of revision ${revision}`, "not_found", "the history moved on (an undo, a redo, or the 100-entry cap): reload the history");
       const mine = parse(d.timeline, at + basename(files[k]));
       const next = k + 1 < files.length ? (() => { const n = Project.readEntry(files[k + 1], stack); return parse(n.timeline, at + basename(files[k + 1])); })() : this.load();
-      const entry: ListedEntry = { label: d.label, author: d.author, ...(d.movedBy === undefined ? {} : { movedBy: d.movedBy }), revision: d.revision, ...(typeof d.time === "number" ? { time: d.time } : {}) };
+      const entry: ListedEntry = { label: d.label, author: d.author, ...(d.movedBy === undefined ? {} : { movedBy: d.movedBy }), ...(d.why === undefined ? {} : { why: d.why }), revision: d.revision, ...(typeof d.time === "number" ? { time: d.time } : {}) };
       return stack === "undo" ? { entry, before: mine, after: next } : { entry, before: next, after: mine };
     });
   }

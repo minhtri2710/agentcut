@@ -103,7 +103,7 @@ export async function removeTmp(dir: string) {
 /** apply at the project's current revision, for rows that are not about concurrency (the rows about revisions pass theirs by hand).
  *  The API is imported on first call, after the suite has set AGENTCUT_HOME / AGENTCUT_CACHE.
  *  info "json": the text summary cannot print a clip without an id, which some rows save on purpose. */
-export async function applyLatest(project: string, ops: Parameters<typeof Api.apply>[1], o: { label?: string; allowInvalid?: boolean; dryRun?: boolean; author?: string; signal?: AbortSignal } = {}) {
+export async function applyLatest(project: string, ops: Parameters<typeof Api.apply>[1], o: { label?: string; allowInvalid?: boolean; dryRun?: boolean; author?: string; why?: string; signal?: AbortSignal } = {}) {
   const api = await import("./author-api.ts");
   return api.apply(project, ops, { ...o, revision: (await api.info(project, "json")).revision });
 }

@@ -465,6 +465,15 @@ check("op via HTTP applied", ap.status === 200 && ap.j.ok && ap.j.revision === r
   check("the page's edit is recorded as 'you' whatever the request body says", top?.label === "update_clip" && top.author === "you", top);
   check("the page state's history is {undo, redo} lists of {label, author} entries", ["undo", "redo"].every((k) => Array.isArray(h[k]) && h[k].every((e: any) => typeof e.label === "string" && typeof e.author === "string")), h); }
 check("SSE pushed the HTTP edit", await waitRev(r0 + N + 1));
+{
+  const w = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "update_clip", id: vid.id, set: { opacity: 0.6 } }], revision: r0 + N + 1, why: "dim it for the title" } });
+  const top = (await jget("/api/state")).j.history.undo.at(-1);
+  check("/api/ops takes a why that the page state's history lists", w.status === 200 && top?.why === "dim it for the title", [w.j, top]);
+  const bw = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "update_clip", id: vid.id, set: { opacity: 0.7 } }], revision: r0 + N + 2, why: "" } });
+  check("  a blank why is bad_value (422, like every refused value)", bw.status === 422 && bw.j.error.code === "bad_value", bw.j);
+  const wu = await jget("/api/undo", { method: "POST", body: { revision: r0 + N + 2 } });
+  check("  and /api/undo reports it", wu.j.undone?.[0]?.why === "dim it for the title", wu.j);
+}
 const cf = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "update_clip", id: vid.id, set: { opacity: 0.2 } }], revision: r0 } });
 check("stale page edit -> 409 conflict with hint", cf.status === 409 && cf.j.error.code === "conflict" && /reload/.test(cf.j.error.hint), cf.j);
 check("  and the page's notice is the shared text: it names who changed the project, the page's own edit as \"you\"", cf.j.error.message.includes('"you" update_clip') && cf.j.error.changes?.some((c: any) => c.author === "you" && c.label === "update_clip"), cf.j.error);
