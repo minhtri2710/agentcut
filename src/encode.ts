@@ -11,7 +11,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { alphaDoc, AUDIO_FORMATS, type Codec, CODEC_NAMES, CODECS, ENCODED_EXTS, FORMATS, GIF, PREVIEW_ENCODE, QUALITY, type VideoCodec } from "./formats.ts";
 import { own } from "./own.ts";
 import { hasCodec, needFfmpeg, VT_PROBE_MS, videoToolbox, videoToolboxKnown } from "./media.ts";
-import { endPipe, run, selfCommand, spawnChild, stopOnAbort } from "./proc.ts";
+import { endPipe, run, selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { hwDecodeWorks, Renderer } from "./render.ts";
 import { refuseSource } from "./project.ts";
@@ -123,11 +123,13 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   let broken = false, failed = true, feedFailure: unknown;
   enc.stdin!.on("error", () => { broken = true; });
   // the sound is mixed while the frames are drawn; a failed mix stops the encoder, and is the error reported
-  const sink = fed ? enc.stdio[3] as Writable : undefined;
+  const sink = fed ? enc.stdio[3] as Writable : undefined, unfed = new AbortController();
+  // an ffmpeg told to stop still waits for the sound while its pipe is open here, so the pipe is closed too, which also ends a feed waiting to write; unfed ends one still mixing
+  const stopEncoder = () => { terminate(enc); sink?.destroy(); unfed.abort(); };
   sink?.on("error", () => { /* the encoder exited before reading it all: its status, or the feed's own failure, says why */ });
-  const feeding = fed?.feed(sink!, signal).catch((e) => { feedFailure = e; enc.kill(); });
+  const feeding = fed?.feed(sink!, signal ? AbortSignal.any([signal, unfed.signal]) : unfed.signal).catch((e) => { feedFailure = e; stopEncoder(); });
   try {
-    for (let i = i0; i < i1 && !broken && enc.exitCode === null; i++) {
+    for (let i = i0; i < i1 && !broken && !feedFailure && enc.exitCode === null; i++) {
       signal?.throwIfAborted();
       // a frame still being drawn when the abort comes is not waited for (a 4K frame can outlast the MCP server's stop): the loop leaves at once,
       // close() below stops its decoders (a closed renderer starts none), and the abandoned frame's own failure is dropped
@@ -143,12 +145,15 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
       onFrame?.(i - i0 + 1);
     }
     failed = false;
+  } catch (e) {
+    throw feedFailure ?? e; // the first failure is the one reported
   } finally {
     enc.stdin!.end();
     await r.close();
     // a frame/progress error, or an abort that landed on the last frame: stop the encoder and wait for it, so the caller can delete `out` without ffmpeg touching it again
-    if (failed || signal?.aborted) { enc.kill(); await exited; }
+    if (failed || signal?.aborted) stopEncoder();
     await feeding;
+    if (failed || signal?.aborted || feedFailure) await exited;
   }
   signal?.throwIfAborted();
   if (feedFailure) throw feedFailure;
