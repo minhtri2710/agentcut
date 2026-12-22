@@ -39,14 +39,14 @@ function candidates(r: Timeline) {
   });
 }
 
-/** The names of the Plays of the saved timeline `tl`, made once for any number of ranges. A name holds the range, the kind, the versions of the files the timeline plays and the HDR LUTs it converts
+/** The names of the Plays of the saved timeline `tl`, made once for any number of ranges. A name holds the range, the kind, the AgentCut version that draws it (an upgrade can draw the same timeline otherwise), the versions of the files the timeline plays and the HDR LUTs it converts
  *  through (a source replaced in place is another name, and neither the cached file nor the running job of the old one is used for it), and a digest of the resolved timeline as that range sees it: every
  *  clip, setting, asset and the duration, but not the revision and not the text clips `candidates` leaves out of this range. So an edit the range cannot show (a title far off, another revision of the same picture and sound) keeps the name,
  *  an undo that restores the content gets the old file back, and any edit that could change a frame or a sample of the range is another name.
  *  The timeline is walked, serialized and hashed once: the clips every range keeps are one digest, so a name costs a pass over the range-dependent titles and the digests of the ones it keeps. */
 export function playNamer(p: Project, tl: Timeline) {
   const r = resolve(clone(tl)), files = playHash(p, tl), T = totalDuration(r), fps = Number(r.settings.fps), m = 1 / fps;
-  const cand = candidates(r), fixed = createHash("sha1").update(`${files}\n${T}\n${JSON.stringify({ ...r, revision: undefined, tracks: undefined })}`);
+  const cand = candidates(r), fixed = createHash("sha1").update(`${VERSION}\n${files}\n${T}\n${JSON.stringify({ ...r, revision: undefined, tracks: undefined })}`);
   const optional: { at: string; from: number; to: number; digest: string }[] = [];
   r.tracks.forEach((t, i) => {
     fixed.update(`\n${JSON.stringify({ ...t, clips: undefined })}`);
@@ -65,7 +65,7 @@ export function playNamer(p: Project, tl: Timeline) {
 }
 export const playName = (p: Project, tl: Timeline, first: number, last: number, quick: boolean) => playNamer(p, tl)(first, last, quick);
 
-/** A Play file the timeline would not ask for again under that name: another content or file version, or other preview rules. */
+/** A Play file the timeline would not ask for again under that name: another content or file version, another AgentCut version, or other preview rules. */
 export function playStale(name: string, namer: ReturnType<typeof playNamer>) {
   const m = /^play-[0-9a-f]{16}-f(\d+)-(\d+)(-quick-[0-9a-f]{8})?\.mp4$/.exec(name);
   return !m || namer(Number(m[1]), Number(m[2]), m[3] !== undefined) !== name;

@@ -15,7 +15,7 @@ const UC = join(tmp, "cache");
 process.env.AGENTCUT_CACHE = UC;
 const api = await import("./author-api.ts");
 const { holdFile, releaseFile } = await import("../src/holds.ts");
-const { playName } = await import("../src/preview-names.ts");
+const { playName, playNamer, playStale } = await import("../src/preview-names.ts");
 const { closeFrameCache } = await import("../src/frame-cache.ts");
 const { VERSION } = await import("../src/version.ts");
 const t0 = performance.now();
@@ -92,6 +92,23 @@ check("  the user cache: proxies (their budget), LUTs, models (downloads: never 
 check("  ages: the oldest and newest file of each area", typeof info.cache.oldest_days === "number" && typeof info.previews.newest_days === "number");
 const dry: any = api.cache.prune(P, { dryRun: true });
 check("  reclaimable is what a cleanup would remove now: everything generated the timeline does not use", info.reclaimable.files === dry.removed.files && info.reclaimable.files === info.cache.files + info.previews.files - 1, { reclaimable: info.reclaimable, dry: dry.removed });
+
+{ // a Play is what one AgentCut version draws: the names another version gives, from a process whose version.ts says so
+  const src = (f: string) => JSON.stringify(resolve(import.meta.dir, "../src", f));
+  const names = (version?: string): string[] => {
+    const r = spawnSync(process.execPath, ["--no-install", "-e", `const v = ${JSON.stringify(version ?? null)};
+if (v) Bun.plugin({ name: "version", setup(b) { b.onLoad({ filter: /[\\\\/]src[\\\\/]version\\.ts$/ }, () => ({ contents: "export const VERSION = " + JSON.stringify(v), loader: "ts" })); } });
+const { openProject } = await import(${src("api.ts")}), { playName } = await import(${src("preview-names.ts")}), { VERSION } = await import(${src("version.ts")});
+const p = openProject(${JSON.stringify(P)}), tl = p.load();
+console.log(JSON.stringify([VERSION, playName(p, tl, 0, 24, true), playName(p, tl, 0, 24, false)]));`], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const now = [true, false].map((quick) => playName(p, tl, 0, 24, quick)), namer = playNamer(p, tl);
+  const [same, ...mine] = names(), [other, ...theirs] = names("0.0.1");
+  check("a Play made by another AgentCut version has another name and is stale; the same version in another process gives the same name", same === VERSION && other === "0.0.1"
+    && now.every((n, i) => mine[i] === n && theirs[i] !== n && !playStale(n, namer) && playStale(theirs[i], namer)), { now, mine, theirs });
+}
 
 // ---------------------------------------------------------------- preview, then cleanup
 console.log("preview and cleanup");
