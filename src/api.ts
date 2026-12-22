@@ -845,11 +845,12 @@ export const moments = {
 
 export const cache = {
   info: (project?: string) => { const p = openProject(project); return CACHE.cacheInfo(p, () => PREP.referencedFiles(p)); },
-  /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default) or proxies (the user cache's, shared by every project). */
+  /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default), or what every project
+   *  shares in the user cache: proxies, or shared (the HDR LUTs and the analyses made with no project open: it touches nothing else, so no scratch is swept either). */
   prune: (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean } = {}) => {
     const p = openProject(project), area = o.area as (typeof CACHE.PRUNE_AREAS)[number] | undefined;
     const referenced = () => PREP.referencedFiles(p);
-    if (o.dryRun) return CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: true });
+    if (o.dryRun || area === "shared") return CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: o.dryRun });
     const swept = CACHE.sweepStale(p); // what a process that is gone left in .agentcut/tmp and the cache dir
     return { ...CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area }), swept };
   },

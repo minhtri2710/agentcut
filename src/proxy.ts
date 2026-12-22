@@ -16,7 +16,7 @@ import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
 import { alive } from "./reaper.ts";
-import { commit, createExclusive, IN_USE_WAIT_MS, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
+import { commit, createExclusive, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
 export const PROXY_LONG_SIDE = 960;
@@ -168,15 +168,8 @@ export function proxyInfo() {
     removable: !refused, ...(refused ? { refused } : {}) };
 }
 
-/** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. One another
- *  process holds open (Windows) is waited for IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. A linked proxies folder is refused. */
-export function pruneProxies(dryRun: boolean) {
-  const root = proxyRoot(), hold = heldFiles(), out: typeof all = [], kept: string[] = [], busy: string[] = [], all = root ? proxies(root) : [], until = Date.now() + IN_USE_WAIT_MS;
-  for (const x of all) {
-    if (hold.has(x.real) || x.f === building?.file) { kept.push(x.f); continue; }
-    if (!dryRun && removeInArea(root!, x.f, until) === "in_use") { busy.push(x.f); continue; }
-    out.push(x);
-  }
-  return { ...(dryRun ? { dry_run: true } : {}), removed: { files: out.length, mb: mbOf(out.reduce((t, x) => t + x.st.size, 0)) }, removed_referenced: 0, removed_stale: 0,
-    files: out.map((x) => x.f), held: kept, in_use: busy, left: { files: all.length - out.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0) - out.reduce((t, x) => t + x.st.size, 0)) } };
+/** The proxies a cleanup may choose from (cache.ts prune), least recently used first. building: this process is making it now. A linked proxies folder is refused. */
+export function proxyFiles() {
+  const root = proxyRoot();
+  return root ? proxies(root).map((x) => ({ root, path: x.f, real: x.real, bytes: x.st.size, building: x.f === building?.file })) : [];
 }

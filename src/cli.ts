@@ -37,8 +37,9 @@ Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cp
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
 Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
              separate_audio need; preview and render fail with code not_prepared until it ran, audio-only renders only for missing stems)
-             cache [info] · cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies] [--dry-run]  (generated files only: stale, then unreferenced
-             first; never media, exports, fonts or history, nor a file an open reader holds; info lists them all by owner and kind, and what a prune frees)
+             cache [info] · cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]  (generated files only: stale, then unreferenced
+             first; never media, exports, fonts or history, nor a file an open reader holds; info lists them all by owner and kind, and what a prune frees.
+             proxies and shared are the user cache's, for every project, and only go when named: shared = HDR LUTs and analyses made with no project open)
 Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draft] [--fast] [--quality ${QUALITIES.join("|")}]
                     [--codec ${CODEC_NAMES.join("|")}] [--alpha] [--subtitles] [--workers N] [--no-sheet]
              (the result has has_audio, contact_sheet in previews/ and loudness; a timeline with no audible clip gets no audio track)
@@ -340,7 +341,7 @@ export async function main(argv = process.argv.slice(2)) {
         const sub = pos.shift() ?? "info";
         if (sub === "info") res = api.cache.info(P);
         else if (sub === "prune") res = api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"] });
-        else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies] [--dry-run]" } }, 2);
+        else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]" } }, 2);
         break;
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;
