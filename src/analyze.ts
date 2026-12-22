@@ -614,13 +614,17 @@ type Request =
 type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the mtime and size it was decoded at (a replaced file
- *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once. */
-const beatCache = new Map<string, { mtime: number; size: number; value: Awaited<ReturnType<typeof beats>> }>();
+ *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
+ *  most recently used files are kept. */
+const beatCache = new Map<string, { mtime: number; size: number; value: Awaited<ReturnType<typeof beats>> }>(), BEAT_CACHE_MAX = 64;
 export async function cachedBeats(path: string, signal?: AbortSignal) {
   const st = statSync(path), hit = beatCache.get(path);
-  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.value;
+  beatCache.delete(path); // most recently used last: the least recently used goes first
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) { beatCache.set(path, hit); return hit.value; }
   const value = await beats(path, signal);
+  beatCache.delete(path);
   beatCache.set(path, { mtime: st.mtimeMs, size: st.size, value });
+  if (beatCache.size > BEAT_CACHE_MAX) beatCache.delete(beatCache.keys().next().value!);
   return value;
 }
 

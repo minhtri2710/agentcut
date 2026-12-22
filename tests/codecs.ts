@@ -1049,6 +1049,16 @@ console.log("CJK text: an installed CJK font fills in, and glyphs no font has ar
   const families = (C().GlobalFonts.families as { family: string }[]).map((f) => f.family);
   const cjkFont = families.find((f) => CJK_RE.test(f));
   {
+    // a long session draws many distinct characters: what the coverage probe remembers stays bounded (unbounded it was ~0.2 KB per character)
+    const { resolveFont, missingChars } = await import("../src/fonts.ts"), fam = resolveFont(undefined).family;
+    const heap = () => { Bun.gc(true); return process.memoryUsage().heapUsed; };
+    for (let c = 0x4e00; c < 0x4e00 + 2000; c += 500) missingChars(fam, String.fromCodePoint(...Array.from({ length: 500 }, (_, i) => c + i)));
+    const h0 = heap();
+    for (let c = 0x20000; c < 0x20000 + 100000; c += 500) missingChars(fam, String.fromCodePoint(...Array.from({ length: 500 }, (_, i) => c + i)));
+    const grew = (heap() - h0) / 2 ** 20;
+    check(`the glyph coverage memo stays bounded: 100000 distinct characters grow the heap ${grew.toFixed(1)} MB (under 2)`, grew < 2, grew);
+  }
+  {
     // symbols that an emoji font and a CJK font both have, and no other font of the stack: they keep the colour emoji glyph, drawn as the emoji font alone draws them
     const { resolveFont, cssFont, missingChars } = await import("../src/fonts.ts");
     const f = resolveFont(undefined), emoji = f.stack.find((s) => /Emoji/.test(s));

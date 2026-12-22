@@ -66,7 +66,14 @@ export function registerFontDir(dir: string) {
 
 export interface FontSpec { family: string; weight: number; italic: boolean; stack: string[] }
 
-const cache = new Map<string, FontSpec>();
+/** A Map that keeps the `max` most recently used entries (a long-running server sees unbounded keys: font specs, characters). */
+class Recent<K, V> extends Map<K, V> {
+  constructor(private max: number) { super(); }
+  override get(k: K) { const v = super.get(k); if (v !== undefined) { super.delete(k); super.set(k, v); } return v; }
+  override set(k: K, v: V) { super.delete(k); super.set(k, v); if (this.size > this.max) super.delete(this.keys().next().value!); return this; }
+}
+
+const cache = new Recent<string, FontSpec>(512);
 export function resolveFont(spec: string | undefined | null, weight?: number | string, italic?: boolean): FontSpec {
   const key = `${spec}|${weight}|${italic}`;
   const hit = cache.get(key);
@@ -114,7 +121,7 @@ export function cssFont(f: FontSpec, size: number): string {
 // box, or nothing. Widths cannot tell them apart (a CJK font's .notdef is as wide as its ideographs).
 const PROBE = 64;
 let probeCtx: any = null;
-const covCache = new Map<string, boolean>(), notdefInk = new Map<string, Buffer>();
+const covCache = new Recent<string, boolean>(8192), notdefInk = new Recent<string, Buffer>(32); // a notdef picture is 16 KB
 const SKIP_GLYPH = /^[\s\p{Cc}\p{Default_Ignorable_Code_Point}]$/u;
 /** Whether `ch` (one code point) is drawn to see if the font has it; missingChars and api.ts's decision to load Skia share this. */
 export const needsProbe = (ch: string) => !(/^[\x20-\x7e]$/.test(ch) || SKIP_GLYPH.test(ch));
