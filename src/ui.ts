@@ -10,7 +10,7 @@ import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
 import { peaks } from "./analyze.ts";
 import * as api from "./api.ts";
-import { capPreviews } from "./cache.ts";
+import { wordsFor } from "./moments.ts";
 import { PREVIEW_MIX } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
@@ -22,7 +22,7 @@ import { conversionStamp } from "./hdr-lut.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { libraryStill } from "./library.ts";
 import { playSessions } from "./play-session.ts";
-import { chatFrameName, transcriptName } from "./preview-names.ts";
+import { chatFrameName } from "./preview-names.ts";
 import { alphaDecoder, MEDIA_EXT, seekArgs } from "./media.ts";
 import { type Asset, EditError, PRESETS, refuseUnknown, resolve as resolveTimeline, totalDuration, type Dict, type Timeline, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
@@ -393,18 +393,12 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     } finally { await removeTemp(scratch); }
   }
 
-  /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version: whisper takes a while, the page asks again on every open. */
+  /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version, engine and model: whisper takes a while, the page asks again on every open. */
   async function transcript(id: unknown, signal: AbortSignal) {
     if (typeof id !== "string") throw new EditError("transcript takes {asset: id}", "bad_request");
     const a = asset(id);
-    const file = join(cacheDir, "transcripts", transcriptName(a.abs));
-    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-    const r = await api.analyze.transcribe(a.abs, undefined, undefined, undefined, undefined, signal);
-    const out = { language: r.language, words: r.words };
-    ensureDir(root, join(cacheDir, "transcripts"));
-    writeFile(file, JSON.stringify(out), root);
-    capPreviews(p, file);
-    return out;
+    const { language, words } = await wordsFor(p, a.abs, signal);
+    return { language, words };
   }
 
   /** A review-mode run's batch (its MCP server's apply_ops, POST /api/chat/proposal with the run's token): checked as a dry run on the revision the agent read, shown

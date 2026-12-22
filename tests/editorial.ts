@@ -103,7 +103,7 @@ await applyLatest(P, main({ asset: "talk", in: 0, duration: 3, id: "q", muted: t
 r = await rv();
 check("  a muted clip with no event and no transcript is not flagged (nothing was measured to say)", of(r, "original_sound_muted").length === 0, of(r, "original_sound_muted"));
 mkdirSync(dirname(transcriptFile(P, join(M, "talk.mp4"))), { recursive: true });
-writeFileSync(transcriptFile(P, join(M, "talk.mp4")), JSON.stringify({ language: "en", words: ["we", "found", "the", "dog"].map((text, i) => ({ text, start: 0.2 + i * 0.4, end: 0.5 + i * 0.4 })) }));
+writeFileSync(transcriptFile(P, join(M, "talk.mp4")), JSON.stringify({ engine: "whisper", model: null, language: "en", words: ["we", "found", "the", "dog"].map((text, i) => ({ text, start: 0.2 + i * 0.4, end: 0.5 + i * 0.4 })) }));
 r = await rv();
 snd = of(r, "original_sound_muted");
 check("  with a transcript that has words in it the same clip is found as speech, confidence 0.9, words counted", snd.length === 1 && snd[0].id === "q" && snd[0].basis.words === 4 && snd[0].confidence === 0.9 && !r.checked.editorial.speech_unchecked, snd);

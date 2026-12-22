@@ -427,6 +427,25 @@ const asrHint = (a: Asr) => a.kind === "bad_model" ? `whisper model ${a.model} d
   : a.kind === "no_model" ? `${a.cli} found: set AGENTCUT_WHISPER_MODEL=/path/ggml-model.bin`
   : "install whisper.cpp (`brew install whisper-cpp`) and set AGENTCUT_WHISPER_MODEL=/path/ggml-model.bin, or `pip install openai-whisper`";
 
+/** The engine and model a transcription with no model argument runs now, as saved words record them; null when none can run. whisper.cpp: its model file
+ *  and that file's version. Python whisper is given no --model then, so it runs its own default (model null). */
+export function asrIdentity(): { engine: string; model: string | null } | null {
+  const a = asrState();
+  if (a.kind === "python") return { engine: "whisper", model: null };
+  const stamp = a.kind === "cli" ? fileStamp(a.model) : null;
+  return a.kind === "cli" && stamp !== null ? { engine: a.cli, model: JSON.stringify([a.model, stamp]) } : null;
+}
+
+/** The one rule for using a file's saved words instead of a whole-file, auto-language transcription (add_captions, the Transcript panel, index_moments):
+ *  the engine and model that would run now made them. With no engine set up nothing would make others, so they are used; a model that is named but
+ *  missing is an error to fix (transcribe() says so), not a reason to pass off another model's words. */
+export function currentWords(root: string, path: string) {
+  const saved = readWords(root, path), kind = asrState().kind;
+  if (!saved || kind === "none" || kind === "no_model") return saved;
+  const now = asrIdentity();
+  return now && saved.engine === now.engine && saved.model === now.model ? saved : null;
+}
+
 /** What `capabilities` says about transcription (same state as transcribe(); nothing is started). */
 export function transcribeEngine() {
   const a = asrState(), available = a.kind === "cli" || a.kind === "python";
@@ -611,7 +630,7 @@ type Request =
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
   | { kind: "beats"; path: string };
-type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
+type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
  *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
@@ -645,14 +664,6 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
   return hit.value as Answers[R["kind"]];
 }
 
-/** The whole file's words the Transcript panel or index_moments saved for the file as it is now (catalog.ts readWords: default language and
- *  model), for a request that asks for exactly that: no language and no range (whisper on a stretch is not a slice of the whole). */
-function savedWords(p: Project, r: Extract<Request, { kind: "transcribe" }>) {
-  if (r.language !== undefined || r.range !== undefined) return null;
-  const w = readWords(p.root, r.path);
-  return w && { source: r.path, language: w.language, text: w.words.map((x) => x.text).join(" "), words: w.words, skipped_leading: 0 };
-}
-
 /** Compute `r` into the memo. An abort rejects; a failure that is an EditError is kept for the op to throw. Speech goes to a temp folder
  *  (released by `release`), because the op copies it into media/ itself and every round discards what is staged there. */
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {
@@ -660,7 +671,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   if (p.analyses.has(key)) throw new Error(`internal: the ${r.kind} analysis was requested again after it ran`);
   const tmp = r.kind === "tts" ? osTemp("vo") : undefined;
   try {
-    const value = r.kind === "transcribe" ? savedWords(p, r) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
+    const value = r.kind === "transcribe" ? (r.language === undefined && r.range === undefined ? currentWords(p.root, r.path) : null) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : await cachedBeats(r.path, signal);

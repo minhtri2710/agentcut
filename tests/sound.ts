@@ -82,7 +82,7 @@ check("'nhịp', 'tiếng ồn', 'vỡ tiếng' (VI) find rhythm, noise and clip
   && find({ query: "vỡ tiếng" }).results.some((m: any) => m.asset === "ev"));
 // a transcript (as the Transcript panel keeps it) makes speech heard or none heard
 mkdirSync(dirname(transcriptFile(P, join(M, "ev.wav"))), { recursive: true });
-writeFileSync(transcriptFile(P, join(M, "ev.wav")), JSON.stringify({ language: "en", words: [{ text: "hello", start: 7.5, end: 7.7 }] }));
+writeFileSync(transcriptFile(P, join(M, "ev.wav")), JSON.stringify({ engine: "whisper", model: null, language: "en", words: [{ text: "hello", start: 7.5, end: 7.7 }] }));
 const heard = find({ asset: "ev" }).results;
 check("with a transcript: a range with words is speech heard, one without is none heard", heard.some((m: any) => near(m.start, 7.35, 0.1) && m.sound.speech === "heard") && heard.some((m: any) => near(m.start, 1.85, 0.1) && m.kind === "sound" && m.sound.speech === "none heard"), heard.map((m: any) => [m.kind, m.start, m.sound?.speech]));
 check("the search says whether a speech engine is available, without starting one", typeof find({}).speech_engine?.available === "boolean");

@@ -44,10 +44,14 @@ export function readCatalog(root: string, abs: string): Catalog | null {
   return cat;
 }
 
-/** The words of the file as it is now, kept where the Transcript panel keeps them (one engine run per file version); null when none were made. */
+/** The words of the file as it is now, kept where the Transcript panel keeps them (one engine run per file version, engine and model); null when none were made. */
 export const transcriptFile = (root: string, abs: string) => join(UI_PREVIEWS(root), "transcripts", transcriptName(abs));
-export function readWords(root: string, abs: string): { language: string | null; words: { text: string; start: number; end: number }[] } | null {
-  try { return JSON.parse(readFileSync(transcriptFile(root, abs), "utf8")); } catch { return null; }
+/** Whatever engine made them (search and review read them so); one that names no engine is none. Used in place of a transcription only by analyze.ts currentWords. */
+export function readWords(root: string, abs: string): { language: string | null; words: { text: string; start: number; end: number }[]; engine: string; model: string | null } | null {
+  try {
+    const r = JSON.parse(readFileSync(transcriptFile(root, abs), "utf8"));
+    return typeof r?.engine === "string" && (r.model === null || typeof r.model === "string") && Array.isArray(r.words) ? r : null;
+  } catch { return null; }
 }
 
 export const clamp01 = (x: number) => Math.max(0, Math.min(1, x));

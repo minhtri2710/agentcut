@@ -253,7 +253,7 @@ console.log("bounded long sessions");
   const { capPreviews } = await import("../src/cache.ts"), { transcriptFile, readWords } = await import("../src/catalog.ts");
   const used = p.abs(Object.values(p.load().assets).find((a: any) => a.kind === "video" || a.kind === "audio")!.path), tf = transcriptFile(P, used);
   mkdirSync(join(tf, ".."), { recursive: true });
-  writeFileSync(tf, JSON.stringify({ language: "en", words: [{ text: "hi", start: 0, end: 0.4 }] })); utimesSync(tf, 1000, 1000);
+  writeFileSync(tf, JSON.stringify({ engine: "whisper", model: null, language: "en", words: [{ text: "hi", start: 0, end: 0.4 }] })); utimesSync(tf, 1000, 1000);
   const old = join(pv, "old-frame.jpg"), fresh = join(pv, "fresh-frame.jpg");
   writeFileSync(old, Buffer.alloc(30000)); utimesSync(old, 2000, 2000);
   const before = api.cache.info(P).previews.kinds.transcripts;

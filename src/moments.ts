@@ -10,7 +10,7 @@
 import { setPriority } from "node:os";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { transcribe, transcribeEngine } from "./analyze.ts";
+import { asrIdentity, currentWords, transcribe, transcribeEngine } from "./analyze.ts";
 import { capPreviews } from "./cache.ts";
 import { inp } from "./ffinput.ts";
 import { lutFile } from "./hdr-lut.ts";
@@ -18,7 +18,7 @@ import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
 import { type Asset, clone, conversionChain, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
-import { CATALOG_VERSION, catalogName, transcriptName, UI_PREVIEWS } from "./preview-names.ts";
+import { CATALOG_VERSION, catalogName, UI_PREVIEWS } from "./preview-names.ts";
 import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
 import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
@@ -190,14 +190,17 @@ function saveCatalog(p: Project, abs: string, cat: Catalog) {
   writeFile(catalogFile(p.root, abs), JSON.stringify(cat), p.root);
 }
 
+/** The words of the whole file: the saved ones (currentWords; kept: true), else transcribed now and saved with the engine and model that made them. */
 export async function wordsFor(p: Project, abs: string, signal?: AbortSignal) {
-  const had = readWords(p.root, abs);
-  if (had) return had;
-  const r = await transcribe(abs, undefined, undefined, undefined, signal), out = { language: r.language, words: r.words }, file = transcriptFile(p.root, abs);
+  const identity = asrIdentity(), had = currentWords(p.root, abs);
+  if (had) return { ...had, kept: true };
+  const file = transcriptFile(p.root, abs), r = await transcribe(abs, undefined, undefined, undefined, signal);
+  const out = { language: r.language, words: r.words, ...identity };
+  if (!identity) return { ...out, kept: false };
   ensureDir(p.root, join(UI_PREVIEWS(p.root), "transcripts"));
   writeFile(file, JSON.stringify(out), p.root);
   capPreviews(p, file);
-  return out;
+  return { ...out, kept: false };
 }
 
 /** the analyze_subject job of the whole file (what review's text_over_face reads too) */
@@ -266,8 +269,10 @@ export async function indexMoments(p: Project, o: { assets?: string[]; words?: b
     }
     if (o.words) {
       if (cat && (a.kind === "audio" || a.has_audio === true) && !out.words.skipped) {
-        if (readWords(p.root, abs)) out.words.kept.push(id);
-        else if (await soft(out.words.failed, id, () => wordsFor(p, abs, o.signal))) out.words.transcribed.push(id);
+        await soft(out.words.failed, id, async () => {
+          const result = await wordsFor(p, abs, o.signal);
+          (result.kept ? out.words.kept : out.words.transcribed).push(id);
+        });
       }
       done++; tick();
     }
