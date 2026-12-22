@@ -164,8 +164,9 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
   })();
 }
 
-/** Run `cli` on one message in the project `root`, each event to `on`; ends with a done event (stopped when `signal` aborted it). review: its edits wait for the person (Review).
- *  scope: what its edits may change (changes.ts Scope). */
+/** Run `cli` on one message in the project `root`, each event to `on`. Its done event (stopped when `signal` aborted it) is the last one: a CLI prints
+ *  its result and lives on for a moment, so the end it reported is kept until its process is gone, and whoever hears done can start the next run.
+ *  review: its edits wait for the person (Review). scope: what its edits may change (changes.ts Scope). */
 export function runChat(cli: ChatCli, root: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal, review?: Review, scope?: Scope): Promise<void> {
   if (!has(cli)) throw new EditError(`agent CLI '${cli}' not found`, "missing_dependency", INSTALL);
   const L = chatLaunch(cli, root, session, review, scope);
@@ -177,8 +178,8 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
   return new Promise((ok) => {
     stopOnAbort(ch, signal);
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
-    let err = "", done = false;
-    const end = (e: ChatEvent) => { if (e.kind === "done") { if (done) return; done = true; } on(e); };
+    let err = "", done: ChatEvent | undefined;
+    const end = (e: ChatEvent) => { if (e.kind === "done") done ??= e; else on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
     if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, review, scope).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
@@ -188,7 +189,7 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
       createInterface({ input: ch.stdout }).on("line", (l) => { for (const e of parse(l)) end(e); });
     }
     ch.on("close", (code) => {
-      if (!done) end(signal.aborted ? { kind: "done", stopped: true } : { kind: "done", error: err.trim().split("\n").pop() || `${cli} exited ${code}` });
+      on(done ?? (signal.aborted ? { kind: "done", stopped: true } : { kind: "done", error: err.trim().split("\n").pop() || `${cli} exited ${code}` }));
       ok();
     });
   });
