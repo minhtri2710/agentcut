@@ -12,6 +12,7 @@ import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
 import { $, changed, findClip, openPath, S, select, st, trackOf, V } from "./state.ts";
+import { draftSaved } from "./sync.ts";
 import { dur, start } from "./time.ts";
 import { FORM } from "./tables.ts";
 import { Out } from "./export.tsx";
@@ -40,11 +41,12 @@ function regroup(g: string) {
 
 function applyClip() {
   const insp = $<HTMLTextAreaElement>("insp");
+  const sent = insp.value, fill = st.inspFill, known = st.inspSeen === JSON.stringify(findClip(st.sel!), null, 2);
   let now;
-  try { now = JSON.parse(insp.value); } catch (e) { return fail({ code: "bad_json", message: (e as Error).message }); }
+  try { now = JSON.parse(sent); } catch (e) { return fail({ code: "bad_json", message: (e as Error).message }); }
   const { set, n } = clipPatch(JSON.parse(st.inspBase), now);
   if (!n) return show("ok", t("nothingChanged"));
-  ops([{ op: "update_clip", id: st.sel, set }], "update " + st.sel).then((r) => { if (r) st.inspBase = insp.value; });
+  ops([{ op: "update_clip", id: st.sel, set }], "update " + st.sel).then((r) => { if (r) draftSaved(sent, fill, known, r.revision); });
 }
 
 function applyOps() {
@@ -106,7 +108,7 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
  *  this draft changed, so the other edits stay. Discard takes the latest. */
 function InspDrift({ c }: { c: Clip }) {
   const box = document.getElementById("insp") as HTMLTextAreaElement | null;
-  if (!box || box.value === st.inspBase || st.inspBase === JSON.stringify(c, null, 2)) return null;
+  if (!box || box.value === st.inspBase || st.inspSeen === JSON.stringify(c, null, 2)) return null;
   return (
     <div id="inspdrift" className="field-feedback" role="status">
       <div>{t("inspDrift", c.id)}</div>

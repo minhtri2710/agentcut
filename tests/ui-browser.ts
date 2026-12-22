@@ -221,7 +221,10 @@ try {
     window.__off = function (id) { var n = document.getElementById(id); return !!n && (n.disabled === true || n.getAttribute("aria-disabled") === "true"); };
     window.__set = function (el, v) { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
     var ES = window.EventSource; window.__es = [];
-    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); }); return e; };
+    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); });
+      // while window.__heldStates is a list, the page's state events wait in it (calls to make later)
+      var add = e.addEventListener; e.addEventListener = function (n, f) { return add.call(e, n, n !== "state" ? f : function (m) { if (window.__heldStates) window.__heldStates.push(function () { f(m); }); else f(m); }); };
+      return e; };
     (function () { var f0 = window.fetch; window.__trace = window.__trace || []; window.__frameInflight = 0; window.__frameDone = [];
       window.fetch = function (u) { var s = String(u), k = s.indexOf("/api/"), lab = k >= 0 ? s.slice(k, k + 90) : "", t0 = Math.round(performance.now()), isFrame = lab.indexOf("/api/frame") === 0, r = f0.apply(this, arguments);
         if (lab.indexOf("/api/state") === 0 || lab.indexOf("/api/jobs") === 0 || lab.indexOf("/api/chat") === 0 || lab.indexOf("/api/render") === 0 || lab.indexOf("/api/ops") === 0 || isFrame) { window.__trace.push([t0, "fetch", lab]); if (isFrame) window.__frameInflight++;
@@ -1892,6 +1895,50 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await untilPage("redo listed", `${atRev(load().revision)} && document.querySelectorAll("#hredo > li").length === 2`);
     await js(`document.querySelectorAll("#hredo > li button.hr")[1].click()`);
     check("  and the redo list brings both back", await untilFile((tl) => ["p1", "p2"].every((l) => (tl.markers ?? []).some((m: any) => m.label === l))), load().markers);
+    { // Apply of a JSON draft: its answer and the server's state event come in either order (one is held until the page has handled the other), and the box ends the same
+      const track = load().tracks.filter((tr: any) => tr.kind !== "audio" && !tr.hidden && !tr.locked && !tr.magnetic).at(-1).id, box = () => js(`JSON.parse($("insp").value)`);
+      const draft = (part: object) => js(`$("insp").value = JSON.stringify(Object.assign(${JSON.stringify(part)}, JSON.parse($("insp").value), ${JSON.stringify(part)}), null, 2)`); // a new key goes first; the server puts it last
+      /** press Apply; the page handles `first`, then `between` runs, then the page gets the other one */
+      const applyIn = async (first: "state" | "answer", between: () => Promise<unknown> = async () => {}) => {
+        const rev = load().revision + 1, answered = `$("msg").textContent.indexOf(${JSON.stringify(t("applied", rev))}) === 0`;
+        await js(first === "answer" ? `window.__heldStates = []` : `(function () { var f = window.fetch; window.fetch = function (u) { var r = f.apply(this, arguments); if (String(u) !== "/api/ops") return r; window.fetch = f; return new Promise(function (go) { window.__answer = function () { go(r); }; }); }; })()`);
+        await click("#applyc");
+        const one = await untilPage(first + " handled", first === "answer" ? `${answered} && window.__heldStates.length > 0` : atRev(rev));
+        await between();
+        await js(first === "answer" ? `(function () { var l = window.__heldStates; window.__heldStates = null; l.forEach(function (f) { f(); }); })()` : `window.__answer()`);
+        return one && await untilPage("both handled", `${answered} && ${atRev(rev)}`);
+      };
+      await applyLatest(dir, [{ op: "add_clip", track, type: "text", text: "Order", at: 1, duration: 0.5, id: "ordj" }], { author: "agent-x" });
+      await untilPage("ordj seen", `${atRev(load().revision)} && !!${node("ordj")}`);
+      await clickClip("ordj");
+      await click("#itab-more");
+      await untilPage("ordj json", `JSON.parse($("insp").value).id === "ordj"`);
+      for (const [first, opacity] of [["state", 0.7], ["answer", 0.6]] as const) {
+        await draft({ text: "Mine, " + first });
+        await applyLatest(dir, [{ op: "update_clip", id: "ordj", set: { opacity } }], { author: "agent-x" });
+        const noted = await untilPage("ordj drift", `${atRev(load().revision)} && !!$("inspdrift")`), both = await applyIn(first), saved = clipIn(load(), "ordj");
+        check(`Apply of a draft over an agent's edit, the ${first} first: the note is gone and the box shows the clip as saved`,
+          noted && both && saved.text === "Mine, " + first && saved.opacity === opacity && await untilPage("box as saved", `!$("inspdrift") && $("insp").value === ${JSON.stringify(JSON.stringify(saved, null, 2))}`, 3000), { noted, both, saved, box: await box(), note: await js(`!!$("inspdrift")`) });
+        // typed on after the press: the draft stays, nobody else changed the clip so there is no note, and the next Apply sends what was typed
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+        const key = first === "state" ? "rotation" : "scale", typed = "Typed on, " + first;
+        await draft({ [key]: 2 });
+        const kept = await applyIn(first, () => draft({ text: typed })) && (await box()).text === typed && !(await js(`!!$("inspdrift")`)), seen = await box();
+        await click("#applyc");
+        check("  and a draft typed on after the press stays, without a note, and applies next", await untilFile((tl) => { const c = clipIn(tl, "ordj"); return c?.text === typed && c?.[key] === 2 && c?.opacity === opacity; }, 3000) && kept, { kept, seen, saved: clipIn(load(), "ordj") });
+        await untilPage("typed on applied", atRev(load().revision));
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+        // the same over an agent's edit: the box still lacks that edit, so the note stays until the person takes the latest
+        await draft({ text: "Mine again" });
+        await applyLatest(dir, [{ op: "update_clip", id: "ordj", set: { opacity: 0.3 } }], { author: "agent-x" });
+        await untilPage("ordj drift again", `${atRev(load().revision)} && !!$("inspdrift")`);
+        const again = await applyIn(first, () => draft({ text: typed })), held = await box(), note = await js(`!!$("inspdrift")`);
+        check("  typed on over an agent's edit the box does not show: the draft and the note stay", again && held.text === typed && held.opacity === opacity && note, { again, held, note });
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+      }
+      await applyLatest(dir, [{ op: "remove_clip", id: "ordj" }], { author: "agent-x" });
+      await untilPage("ordj gone", atRev(load().revision));
+    }
     { // the History as the activity of everyone editing: an agent's edit beside a JSON draft, a removed clip, the comparison, the undo scope, the limit
       const authorsText = (pairs: [number, string][]) => pairs.map(([n, a]) => t("nBy", n, a)).join(", ");
       // on the top drawn track: the rows above left full-canvas colour clips over the text track at 1 s, and the comparison must show the clip
