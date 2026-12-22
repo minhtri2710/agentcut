@@ -1,24 +1,23 @@
 // The moment catalog: what each media file holds, measured from the file itself and searchable. One decode per file version (index) gives shot
 // boundaries (FFmpeg scdet) and, 4 times a second, the picture's brightness, contrast, sharpness, motion and a near-duplicate hash, with the sound's
 // level; a shot longer than MAX_PIECE seconds is cut into even pieces. The catalog is kept in .agentcut/cache under the file's version (catalogName),
-// so a file replaced in place is not indexed until it is indexed again, and the old catalog is stale (cache.ts). Words come from the transcript the
-// Transcript panel keeps (previews/ui/transcripts, one engine run per file version), faces from the subject analysis analyze_subject caches; labels
+// so a file replaced in place is not indexed until it is indexed again, and the old catalog is stale (cache.ts). Words come from the transcript
+// kept beside it (transcriptName; the Transcript panel makes and reads the same one), faces from the subject analysis analyze_subject caches; labels
 // are what a person or agent marked on the asset (annotate_moment, saved in the timeline with its author). A search matches labels, words, file names
 // and the measured tags: there is no visual concept model, so a word no label or transcript holds (an animal, an action) matches nothing.
 // The sound (sound.ts) gives sections (quiet, tonal, noise, mixed), onsets, clipping, a steady pulse and loudness: each onset is a moment of its own, a
 // detection that is never named (a bark is a bark only by a label); speech is "unchecked" where no transcript was made.
 import { setPriority } from "node:os";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { asrIdentity, currentWords, transcribe, transcribeEngine } from "./analyze.ts";
-import { capPreviews } from "./cache.ts";
 import { inp } from "./ffinput.ts";
 import { lutFile } from "./hdr-lut.ts";
 import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
 import { type Asset, clone, conversionChain, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
-import { CATALOG_VERSION, catalogName, UI_PREVIEWS } from "./preview-names.ts";
+import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
 import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
 import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
@@ -197,9 +196,8 @@ export async function wordsFor(p: Project, abs: string, signal?: AbortSignal) {
   const file = transcriptFile(p.root, abs), r = await transcribe(abs, undefined, undefined, undefined, signal);
   const out = { language: r.language, words: r.words, ...identity };
   if (!identity) return { ...out, kept: false };
-  ensureDir(p.root, join(UI_PREVIEWS(p.root), "transcripts"));
+  ensureDir(p.root, V.cacheDir(p.root));
   writeFile(file, JSON.stringify(out), p.root);
-  capPreviews(p, file);
   return { ...out, kept: false };
 }
 

@@ -2,7 +2,7 @@
 // quality of a stretch. A leaf module (no editing, rendering or cache imports), so an op and review can read a catalog without the indexer.
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { catalogName, transcriptName, UI_PREVIEWS } from "./preview-names.ts";
+import { catalogName, transcriptName } from "./preview-names.ts";
 import type { Audio, Sound } from "./sound.ts";
 import * as V from "./vision.ts";
 
@@ -44,9 +44,9 @@ export function readCatalog(root: string, abs: string): Catalog | null {
   return cat;
 }
 
-/** The words of the file as it is now, kept where the Transcript panel keeps them (one engine run per file version, engine and model); null when none were made. */
-export const transcriptFile = (root: string, abs: string) => join(UI_PREVIEWS(root), "transcripts", transcriptName(abs));
-/** Whatever engine made them (search and review read them so); one that names no engine is none. Used in place of a transcription only by analyze.ts currentWords. */
+/** Where the words of the file as it is now are kept: one transcript per file version, of the last engine and model that ran. */
+export const transcriptFile = (root: string, abs: string) => join(V.cacheDir(root), transcriptName(abs));
+/** The saved words of the file as it is now; null when none were made. Whatever engine made them (search and review read them so); one that names no engine is none. Used in place of a transcription only by analyze.ts currentWords. */
 export function readWords(root: string, abs: string): { language: string | null; words: { text: string; start: number; end: number }[]; engine: string; model: string | null } | null {
   try {
     const r = JSON.parse(readFileSync(transcriptFile(root, abs), "utf8"));

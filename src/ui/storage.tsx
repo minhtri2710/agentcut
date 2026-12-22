@@ -1,6 +1,6 @@
 // Storage, in the task center: what the project holds by owner (the person's media, exports, fonts and history, never removed; files AgentCut makes and can
 // make again; the user cache every project shares), read when the panel opens, and Clean up: a preview of what it removes first, then the removal. Files
-// the timeline uses now, and those an open reader holds (the Play shown, a cached picture's matte), stay.
+// the timeline uses now (its media's transcripts and moment catalogs too, also while a media file is missing), and those an open reader holds (the Play shown, a cached picture's matte), stay.
 import { Button } from "@astryxdesign/core/Button";
 import { useEffect, useState } from "react";
 import { api } from "./api.ts";

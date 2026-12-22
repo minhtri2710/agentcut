@@ -1,12 +1,13 @@
 // What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
-// made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, moment catalogs; previews/: frames, sheets, strips, the
-// UI's Play drafts, transcripts, library stills and chat frames; the shared source proxies) and scratch (.agentcut/tmp). "Referenced" = needed by the
-// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the words of its files); "stale" =
+// made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, transcripts, moment catalogs; previews/: frames, sheets, strips, the
+// UI's Play drafts, library stills and chat frames; the shared source proxies) and scratch (.agentcut/tmp). "Referenced" = needed by the
+// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away); "stale" =
 // a generated file the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the
-// other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; words are transcribed again) only when a size asks for it; never a file a live reader holds (holds.ts).
+// other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; transcripts and catalogs take a new engine run or index) only when a size asks for it; never a file a live reader holds (holds.ts).
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { fileStamp } from "./file-stamp.ts";
 import { heldFiles } from "./holds.ts";
 import { EditError } from "./model.ts";
 import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transcriptName } from "./preview-names.ts";
@@ -22,28 +23,33 @@ const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200
 type Area = "cache" | "previews";
 export const PRUNE_AREAS = ["cache", "previews", "proxies"] as const;
 /** real: the file's real path (its area's real root + its path below it: areas are never reached through a link), as holds.ts lists held files */
-interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; referenced: boolean; stale: boolean }
+interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; again?: string; referenced: boolean; stale: boolean }
 
-const cacheKind = (name: string) => /^(matte|stems|subject|track|dark|moments)-/.exec(name)?.[1] ?? "other";
-/** the kind of a file in previews/, by where the UI or a command puts it (rel: its path below previews/) */
-function previewKind(rel: string) {
-  const [top, next] = rel.split(sep);
-  if (top === "ui") return next?.startsWith("play-") && !rel.slice(3).includes(sep) ? "play" : next === "library" ? "library" : next === "transcripts" ? "transcripts" : "ui";
-  return top === "chat" && rel.includes(sep) ? "chat" : "frames";
+/** What the names of generated files are checked against: the timeline as saved, its Plays, and its media files as they are now. A part that cannot be read
+ *  is null, and then no name is told stale by it. away: a media file cannot be stat'ed (a drive unplugged, a folder renamed), so what was made from it cannot be matched to it. */
+function current(p: Project) {
+  const soft = <T,>(f: () => T): T | null => { try { return f(); } catch (e) { if (e instanceof EditError) return null; throw e; } };
+  const tl = soft(() => p.load()), namer = tl && soft(() => playNamer(p, tl));
+  const media = tl && Object.values(tl.assets ?? {}).flatMap((a) => { const abs = a?.path ? p.abs(a.path) : null; return abs ? [{ abs, stamp: fileStamp(abs) }] : []; });
+  const made = (name: (abs: string, stamp: string | null) => string) => media && new Set(media.map((m) => name(m.abs, m.stamp)));
+  return { revision: tl?.revision, namer, away: !media || media.some((m) => m.stamp === null), words: made(transcriptName), catalogs: made(catalogName) };
 }
+type Current = ReturnType<typeof current>;
 
-/** By kind and file name: which named files the current timeline would not ask for again (stale), and which it reads back now (used: the words of
- *  its files, which moments, review and the Transcript panel read; taken last, like a matte). Neither when the project cannot be read. */
-function byName(p: Project): { stale: (kind: string, name: string) => boolean; used: (kind: string, name: string) => boolean } {
-  try {
-    const tl = p.load(), namer = playNamer(p, tl);
-    const paths = Object.values(tl.assets ?? {}).flatMap((a) => (a?.path ? [p.abs(a.path)] : []));
-    const words = new Set(paths.map(transcriptName)), catalogs = new Set(paths.map(catalogName));
-    return { stale: (kind, name) => kind === "play" ? playStale(name, namer) : kind === "library" ? libraryStale(name)
-      : kind === "transcripts" ? !words.has(name) : kind === "chat" ? chatFrameStale(name, tl.revision) : kind === "moments" ? !catalogs.has(name) : false,
-    used: (kind, name) => kind === "transcripts" && words.has(name) };
-  } catch (e) { if (e instanceof EditError) return { stale: () => false, used: () => false }; throw e; }
-}
+/** Every kind of generated file; a file is of the first row of its area that matches (at: its path below the area, with "/").
+ *  asked: the timeline would ask for that name now; not asked = stale. No rule: its name does not tell. needed: one that is asked for is read back and prepare
+ *  does not make it, so it is referenced, as are the files prepare's owner lists (Referenced). again: what makes such a file again. */
+const KINDS: { area: Area; kind: string; at: RegExp; asked?: (name: string, now: Current) => boolean; needed?: true; again?: string }[] = [
+  { area: "cache", kind: "words", at: /(^|\/)words-[^/]*$/, asked: (n, now) => now.away || now.words!.has(n), needed: true, again: "transcripts: open the Transcript panel or run index_moments words=true (needs a transcription engine)" },
+  { area: "cache", kind: "moments", at: /(^|\/)moments-[^/]*$/, asked: (n, now) => now.away || now.catalogs!.has(n), needed: true, again: "moment catalogs: run index_moments" },
+  ...["matte", "stems", "subject", "track", "dark"].map((kind) => ({ area: "cache" as const, kind, at: new RegExp(`(^|/)${kind}-[^/]*$`) })),
+  { area: "cache", kind: "other", at: /^/ },
+  { area: "previews", kind: "play", at: /^ui\/play-[^/]*$/, asked: (n, now) => !now.namer || !playStale(n, now.namer) },
+  { area: "previews", kind: "library", at: /^ui\/library(\/|$)/, asked: (n) => !libraryStale(n) },
+  { area: "previews", kind: "ui", at: /^ui(\/|$)/ },
+  { area: "previews", kind: "chat", at: /^chat\//, asked: (n, now) => now.revision === undefined || !chatFrameStale(n, now.revision) },
+  { area: "previews", kind: "frames", at: /^/ },
+];
 
 /** temp output of a write that is still running (pid in the name: safe-write.ts partPid) */
 const inFlight = (f: string) => { const pid = partPid(f); return pid !== null && alive(pid); };
@@ -64,17 +70,16 @@ export type Referenced = () => ReadonlySet<string>;
 function entries(p: Project, referenced: Referenced, area?: Area): Entry[] {
   const ref = area === "previews" ? new Set<string>() : referenced(); // the files the timeline uses are in the cache dir: skip that walk for the automatic preview cap
   const out: Entry[] = [];
-  let names: ReturnType<typeof byName> | undefined;
+  let now: Current | undefined;
   for (const [a, dir] of [["cache", cacheDir(p.root)], ["previews", join(p.root, "previews")]] as const) {
     if (area && a !== area) continue;
     const root = areaRoot(p, dir);
     if (root) for (const f of files(dir)) {
       const st = lstatSync(f, { throwIfNoEntry: false });
       if (!st?.isFile() || inFlight(f)) continue;
-      const below = relative(dir, f), kind = a === "cache" ? cacheKind(basename(f)) : previewKind(below);
-      const named = a === "previews" || kind === "moments"; // what made it is in its name
-      if (named) names ??= byName(p);
-      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind, referenced: ref.has(f) || (named && names!.used(kind, basename(f))), stale: named && names!.stale(kind, basename(f)) });
+      const below = relative(dir, f), at = below.split(sep).join("/"), k = KINDS.find((x) => x.area === a && x.at.test(at))!;
+      const asked = k.asked?.(basename(f), (now ??= current(p)));
+      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind: k.kind, again: k.again, referenced: ref.has(f) || (!!k.needed && !!asked), stale: asked === false });
     }
   }
   return out;
@@ -170,7 +175,7 @@ export function sweepStale(p: Project) {
 
 /** Delete generated files of the project (area: cache or previews; both by default), or the shared source proxies (area proxies). Only files older than
  *  olderThan (if given) are eligible. Without maxMb: every eligible unreferenced file. With maxMb: eligible files until the total is <= maxMb - stale first,
- *  then the other unreferenced ones, oldest first, and referenced ones (rebuilt by prepare) only if that is not enough. A file a live reader holds (holds.ts:
+ *  then the other unreferenced ones, oldest first, and referenced ones (the hint says what makes them again) only if that is not enough. A file a live reader holds (holds.ts:
  *  a cached picture's matte, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
  *  for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. dryRun: the same choice, nothing removed. User data is never in an area. */
 export function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; waitMs?: number; dryRun?: boolean } = {}) {
@@ -205,7 +210,9 @@ function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; o
     removed.push(e);
   }
   const rel = (e: Entry) => relative(p.root, e.path).split(sep).join("/");
-  const hint = [removed.some((e) => e.referenced && e.area === "cache") && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
+  const used = removed.filter((e) => e.referenced), again = [...new Set(used.flatMap((e) => e.again ?? []))];
+  const hint = [used.some((e) => !e.again) && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
+    again.length && `${o.dryRun ? "files still needed would be removed" : "files still needed were removed"}; to make them again, with their media there - ${again.join("; ")}`,
     kept.length && "the files in held are in use by an open reader (a cached picture, a Play): close it, then prune again",
     held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
   if (!o.dryRun) for (const k of counted.keys()) if (k.startsWith(p.root + "|")) counted.delete(k);

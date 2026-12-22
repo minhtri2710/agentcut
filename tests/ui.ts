@@ -684,7 +684,7 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("  an item not in the library, or a longer path, is not_found", [bad, deep].every((r) => r.status === 404 && JSON.parse(r.body.toString()).error.code === "not_found"), [bad.status, deep.status]);
   check("  no scratch project is left in .agentcut/tmp", !readdirSync(join(dir, ".agentcut", "tmp")).some((n) => n.startsWith(`render-${process.pid}-`)));
 }
-// the transcript panel's words: the engine's words of an asset in media seconds, kept in previews/ui/transcripts so the engine runs once per file version
+// the transcript panel's words: the engine's words of an asset in media seconds, kept in .agentcut/cache so the engine runs once per file version
 {
   const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), runs = join(tmp, "asr.runs");
   writeFileSync(model, "");
@@ -696,7 +696,10 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     const t1 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } }), t2 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } });
     check("/api/transcript: the words of the asset in media seconds; asked again, the saved words without a second engine run",
       t1.j.ok && JSON.stringify(t1.j.words) === '[{"text":"Hi","start":0.2,"end":0.5},{"text":"there","start":0.6,"end":0.9}]' && JSON.stringify(t2.j.words) === JSON.stringify(t1.j.words)
-      && readFileSync(runs, "utf8").trim().split("\n").length === 1 && readdirSync(join(dir, "previews", "ui", "transcripts")).length === 1, { t1: t1.j, runs: readFileSync(runs, "utf8") });
+      && readFileSync(runs, "utf8").trim().split("\n").length === 1 && readdirSync(join(dir, ".agentcut"), { recursive: true }).filter((n) => /^cache[\\/]words-/.test(String(n))).length === 1, { t1: t1.j, runs: readFileSync(runs, "utf8") });
+    const swept = await jget("/api/storage/clean", { method: "POST", body: {} }), t5 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } });
+    check("  the Storage panel's Clean up keeps them: the panel shows the same words, no second engine run",
+      swept.j.ok && JSON.stringify(t5.j.words) === JSON.stringify(t1.j.words) && readFileSync(runs, "utf8").trim().split("\n").length === 1, { swept: swept.j, runs: readFileSync(runs, "utf8") });
     const capd = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "add_captions", transcribe: toneId }], revision: (await api.info(dir)).revision } });
     const capWords = capd.j.ok ? (await api.info(dir, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === capd.j.results[0].id)?.words : null;
     check("  add_captions of that asset with no language or range uses the saved words: no second engine run",
