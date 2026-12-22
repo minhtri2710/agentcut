@@ -1,11 +1,11 @@
 // Audio processing (denoise, eq, compressor, pan, pitch, normalize; clip + track bus), enhance_voice, subtitle export/embed.
 // Measures rendered audio with FFmpeg. Run: bun tests/audio.ts [--keep]          (needs ffmpeg on PATH)
-import { spawnSync } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep, until } from "./harness.ts";
 
 const tmp = makeTmp("audio-suite");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -1056,6 +1056,89 @@ console.log("a bounded mix (the UI's quick Play) plays the whole mix's samples f
   for (const [a, b] of [[30, 34], [24, 28]]) slow.push({ range: [a, b], errDb: errDb(wholeK, Math.round(a * sr) * 2, pcm(await buildAudio(tlK(), join(tmp, "slow-piece.wav"), a, b, undefined, PREVIEW_MIX.bounds))) });
   check("  a bounded mix under a slow compressor (attack 2 s, release 9 s; on the track's bus and on a clip) plays the whole mix's samples: its preroll follows the compressor's time",
     slow.every((x) => x.errDb === -Infinity), slow);
+}
+
+console.log("a preview render that fails stops its encoder");
+{
+  // the encoder reads its sound from a pipe this process writes: while that pipe is open, an ffmpeg told to stop still waits for it
+  const { encodeFrames } = await import("../src/encode.ts");
+  // every encoder a render starts: its frames arrive as raw video
+  const encoders: ChildProcess[] = [], proto = ChildProcess.prototype as any, start = proto.spawn;
+  proto.spawn = function (o: any) { if (o.args?.includes("rawvideo")) encoders.push(this); return start.call(this, o); };
+  const F = join(tmp, "feed-fails"), song = join(tmp, "feed.wav"), out = join(tmp, "feed.mp4");
+  api.create(F, { width: 320, height: 180, fps: 24 });
+  let reached: any; // what held when a row's failure came: a row that never got there is a wrong setup, not a hang
+  /** how f ends within 20 s, and whether every encoder it started had exited by then; one that had not is killed and free called, so that f ends */
+  const ends = async (f: () => Promise<unknown>, free = () => {}) => {
+    encoders.length = 0; reached = undefined;
+    const within = async (p: Promise<string>, s: number) => { let timer: any; try { return await Promise.race([p, new Promise<string>((r) => { timer = setTimeout(() => r(`still running after ${s} s`), s * 1000); })]); } finally { clearTimeout(timer); } };
+    const from = performance.now(), running = f().then(() => "done", (e) => String(e?.message ?? e)), how = await within(running, 20), ms = Math.round(performance.now() - from), at = reached;
+    const exited = encoders.map((c) => c.exitCode !== null || c.signalCode !== null);
+    for (const c of encoders) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+    free();
+    await within(running, 10);
+    return { how, exited, ms, reached: at };
+  };
+  const fresh = async () => { ff("-f", "lavfi", "-i", "sine=duration=3", song); };
+  await fresh();
+  await applyLatest(F, [{ op: "add_clip", track: "main", type: "color", color: "red", duration: 3 }, { op: "add_clip", track: "music", src: song, duration: 3 }]);
+  const play = (o: any) => api.render(F, { out, draft: true, scale: 0.25, preview: true, sheet: false, ...o });
+  const gone = await ends(() => play({ onPart: () => rmSync(song) }));
+  check("a Play whose sound cannot be mixed rejects with the mix's error, its encoder exited", /^audio mix failed/.test(gone.how) && gone.exited.join() === "true", gone);
+  await fresh();
+  const stopped = await ends(() => play({ progress: (d: number) => { if (d === 24) throw new Error("stop here"); } }));
+  check("a Play whose progress callback fails rejects with that error, its encoder exited", stopped.how === "stop here" && stopped.exited.join() === "true", stopped);
+  // The rows below fail while the encoder runs and waits for its sound. Frame 1 goes in two parts, and the first is accepted once the encoder reads it, so by
+  // frame 3 it takes a stop as a running ffmpeg does. ffmpeg 8.0 takes no second frame before its sound: the later frames are a few bytes, which the pipe holds.
+  const px = Buffer.alloc(640 * 360 * 4), part = 900_000;
+  let written = 0;
+  const encode = (feed: (sink: any, signal?: AbortSignal) => Promise<void>, o: { frame?: (n: number) => Promise<void>; onFrame?: (d: number) => void; whole?: boolean } = {}) => {
+    let n = 0;
+    written = 0;
+    const r: any = { fps: 24, W: 640, H: 360, frame: async () => { await o.frame?.(++n); }, close: async () => {},
+      pixels: () => (o.whole ? px : written === 0 ? px.subarray(0, part) : written === 1 ? px.subarray(part) : px.subarray(0, 16)) };
+    return encodeFrames(r, 0, 0, 24, ["-c:v", "libx264"], out, { a: ["-c:a", "aac"], sr: 48000, feed }, (d) => { written = d; o.onFrame?.(d); });
+  };
+  /** a row's failure: 300 ms for the encoder to come to wait for its sound, then a note of what holds, then the error */
+  const fail = async (why: string, more: () => object = () => ({})) => {
+    await sleep(300);
+    reached = { written, running: encoders.length === 1 && encoders[0].exitCode === null && encoders[0].signalCode === null, ...more() };
+    throw new Error(why);
+  };
+  const third = (more?: () => object) => async (n: number) => { if (n === 3) await fail("no frame", more); };
+  /** the row's failure came with the encoder running and that many frames written, and the call ended with it, the encoder exited */
+  const failed = (x: any, why: string, frames: number) => x.reached?.written === frames && x.reached.running && x.how === why && x.exited.join() === "true";
+  let drawn = () => {};
+  /** a feed that fails once frame d is written */
+  const after = (d: number) => { const p = new Promise<void>((ok) => { drawn = ok; }); return { feed: async () => { await p; await fail("no sound"); }, onFrame: (k: number) => { if (k === d) drawn(); } }; };
+  const last = after(24), late = await ends(() => encode(last.feed, last), () => drawn());
+  check(`  the sound fails after the last frame: the same (${JSON.stringify(late.reached)})`, failed(late, "no sound", 24), late);
+  // whole frames: where ffmpeg takes no second one before its sound, the frame's write waits for it, and the sound's failure has to end that wait
+  const early = after(1), stuck = await ends(() => encode(early.feed, { ...early, whole: true }), () => drawn());
+  check(`  the sound fails while whole frames are written: the same (${JSON.stringify(stuck.reached)})`, stuck.reached?.written >= 1 && failed(stuck, "no sound", stuck.reached.written), stuck);
+  // some sound, then none: the encoder waits for more, and only the closed pipe ends the feed
+  const idle = await ends(() => encode((sink) => new Promise<void>((ok) => { sink.write(Buffer.alloc(9600)); sink.once("close", ok); }), { frame: third() }));
+  check(`  a frame fails while the encoder waits for the sound: the same (${JSON.stringify(idle.reached)})`, failed(idle, "no frame", 2), idle);
+  // sound until the encoder takes no more, so that the feed waits for a drain. Bun on Windows accepts every write at once (64 MiB measured), so no feed waits
+  // for a drain there: past the limit the feed waits for the pipe's close alone, and the row prints which wait it was
+  let sent = 0, waitsFor = "";
+  const waits = await ends(() => encode(async (sink) => {
+    const next = (...events: string[]) => new Promise<void>((ok) => { const go = () => { for (const e of events) sink.off(e, go); waitsFor = ""; ok(); }; for (const e of events) sink.on(e, go); });
+    while (!sink.destroyed && sent < 64 << 20) { sent += 65536; if (!sink.write(Buffer.alloc(65536))) { waitsFor = "drain"; await next("drain", "close"); } }
+    if (!sink.destroyed) { waitsFor = "close, as no write returned false"; await next("close"); }
+  }, { frame: third(() => ({ sent, waitsFor })) }));
+  check(`  a frame fails while the sound waits for the encoder: the same (${JSON.stringify(waits.reached)})`, waits.reached?.waitsFor && failed(waits, "no frame", 2), waits);
+  // a mix whose ffmpeg runs until it is told to stop (or go is there), the encoder being the real one; the first frame is drawn once it runs
+  const at = join(tmp, "mix.at"), go = join(tmp, "mix.go"), bin = join(tmp, "mix-bin"), was = process.env.PATH, real = realBin("ffmpeg"), tl = api.openProject(F).load();
+  fakeBin(bin, "ffmpeg", `if (process.argv.some((a) => a.includes(".graph.txt"))) { const fs = await import("node:fs"); fs.writeFileSync(${JSON.stringify(at)}, String(process.pid)); while (!fs.existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 10)); }
+${passThrough(real)}`);
+  const mixerAt = () => (existsSync(at) ? Number(readFileSync(at, "utf8")) : 0);
+  const mixing = await ends(() => encode(async (_, signal) => { process.env.PATH = bin + delimiter + was; await buildAudio(tl, join(tmp, "mix.wav"), 0, 3, signal); },
+    { frame: async (n) => { await until(mixerAt, 15_000); await third(() => ({ mixing: mixerAt() > 0 && isAlive(mixerAt()) }))(n); } }), () => writeFileSync(go, ""));
+  process.env.PATH = was;
+  proto.spawn = start;
+  const mixer = mixerAt();
+  check(`  a frame fails while the sound is mixed: the same, and the mix's ffmpeg is gone too (${JSON.stringify(mixing.reached)})`, mixing.reached?.mixing && failed(mixing, "no frame", 2) && !isAlive(mixer), { ...mixing, mixer });
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);

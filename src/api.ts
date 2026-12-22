@@ -7,7 +7,8 @@ import { loadCanvas } from "./canvas.ts";
 import * as FB from "./feedback.ts";
 import * as FMT from "./formats.ts";
 import { fontsKnown, listFonts, needsProbe } from "./fonts.ts";
-import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, renderCachedFrame } from "./frame-cache.ts";
+import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, preparedFiles, renderCachedFrame } from "./frame-cache.ts";
+import { holdFile, releaseFile } from "./holds.ts";
 import { LOOKS } from "./color.ts";
 import { needFfmpeg, preRoll, probe as probeMedia } from "./media.ts";
 import { own } from "./own.ts";
@@ -85,6 +86,13 @@ function seenVideo(tl: M.Timeline) {
 
 /** timeline ready to draw: absolute paths + prepared background mattes (EditError not_prepared if prepare is needed) */
 export const drawable = (p: Project, tl: M.Timeline) => attachPrepared(p.absolutized(tl), p.root);
+/** Hold the mattes and stems of a timeline ready to draw, so that no cache cleanup removes one a long job has yet to read; the function returned lets go of them (call it once).
+ *  Called with no await after drawable or attachStems, which found the files there. */
+function holdPrepared(draw: M.Timeline) {
+  const files = preparedFiles(draw);
+  files.forEach(holdFile);
+  return () => files.forEach(releaseFile);
+}
 /** write an output file; files in previews/ keep that folder under its automatic size cap */
 function writeOut(p: Project | null, out: string, data: string | Uint8Array) {
   if (p) refuseSource(p.root, p.load(), out);
@@ -205,13 +213,16 @@ export async function stateRender(project: string | undefined, tl: M.Timeline, o
   p.requireValid(tl);
   await renderMod();
   const { renderVideo } = await import("./encode.ts");
-  const res: M.Dict = await renderVideo(drawable(p, tl), p.root, o.out, { start: o.start, end: o.end, scale: 0.25, quality: "draft", workers: 1, preview: true, fontDirs: [join(p.root, "fonts")], progress: o.progress, signal: o.signal });
-  const want = { duration: res.duration as number, width: res.width as number, height: res.height as number, fps: res.fps as number, has_audio: !!res.has_audio };
-  const [qa, loudness] = await Promise.all([
-    AN.outputQa(o.out, want, seenVideo(M.resolve(M.clone(tl))), o.start, o.signal).catch((e: any) => ({ ok: false, issues: [{ type: "qa_skipped", message: String(e?.message ?? e) }] })),
-    want.has_audio ? AN.loudness(o.out, o.signal).catch(() => null) : Promise.resolve(null),
-  ]);
-  return { output: o.out, range: res.range as [number, number], duration: want.duration, has_audio: want.has_audio, loudness, qa };
+  const draw = drawable(p, tl), release = holdPrepared(draw);
+  try {
+    const res: M.Dict = await renderVideo(draw, p.root, o.out, { start: o.start, end: o.end, scale: 0.25, quality: "draft", workers: 1, preview: true, fontDirs: [join(p.root, "fonts")], progress: o.progress, signal: o.signal });
+    const want = { duration: res.duration as number, width: res.width as number, height: res.height as number, fps: res.fps as number, has_audio: !!res.has_audio };
+    const [qa, loudness] = await Promise.all([
+      AN.outputQa(o.out, want, seenVideo(M.resolve(M.clone(tl))), o.start, o.signal).catch((e: any) => ({ ok: false, issues: [{ type: "qa_skipped", message: String(e?.message ?? e) }] })),
+      want.has_audio ? AN.loudness(o.out, o.signal).catch(() => null) : Promise.resolve(null),
+    ]);
+    return { output: o.out, range: res.range as [number, number], duration: want.duration, has_audio: want.has_audio, loudness, qa };
+  } finally { release(); }
 }
 
 /** A reviewed batch's media, bound by their bytes (into `into`, path -> sha256): the files of the assets it adds or points elsewhere, and of those its added or
@@ -442,13 +453,16 @@ export async function audioCheck(project: string | undefined, o: { source?: stri
   if (p && tl) p.requireValid(tl);
   await loadCanvas();
   const { inspectAudio } = await import("./inspect-audio.ts");
-  const res = await inspectAudio(p && tl ? attachStems(p.absolutized(tl), p.root) : null, {
-    source: o.source ? presolve(o.source) : undefined, spectrogram: o.spectrogram, width: o.width, minSilence: o.minSilence, signal: o.signal,
-    start: o.start !== undefined ? M.parseTime(o.start) : undefined, end: o.end !== undefined ? M.parseTime(o.end) : undefined });
-  const out = o.out ? given(o.out) : p ? join(p.root, `previews/audio-${Date.now()}.png`) : presolve(`${o.source}.audio.png`);
-  writeOut(p, out, res.image);
-  const { image, ...rest } = res;
-  return { image: out, ...rest };
+  const sound = p && tl ? attachStems(p.absolutized(tl), p.root) : null, release = sound ? holdPrepared(sound) : () => {};
+  try {
+    const res = await inspectAudio(sound, {
+      source: o.source ? presolve(o.source) : undefined, spectrogram: o.spectrogram, width: o.width, minSilence: o.minSilence, signal: o.signal,
+      start: o.start !== undefined ? M.parseTime(o.start) : undefined, end: o.end !== undefined ? M.parseTime(o.end) : undefined });
+    const out = o.out ? given(o.out) : p ? join(p.root, `previews/audio-${Date.now()}.png`) : presolve(`${o.source}.audio.png`);
+    writeOut(p, out, res.image);
+    const { image, ...rest } = res;
+    return { image: out, ...rest };
+  } finally { release(); }
 }
 
 /** Dense frame strips: one row per transition (default) or per given window, so motion can be judged from stills. */
@@ -609,6 +623,7 @@ export async function render(project: string | undefined, o: {
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }
   const out = o.out ? given(o.out) : p.defaultOutput(".mp4", o.draft ? "draft" : "");
+  let release = () => {};
   try {
     const start = M.parseTime(o.start ?? 0);
     let cues: SUB.Cue[] = [];
@@ -621,6 +636,7 @@ export async function render(project: string | undefined, o: {
     const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
     const draw = FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl);
+    release = holdPrepared(draw); // until the contact sheet is drawn
     const res: M.Dict = await renderVideo(draw, p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
@@ -675,7 +691,7 @@ export async function render(project: string | undefined, o: {
     await qa;
     CACHE.capPreviews(p, out, ...(res.contact_sheet ? [res.contact_sheet as string] : [])); // UI play drafts are rendered into previews/
     return res;
-  } finally { if (!o.out) p.releaseOutput(out); }
+  } finally { release(); if (!o.out) p.releaseOutput(out); }
 }
 
 /** author: who undoes or redoes (required, like apply's): each moved entry is reported as {label, author, movedBy} with its own author and this one as movedBy. */

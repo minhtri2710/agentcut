@@ -1,4 +1,4 @@
-// Files a reader holds for reads still to come: a background-removal matte or a source proxy that every seek opens again, a Play file the page reads by
+// Files a reader holds for reads still to come: a background-removal matte or a source proxy that every seek opens again, the mattes and stems of a running render, a Play file the page reads by
 // ranges. Cache cleanup (cache.ts prune and the previews cap, the proxy cap) leaves a held file, whichever AgentCut process holds it: each process lists its
 // held files in <user cache>/held/<pid>.json, written when a file is first held or last released (never per read). The list of a process that is gone is
 // ignored and removed. Paths are kept as their real paths, so two processes that name a project through different links agree.

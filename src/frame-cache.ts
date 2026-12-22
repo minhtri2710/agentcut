@@ -7,7 +7,7 @@ import { frameTime, resolve, totalDuration } from "./layout.ts";
 import { allClips, clone } from "./schema.ts";
 
 /** the prepared outputs (`_matte`, `_stem`) a drawable timeline adds to the files its saved timeline names */
-const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._stem].filter((x): x is string => typeof x === "string"));
+export const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._stem].filter((x): x is string => typeof x === "string"));
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
