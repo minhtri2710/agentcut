@@ -697,6 +697,30 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     check("/api/transcript: the words of the asset in media seconds; asked again, the saved words without a second engine run",
       t1.j.ok && JSON.stringify(t1.j.words) === '[{"text":"Hi","start":0.2,"end":0.5},{"text":"there","start":0.6,"end":0.9}]' && JSON.stringify(t2.j.words) === JSON.stringify(t1.j.words)
       && readFileSync(runs, "utf8").trim().split("\n").length === 1 && readdirSync(join(dir, "previews", "ui", "transcripts")).length === 1, { t1: t1.j, runs: readFileSync(runs, "utf8") });
+    const capd = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "add_captions", transcribe: toneId }], revision: (await api.info(dir)).revision } });
+    const capWords = capd.j.ok ? (await api.info(dir, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === capd.j.results[0].id)?.words : null;
+    check("  add_captions of that asset with no language or range uses the saved words: no second engine run",
+      capd.status === 200 && JSON.stringify(capWords?.map((w: any) => w.text)) === '["Hi","there"]' && readFileSync(runs, "utf8").trim().split("\n").length === 1, { capd: capd.j, capWords, runs: readFileSync(runs, "utf8") });
+    // words another model made are not this model's words: a different AGENTCUT_WHISPER_MODEL runs the engine again
+    const model2 = join(tmp, "asr-large.bin");
+    writeFileSync(model2, "");
+    process.env.AGENTCUT_WHISPER_MODEL = model2;
+    const cap2 = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "add_captions", transcribe: toneId }], revision: (await api.info(dir)).revision } });
+    check("  another whisper model set: add_captions does not reuse the words the first model saved (the engine runs again)",
+      cap2.status === 200 && readFileSync(runs, "utf8").trim().split("\n").length === 2, { cap2: cap2.j, runs: readFileSync(runs, "utf8") });
+    const ran = () => readFileSync(runs, "utf8").trim().split("\n").length, panel = () => jget("/api/transcript", { method: "POST", body: { asset: toneId } });
+    const t3 = await panel(), ran3 = ran(), idx = await api.moments.index(dir, { assets: [toneId], words: true }), ran4 = ran();
+    check("  the Transcript panel runs that model too and saves its words; index_moments then keeps them",
+      t3.j.ok && ran3 === 3 && idx.words.kept.join() === toneId && ran4 === 3, { t3: t3.j, ran3, words: idx.words, ran4 });
+    process.env.AGENTCUT_WHISPER_MODEL = model;
+    const idx2 = await api.moments.index(dir, { assets: [toneId], words: true });
+    check("  the first model again: index_moments transcribes anew, not keeping the other model's words", idx2.words.transcribed.join() === toneId && ran() === 4, { words: idx2.words, runs: ran() });
+    // no engine at all: nothing could make other words, so the saved ones are still shown
+    const none = join(tmp, "no-engine-bin");
+    mkdirSync(none); process.env.PATH = none; delete process.env.AGENTCUT_WHISPER_MODEL;
+    const t4 = await panel();
+    process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+    check("  with no transcription engine the panel still shows the saved words", t4.j.ok && t4.j.words?.length === 2 && ran() === 4, t4.j);
     const bad = await jget("/api/transcript", { method: "POST", body: { asset: 5 } });
     check("  a request without an asset id is bad_request", bad.status === 400 && bad.j.error.code === "bad_request", bad);
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }

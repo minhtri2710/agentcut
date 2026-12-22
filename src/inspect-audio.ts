@@ -1,7 +1,7 @@
 // Audio inspection for agents that can only see stills: one image (time ruler, per-track waveforms, the rendered mix,
 // optional spectrogram, clip boundaries, markers, findings) + numeric findings (clipping/overs, silences, cut-offs, ducking).
-import { closeSync, mkdtempSync, openSync, readSync, unlinkSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { closeSync, openSync, readSync, unlinkSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import * as AN from "./analyze.ts";
@@ -10,7 +10,7 @@ import { inp } from "./ffinput.ts";
 import { needFfmpeg } from "./media.ts";
 import { run } from "./proc.ts";
 import { own } from "./own.ts";
-import { removeTemp } from "./safe-write.ts";
+import { osTemp, removeTemp } from "./safe-write.ts";
 import { type Clip, clipEnd, clipStart, type Dict, EditError, isSpeech, resolve, type Role, type Timeline, totalDuration } from "./model.ts";
 
 const WIN = 0.02; // analysis window (s)
@@ -88,7 +88,7 @@ interface AudioCheckOpts { source?: string; spectrogram?: boolean; start?: numbe
 
 /** tl must be absolutized. Returns the encoded image (PNG) + findings. */
 export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) {
-  const tmp = mkdtempSync(join(tmpdir(), "agentcut-audio-"));
+  const tmp = osTemp("audio");
   try {
     const lanes: Lane[] = [];
     let mixPath: string;

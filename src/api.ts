@@ -736,7 +736,7 @@ async function tts(text: string | undefined, out: string | undefined, voice?: st
 export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & { truncated?: true } {
   return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
-export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.beats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
+export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.cachedBeats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
   subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
 
 export const feedback = {
@@ -828,12 +828,13 @@ export const moments = {
 };
 
 export const cache = {
-  info: (project?: string) => CACHE.cacheInfo(openProject(project)),
+  info: (project?: string) => { const p = openProject(project); return CACHE.cacheInfo(p, () => PREP.referencedFiles(p)); },
   /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default) or proxies (the user cache's, shared by every project). */
   prune: (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean } = {}) => {
     const p = openProject(project), area = o.area as (typeof CACHE.PRUNE_AREAS)[number] | undefined;
-    if (o.dryRun) return CACHE.prune(p, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: true });
+    const referenced = () => PREP.referencedFiles(p);
+    if (o.dryRun) return CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: true });
     const swept = CACHE.sweepStale(p); // what a process that is gone left in .agentcut/tmp and the cache dir
-    return { ...CACHE.prune(p, { maxMb: o.maxMb, olderThan: o.olderThan, area }), swept };
+    return { ...CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area }), swept };
   },
 };

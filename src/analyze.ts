@@ -1,13 +1,14 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
+import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
-import { commit, createFile, removeTemp, tmpSibling } from "./safe-write.ts";
+import { commit, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
 import type { Project } from "./project.ts";
 import { has, run } from "./proc.ts";
 import { httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
@@ -312,7 +313,7 @@ export async function tts(text: string | undefined, outPath: string, voice?: str
   (await needFfmpeg());
   const part = tmpSibling(outPath, base);
   const { provider, voice: v } = pickProvider(voice);
-  const tmp = mkdtempSync(join(tmpdir(), "agentcut-tts-"));
+  const tmp = osTemp("tts");
   const sentences: { text: string; start: number; end: number }[] = [];
   try {
     const parts = splitSentences(text);
@@ -426,6 +427,25 @@ const asrHint = (a: Asr) => a.kind === "bad_model" ? `whisper model ${a.model} d
   : a.kind === "no_model" ? `${a.cli} found: set AGENTCUT_WHISPER_MODEL=/path/ggml-model.bin`
   : "install whisper.cpp (`brew install whisper-cpp`) and set AGENTCUT_WHISPER_MODEL=/path/ggml-model.bin, or `pip install openai-whisper`";
 
+/** The engine and model a transcription with no model argument runs now, as saved words record them; null when none can run. whisper.cpp: its model file
+ *  and that file's version. Python whisper is given no --model then, so it runs its own default (model null). */
+export function asrIdentity(): { engine: string; model: string | null } | null {
+  const a = asrState();
+  if (a.kind === "python") return { engine: "whisper", model: null };
+  const stamp = a.kind === "cli" ? fileStamp(a.model) : null;
+  return a.kind === "cli" && stamp !== null ? { engine: a.cli, model: JSON.stringify([a.model, stamp]) } : null;
+}
+
+/** The one rule for using a file's saved words instead of a whole-file, auto-language transcription (add_captions, the Transcript panel, index_moments):
+ *  the engine and model that would run now made them. With no engine set up nothing would make others, so they are used; a model that is named but
+ *  missing is an error to fix (transcribe() says so), not a reason to pass off another model's words. */
+export function currentWords(root: string, path: string) {
+  const saved = readWords(root, path), kind = asrState().kind;
+  if (!saved || kind === "none" || kind === "no_model") return saved;
+  const now = asrIdentity();
+  return now && saved.engine === now.engine && saved.model === now.model ? saved : null;
+}
+
 /** What `capabilities` says about transcription (same state as transcribe(); nothing is started). */
 export function transcribeEngine() {
   const a = asrState(), available = a.kind === "cli" || a.kind === "python";
@@ -527,7 +547,7 @@ export async function transcribe(path: string, language?: string, model?: string
   if (asr.kind === "bad_model") throw new EditError(`whisper model not found: ${asr.model}`, "not_found", asrHint(asr));
   if (asr.kind === "no_model" || asr.kind === "none") throw new EditError(asr.kind === "none" ? "transcription needs whisper" : `${asr.cli} found, but no model is set`, "missing_dependency", `${asrHint(asr)}; or give add_captions words or srt`);
   const from = range?.[0] ?? 0, to = range ? (range[1] ?? (length > 0 ? length : undefined)) : undefined; // an open end is the media's end
-  const tmp = mkdtempSync(join(tmpdir(), "agentcut-asr-"));
+  const tmp = osTemp("asr");
   try {
     const raw = join(tmp, "raw.wav"), wav = join(tmp, "a.wav"); // python whisper names its output after the wav it is given
     const ss = seekArgs(from, info.kind === "video" ? info : undefined, info.fps);
@@ -610,17 +630,22 @@ type Request =
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
   | { kind: "beats"; path: string };
-type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
+type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
-/** The one cross-call cache: the beats of an audio file, one entry per path holding the mtime and size it was decoded at (a replaced file
- *  replaces its entry, as probeCache does), so repeated snap_to_beats calls on one server decode a track once. Only `compute` reads it;
- *  a direct `beats` call (analyze_beats, review) never shares it. */
-const beatCache = new Map<string, { mtime: number; size: number; value: Awaited<ReturnType<typeof beats>> }>();
-async function cachedBeats(path: string, signal?: AbortSignal) {
-  const st = statSync(path), hit = beatCache.get(path);
-  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.value;
+/** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
+ *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
+ *  most recently used files are kept. */
+const beatCache = new Map<string, { stamp: string; value: Awaited<ReturnType<typeof beats>> }>(), BEAT_CACHE_MAX = 64;
+export async function cachedBeats(path: string, signal?: AbortSignal) {
+  const stamp = fileStamp(path);
+  if (stamp === null) return beats(path, signal); // missing or refused: the decode says so (decode_failed), as an uncached read does
+  const hit = beatCache.get(path);
+  beatCache.delete(path); // most recently used last: the least recently used goes first
+  if (hit?.stamp === stamp) { beatCache.set(path, hit); return hit.value; }
   const value = await beats(path, signal);
-  beatCache.set(path, { mtime: st.mtimeMs, size: st.size, value });
+  beatCache.delete(path);
+  beatCache.set(path, { stamp, value });
+  if (beatCache.size > BEAT_CACHE_MAX) beatCache.delete(beatCache.keys().next().value!);
   return value;
 }
 
@@ -644,9 +669,9 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   const key = keyOf(r);
   if (p.analyses.has(key)) throw new Error(`internal: the ${r.kind} analysis was requested again after it ran`);
-  const tmp = r.kind === "tts" ? mkdtempSync(join(tmpdir(), "agentcut-vo-")) : undefined;
+  const tmp = r.kind === "tts" ? osTemp("vo") : undefined;
   try {
-    const value = r.kind === "transcribe" ? await transcribe(r.path, r.language, undefined, r.range, signal)
+    const value = r.kind === "transcribe" ? (r.language === undefined && r.range === undefined ? currentWords(p.root, r.path) : null) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : await cachedBeats(r.path, signal);

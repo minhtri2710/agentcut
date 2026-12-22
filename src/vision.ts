@@ -14,6 +14,7 @@ import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
 import { lutSha, lutText } from "./hdr-lut.ts";
 import { own } from "./own.ts";
+import { userCache } from "./user-cache.ts";
 
 // pinned so cached results and mattes stay reproducible; opencv 4.12 ships the YuNet face detector (cv2.FaceDetectorYN), whose model is a separate download (FACE_MODEL)
 const CV = ["opencv-contrib-python-headless==4.12.0.88", "numpy==2.2.6"];
@@ -22,7 +23,6 @@ const ORT = ["onnxruntime==1.31.1", "numpy==2.5.4"];
 // follows the pins above: numpy 2.2.6 (CV) has no cp314 wheel and numpy 2.5.4 (REMBG) needs Python >= 3.12
 const PYTHON = ">=3.12,<3.14";
 
-const userCache = () => resolve(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"));
 /** Models live only in `<user cache>/models/<name>/<name>.onnx`: the helper runs with U2NET_HOME = the user cache, and rembg 2.0.86 keeps a
  *  matte model at `<U2NET_HOME>/models/<name>/<name>.onnx`; the face model sits in the same layout. Nothing under ~/.u2net is read. */
 export const modelFile = (name: string) => join(userCache(), "models", name, `${name}.onnx`);
@@ -199,6 +199,10 @@ export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
 export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
 export const readResult = (d: Derived): { samples: Sample[] } => JSON.parse(readFileSync(d.file, "utf8"));
 
+/** The run dirs' folder, as named (helperRoot checks it before a run); a run dir is `vision-<pid>-<mkdtemp suffix>` (runPid: its pid, null for any other name). */
+export const helperRuns = () => join(userCache(), "helper-runs");
+export const runPid = (name: string) => { const m = /^vision-(\d+)-[A-Za-z0-9]{6}$/.exec(name); return m ? Number(m[1]) : null; };
+
 /** `<user cache>/helper-runs`, where every run dir lives. Resolved to a canonical absolute path, then checked before anything is written:
  *  every directory from there up to the filesystem root (the home dir is no stopping point: the parent search goes above it) must be a real directory
  *  owned by this user or root and not group- or world-writable (the sticky bit does not matter: it stops deletion, not creating entries;
@@ -267,7 +271,7 @@ export function visionEngine() {
 }
 
 /** Runs the helper (`root` = helperRoot()) from a fresh private (0700) run dir `helper-runs/vision-<pid>-xxxxxx`, removed afterwards even on failure or abort
- *  (best effort: a cleanup error never replaces the result; a SIGKILL leaves the dir behind). The dir is also the spawn's cwd, and uv gets
+ *  (best effort: a cleanup error never replaces the result; a SIGKILL leaves the dir behind, which cache.ts sweepStale removes once its pid is gone). The dir is also the spawn's cwd, and uv gets
  *  --no-config; with every ancestor of the dir owned by this user or root and closed to others, no other folder chooses uv's settings. */
 async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
   const uv = uvCommand();

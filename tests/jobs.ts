@@ -2143,8 +2143,9 @@ globalThis.rmCalls = () => calls;
 `);
     writeFileSync(main, `import { Project } from ${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))};
 import { prune } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
+import { referencedFiles } from ${JSON.stringify(resolve(import.meta.dir, "../src/prepare.ts"))};
 let code = "";
-try { prune(new Project(process.env.PROJ)); } catch (e) { code = e.code ?? e.message; }
+try { const p = new Project(process.env.PROJ); prune(p, () => referencedFiles(p)); } catch (e) { code = e.code ?? e.message; }
 process.stdout.write(JSON.stringify({ code, calls: globalThis.rmCalls() }));
 `);
     const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {

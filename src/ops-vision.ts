@@ -144,14 +144,11 @@ function subjectTrack(tl: Timeline, c: Clip, d: V.Derived, within?: [number, num
 
 const PREPARE_HINT = "run prepare (CLI: agentcut prepare --author NAME; MCP: prepare, then render_status) to compute it; preview and render need it";
 let sink: V.Derived[] | null = null;
-/** Run f and collect the analyses that vision ops found missing (each recorded a pending request instead). */
-export const collectMissing = <T,>(f: () => T) => collect(f, (d) => !V.isReady(d));
-/** Like collectMissing, but also the analyses that are already cached (a pending request may have its file already). */
-export const collectAnalyses = <T,>(f: () => T) => collect(f, () => true);
-function collect<T>(f: () => T, keep: (d: V.Derived) => boolean): [T, V.Derived[]] {
+/** Run f and collect the analyses its vision ops asked for, cached or not (a missing one recorded a pending request instead). */
+export function collectAnalyses<T>(f: () => T): [T, V.Derived[]] {
   const prev = sink, got: V.Derived[] = [];
   sink = got;
-  try { return [f(), got.filter(keep)]; } finally { sink = prev; prev?.push(...got); }
+  try { return [f(), got]; } finally { sink = prev; prev?.push(...got); }
 }
 const clearPending = (c: Clip, op: string) => { if (c.pending) { delete c.pending[op]; if (!Object.keys(c.pending).length) delete c.pending; } };
 /** The analysis d is cached: clear the request. Otherwise record it in clip.pending (d null = waiting on another request). */

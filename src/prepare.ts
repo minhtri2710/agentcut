@@ -3,7 +3,7 @@
 // not_prepared until this ran (ops-vision attachPrepared). Results are cached per file hash + params (vision.ts).
 import { type Clip, allClips, type Dict, EditError, type Timeline } from "./model.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
-import { collectMissing, mattesFor, stemsFor } from "./ops-vision.ts";
+import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
 import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 
@@ -12,11 +12,11 @@ const ORDER = ["auto_reframe", "track_to"];
 const pendingOps = (tl: Timeline) => ORDER.flatMap((op) =>
   [...allClips(tl.tracks)].filter((c: Clip) => c.pending?.[op]).map((c) => ({ ...c.pending[op], op, id: c.id })));
 
-/** Derived assets the timeline still lacks, plus the pending ops (re-run here so their validation runs on the current edit). */
+/** Derived assets the timeline still lacks (jobs), every one it uses, cached or not (used), plus the pending ops (re-run here so their validation runs on the current edit). */
 export function missingFor(p: Project, tl: Timeline) {
   p.requireValid(tl); // the asset record and the clip values are checked before any job is built
   const ops = pendingOps(tl);
-  const [, analyses] = collectMissing(() => {
+  const [, analyses] = collectAnalyses(() => {
     try { return applyPendingOps(p, tl, ops); }
     catch (e) {
       if (!(e instanceof EditError)) throw e;
@@ -25,9 +25,21 @@ export function missingFor(p: Project, tl: Timeline) {
       throw e;
     }
   });
-  const at = p.absolutized(tl), mattes = [...mattesFor(at, p.root), ...stemsFor(at, p.root)].map((m) => m.job).filter((d) => !V.isReady(d));
-  const seen = new Set<string>();
-  return { ops, jobs: [...mattes, ...analyses].filter((d) => !seen.has(d.file) && seen.add(d.file)) };
+  const at = p.absolutized(tl), seen = new Set<string>();
+  const used = [...[...mattesFor(at, p.root), ...stemsFor(at, p.root)].map((m) => m.job), ...analyses].filter((d) => !seen.has(d.file) && seen.add(d.file));
+  return { ops, jobs: used.filter((d) => !V.isReady(d)), used };
+}
+
+/** The generated files the current timeline uses (cache.ts "referenced"): mattes, stems and the analyses of pending vision requests, cached or not.
+ *  None from the requests when one no longer applies (prepare reports that); an unreadable project fails as its load does. */
+export function referencedFiles(p: Project): Set<string> {
+  const tl = p.load();
+  try { return new Set(missingFor(p, tl).used.flatMap(V.outputFiles)); }
+  catch (e) {
+    if (!(e instanceof EditError)) throw e;
+    const at = p.absolutized(tl);
+    return new Set([...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => V.outputFiles(m.job)));
+  }
 }
 
 /** Byte progress of a model download inside a prepare: the model's name, the bytes stored so far, and the pin's size. */

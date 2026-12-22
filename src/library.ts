@@ -1,6 +1,5 @@
 // The UI's library: the named looks, effects, transitions and text/caption presets, each shown as a still rendered from a small scratch timeline.
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as api from "./api.ts";
 import { capPreviews } from "./cache.ts";
@@ -11,7 +10,7 @@ import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
 import { COMPOSITIONS, sampleParams } from "./motion.ts";
 import { makeLimiter, run } from "./proc.ts";
 import type { Project } from "./project.ts";
-import { ensureDir, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
+import { ensureDir, osTemp, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
 import { libraryName } from "./preview-names.ts";
 
 export const LIBRARY: Record<LibraryKind, string[]> = {
@@ -24,7 +23,7 @@ let refsDir: string | undefined;
 function refPictures(): Promise<{ a: string; b: string }> {
   if (!refsPromise) {
     refsPromise = (async () => {
-      const dir = mkdtempSync(join(tmpdir(), "agentcut-libref-"));
+      const dir = osTemp("libref");
       refsDir = dir;
       process.once("exit", () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
       const a = join(dir, "a.png"), b = join(dir, "b.png");

@@ -111,6 +111,12 @@ const untilPage = async (what: string, expr: string, ms = 8000) => {
   console.log(`    (timed out waiting for ${what})`); await dumpTrace("timeout " + what);
   return false;
 };
+/** reloads the page and waits for the new document, its event stream open and its state delivered. location.reload() returns while the old document still
+ *  answers, and that one can already meet what a row waits for; so it is marked, and only a page without the mark counts. (run, wait: another page's own) */
+const reload = async (run: (expr: string) => Promise<any> = js, wait: (what: string, expr: string) => Promise<boolean> = untilPage) => {
+  await run(`window.__beforeReload = true; location.reload()`);
+  if (!(await wait("the reloaded page's first state", `!window.__beforeReload && (window.__trace || []).some(function (e) { return e[1] === "sse-state"; })`))) throw new Error("the page did not come back from a reload");
+};
 const untilFile = async (fn: (tl: any) => unknown, ms = 8000) => {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) { if (fn(load())) return true; await sleep(80); }
@@ -252,7 +258,7 @@ try {
   const langNow = `$("lang").querySelector('[aria-checked="true"]').dataset.value`;
   await lang("vi");
   check("the language switch shows the page in Vietnamese", await untilPage("vi", `$("play").textContent === "Phát" && $("selinfo").textContent === "Chọn một clip trên timeline." && document.documentElement.lang === "vi"`), await js(`[$("play").textContent, $("selinfo").textContent]`));
-  await js(`location.reload()`);
+  await reload();
   check("  the choice outlives a reload", await untilPage("vi reloaded", `${atRev(load().revision)} && $("play").textContent === "Phát" && ${langNow} === "vi"`), await js(`[$("play").textContent, ${langNow}]`));
   await lang("en");
   check("  and switching back shows English again", await untilPage("en", `$("play").textContent === "Play" && $("rev").textContent.indexOf("rev ") === 0`), await js(`$("play").textContent`));
@@ -668,7 +674,7 @@ try {
   // an expand made through the API (an agent, not the page) shows its button too
   await applyLatest(dir, [{ op: "expand_compound", id: "gb" }]);
   check("two expands (page + agent) give two Regroup buttons", await untilPage("two buttons", `${btns} === "ga,gb"`), await js(btns));
-  await js(`location.reload()`);
+  await reload();
   check("the buttons survive a page reload", await untilPage("reloaded", `$("rev").textContent !== "" && ${btns} === "ga,gb"`), await js(btns));
   await applyLatest(dir, [{ op: "split_clip", id: "qb", at: 1.5 }]);
   await untilPage("split seen", `document.querySelectorAll('[data-id="qb"]').length === 1 && ${atRev(load().revision)}`);
@@ -1791,7 +1797,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   console.log("review and history panels");
   {
     await viewport(1024, 768);
-    await js(`location.reload()`);
+    await reload();
     check("at 1024×768 the panels start collapsed and the tools remain accessible",
       await untilPage("narrow editor loaded with the tools collapsed", `$("panel-toggle")?.getAttribute("aria-expanded") === "false" && $("tab-media").getBoundingClientRect().width > 0 && $("lpanel").getBoundingClientRect().width === 0 && !!$("rev").textContent`));
     await click("#panel-toggle");
@@ -1982,7 +1988,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
       await m("mouseReleased", c.x + dx, c.y + dy);
     };
     await viewport(1440);
-    await js(`localStorage.removeItem("agentcut.layout"); location.reload()`);
+    await js(`localStorage.removeItem("agentcut.layout")`); await reload();
     await untilPage("fresh layout", `${atRev(load().revision)} && !!$("div-rw")`);
     const fileBefore = readFileSync(join(dir, "project.json"), "utf8"), side0 = await js(W("side")), viewer0 = await js(W("viewer"));
     await drag("div-rw", -100, 0);
@@ -2004,7 +2010,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
     check("  Home takes it to its smallest height", await untilPage("home", `${H("tl")} === +$("div-th").getAttribute("aria-valuemin")`), await js(`[${H("tl")}, $("div-th").getAttribute("aria-valuemin")]`));
     await press("ArrowUp", "ArrowUp", 38, undefined, 8);
     const kept = await js(`[${W("side")}, ${H("tl")}]`);
-    await js(`location.reload()`);
+    await reload();
     await untilPage("reloaded layout", `${atRev(load().revision)} && !!$("div-rw")`);
     check("a reload keeps the inspector's width and the timeline's height", await untilPage("kept", `${W("side")} === ${kept[0]} && ${H("tl")} === ${kept[1]}`), { kept, now: await js(`[${W("side")}, ${H("tl")}]`) });
     await click("#div-rw", { count: 2 });
@@ -2034,7 +2040,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
     check("Reset layout forgets this browser's arrangement and shows the defaults", await untilPage("layout reset", `${stored} === null && ${W("side")} === ${side0} && ${H("tl")} === ${tl0}`), await js(`[${stored}, ${W("side")}, ${H("tl")}]`));
     // a layout stored in a wide window, opened in a small one: the viewer keeps 400 x 200 px, nothing leaves the window, and Reset layout is on screen
     await js(`localStorage.setItem("agentcut.layout", JSON.stringify({ lw: 520, rw: 560, th: 900, left: true, right: true, tl: true }))`);
-    await viewport(800, 600); await js(`location.reload()`);
+    await viewport(800, 600); await reload();
     await untilPage("small window", `${atRev(load().revision)} && !!$("div-rw")`);
     const small = await js(`(function(){var r=$("lay-reset").getBoundingClientRect(); return { viewer: ${W("viewer")}, viewerH: ${H("viewer")}, sw: document.documentElement.scrollWidth, iw: innerWidth, reset: r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0, tl: ${H("tl")} }})()`);
     check("a large layout opened in an 800 x 600 window keeps the viewer at least 400 x 200 px inside the window, with Reset layout on screen",
@@ -2073,7 +2079,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
     check("  and nothing from the page was written", load().revision === revC + 1 && !(load().markers ?? []).some((m: any) => m.label === "stale"), load().markers);
     await click("#st-reload");
     check("  Reload shows the project as it is and the status is Saved again", await untilPage("reloaded state", `${atRev(revC + 1)} && ${stateIs("saved")}`), await js(`[$("rev").textContent, ${state}]`));
-    await js(`location.reload()`); // the stream closed above: a reload follows the project again
+    await reload(); // the stream closed above: a reload follows the project again
     await untilPage("following again", `${atRev(load().revision)} && ${stateIs("saved")}`);
     // the server drops the stream: the line says Reconnecting with a Reconnect action; an edit made meanwhile shows once it is back
     ui.server.closeAllConnections();
@@ -2098,7 +2104,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
     await js(`window.fetch = window.__realFetch`);
     await click("#st-reload");
     await untilPage("clean", stateIs("saved"));
-    await js(`location.reload()`); // the stream closed above: a reload follows the project again
+    await reload(); // the stream closed above: a reload follows the project again
     await untilPage("following again", `${atRev(load().revision)} && ${stateIs("saved")}`);
     await applyLatest(dir, [{ op: "clear_markers", match: "answer lost" }]);
     await untilPage("marker gone", atRev(load().revision));
@@ -2251,7 +2257,7 @@ ${passThrough(realBin("ffmpeg"))}`);
       await sleep(400);
       check("A1: a send from a page that missed a review-mode change is refused (conflict): no agent run starts, and the panel then shows the mode as it is",
         turnedOn.review === true && resynced && !existsSync(runs) && (await (await fetch(rr.url + "api/chat")).json() as any).busy === false, { msg: await on(`$("msg").textContent`), checked: await on(`$("creview").checked`), ran: existsSync(runs) });
-      await on(`location.reload()`);
+      await reload(on, onUntil);
       await onUntil("tab bar", `!!$("tab-chat")`); // the reloaded page opens on its default tab, not the one it had
       await on(`$("tab-chat").click()`);
       await onUntil("reloaded chat", `!!$("creview") && $("creview").checked`);

@@ -8,7 +8,7 @@
 // link, so a volume without hard links is refused with "unsupported_fs".
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -152,10 +152,24 @@ const SCRATCH_NAME = new RegExp(`^(?:${SCRATCH_KINDS.join("|")})-(\\d+)-[A-Za-z0
 /** The pid in a name scratchDir made, or null for any other name. */
 export const scratchPid = (name: string) => { const m = SCRATCH_NAME.exec(name); return m ? Number(m[1]) : null; };
 
+/** A new temp folder of `kind` in the OS tmpdir, `agentcut-<kind>-<pid>-<mkdtemp suffix>` (its owner removes it when done). A SIGKILL skips that, so
+ *  the folders of `kind` whose process is gone are removed first: direct child folders of tmpdir with exactly that name whose pid is not `alive`
+ *  (names without a pid, from before, cannot be attributed and stay for the OS). Housekeeping: a sweep error never fails the caller. */
+export function osTemp(kind: "libref" | "audio" | "vo" | "tts" | "asr") {
+  const base = tmpdir(), re = new RegExp(`^agentcut-${kind}-(\\d+)-[A-Za-z0-9]{6}$`);
+  let left: { name: string; isDirectory(): boolean }[] = [];
+  try { left = readdirSync(base, { withFileTypes: true }); } catch { /* unreadable: the next one sweeps */ }
+  for (const d of left) {
+    const m = re.exec(d.name);
+    if (d.isDirectory() && m && !alive(Number(m[1]))) try { rmSync(join(base, d.name), { recursive: true, force: true }); } catch { /* busy or refused: passed over, the next one tries again */ }
+  }
+  return mkdtempSync(join(base, `agentcut-${kind}-${process.pid}-`));
+}
+
 /** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
  *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
  *  that is retried for about 1.5 s. One it gives up on is named on stderr (notice: never blocks, never ends the process). A project's render and
- *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, sweepDeadParts); others stay where they are. */
+ *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, sweepDeadParts), the OS temp folders by the next of their kind (osTemp). */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
     try { rmSync(path, { recursive: true, force: true }); live.delete(path); return; }
@@ -195,6 +209,26 @@ export const IN_USE_CODES: readonly string[] = ["EPERM", "EBUSY", "EACCES"];
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 /** Block this thread for `ms` (a short wait inside a synchronous retry loop). */
 export const sleepSync = (ms: number) => { Atomics.wait(SLEEP, 0, 0, ms); };
+
+/** The real path of `dir`, a folder a cleanup deletes in (a cache area), or null when it does not exist. Fails closed (unsafe_cache_dir) unless it is
+ *  exactly `dir` below the real `base` (the project root or the user cache, which may itself be a link): a linked area or a linked parent would make the
+ *  cleanup delete files elsewhere. */
+export function plainArea(base: string, dir: string): string | null {
+  let real = "";
+  try { real = realpathSync(dir); } catch (e: any) { if (e.code === "ENOENT") { if (!lexists(dir)) return null; } else if (e.code !== "ELOOP") throw e; } // there but unresolved: a dangling link
+  const rel = relative(base, dir);
+  if (real !== join(realpathSync(base), rel))
+    throw new EditError(`${rel} is not a plain directory inside ${base} (symlink?)`, "unsafe_cache_dir", `AgentCut never deletes through symlinks: replace ${rel} with a real directory`);
+  return real;
+}
+
+/** `path`'s parent still resolves under `root` (an area's real path from plainArea: a directory swapped for a link since would not); false if it is gone. */
+export function insideArea(root: string, path: string): boolean {
+  let dir: string;
+  try { dir = realpathSync(dirname(path)); } catch (e: any) { if (e.code === "ENOENT") return false; throw e; }
+  if (dir !== root && !dir.startsWith(root + sep)) throw new EditError(`${relative(root, path)} resolves outside its cache area`, "unsafe_cache_dir", "AgentCut never deletes through symlinks");
+  return true;
+}
 
 /** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
  *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */

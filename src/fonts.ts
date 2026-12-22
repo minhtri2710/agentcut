@@ -7,6 +7,7 @@ import { C, canvasLoaded, queueFontDir } from "./canvas.ts";
 import { EditError, FONT_FILE, suggest } from "./model.ts";
 import { own } from "./own.ts";
 import { ensureDir, writeFile } from "./safe-write.ts";
+import { userCache } from "./user-cache.ts";
 
 const WEIGHTS: Record<string, number> = {
   thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, normal: 400, book: 400, roman: 400,
@@ -23,7 +24,7 @@ const DEFAULTS = ["Arial", "Helvetica Neue", "Segoe UI", "Noto Sans", "DejaVu Sa
 let familyMap: Map<string, string> | null = null; // lower -> canonical
 let familyMapFromSkia = false;
 const registered = new Set<string>();
-const CACHE = join(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"), "font-families.json");
+const listFile = () => join(userCache(), "font-families.json");
 const SYS_DIRS = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", join(homedir(), "Library/Fonts"),
   "/usr/share/fonts", "/usr/local/share/fonts", join(homedir(), ".fonts"), join(homedir(), ".local/share/fonts"), "C:/Windows/Fonts"];
 const sig = () => [...SYS_DIRS, ...registered].map((d) => { try { return `${d}:${statSync(d).mtimeMs}`; } catch { return ""; } }).join("|");
@@ -37,17 +38,17 @@ function families(): Map<string, string> {
     familyMapFromSkia = true;
     // 0700, not the umask default: the vision helper refuses a group-writable cache dir; never follow a symlinked cache dir
     try {
-      const dir = dirname(CACHE);
+      const file = listFile(), dir = dirname(file);
       const st = lstatSync(dir, { throwIfNoEntry: false });
       if (!st) mkdirSync(dir, { recursive: true, mode: 0o700 });
       else if (!st.isDirectory()) throw new Error("cache dir is not a plain directory");
       ensureDir(dir, dir);
-      writeFile(CACHE, JSON.stringify({ sig: sig(), families: [...familyMap.values()] }), dir);
+      writeFile(file, JSON.stringify({ sig: sig(), families: [...familyMap.values()] }), dir);
     } catch { /* cache is optional */ }
     return familyMap;
   }
   try {
-    const c = JSON.parse(readFileSync(CACHE, "utf8"));
+    const c = JSON.parse(readFileSync(listFile(), "utf8"));
     if (c.sig === sig()) { familyMap = new Map(c.families.map((f: string) => [f.toLowerCase(), f])); return familyMap; }
   } catch { /* no cache yet */ }
   return (familyMap = new Map()); // unknown: callers treat an empty map as "cannot check"
@@ -65,7 +66,14 @@ export function registerFontDir(dir: string) {
 
 export interface FontSpec { family: string; weight: number; italic: boolean; stack: string[] }
 
-const cache = new Map<string, FontSpec>();
+/** A Map that keeps the `max` most recently used entries (a long-running server sees unbounded keys: font specs, characters). */
+class Recent<K, V> extends Map<K, V> {
+  constructor(private max: number) { super(); }
+  override get(k: K) { const v = super.get(k); if (v !== undefined) { super.delete(k); super.set(k, v); } return v; }
+  override set(k: K, v: V) { super.delete(k); super.set(k, v); if (this.size > this.max) super.delete(this.keys().next().value!); return this; }
+}
+
+const cache = new Recent<string, FontSpec>(512);
 export function resolveFont(spec: string | undefined | null, weight?: number | string, italic?: boolean): FontSpec {
   const key = `${spec}|${weight}|${italic}`;
   const hit = cache.get(key);
@@ -113,7 +121,7 @@ export function cssFont(f: FontSpec, size: number): string {
 // box, or nothing. Widths cannot tell them apart (a CJK font's .notdef is as wide as its ideographs).
 const PROBE = 64;
 let probeCtx: any = null;
-const covCache = new Map<string, boolean>(), notdefInk = new Map<string, Buffer>();
+const covCache = new Recent<string, boolean>(8192), notdefInk = new Recent<string, Buffer>(32); // a notdef picture is 16 KB
 const SKIP_GLYPH = /^[\s\p{Cc}\p{Default_Ignorable_Code_Point}]$/u;
 /** Whether `ch` (one code point) is drawn to see if the font has it; missingChars and api.ts's decision to load Skia share this. */
 export const needsProbe = (ch: string) => !(/^[\x20-\x7e]$/.test(ch) || SKIP_GLYPH.test(ch));

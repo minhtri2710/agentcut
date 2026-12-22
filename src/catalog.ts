@@ -29,23 +29,29 @@ export function nearShare(h: [number, number][], o: [number, number][]): number 
 export const catalogFile = (root: string, abs: string) => join(V.cacheDir(root), catalogName(abs));
 const memo = new Map<string, { mtime: number; cat: Catalog }>();
 const MEMO_MAX = 256;
-/** The catalog of the file as it is now, or null (not indexed, or indexed before it changed). Read once per catalog version per process. */
+const freeze = <T,>(x: T): T => { if (x && typeof x === "object" && !Object.isFrozen(x)) { Object.freeze(x); for (const v of Object.values(x)) freeze(v); } return x; };
+/** The catalog of the file as it is now, or null (not indexed, or indexed before it changed). Read once per catalog version per process; every reader shares
+ *  that object, so it is frozen: a change (moments.ts addFaces) makes a new catalog and saves it, and a save that fails leaves no reader seeing it. */
 export function readCatalog(root: string, abs: string): Catalog | null {
   const file = catalogFile(root, abs), st = statSync(file, { throwIfNoEntry: false });
   if (!st) return null;
   const hit = memo.get(file);
   if (hit && hit.mtime === st.mtimeMs) { memo.delete(file); memo.set(file, hit); return hit.cat; }
   let cat: Catalog;
-  try { cat = JSON.parse(readFileSync(file, "utf8")); } catch { return null; } // damaged: indexed again
+  try { cat = freeze(JSON.parse(readFileSync(file, "utf8"))); } catch { return null; } // damaged: indexed again
   if (memo.size >= MEMO_MAX) memo.delete(memo.keys().next().value!);
   memo.set(file, { mtime: st.mtimeMs, cat });
   return cat;
 }
 
-/** The words of the file as it is now, kept where the Transcript panel keeps them (one engine run per file version); null when none were made. */
+/** The words of the file as it is now, kept where the Transcript panel keeps them (one engine run per file version, engine and model); null when none were made. */
 export const transcriptFile = (root: string, abs: string) => join(UI_PREVIEWS(root), "transcripts", transcriptName(abs));
-export function readWords(root: string, abs: string): { language: string | null; words: { text: string; start: number; end: number }[] } | null {
-  try { return JSON.parse(readFileSync(transcriptFile(root, abs), "utf8")); } catch { return null; }
+/** Whatever engine made them (search and review read them so); one that names no engine is none. Used in place of a transcription only by analyze.ts currentWords. */
+export function readWords(root: string, abs: string): { language: string | null; words: { text: string; start: number; end: number }[]; engine: string; model: string | null } | null {
+  try {
+    const r = JSON.parse(readFileSync(transcriptFile(root, abs), "utf8"));
+    return typeof r?.engine === "string" && (r.model === null || typeof r.model === "string") && Array.isArray(r.words) ? r : null;
+  } catch { return null; }
 }
 
 export const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
