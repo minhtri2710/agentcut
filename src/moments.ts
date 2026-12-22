@@ -206,14 +206,14 @@ function subjectOf(p: Project, abs: string, a: Asset) {
   return V.subjectJob(abs, { start: 0, duration: a.duration, fps: 6, container_start: a.container_start as number, pre: preRoll(a as any, a.fps as number), video_start: a.video_start as number,
     srcW: Number(a.width), srcH: Number(a.height), root: p.root });
 }
-/** each piece's share of samples with a face, and the best detector score, from a cached subject analysis */
-function addFaces(cat: Catalog, samples: V.Sample[]) {
-  for (const pc of cat.pieces) {
+/** `cat` with each piece's share of samples with a face, and the best detector score, from a cached subject analysis (a new catalog: a read one is shared) */
+function withFaces(cat: Catalog, samples: V.Sample[]): Catalog {
+  const pieces = cat.pieces.map((pc) => {
     const own = cat.kind === "image" ? samples : samples.filter((x) => x.t >= pc.start - 1e-6 && x.t < pc.end - 1e-6);
     const faces = own.filter((x) => x.kind === "face");
-    pc.face = { share: own.length ? r3(faces.length / own.length) : 0, score: faces.length ? r3(Math.max(...faces.map((x) => x.score ?? 0))) : null };
-  }
-  cat.faces = "yunet";
+    return { ...pc, face: { share: own.length ? r3(faces.length / own.length) : 0, score: faces.length ? r3(Math.max(...faces.map((x) => x.score ?? 0))) : null } };
+  });
+  return { ...cat, pieces, faces: "yunet" };
 }
 
 const INDEXED = ["video", "image", "audio"];
@@ -258,7 +258,7 @@ export async function indexMoments(p: Project, o: { assets?: string[]; words?: b
         const d = subjectOf(p, abs, a);
         if (V.isReady(d)) out.subjects.kept.push(id);
         else if (!out.subjects.skipped && (await soft(out.subjects.failed, id, () => V.compute(d, undefined, o.signal)))) out.subjects.analysed.push(id);
-        if (V.isReady(d) && !cat.faces) { addFaces(cat, V.readResult(d).samples); saveCatalog(p, abs, cat); }
+        if (V.isReady(d) && !cat.faces) { cat = withFaces(cat, V.readResult(d).samples); saveCatalog(p, abs, cat); }
         const last = out.subjects.failed.at(-1) as Dict | undefined; // the helper cannot run here at all: the other files are not tried
         if (last?.asset === id && ["unsafe_helper_dir", "missing_dependency", "model_not_cached", "reaper_lost"].includes(String(last.code))) out.subjects.skipped = String(last.error);
       }

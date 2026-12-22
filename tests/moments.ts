@@ -2,7 +2,7 @@
 // picture, a dark shot, a flat shot, a shot repeated in another file (a duplicate), a tone and a silence; labels by an author; EN/VI search; the
 // catalog follows the file's version (a source replaced in place is not served, then indexed again); cancel leaves no catalog; a second index and a
 // search are fast; insert and timeline jump; the CLI. Run: bun tests/moments.ts [--keep]          (needs ffmpeg on PATH)
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli } from "./harness.ts";
 
@@ -116,6 +116,16 @@ console.log("a container that starts late");
   const loud = cat?.audio?.rms?.map((v: number, q: number) => [q * cat.step, v]).filter(([, v]: number[]) => v > -20).map(([t]: number[]) => t) ?? [];
   check("  ...and its sound is on the same clock: a tone at 3.2-3.8 s is loud there and not before (a late sound keeps its lead-in)", JSON.stringify(r.indexed) === '["lateav"]'
     && loud.length > 0 && Math.min(...loud) >= 3.2 - cat.step - 1e-6 && Math.max(...loud) <= 3.8 + 1e-6, { r: r.failed, loud, step: cat?.step });
+}
+
+{
+  // a catalog read is the reader's own: index_moments adds faces to the one it read before saving it, and a save that fails must not leave them in what the next reader gets
+  const { readCatalog, catalogFile } = await import("../src/catalog.ts"), file = join(M, "a.mp4");
+  const mine = readCatalog(P, file) as any, onDisk = JSON.parse(readFileSync(catalogFile(P, file), "utf8"));
+  try { mine.faces = "changed"; mine.pieces[0].face = { share: 1, score: 1 }; } catch { /* refused: the same outcome for the next reader */ }
+  const next = readCatalog(P, file) as any;
+  check("a change to a catalog that was read reaches neither the next read nor the file", next.faces === onDisk.faces && JSON.stringify(next.pieces[0]) === JSON.stringify(onDisk.pieces[0]),
+    { next: next.faces, disk: onDisk.faces, piece: next.pieces[0].face });
 }
 
 console.log("cli");
