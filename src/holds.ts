@@ -1,9 +1,10 @@
-// Files a reader holds for reads still to come: a background-removal matte or a source proxy that every seek opens again, the mattes and stems of a running render, a Play file the page reads by
+// Files a reader holds for reads still to come: a background-removal matte, a source proxy or an HDR source's LUT that every seek opens again (a proxy
+// build and a moment scan hold their LUT too), the mattes and stems of a running render, a Play file the page reads by
 // ranges. Cache cleanup (cache.ts prune and the previews cap, the proxy cap) leaves a held file, whichever AgentCut process holds it: each process lists its
 // held files in <user cache>/held/<pid>.json, written when a file is first held or last released (never per read). The list of a process that is gone is
 // ignored and removed. Paths are kept as their real paths, so two processes that name a project through different links agree.
 import { readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { alive } from "./reaper.ts";
 import { writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
@@ -28,7 +29,8 @@ export function holdFile(file: string) {
   const h = held.get(file);
   if (h) { h.n++; return; }
   let real = file;
-  try { real = realpathSync(file); } catch { /* not there (yet): held by its name */ }
+  try { real = realpathSync(file); }
+  catch { try { real = join(realpathSync(dirname(file)), basename(file)); } catch { /* no folder either: held by its name */ } } // not there (yet): where it will be
   held.set(file, { real, n: 1 });
   publish();
 }

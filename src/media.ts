@@ -9,7 +9,7 @@ import { fileStamp } from "./file-stamp.ts";
 import { frameStore, stillStore } from "./frame-store.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
-import { lutFile } from "./hdr-lut.ts";
+import { holdLut, lutFile } from "./hdr-lut.ts";
 import { usesLut } from "./color.ts";
 import { COLOR_SPACES, conversionChain, EditError, FILTER_SPECS, filterParam, missingFacts, NO_LENGTH_HINT, NO_MATRIX, pictureColour, seeksBefore, type VideoFacts } from "./model.ts";
 
@@ -554,7 +554,7 @@ export class FrameSource {
   private hold: Buffer | null = null;
   private storeKey: string | null = null; // the frame store's name for this source's slots (null: not retained): the picture, the file's version, the grid
   private proxy: string | null; // the ready proxy this interactive read decodes in place of the source (proxy.ts), or null
-  private held: string | null = null; // a background-removal matte this source reads (every seek opens it again): held from cache cleanup until close (holds.ts)
+  private held: string | null = null; // the background-removal matte this source reads, or the LUT its conversion names (a matte is SDR: never both); every seek opens it again, so it is held from cache cleanup until close (holds.ts)
   constructor(private o: SourceOpts) {
     if (!Number.isFinite(o.rate) || o.rate <= 0) throw new EditError(`frame rate must be a number > 0, got ${JSON.stringify(o.rate)}`, "bad_media", "check the asset's fps in project.json");
     // a pass of a loop ends at the picture's length: without it there is no slot where a pass ends (a freeze reads no pass)
@@ -573,7 +573,8 @@ export class FrameSource {
     // PQ, HLG and BT.2020 primaries are then converted to BT.709 (conversionChain; PQ and HLG through their LUT in the user cache), before crop, the clip's filters and the grade
     // a still goes the same way when its probe recorded tags that need a conversion (pictureColour)
     let { convert, matrix } = o.facts ? pictureColour({ ...o.facts, kind: o.kind }, o.srcW, o.srcH) : {};
-    let conversion = convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : [];
+    let lut = convert && usesLut(convert) ? convert : undefined; // the conversion whose LUT this source reads
+    let conversion = convert ? conversionChain(convert, lut && filterPath(lutFile(lut))) : [];
     const vf: string[] = matrix ? [`setparams=colorspace=${matrix}`] : [];
     const grade = gradeChain(o.color);
     const fb = fitBox(cw, ch, Math.max(1, Math.round(o.box[0])), Math.max(1, Math.round(o.box[1])), o.fit);
@@ -584,9 +585,8 @@ export class FrameSource {
     this.proxy = o.interactive && o.kind === "video" && matrix && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS
       && proxySizeEligible(o.codec, o.srcW, o.srcH, convert)
       && fb.w <= (cw * pw) / o.srcW + 1 && fb.h <= (ch * ph) / o.srcH + 1
-      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}) }) : null;
-    if (this.proxy && convert) { vf[0] = "setparams=colorspace=bt709"; convert = undefined; conversion = []; } // the proxy is BT.709: read as an SDR source
-    if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
+      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}), ...(lut ? { lut } : {}) }) : null;
+    if (this.proxy && convert) { vf[0] = "setparams=colorspace=bt709"; convert = undefined; conversion = []; lut = undefined; } // the proxy is BT.709: read as an SDR source
     const [iw, ih] = this.proxy ? [pw, ph] : [o.srcW, o.srcH], [icw, ich] = this.proxy ? [Math.max(2, Math.round(pw * (1 - cl - cr))), Math.max(2, Math.round(ph * (1 - ct - cb)))] : [cw, ch];
     const late = colourAfterResize(o, convert, grade, icw * ich, fb.w * fb.h);
     if (!late) vf.push(...conversion);
@@ -618,6 +618,9 @@ export class FrameSource {
       else if (o.kind === "video" && !o.reverse && !o.loop && !o.freeze && !o.filters?.some((f) => TEMPORAL.has(f.type)))
         this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts, o.srcIn ?? 0, o.facts!.container_start, o.facts!.video_start]);
     }
+    // last: a source refused above (a bad filter, a missing decoder) is never closed, so it must hold nothing. No await above, so no cleanup by this process came in between; holdLut sees to one by another
+    if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
+    else if (lut) this.held = holdLut(lut);
   }
 
   /** The filters after the input: a picture composed from a stream group (stillPicture in probe) is read through a filter graph that names it, the only way FFmpeg decodes a group. */

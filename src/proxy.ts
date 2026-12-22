@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { stampOf } from "./file-stamp.ts";
+import { holdLut } from "./hdr-lut.ts";
 import { heldFiles, holdFile, releaseFile } from "./holds.ts";
 import { EditError } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -31,7 +32,9 @@ const proxyDir = () => join(userCache(), "proxies");
  *  HD rule to name it), the FFmpeg that reads it (another may decode other pixels), and whether its build may decode with VideoToolbox. */
 export interface ProxySource { path: string; w: number; h: number; seconds?: number; matrix: string; version: string; hw: () => Promise<boolean>;
   /** an HDR source's conversion to BT.709 (media.ts conversionChain, its LUT file named by its content): applied after the resize, the proxy is BT.709 and read as such */
-  conversion?: string[] }
+  conversion?: string[];
+  /** the conversion's key when it reads a LUT: that LUT is held from cache cleanup until the build has ended */
+  lut?: string }
 
 /** The proxy's picture size: the long side PROXY_LONG_SIDE, the aspect kept, even sides. */
 export function proxySize(w: number, h: number): [number, number] {
@@ -87,6 +90,7 @@ const unlockBuild = (file: string) => { if (lockPid(lockOf(file)) === process.pi
 function build(s: ProxySource, file: string) {
   let stopped = false, kill = () => {}, locked = false;
   const stop = () => { stopped = true; kill(); };
+  const lut = s.lut && holdLut(s.lut); // here, not in the task below: a cleanup may run before that starts
   const done = Promise.resolve().then(async () => { // from the next tick: one that ends before its first await clears `building` after it is set below, not before
     try {
       mkdirSync(proxyDir(), { recursive: true, mode: 0o700 });
@@ -105,7 +109,7 @@ function build(s: ProxySource, file: string) {
       if (code === 0 && !stopped) commit(part, file);
       else { rmSync(part, { force: true }); if (!stopped) failed.add(file); return; }
     } catch { failed.add(file); return; }
-    finally { if (locked) unlockBuild(file); building = null; }
+    finally { if (lut) releaseFile(lut); if (locked) unlockBuild(file); building = null; }
     try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
   });
   building = { file, stop, done };

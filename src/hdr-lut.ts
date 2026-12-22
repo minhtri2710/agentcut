@@ -6,6 +6,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { fileStamp } from "./file-stamp.ts";
 import { join } from "node:path";
 import { conversionCube, conversionOf, usesLut } from "./color.ts";
+import { holdFile, releaseFile } from "./holds.ts";
 import { writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
@@ -34,6 +35,14 @@ export function lutFile(key: string): string {
   if (!ok) writeFile(file, text, base);
   ready.set(file, fileStamp(file) ?? "");
   return file;
+}
+
+/** lutFile for an ffmpeg still to start: held from cache cleanup (cache prune area=shared) until releaseFile(file), once per call. Looked at again once it is
+ *  held: another process's cleanup may have removed it between the first look and the hold. */
+export function holdLut(key: string): string {
+  const file = lutFile(key);
+  holdFile(file);
+  try { return lutFile(key); } catch (e) { releaseFile(file); throw e; }
 }
 
 /** The LUTs a set of assets is converted through, by key: part of any cache name that holds converted pixels without naming the filter graph itself. */
