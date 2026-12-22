@@ -14,7 +14,7 @@ import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transc
 import type { Project } from "./project.ts";
 import { proxyInfo, pruneProxies } from "./proxy.ts";
 import { alive } from "./reaper.ts";
-import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
+import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, removeInArea, scratchPid, scratchRoot, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 import { cacheDir, helperRuns, runPid } from "./vision.ts";
 
@@ -195,17 +195,9 @@ function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; o
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
     if (hold.has(e.real)) { kept.push(e); continue; }
     if (o.dryRun) { total -= e.bytes; removed.push(e); continue; }
-    // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use.
-    // Containment is rechecked on every attempt inside whileHeld so a directory swapped for a symlink during a retry wait is refused.
-    let deleted = false;
-    try {
-      whileHeld(() => {
-        if (!contained(e)) return;
-        rmSync(e.path, { force: true });
-        deleted = true;
-      }, until, ["EBUSY"]);
-    } catch (x: any) { if (process.platform === "win32" && x?.code === "EBUSY") { held.push(e); continue; } throw x; }
-    if (!deleted) continue;
+    const done = removeInArea(e.root, e.path, until); // one still open (Windows) when the wait is over stays, listed in in_use
+    if (done === "in_use") held.push(e);
+    if (done !== "removed") continue;
     total -= e.bytes;
     removed.push(e);
   }

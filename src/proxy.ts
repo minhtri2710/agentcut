@@ -15,7 +15,7 @@ import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
 import { alive } from "./reaper.ts";
-import { commit, createExclusive, insideArea, IN_USE_WAIT_MS, partPid, plainArea, tmpSibling, whileHeld } from "./safe-write.ts";
+import { commit, createExclusive, IN_USE_WAIT_MS, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
 export const PROXY_LONG_SIDE = 960;
@@ -121,19 +121,13 @@ export const proxyBuilding = () => building?.done;
 
 /** The folder's real path for a delete (null: no folder); a linked proxies folder is refused (unsafe_cache_dir). */
 const proxyRoot = () => plainArea(userCache(), proxyDir());
-/** Delete `x` from the folder whose real path is `root`: rechecked inside it on every try, waited for while Windows reports it open (until `until`).
- *  false: still open when the wait ended. */
-function remove(root: string, f: string, until: number) {
-  try { whileHeld(() => { if (insideArea(root, f)) rmSync(f, { force: true }); }, until, ["EBUSY"]); return true; }
-  catch (e: any) { if (process.platform === "win32" && e?.code === "EBUSY") return false; throw e; }
-}
 
 /** Part files and build locks of builds whose process is gone (killed mid-build). */
 function sweepParts() {
   const root = proxyRoot();
   if (root) for (const n of readdirSync(proxyDir())) {
     const pid = n.endsWith(".lock") ? lockPid(join(proxyDir(), n)) : partPid(n);
-    if (pid !== null && !alive(pid)) remove(root, join(proxyDir(), n), 0);
+    if (pid !== null && !alive(pid)) removeInArea(root, join(proxyDir(), n), 0);
   }
 }
 
@@ -154,7 +148,7 @@ function cap(keep: string) {
   let total = all.reduce((t, x) => t + x.st.size, 0);
   for (const x of all) {
     if (total <= maxBytes()) break;
-    if (x.f === keep || hold.has(x.real) || !remove(root, x.f, 0)) continue;
+    if (x.f === keep || hold.has(x.real) || removeInArea(root, x.f, 0) === "in_use") continue;
     total -= x.st.size;
   }
 }
@@ -176,7 +170,7 @@ export function pruneProxies(dryRun: boolean) {
   const root = proxyRoot(), hold = heldFiles(), out: typeof all = [], kept: string[] = [], busy: string[] = [], all = root ? proxies(root) : [], until = Date.now() + IN_USE_WAIT_MS;
   for (const x of all) {
     if (hold.has(x.real) || x.f === building?.file) { kept.push(x.f); continue; }
-    if (!dryRun && !remove(root!, x.f, until)) { busy.push(x.f); continue; }
+    if (!dryRun && removeInArea(root!, x.f, until) === "in_use") { busy.push(x.f); continue; }
     out.push(x);
   }
   return { ...(dryRun ? { dry_run: true } : {}), removed: { files: out.length, mb: mbOf(out.reduce((t, x) => t + x.st.size, 0)) }, removed_referenced: 0, removed_stale: 0,
