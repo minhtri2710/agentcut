@@ -1,7 +1,7 @@
 import { requestFrame } from "./frame.ts";
 import { playRevision } from "./jobs.ts";
 import { clearStateless } from "./messages.ts";
-import { $, changed, findClip, refreshView, select, st } from "./state.ts";
+import { $, changed, findClip, refreshView, S, select, st } from "./state.ts";
 import type { State } from "./types.ts";
 
 export function setState(s: State) {
@@ -13,10 +13,24 @@ export function setState(s: State) {
   if ((a !== null && a >= s.duration) || (b !== null && b > s.duration)) st.range = { a: a !== null && a < s.duration ? a : null, b: b !== null && b <= s.duration ? b : null };
   refreshView();
   st.picked = st.picked.filter((id) => findClip(id));
+  refillInsp();
+  changed(); requestFrame(); playRevision(s.revision);
+}
+
+/** the inspector box after a new state or a saved draft: it shows the clip as the project has it, except while it holds a draft */
+function refillInsp() {
   const c = st.sel && findClip(st.sel);
   if (!c) select(null);
   else if ($<HTMLTextAreaElement>("insp").value === st.inspBase) select(st.sel);
-  changed(); requestFrame(); playRevision(s.revision);
+  else if (S().revision === st.inspSaved) st.inspSeen = JSON.stringify(c, null, 2); // typed on after Apply: this state is the draft's own save, not someone else's change
+}
+
+/** the box's draft was saved: `sent` is the text Apply read, at fill `fill`; `known`: nobody else had changed the clip since the draft began. The state with that revision may have reached the page before this answer, or comes later (setState) */
+export function draftSaved(sent: string, fill: number, known: boolean, revision: number) {
+  if (fill !== st.inspFill) return;
+  st.inspBase = sent; st.inspSaved = known ? revision : 0;
+  if (S().revision >= revision) refillInsp();
+  changed();
 }
 
 export async function reloadState() {

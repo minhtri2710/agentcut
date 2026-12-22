@@ -1563,7 +1563,7 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const got = (k: string) => waitEvent((e) => e.event === "chat" && e.data.kind === k);
       check("POST /api/chat runs the agent: the message, its text, tool call, tool result and end reach every page as chat events", first.j.ok && await got("user") && await got("text") && await got("tool") && await got("tool_result") && await got("done")
         && events.some((e) => e.event === "chat" && e.data.kind === "tool" && e.data.name === "project_info"), events.filter((e) => e.event === "chat").map((e) => e.data));
-      // the run is over only once the server clears it, a tick after its done event: a page that connected in between was told busy and heard no done, so the clearing is its own news
+      // a page that connected while the run was ending was told busy and can have missed its done event, so the end is also the mode's own news
       const lastUser = events.findLastIndex((e) => e.event === "chat" && e.data.kind === "user");
       check("  when the run ends the server says so on the stream (chatmode busy false after the user event), for a page whose stream came back mid-run", await waitEvent((e) => e.event === "chatmode" && e.data.busy === false && events.indexOf(e) > lastUser), events.slice(lastUser).map((e) => [e.event, e.data.kind ?? e.data.busy]));
       check("  in the project folder, with the message on stdin (a leading '-' is not an option), and the next message resumes its session", await idle() && (await jget("/api/chat")).j.session === "s1"
@@ -1575,6 +1575,35 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const t0 = Date.now(), stop = await jget("/api/chat/stop", { method: "POST", body: {} });
       check("  stop ends the run at once and says so", stop.j.stopping === true && await idle() && Date.now() - t0 < 3000 && await waitEvent((e) => e.event === "chat" && e.data.kind === "done" && e.data.stopped === true));
       rmSync(slow);
+      { // however a run ends, a page that has been told "done" can send the next message. This stand-in prints its end, then a text, and stays alive while `hold` exists:
+        // once that text has reached the page the server has read the end, so whether it told the page "done" before the run was over is known, not timed
+        const endsBin = join(tmp, "chat-ends-bin"), hold = join(tmp, "chat.hold"), end = (o: object) => JSON.stringify(JSON.stringify({ type: "result", session_id: "s1", ...o }) + "\n");
+        fakeBin(endsBin, "claude", `import { existsSync, readFileSync } from "node:fs";
+const msg = readFileSync(0, "utf8"), wait = async (f) => { while (existsSync(f)) await new Promise((r) => setTimeout(r, 20)); };
+if (msg === "crash") process.exit(3);
+if (msg === "stop me") await new Promise((r) => setTimeout(r, 30000));
+process.stdout.write(msg === "fail" ? ${end({ subtype: "error", is_error: true, result: "it failed" })} : ${end({ subtype: "success", result: "ok" })});
+process.stdout.write(${JSON.stringify(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "tail" }] } }) + "\n")});
+await wait(${JSON.stringify(hold)});`);
+        process.env.PATH = `${endsBin}${delimiter}${PATH}`;
+        const send = (message: string) => jget("/api/chat", { method: "POST", body: { review: false, message } });
+        const ends: Record<string, unknown> = {};
+        for (const [message, how] of [["finish", (d: any) => !d.error && !d.stopped], ["fail", (d: any) => d.error === "it failed"], ["crash", (d: any) => /exited 3/.test(d.error)], ["stop me", (d: any) => d.stopped === true]] as const) {
+          const n = events.length, chat = (kind: string) => events.slice(n).find((e) => e.event === "chat" && e.data.kind === kind), held = message === "finish" || message === "fail";
+          if (held) writeFileSync(hold, "");
+          const sent = await send(message);
+          if (message === "stop me") await jget("/api/chat/stop", { method: "POST", body: {} });
+          if (held) { await waitEvent(() => !!chat("text")); if (!chat("done")) rmSync(hold); }
+          await waitEvent(() => !!chat("done"));
+          const next = await send("next");
+          rmSync(hold, { force: true });
+          ends[message] = sent.j.ok && !!chat("done") && how(chat("done").data) && next.j.ok || { sent: sent.j, done: chat("done")?.data, next: next.j };
+          await idle();
+          if (next.j.ok) await waitEvent(() => events.slice(n).filter((e) => e.event === "chat" && e.data.kind === "done").length === 2); // the stream can lag behind the answer that says idle
+        }
+        check("  once the page is told a run is done, the next message is accepted, however it ended (its result, an error, a crash, a stop)", Object.values(ends).every((x) => x === true), ends);
+        process.env.PATH = `${bin}${delimiter}${PATH}`;
+      }
       const reset = await jget("/api/chat/reset", { method: "POST", body: {} }), empty = await jget("/api/chat", { method: "POST", body: { review: false, message: "  " } });
       check("  New chat forgets the session; an empty message is bad_request", reset.j.ok && (await jget("/api/chat")).j.session === null && empty.status === 400, empty.j);
       process.env.PATH = join(tmp, "no-agent-bin"); // a folder that does not exist: no program is found

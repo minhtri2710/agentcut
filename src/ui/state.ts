@@ -16,7 +16,10 @@ export const st = {
   path: [] as string[], // the opened compounds, outermost first
   sel: null as string | null,
   picked: [] as string[], // shift-click multi-selection
-  inspBase: "", // the text the inspector box was filled with
+  inspBase: "", // the text a draft in the inspector box is compared with to find what it changed: what the box was filled with, or what the last Apply sent
+  inspSeen: "", // the clip as that draft knows it: when the project's is another one, someone else changed it
+  inspFill: 0, // counts the fills of the box, so an answer that comes after another fill leaves it alone
+  inspSaved: 0, // the revision the box's last Apply made, when that draft knew the clip as it was then (else 0: someone else's change is still not in the box)
   draft: true, // the header's Draft checkbox: the quick Render is a draft
   kfProp: "opacity",
   t: 0, // playhead, seconds
@@ -107,7 +110,8 @@ export function refreshView() {
 export function select(id: string | null) {
   st.sel = id;
   const c = id ? findClip(id) : null;
-  $<HTMLTextAreaElement>("insp").value = st.inspBase = c ? JSON.stringify(c, null, 2) : "";
+  $<HTMLTextAreaElement>("insp").value = st.inspBase = st.inspSeen = c ? JSON.stringify(c, null, 2) : "";
+  st.inspFill++;
   changed();
 }
 

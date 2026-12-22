@@ -79,8 +79,10 @@ console.log("containment profile");
   check("the write denies name the account's home even when HOME is something else", child.status === 0 && fakeHome !== real && child.stdout.includes(`(subpath "${real}/Library/Google")`) && child.stdout.includes(`(subpath "${real}/Library/LaunchAgents")`) && !child.stdout.includes(fakeHome),
     { status: child.status, real, err: child.stderr.slice(0, 200) });
 }
+// --disable-renderer-backgrounding: Chrome gives a hidden tab's process a background priority. With the host full of background work such a tab was
+// observed to hear its event stream after 53 s, the shown tab after 2 s, so a row that watches a hidden tab timed out on the scheduler, not on the page
 const chrome = launchChrome(CHROME, profile, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "--use-mock-keychain", "--password-store=basic",
-  "--no-default-browser-check", "--disable-gpu", "--window-size=1440,900", "about:blank"]);
+  "--no-default-browser-check", "--disable-renderer-backgrounding", "--disable-gpu", "--window-size=1440,900", "about:blank"]);
 const exited = new Promise<void>((ok) => chrome.once("close", () => ok()));
 console.log(`chrome pid ${chrome.pid}`);
 let ws: WebSocket | undefined, sessionId = "", seq = 0;
@@ -221,7 +223,10 @@ try {
     window.__off = function (id) { var n = document.getElementById(id); return !!n && (n.disabled === true || n.getAttribute("aria-disabled") === "true"); };
     window.__set = function (el, v) { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
     var ES = window.EventSource; window.__es = [];
-    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); }); return e; };
+    window.EventSource = function (u, o) { var e = new ES(u, o); window.__es.push(e); window.__trace = window.__trace || []; ["open","error","state","job","proposal","chatmode","chat"].forEach(function (n) { e.addEventListener(n, function (m) { var x = ""; try { var d = JSON.parse(m.data); x = n === "state" ? d.revision : n === "job" ? d.kind + ":" + d.status : n === "proposal" ? "seq" + d.seq + ":" + (d.proposal ? d.proposal.id : "null") : n === "chatmode" ? "busy=" + d.busy + " seq" + d.seq : n === "chat" ? d.kind : ""; } catch (_) {} window.__trace.push([Math.round(performance.now()), "sse-" + n, x]); }); });
+      // while window.__heldStates is a list, the page's state events wait in it (calls to make later)
+      var add = e.addEventListener; e.addEventListener = function (n, f) { return add.call(e, n, n !== "state" ? f : function (m) { if (window.__heldStates) window.__heldStates.push(function () { f(m); }); else f(m); }); };
+      return e; };
     (function () { var f0 = window.fetch; window.__trace = window.__trace || []; window.__frameInflight = 0; window.__frameDone = [];
       window.fetch = function (u) { var s = String(u), k = s.indexOf("/api/"), lab = k >= 0 ? s.slice(k, k + 90) : "", t0 = Math.round(performance.now()), isFrame = lab.indexOf("/api/frame") === 0, r = f0.apply(this, arguments);
         if (lab.indexOf("/api/state") === 0 || lab.indexOf("/api/jobs") === 0 || lab.indexOf("/api/chat") === 0 || lab.indexOf("/api/render") === 0 || lab.indexOf("/api/ops") === 0 || isFrame) { window.__trace.push([t0, "fetch", lab]); if (isFrame) window.__frameInflight++;
@@ -546,6 +551,9 @@ try {
   await seekTo(2.5);
   // the playhead's edge is where the page puts the time; the "x.xx s" text is that time rounded
   check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.left]`));
+  // the release sends its request from a 0 ms timer: until that has run, nothing is in flight and an earlier row's picture of 2.5 s would end the wait
+  // below, so this seek's own request would be counted as the click's. A 0 ms timer set after the release runs after that one.
+  await js(`new Promise(function (ok) { setTimeout(ok, 0); })`);
   await untilPage("the seek picture answered and no request in flight", `window.__frameInflight === 0 && window.__frameDone.some(function (x) { return Math.abs(x - 2.5) < 6e-4; })`);
   // a click with no move between press and release asks for one picture, the exact one of where it landed: no light drag picture first
   await js(`(function(){ var f = window.fetch; window.__clickFrames = []; window.fetch = function (u) { if (String(u).indexOf("/api/frame?") === 0) window.__clickFrames.push(+new URL(String(u), location.href).searchParams.get("scale")); return f.apply(this, arguments); }; window.__unclick = function () { window.fetch = f; }; })()`);
@@ -1625,7 +1633,8 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await applyLatest(dir, [{ op: "add_clip", track: "keys", type: "color", color: "red", id: "kc", at: 0, duration: 2 }]);
     await untilPage("kc drawn", `${atRev(load().revision)} && !!${node("kc")}`);
     await js(`$("scroll").scrollLeft = 0; document.activeElement.blur(); window.__rb = []; window.__ft = []; (function(){ var f = window.fetch; window.fetch = function (u, o) {
-      if (String(u) === "/api/render") window.__rb.push(JSON.parse(o.body)); if (String(u).indexOf("/api/frame?") === 0) window.__ft.push(+new URL(String(u), location.href).searchParams.get("t")); return f.apply(this, arguments); }; })()`);
+      if (String(u) === "/api/render") window.__rb.push(JSON.parse(o.body)); if (String(u).indexOf("/api/frame?") === 0) window.__ft.push(+new URL(String(u), location.href).searchParams.get("t"));
+      if (window.__lightPicture && String(u).indexOf("/api/frame?") === 0 && String(u).indexOf("&light=1") > 0) return Promise.resolve(new Response(window.__lightPicture)); return f.apply(this, arguments); }; })()`);
     // the shortcut list: ? opens it over a keyboard-focused button (? is not a button's key), Escape closes it and gives the focus back
     await js(`$("tasksb").focus()`); // the Tab walk starts in the header, before the commands button
     check("Tab reaches the commands button in the header", await tabTo(`e.id === "cmdb"`), await js(`document.activeElement.id`));
@@ -1708,6 +1717,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await hit("k");
     check("  K stops it, and the next Play is at 1x", await untilPage("k stopped", stopped) && await js(`!$("vrate")`), await js(`[$("play").textContent, $("video").playbackRate]`));
     // J plays backwards from inside the range to its in mark: the playhead walks back, the viewer asks for the pictures on the way, then it stops at the mark
+    // The walk asks for its next picture once the last one is answered, so how many it asks for in its 0.8 s is the renderer's speed. Here its light requests
+    // are answered at once, with a picture drawn before it starts; the exact ones still go to the server.
+    await js(`fetch("/api/frame?t=1&scale=0.25&light=1").then(function (r) { if (!r.ok) throw new Error("no light picture: " + r.status); return r.blob(); }).then(function (b) { window.__lightPicture = b; })`);
     await js(`window.__ft = []`);
     await seekTo(1.8);
     // the click's own picture, asked on its release at the playhead's time (the request's t has 3 decimals): earlier requests may still be on their way
@@ -1723,7 +1735,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       { tJ, samples, rate: await js(`$("vrate") && $("vrate").textContent`) });
     check("  it stops at the in mark and shows that frame", await untilPage("j stopped", stopped, 4000) && Math.abs(await nowT() - A) < 1e-3 && await untilPage("frame at in", `$("vstat").textContent.indexOf("ms/frame") > 0`),
       { t: await nowT(), vstat: await js(`$("vstat").textContent`) });
-    const ft = await js(`window.__ft`) as number[];
+    const ft = await js(`window.__lightPicture = null; window.__ft`) as number[];
     check("  on the way the viewer asked for pictures going back in time, inside the range", ft.length >= 3 && ft.every((x) => x >= A - 1e-3 && x <= tJ + 1e-3) && ft[0] > ft[ft.length - 2], { ft, tJ, A });
     await hit("j");
     check("J at the in mark is refused with the reason, and nothing moves", await untilPage("j refused", `$("msg").textContent === ${off("aReverse", "offAtStart")}`) && await js(stopped) && Math.abs(await nowT() - A) < 1e-3,
@@ -1892,6 +1904,50 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await untilPage("redo listed", `${atRev(load().revision)} && document.querySelectorAll("#hredo > li").length === 2`);
     await js(`document.querySelectorAll("#hredo > li button.hr")[1].click()`);
     check("  and the redo list brings both back", await untilFile((tl) => ["p1", "p2"].every((l) => (tl.markers ?? []).some((m: any) => m.label === l))), load().markers);
+    { // Apply of a JSON draft: its answer and the server's state event come in either order (one is held until the page has handled the other), and the box ends the same
+      const track = load().tracks.filter((tr: any) => tr.kind !== "audio" && !tr.hidden && !tr.locked && !tr.magnetic).at(-1).id, box = () => js(`JSON.parse($("insp").value)`);
+      const draft = (part: object) => js(`$("insp").value = JSON.stringify(Object.assign(${JSON.stringify(part)}, JSON.parse($("insp").value), ${JSON.stringify(part)}), null, 2)`); // a new key goes first; the server puts it last
+      /** press Apply; the page handles `first`, then `between` runs, then the page gets the other one */
+      const applyIn = async (first: "state" | "answer", between: () => Promise<unknown> = async () => {}) => {
+        const rev = load().revision + 1, answered = `$("msg").textContent.indexOf(${JSON.stringify(t("applied", rev))}) === 0`;
+        await js(first === "answer" ? `window.__heldStates = []` : `(function () { var f = window.fetch; window.fetch = function (u) { var r = f.apply(this, arguments); if (String(u) !== "/api/ops") return r; window.fetch = f; return new Promise(function (go) { window.__answer = function () { go(r); }; }); }; })()`);
+        await click("#applyc");
+        const one = await untilPage(first + " handled", first === "answer" ? `${answered} && window.__heldStates.length > 0` : atRev(rev));
+        await between();
+        await js(first === "answer" ? `(function () { var l = window.__heldStates; window.__heldStates = null; l.forEach(function (f) { f(); }); })()` : `window.__answer()`);
+        return one && await untilPage("both handled", `${answered} && ${atRev(rev)}`);
+      };
+      await applyLatest(dir, [{ op: "add_clip", track, type: "text", text: "Order", at: 1, duration: 0.5, id: "ordj" }], { author: "agent-x" });
+      await untilPage("ordj seen", `${atRev(load().revision)} && !!${node("ordj")}`);
+      await clickClip("ordj");
+      await click("#itab-more");
+      await untilPage("ordj json", `JSON.parse($("insp").value).id === "ordj"`);
+      for (const [first, opacity] of [["state", 0.7], ["answer", 0.6]] as const) {
+        await draft({ text: "Mine, " + first });
+        await applyLatest(dir, [{ op: "update_clip", id: "ordj", set: { opacity } }], { author: "agent-x" });
+        const noted = await untilPage("ordj drift", `${atRev(load().revision)} && !!$("inspdrift")`), both = await applyIn(first), saved = clipIn(load(), "ordj");
+        check(`Apply of a draft over an agent's edit, the ${first} first: the note is gone and the box shows the clip as saved`,
+          noted && both && saved.text === "Mine, " + first && saved.opacity === opacity && await untilPage("box as saved", `!$("inspdrift") && $("insp").value === ${JSON.stringify(JSON.stringify(saved, null, 2))}`, 3000), { noted, both, saved, box: await box(), note: await js(`!!$("inspdrift")`) });
+        // typed on after the press: the draft stays, nobody else changed the clip so there is no note, and the next Apply sends what was typed
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+        const key = first === "state" ? "rotation" : "scale", typed = "Typed on, " + first;
+        await draft({ [key]: 2 });
+        const kept = await applyIn(first, () => draft({ text: typed })) && (await box()).text === typed && !(await js(`!!$("inspdrift")`)), seen = await box();
+        await click("#applyc");
+        check("  and a draft typed on after the press stays, without a note, and applies next", await untilFile((tl) => { const c = clipIn(tl, "ordj"); return c?.text === typed && c?.[key] === 2 && c?.opacity === opacity; }, 3000) && kept, { kept, seen, saved: clipIn(load(), "ordj") });
+        await untilPage("typed on applied", atRev(load().revision));
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+        // the same over an agent's edit: the box still lacks that edit, so the note stays until the person takes the latest
+        await draft({ text: "Mine again" });
+        await applyLatest(dir, [{ op: "update_clip", id: "ordj", set: { opacity: 0.3 } }], { author: "agent-x" });
+        await untilPage("ordj drift again", `${atRev(load().revision)} && !!$("inspdrift")`);
+        const again = await applyIn(first, () => draft({ text: typed })), held = await box(), note = await js(`!!$("inspdrift")`);
+        check("  typed on over an agent's edit the box does not show: the draft and the note stay", again && held.text === typed && held.opacity === opacity && note, { again, held, note });
+        await js(`document.querySelector("#inspdrift button")?.click()`);
+      }
+      await applyLatest(dir, [{ op: "remove_clip", id: "ordj" }], { author: "agent-x" });
+      await untilPage("ordj gone", atRev(load().revision));
+    }
     { // the History as the activity of everyone editing: an agent's edit beside a JSON draft, a removed clip, the comparison, the undo scope, the limit
       const authorsText = (pairs: [number, string][]) => pairs.map(([n, a]) => t("nBy", n, a)).join(", ");
       // on the top drawn track: the rows above left full-canvas colour clips over the text track at 1 s, and the comparison must show the clip
