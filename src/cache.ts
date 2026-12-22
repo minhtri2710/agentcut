@@ -108,7 +108,7 @@ export function cacheInfo(p: Project, referenced: Referenced) {
     user: { media: sizeOf(join(p.root, "media")), renders: sizeOf(join(p.root, "renders")), fonts: sizeOf(join(p.root, "fonts")), history: sizeOf(join(p.root, ".agentcut", "history")) },
     /** the user cache every project shares: proxies are removable (cache prune area=proxies), downloads and the HDR LUTs are not removed by AgentCut;
      *  helper_runs: the vision helper's run dirs a gone process left (cache prune, prepare and render remove them) */
-    shared: { dir: uc, proxies: { ...proxyInfo(), removable: true }, luts: { ...sizeOf(join(uc, "luts")), removable: false },
+    shared: { dir: uc, proxies: proxyInfo(), luts: { ...sizeOf(join(uc, "luts")), removable: false },
       models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: { ...sizeOf(join(uc, "vision")), removable: false },
       helper_runs: { dir: helperRuns(), dirs: runs.length, ...sum(runs.flatMap(files).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 }))), removable: true } },
   };

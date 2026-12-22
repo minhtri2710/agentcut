@@ -215,7 +215,7 @@ export const sleepSync = (ms: number) => { Atomics.wait(SLEEP, 0, 0, ms); };
  *  cleanup delete files elsewhere. */
 export function plainArea(base: string, dir: string): string | null {
   let real = "";
-  try { real = realpathSync(dir); } catch (e: any) { if (e.code === "ENOENT") return null; if (e.code !== "ELOOP") throw e; }
+  try { real = realpathSync(dir); } catch (e: any) { if (e.code === "ENOENT") { if (!lexists(dir)) return null; } else if (e.code !== "ELOOP") throw e; } // there but unresolved: a dangling link
   const rel = relative(base, dir);
   if (real !== join(realpathSync(base), rel))
     throw new EditError(`${rel} is not a plain directory inside ${base} (symlink?)`, "unsafe_cache_dir", `AgentCut never deletes through symlinks: replace ${rel} with a real directory`);

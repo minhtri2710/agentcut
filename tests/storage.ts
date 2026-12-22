@@ -4,8 +4,8 @@
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, delimiter, join, resolve } from "node:path";
 import { fakePath, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
 
@@ -162,6 +162,33 @@ x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, mat
   const linked: any = (() => { try { return api.cache.prune(P, { area: "proxies" }); } catch (e) { return e; } })();
   process.env.AGENTCUT_CACHE = was;
   check("  a proxies folder that is a link is refused (unsafe_cache_dir): nothing where it points is removed", linked?.code === "unsafe_cache_dir" && existsSync(victim), { linked: linked?.code ?? linked, victim: existsSync(victim) });
+  process.env.AGENTCUT_CACHE = SC;
+  const linkedInfo: any = (() => { try { return api.cache.info(P).shared.proxies; } catch (e: any) { return { threw: e?.code ?? String(e) }; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  cache info with a linked proxies folder answers, and names the area as refused (not removable)",
+    !linkedInfo.threw && linkedInfo.refused?.code === "unsafe_cache_dir" && linkedInfo.removable === false, linkedInfo);
+  const before = count();
+  const said = await new Promise<string>((ok) => { let err = ""; const c = spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))});
+x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v2", hw: () => Promise.resolve(false) }); await x.proxyBuilding();`],
+    { env: { ...process.env, AGENTCUT_CACHE: SC, PATH: ffDir + delimiter + process.env.PATH }, stdio: ["ignore", "ignore", "pipe"] }); c.stderr!.on("data", (d) => { err += d; }); c.once("exit", () => ok(err)); });
+  check("  a proxy build with a linked proxies folder makes none and says why on stderr; nothing where it points changes",
+    count() === before && /proxies/.test(said) && /unsafe_cache_dir|link/.test(said) && readdirSync(elsewhere).join() === basename(victim), { said, runs: count() - before, there: readdirSync(elsewhere) });
+  rmSync(join(SC, "proxies")); symlinkSync(join(tmp, "unplugged"), join(SC, "proxies"), "junction");
+  process.env.AGENTCUT_CACHE = SC;
+  const dangling: any = (() => { try { return api.cache.info(P).shared.proxies; } catch (e: any) { return { threw: e?.code ?? String(e) }; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  a link to a folder that is not there (a disk unplugged) is refused the same way, not taken for no folder", dangling.refused?.code === "unsafe_cache_dir" && dangling.removable === false, dangling);
+  // a build left to a live process ends at once: it must not leave this process thinking it still builds
+  const QC = join(tmp, "uc-busy"), other = join(tmp, "big2.mp4");
+  mkdirSync(QC, { mode: 0o700 }); writeFileSync(other, Buffer.alloc(12000));
+  await new Promise((ok) => spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))}), fs = await import("node:fs");
+const ask = async (path) => { x.proxyFor({ path, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v", hw: () => Promise.resolve(false) }); await x.proxyBuilding(); };
+const dir = ${JSON.stringify(join(QC, "proxies"))}; await ask(${JSON.stringify(source)});
+const [a] = fs.readdirSync(dir); fs.rmSync(dir + "/" + a); fs.writeFileSync(dir + "/" + a + ".lock", "${process.pid}");
+await ask(${JSON.stringify(source)}); await ask(${JSON.stringify(other)});`],
+    { env: { ...process.env, AGENTCUT_CACHE: QC, PATH: ffDir + delimiter + process.env.PATH }, stdio: "inherit" }).once("exit", ok));
+  const left = readdirSync(join(QC, "proxies"));
+  check("  a proxy another live process builds is left to it, and this process still builds the next source's", left.filter((n) => n.endsWith(".mp4")).length === 1 && left.filter((n) => n.endsWith(".lock")).length === 1, left);
 }
 
 { // the vision helper's run dirs of processes that are gone (SIGKILL skips their cleanup): counted, and removed by the next cleanup

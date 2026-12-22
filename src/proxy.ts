@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { stampOf } from "./file-stamp.ts";
 import { heldFiles, holdFile, releaseFile } from "./holds.ts";
+import { EditError } from "./model.ts";
+import { notice } from "./notice.ts";
 import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
@@ -37,7 +39,7 @@ export function proxySize(w: number, h: number): [number, number] {
   return [even(w * k), even(h * k)];
 }
 
-let building: { file: string; stop: () => void; done: Promise<void> } | null = null;
+let building: { file: string; stop: () => void; done: Promise<void> } | null = null, refusedSaid = false;
 const failed = new Set<string>(); // a build that failed is not tried again by this process (the source may not decode: the read of the source says why)
 
 /** The ready proxy of the source (its file, used again now), else null: then one is built in the background when none is building.
@@ -46,6 +48,13 @@ export function proxyFor(s: ProxySource): string | null {
   if (!(maxBytes() > 0) || !(s.seconds! > 0 && s.seconds! <= PROXY_MAX_SECONDS)) return null;
   const st = statSync(s.path, { bigint: true, throwIfNoEntry: false });
   if (!st?.isFile()) return null;
+  try { proxyRoot(); refusedSaid = false; }
+  catch (e) {
+    if (!(e instanceof EditError)) return null;
+    if (!refusedSaid) notice(`agentcut: reading the source without a proxy: ${e.message} (${e.code}); ${e.hint ?? ""}`);
+    refusedSaid = true;
+    return null;
+  }
   const file = join(proxyDir(), `${createHash("sha1").update(JSON.stringify([s.path, stampOf(st), s.version, s.matrix, ENCODE, PROXY_LONG_SIDE, ...(s.conversion ? [s.conversion] : [])])).digest("hex")}.mp4`);
   if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
     try { const now = new Date(); utimesSync(file, now, now); } catch { /* the cap may count it older: no harm */ }
@@ -78,7 +87,7 @@ const unlockBuild = (file: string) => { if (lockPid(lockOf(file)) === process.pi
 function build(s: ProxySource, file: string) {
   let stopped = false, kill = () => {}, locked = false;
   const stop = () => { stopped = true; kill(); };
-  const done = (async () => {
+  const done = Promise.resolve().then(async () => { // from the next tick: one that ends before its first await clears `building` after it is set below, not before
     try {
       mkdirSync(proxyDir(), { recursive: true, mode: 0o700 });
       sweepParts();
@@ -98,7 +107,7 @@ function build(s: ProxySource, file: string) {
     } catch { failed.add(file); return; }
     finally { if (locked) unlockBuild(file); building = null; }
     try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
-  })();
+  });
   building = { file, stop, done };
 }
 
@@ -151,10 +160,14 @@ function cap(keep: string) {
 }
 
 const mbOf = (n: number) => +(n / (1 << 20)).toFixed(2);
-/** The proxies' count, size and budget (cache.ts cacheInfo). */
+/** The proxies' count, size and budget, and whether a cleanup may remove them (cache.ts cacheInfo). A linked proxies folder is not scanned and is
+ *  reported refused (no proxy is made or removed there) rather than failing the whole info. */
 export function proxyInfo() {
-  const all = proxies(proxyRoot() ?? proxyDir());
-  return { dir: proxyDir(), files: all.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0)), max_mb: maxMb(), oldest_days: all.length ? +((Date.now() - all[0].st.mtimeMs) / 864e5).toFixed(2) : null };
+  let root: string | null = null, refused;
+  try { root = proxyRoot(); } catch (e) { if (!(e instanceof EditError)) throw e; refused = e.toJSON(); }
+  const all = root ? proxies(root) : [];
+  return { dir: proxyDir(), files: all.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0)), max_mb: maxMb(), oldest_days: all.length ? +((Date.now() - all[0].st.mtimeMs) / 864e5).toFixed(2) : null,
+    removable: !refused, ...(refused ? { refused } : {}) };
 }
 
 /** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. One another
