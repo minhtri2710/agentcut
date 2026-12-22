@@ -176,6 +176,11 @@ x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, mat
   rmSync(mine, { recursive: true }); rmSync(other, { recursive: true });
 }
 
+{ // storage is told what the timeline uses: it does not replay vision ops or read prepare's state to find out
+  const deps = new Bun.Transpiler({ loader: "ts" }).scan(readFileSync(resolve(import.meta.dir, "../src/cache.ts"), "utf8")).imports.map((i) => i.path);
+  check("cache.ts imports neither prepare.ts nor ops-vision.ts (the referenced files are passed in)", !deps.includes("./prepare.ts") && !deps.includes("./ops-vision.ts"), deps);
+}
+
 // ---------------------------------------------------------------- changed and missing files
 console.log("changed and missing files");
 await api.prepare(P);
