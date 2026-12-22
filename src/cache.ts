@@ -21,6 +21,8 @@ import { cacheDir, helperRuns, runPid } from "./vision.ts";
 const MB = 1 << 20;
 const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
 type Area = "cache" | "previews";
+/** A project whose generated files (cache and previews) pass this is pointed out in cache info. A notice only: nothing is removed because of it. */
+const LARGE_PROJECT_GB = 5, GB = 1 << 30;
 export const PRUNE_AREAS = ["cache", "previews", "proxies", "shared"] as const;
 /** real: the file's real path (its area's real root + its path below it: areas are never reached through a link), as holds.ts lists held files */
 interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; again?: string; referenced: boolean; stale: boolean }
@@ -125,9 +127,10 @@ export function cacheInfo(p: Project, referenced: Referenced) {
   // render scratch dirs: not pruned by size or age (a render may be using them); `cache prune` and each render or prepare remove those of a process that is gone (sweepStale), so they are counted apart from `total`
   const tmpDir = scratchRoot(p.root), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
   const hold = heldFiles(), reclaim = es.filter((e) => !e.referenced && !hold.has(e.real));
-  const uc = userCache(), runs = deadRuns();
+  const uc = userCache(), runs = deadRuns(), made = es.reduce((n, e) => n + e.bytes, 0), gb = (mb: number) => (mb / 1024).toFixed(1);
   return {
     project: p.root, total: sum(es), reclaimable: sum(reclaim),
+    ...(made > LARGE_PROJECT_GB * GB ? { warnings: [`this project's generated files (cache and previews) take ${gb(made / MB)} GB, more than ${LARGE_PROJECT_GB} GB: 'agentcut cache prune' (MCP: cache action=prune) frees ${gb(sum(reclaim).mb)} GB now; with --max-mb N (max_mb) it also takes files the timeline still uses`] } : {}),
     cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) },
     /** the person's files: counted, never removed by a cleanup */
     user: { media: sizeOf(join(p.root, "media")), renders: sizeOf(join(p.root, "renders")), fonts: sizeOf(join(p.root, "fonts")), history: sizeOf(join(p.root, ".agentcut", "history")) },

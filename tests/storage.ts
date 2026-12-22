@@ -376,6 +376,96 @@ console.log(fs.readFileSync(file, "utf8") === lutText("hlg+2020"), heldFiles().h
   }
 }
 
+console.log("a large project is pointed out");
+{
+  const L = join(tmp, "large"), GB = 1 << 30;
+  api.create(L, { width: 320, height: 180, fps: 24 });
+  /** a file of `bytes` that takes no room on the disk (NTFS: only once it is marked sparse) */
+  const sparse = (f: string, bytes: number) => {
+    mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, "");
+    if (process.platform === "win32") { const r = spawnSync("fsutil", ["sparse", "setflag", f], { encoding: "utf8" }); if (r.status !== 0) throw new Error(`fsutil: ${r.stdout}${r.stderr}`); }
+    truncateSync(f, bytes);
+  };
+  const a = join(L, ".agentcut", "cache", "matte-0123456789abcdef0123.mov"), b = join(L, "previews", "big.jpg");
+  sparse(a, 4 * GB); sparse(b, GB);
+  const at: any = api.cache.info(L);
+  sparse(b, GB + 1);
+  const over: any = api.cache.info(L), kept = existsSync(a) && existsSync(b);
+  check("cache info has no warning at 5 GB of generated files, cache and previews together", at.total.mb === 5120 && at.warnings === undefined, at.warnings);
+  check("  one byte more: one warning that names the size and the command that frees space; nothing is removed", over.warnings?.length === 1 && /5\.0 GB/.test(over.warnings[0]) && /agentcut cache prune/.test(over.warnings[0]) && kept, over.warnings);
+  api.cache.prune(L);
+  check("  after that command it is gone", (api.cache.info(L) as any).warnings === undefined && !existsSync(a) && !existsSync(b));
+}
+
+{ // one build of a proxy at a time across processes, and no cleanup through a linked proxies folder
+  const LC = join(tmp, "uc-lock"), ffDir = join(tmp, "fake-ff"), runs = join(tmp, "ff.runs"), source = join(tmp, "big.mp4");
+  mkdirSync(LC, { mode: 0o700 }); mkdirSync(ffDir); writeFileSync(source, Buffer.alloc(10000));
+  writeFake(fakePath(join(ffDir, "ffmpeg")), `const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(runs)}, "run\\n");
+await new Promise((r) => setTimeout(r, 1500)); fs.writeFileSync(process.argv.at(-1), "proxy");`);
+  const build = () => new Promise<number | null>((ok) => spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))});
+x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v", hw: () => Promise.resolve(false) }); await x.proxyBuilding();`],
+    { env: { ...process.env, AGENTCUT_CACHE: LC, PATH: ffDir + delimiter + process.env.PATH }, stdio: "inherit" }).once("exit", ok));
+  const count = () => (existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0);
+  await Promise.all([build(), build()]);
+  const built = readdirSync(join(LC, "proxies"));
+  check("proxies: two processes asking for the proxy of one source at once build it once", count() === 1 && built.length === 1 && /^[0-9a-f]{40}\.mp4$/.test(built[0]), { runs: count(), built });
+  rmSync(join(LC, "proxies", built[0])); writeFileSync(join(LC, "proxies", built[0] + ".lock"), "999999"); // the build lock of a process that was killed
+  await build();
+  check("  the build lock of a process that is gone is taken over: the next read builds it", count() === 2 && existsSync(join(LC, "proxies", built[0])) && !existsSync(join(LC, "proxies", built[0] + ".lock")), { runs: count(), now: readdirSync(join(LC, "proxies")) });
+  const SC = join(tmp, "uc-link"), elsewhere = join(tmp, "elsewhere"), victim = join(elsewhere, "a".repeat(40) + ".mp4");
+  mkdirSync(SC, { mode: 0o700 }); mkdirSync(elsewhere); writeFileSync(victim, "not AgentCut's"); symlinkSync(elsewhere, join(SC, "proxies"), "junction");
+  const was = process.env.AGENTCUT_CACHE;
+  process.env.AGENTCUT_CACHE = SC;
+  const linked: any = (() => { try { return api.cache.prune(P, { area: "proxies" }); } catch (e) { return e; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  a proxies folder that is a link is refused (unsafe_cache_dir): nothing where it points is removed", linked?.code === "unsafe_cache_dir" && existsSync(victim), { linked: linked?.code ?? linked, victim: existsSync(victim) });
+  process.env.AGENTCUT_CACHE = SC;
+  const linkedInfo: any = (() => { try { return api.cache.info(P).shared.proxies; } catch (e: any) { return { threw: e?.code ?? String(e) }; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  cache info with a linked proxies folder answers, and names the area as refused (not removable)",
+    !linkedInfo.threw && linkedInfo.refused?.code === "unsafe_cache_dir" && linkedInfo.removable === false, linkedInfo);
+  const before = count();
+  const said = await new Promise<string>((ok) => { let err = ""; const c = spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))});
+x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v2", hw: () => Promise.resolve(false) }); await x.proxyBuilding();`],
+    { env: { ...process.env, AGENTCUT_CACHE: SC, PATH: ffDir + delimiter + process.env.PATH }, stdio: ["ignore", "ignore", "pipe"] }); c.stderr!.on("data", (d) => { err += d; }); c.once("exit", () => ok(err)); });
+  check("  a proxy build with a linked proxies folder makes none and says why on stderr; nothing where it points changes",
+    count() === before && /proxies/.test(said) && /unsafe_cache_dir|link/.test(said) && readdirSync(elsewhere).join() === basename(victim), { said, runs: count() - before, there: readdirSync(elsewhere) });
+  rmSync(join(SC, "proxies")); symlinkSync(join(tmp, "unplugged"), join(SC, "proxies"), "junction");
+  process.env.AGENTCUT_CACHE = SC;
+  const dangling: any = (() => { try { return api.cache.info(P).shared.proxies; } catch (e: any) { return { threw: e?.code ?? String(e) }; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  a link to a folder that is not there (a disk unplugged) is refused the same way, not taken for no folder", dangling.refused?.code === "unsafe_cache_dir" && dangling.removable === false, dangling);
+  // a build left to a live process ends at once: it must not leave this process thinking it still builds
+  const QC = join(tmp, "uc-busy"), other = join(tmp, "big2.mp4");
+  mkdirSync(QC, { mode: 0o700 }); writeFileSync(other, Buffer.alloc(12000));
+  await new Promise((ok) => spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))}), fs = await import("node:fs");
+const ask = async (path) => { x.proxyFor({ path, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v", hw: () => Promise.resolve(false) }); await x.proxyBuilding(); };
+const dir = ${JSON.stringify(join(QC, "proxies"))}; await ask(${JSON.stringify(source)});
+const [a] = fs.readdirSync(dir); fs.rmSync(dir + "/" + a); fs.writeFileSync(dir + "/" + a + ".lock", "${process.pid}");
+await ask(${JSON.stringify(source)}); await ask(${JSON.stringify(other)});`],
+    { env: { ...process.env, AGENTCUT_CACHE: QC, PATH: ffDir + delimiter + process.env.PATH }, stdio: "inherit" }).once("exit", ok));
+  const left = readdirSync(join(QC, "proxies"));
+  check("  a proxy another live process builds is left to it, and this process still builds the next source's", left.filter((n) => n.endsWith(".mp4")).length === 1 && left.filter((n) => n.endsWith(".lock")).length === 1, left);
+}
+
+{ // the vision helper's run dirs of processes that are gone (SIGKILL skips their cleanup): counted, and removed by the next cleanup
+  const runs = join(UC, "helper-runs"), dead = join(runs, "vision-999999-AbCdEf"), mine = join(runs, `vision-${process.pid}-GhIjKl`), other = join(runs, "notes");
+  for (const d of [dead, mine, other]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dead, "helper.py"), "x".repeat(500));
+  const seen: any = api.cache.info(P).shared.helper_runs;
+  api.cache.prune(P, { dryRun: true });
+  const keptByDry = existsSync(dead), pr: any = api.cache.prune(P, {});
+  check("helper run dirs a gone process left are counted in cache info, kept by a dry run, and removed by a cleanup; a live process's and other names stay",
+    seen?.dirs === 1 && seen?.files === 1 && keptByDry && pr.swept.files >= 1 && !existsSync(dead) && existsSync(mine) && existsSync(other), { seen, keptByDry, swept: pr.swept, dead: existsSync(dead), mine: existsSync(mine), other: existsSync(other) });
+  rmSync(mine, { recursive: true }); rmSync(other, { recursive: true });
+}
+
+{ // storage is told what the timeline uses: it does not replay vision ops or read prepare's state to find out
+  const deps = new Bun.Transpiler({ loader: "ts" }).scan(readFileSync(resolve(import.meta.dir, "../src/cache.ts"), "utf8")).imports.map((i) => i.path);
+  check("cache.ts imports neither prepare.ts nor ops-vision.ts (the referenced files are passed in)", !deps.includes("./prepare.ts") && !deps.includes("./ops-vision.ts"), deps);
+}
+
+// ---------------------------------------------------------------- changed and missing files
 console.log("changed and missing files");
 await api.prepare(P);
 const mOld = readdirSync(cache).find((n) => n.startsWith("matte-"))!;
