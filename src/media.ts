@@ -928,10 +928,13 @@ export class FrameSource {
   /** Stops the decoder for good: a read still in flight (a sibling layer's, when another failed) starts no new one, it fails. Resolves once every decoder this source started
    *  has exited (also those a seek or an earlier close stopped): until then one may hold the source open, and Windows refuses to delete an open file. */
   close(): Promise<void> {
-    if (this.proxy && !this.closed) releaseProxy(this.proxy); // once: a second close holds nothing more
-    if (this.held && !this.closed) releaseFile(this.held);
+    const proxy = this.closed ? null : this.proxy, held = this.closed ? null : this.held; // once: a second close holds nothing more
     this.closed = true;
     this.stop();
-    return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {});
+    // the holds outlive the decoders: until every one has exited it may have the file open, so cache cleanup must still leave it
+    return Promise.all([...this.running].map((q) => new Promise<void>((ok) => { q.once("exit", () => ok()); q.once("error", () => ok()); }))).then(() => {
+      if (proxy) releaseProxy(proxy);
+      if (held) releaseFile(held);
+    });
   }
 }

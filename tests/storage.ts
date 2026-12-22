@@ -94,7 +94,18 @@ check("a dry run lists what would go (stale first) and removes nothing", prev.dr
 const frames0 = await Promise.all([0.5, 2.5].map(async (t) => (await api.frameImage(P, t, { format: "png", reuse: true })).data as Buffer));
 const heldRun: any = api.cache.prune(P, { maxMb: 0 });
 check("a cleanup leaves the matte a cached picture reader holds (and says so)", existsSync(join(cache, matte)) && heldRun.held.includes(rel(P, join(cache, matte))), heldRun);
-await closeFrameCache(P);
+{ // a reader's hold lasts until its decoder has exited: a cleanup in between would delete a file ffmpeg still has open (Windows refuses that)
+  const { FrameSource, MATTE_FACTS } = await import("../src/media.ts");
+  const { heldFiles } = await import("../src/holds.ts");
+  const { realpathSync } = await import("node:fs");
+  const mf = join(cache, matte), real = realpathSync(mf);
+  await closeFrameCache(P); // the frame cache's own reader of the matte lets go first
+  const src: any = new FrameSource({ path: mf, kind: "video", srcW: 320, srcH: 180, rate: 24, fit: "fill", box: [320, 180], facts: MATTE_FACTS, srcDuration: 3 });
+  await src.readAt(0.5);
+  const closing = src.close(), whileRunning = heldFiles().has(real);
+  await closing;
+  check("a reader that is closing holds its matte until its ffmpeg has exited, then lets go", whileRunning && !heldFiles().has(real), { whileRunning, after: heldFiles().has(real) });
+}
 const all: any = api.cache.prune(P, { maxMb: 0 });
 check("  once the reader is closed it goes too; user data stays: media, exports, fonts, history, project.json", !existsSync(join(cache, matte)) && all.removed_referenced >= 1
   && readdirSync(join(P, "media")).length === 2 && existsSync(join(P, "renders", "cut.mp4")) && existsSync(join(P, "fonts", "Mine.ttf")) && api.cache.info(P).user.history.files === info.user.history.files, all);
