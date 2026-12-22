@@ -199,6 +199,10 @@ export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
 export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
 export const readResult = (d: Derived): { samples: Sample[] } => JSON.parse(readFileSync(d.file, "utf8"));
 
+/** The run dirs' folder, as named (helperRoot checks it before a run); a run dir is `vision-<pid>-<mkdtemp suffix>` (runPid: its pid, null for any other name). */
+export const helperRuns = () => join(userCache(), "helper-runs");
+export const runPid = (name: string) => { const m = /^vision-(\d+)-[A-Za-z0-9]{6}$/.exec(name); return m ? Number(m[1]) : null; };
+
 /** `<user cache>/helper-runs`, where every run dir lives. Resolved to a canonical absolute path, then checked before anything is written:
  *  every directory from there up to the filesystem root (the home dir is no stopping point: the parent search goes above it) must be a real directory
  *  owned by this user or root and not group- or world-writable (the sticky bit does not matter: it stops deletion, not creating entries;
@@ -267,7 +271,7 @@ export function visionEngine() {
 }
 
 /** Runs the helper (`root` = helperRoot()) from a fresh private (0700) run dir `helper-runs/vision-<pid>-xxxxxx`, removed afterwards even on failure or abort
- *  (best effort: a cleanup error never replaces the result; a SIGKILL leaves the dir behind). The dir is also the spawn's cwd, and uv gets
+ *  (best effort: a cleanup error never replaces the result; a SIGKILL leaves the dir behind, which cache.ts sweepStale removes once its pid is gone). The dir is also the spawn's cwd, and uv gets
  *  --no-config; with every ancestor of the dir owned by this user or root and closed to others, no other folder chooses uv's settings. */
 async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
   const uv = uvCommand();

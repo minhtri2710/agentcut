@@ -17,7 +17,7 @@ import { proxyInfo, pruneProxies } from "./proxy.ts";
 import { alive } from "./reaper.ts";
 import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
-import { cacheDir, outputFiles } from "./vision.ts";
+import { cacheDir, helperRuns, outputFiles, runPid } from "./vision.ts";
 
 const MB = 1 << 20;
 const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
@@ -107,15 +107,17 @@ export function cacheInfo(p: Project) {
   // render scratch dirs: not pruned by size or age (a render may be using them); `cache prune` and each render or prepare remove those of a process that is gone (sweepStale), so they are counted apart from `total`
   const tmpDir = scratchRoot(p.root), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
   const hold = heldFiles(), reclaim = es.filter((e) => !e.referenced && !hold.has(e.real));
-  const uc = userCache();
+  const uc = userCache(), runs = deadRuns();
   return {
     project: p.root, total: sum(es), reclaimable: sum(reclaim),
     cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) },
     /** the person's files: counted, never removed by a cleanup */
     user: { media: sizeOf(join(p.root, "media")), renders: sizeOf(join(p.root, "renders")), fonts: sizeOf(join(p.root, "fonts")), history: sizeOf(join(p.root, ".agentcut", "history")) },
-    /** the user cache every project shares: proxies are removable (cache prune area=proxies), downloads and the HDR LUTs are not removed by AgentCut */
+    /** the user cache every project shares: proxies are removable (cache prune area=proxies), downloads and the HDR LUTs are not removed by AgentCut;
+     *  helper_runs: the vision helper's run dirs a gone process left (cache prune, prepare and render remove them) */
     shared: { dir: uc, proxies: { ...proxyInfo(), removable: true }, luts: { ...sizeOf(join(uc, "luts")), removable: false },
-      models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: { ...sizeOf(join(uc, "vision")), removable: false } },
+      models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: { ...sizeOf(join(uc, "vision")), removable: false },
+      helper_runs: { dir: helperRuns(), dirs: runs.length, ...sum(runs.flatMap(files).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 }))), removable: true } },
   };
 }
 
@@ -130,10 +132,17 @@ function parseAge(v: string | number): number {
 const contained = (e: Pick<Entry, "root" | "path">) => insideArea(e.root, e.path);
 
 
+/** The vision helper's run dirs (`vision-<pid>-xxxxxx` in <user cache>/helper-runs) whose process is gone: a run removes its own, a SIGKILL leaves it. */
+function deadRuns() {
+  let ents;
+  try { ents = readdirSync(helperRuns(), { withFileTypes: true }); } catch { return []; }
+  return ents.filter((d) => { const pid = runPid(d.name); return d.isDirectory() && pid !== null && !alive(pid); }).map((d) => join(helperRuns(), d.name));
+}
+
 /** Remove what a dead process left behind (SIGKILL, crash, power loss; catchable stops clean up after themselves), run at the
- *  start of prepare, of render and of cache prune. Deletes only (a) `.part-<pid>-` files in the project cache dir and (b) `render-<pid>-xxxxxx` and `upload-<pid>-xxxxxx`
- *  directories in <project>/.agentcut/tmp, only when `alive(pid)` is false (ESRCH only). Every target is a direct child of a
- *  directory that realpath-resolves to where it claims to be under the project (symlinked areas are skipped, never followed),
+ *  start of prepare, of render and of cache prune. Deletes only (a) `.part-<pid>-` files in the project cache dir, (b) `render-<pid>-xxxxxx` and `upload-<pid>-xxxxxx`
+ *  directories in <project>/.agentcut/tmp and (c) `vision-<pid>-xxxxxx` run dirs in <user cache>/helper-runs, only when `alive(pid)` is false (ESRCH only). Every target is a direct child of a
+ *  directory that realpath-resolves to where it claims to be under the project or the user cache (symlinked areas are skipped, never followed),
  *  is re-checked with `contained` right before the delete, and is never a symlink. A pid that was reused by an unrelated live
  *  process looks alive and keeps its file: the safe direction. Names carry no host, so a project shared over a network
  *  filesystem by several machines is out of scope. */
@@ -161,6 +170,8 @@ export function sweepStale(p: Project) {
     const pid = scratchPid(d.name);
     if (d.isDirectory() && pid !== null && !alive(pid)) rm({ root: tmpRoot, path: join(tmp, d.name) }, true);
   }
+  const runsRoot = soft(() => plainArea(userCache(), helperRuns()), null);
+  if (runsRoot) for (const d of deadRuns()) rm({ root: runsRoot, path: d }, true);
   return sum(swept);
 }
 

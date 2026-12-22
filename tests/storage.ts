@@ -164,6 +164,18 @@ x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, mat
   check("  a proxies folder that is a link is refused (unsafe_cache_dir): nothing where it points is removed", linked?.code === "unsafe_cache_dir" && existsSync(victim), { linked: linked?.code ?? linked, victim: existsSync(victim) });
 }
 
+{ // the vision helper's run dirs of processes that are gone (SIGKILL skips their cleanup): counted, and removed by the next cleanup
+  const runs = join(UC, "helper-runs"), dead = join(runs, "vision-999999-AbCdEf"), mine = join(runs, `vision-${process.pid}-GhIjKl`), other = join(runs, "notes");
+  for (const d of [dead, mine, other]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dead, "helper.py"), "x".repeat(500));
+  const seen: any = api.cache.info(P).shared.helper_runs;
+  api.cache.prune(P, { dryRun: true });
+  const keptByDry = existsSync(dead), pr: any = api.cache.prune(P, {});
+  check("helper run dirs a gone process left are counted in cache info, kept by a dry run, and removed by a cleanup; a live process's and other names stay",
+    seen?.dirs === 1 && seen?.files === 1 && keptByDry && pr.swept.files >= 1 && !existsSync(dead) && existsSync(mine) && existsSync(other), { seen, keptByDry, swept: pr.swept, dead: existsSync(dead), mine: existsSync(mine), other: existsSync(other) });
+  rmSync(mine, { recursive: true }); rmSync(other, { recursive: true });
+}
+
 // ---------------------------------------------------------------- changed and missing files
 console.log("changed and missing files");
 await api.prepare(P);
