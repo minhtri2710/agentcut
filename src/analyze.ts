@@ -1,14 +1,13 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
 import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
-import { commit, createFile, removeTemp, tmpSibling } from "./safe-write.ts";
+import { commit, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
 import type { Project } from "./project.ts";
 import { has, run } from "./proc.ts";
 import { httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
@@ -313,7 +312,7 @@ export async function tts(text: string | undefined, outPath: string, voice?: str
   (await needFfmpeg());
   const part = tmpSibling(outPath, base);
   const { provider, voice: v } = pickProvider(voice);
-  const tmp = mkdtempSync(join(tmpdir(), "agentcut-tts-"));
+  const tmp = osTemp("tts");
   const sentences: { text: string; start: number; end: number }[] = [];
   try {
     const parts = splitSentences(text);
@@ -528,7 +527,7 @@ export async function transcribe(path: string, language?: string, model?: string
   if (asr.kind === "bad_model") throw new EditError(`whisper model not found: ${asr.model}`, "not_found", asrHint(asr));
   if (asr.kind === "no_model" || asr.kind === "none") throw new EditError(asr.kind === "none" ? "transcription needs whisper" : `${asr.cli} found, but no model is set`, "missing_dependency", `${asrHint(asr)}; or give add_captions words or srt`);
   const from = range?.[0] ?? 0, to = range ? (range[1] ?? (length > 0 ? length : undefined)) : undefined; // an open end is the media's end
-  const tmp = mkdtempSync(join(tmpdir(), "agentcut-asr-"));
+  const tmp = osTemp("asr");
   try {
     const raw = join(tmp, "raw.wav"), wav = join(tmp, "a.wav"); // python whisper names its output after the wav it is given
     const ss = seekArgs(from, info.kind === "video" ? info : undefined, info.fps);
@@ -656,7 +655,7 @@ function savedWords(p: Project, r: Extract<Request, { kind: "transcribe" }>) {
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   const key = keyOf(r);
   if (p.analyses.has(key)) throw new Error(`internal: the ${r.kind} analysis was requested again after it ran`);
-  const tmp = r.kind === "tts" ? mkdtempSync(join(tmpdir(), "agentcut-vo-")) : undefined;
+  const tmp = r.kind === "tts" ? osTemp("vo") : undefined;
   try {
     const value = r.kind === "transcribe" ? savedWords(p, r) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))

@@ -8,7 +8,7 @@
 // link, so a volume without hard links is refused with "unsupported_fs".
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -152,10 +152,24 @@ const SCRATCH_NAME = new RegExp(`^(?:${SCRATCH_KINDS.join("|")})-(\\d+)-[A-Za-z0
 /** The pid in a name scratchDir made, or null for any other name. */
 export const scratchPid = (name: string) => { const m = SCRATCH_NAME.exec(name); return m ? Number(m[1]) : null; };
 
+/** A new temp folder of `kind` in the OS tmpdir, `agentcut-<kind>-<pid>-<mkdtemp suffix>` (its owner removes it when done). A SIGKILL skips that, so
+ *  the folders of `kind` whose process is gone are removed first: direct child folders of tmpdir with exactly that name whose pid is not `alive`
+ *  (names without a pid, from before, cannot be attributed and stay for the OS). Housekeeping: a sweep error never fails the caller. */
+export function osTemp(kind: "libref" | "audio" | "vo" | "tts" | "asr") {
+  const base = tmpdir(), re = new RegExp(`^agentcut-${kind}-(\\d+)-[A-Za-z0-9]{6}$`);
+  try {
+    for (const d of readdirSync(base, { withFileTypes: true })) {
+      const m = re.exec(d.name);
+      if (d.isDirectory() && m && !alive(Number(m[1]))) rmSync(join(base, d.name), { recursive: true, force: true });
+    }
+  } catch { /* unreadable or busy: the next one sweeps */ }
+  return mkdtempSync(join(base, `agentcut-${kind}-${process.pid}-`));
+}
+
 /** Remove a temp file or folder of an operation that is ending (its `finally`), best effort: it never throws, so it cannot replace the
  *  operation's result or its own error. Windows keeps a file busy (EBUSY, EPERM) for a moment after the process that wrote it exited;
  *  that is retried for about 1.5 s. One it gives up on is named on stderr (notice: never blocks, never ends the process). A project's render and
- *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, sweepDeadParts); others stay where they are. */
+ *  analysis temps are swept later by the dead pid in their name (cache.ts sweepStale, sweepDeadParts), the OS temp folders by the next of their kind (osTemp). */
 export async function removeTemp(path: string) {
   for (let wait = 50; ; wait *= 2) {
     try { rmSync(path, { recursive: true, force: true }); live.delete(path); return; }

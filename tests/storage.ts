@@ -239,6 +239,19 @@ console.log("bounded long sessions");
   rmSync(tf); rmSync(fresh);
 }
 
+{ // a temp folder in the OS tmpdir carries its pid, and the next one of its kind removes those of processes that are gone (SIGKILL skips their cleanup)
+  const T = join(tmp, "os-tmp"), was = process.env.TMPDIR;
+  mkdirSync(T);
+  const dead = join(T, "agentcut-audio-999999-AbCdEf"), live = join(T, `agentcut-audio-${process.pid}-GhIjKl`), old = join(T, "agentcut-audio-MnOpQr");
+  for (const d of [dead, live, old]) { mkdirSync(d); writeFileSync(join(d, "a.wav"), "x"); }
+  const tone = join(tmp, "os-tmp-tone.wav");
+  ff("-f", "lavfi", "-i", "sine=duration=1", tone);
+  process.env.TMPDIR = T;
+  try { await api.audioCheck(undefined, { source: tone, out: join(tmp, "os-tmp-check.png") }); } finally { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; }
+  check("an OS temp folder of a gone process is removed by the next of its kind; a live process's and one with no pid stay; the new one is removed after its run",
+    !existsSync(dead) && existsSync(live) && existsSync(old) && readdirSync(T).length === 2, readdirSync(T));
+}
+
 // ---------------------------------------------------------------- the user cache is read when it is used
 console.log("the user cache is read when it is used");
 {
