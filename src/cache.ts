@@ -176,7 +176,7 @@ export function sweepStale(p: Project) {
 /** Delete generated files of the project (area: cache or previews; both by default), or the shared source proxies (area proxies). Only files older than
  *  olderThan (if given) are eligible. Without maxMb: every eligible unreferenced file. With maxMb: eligible files until the total is <= maxMb - stale first,
  *  then the other unreferenced ones, oldest first, and referenced ones (the hint says what makes them again) only if that is not enough. A file a live reader holds (holds.ts:
- *  a cached picture's matte, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
+ *  a cached picture's matte, a running render's mattes and stems, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
  *  for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. dryRun: the same choice, nothing removed. User data is never in an area. */
 export function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; waitMs?: number; dryRun?: boolean } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
@@ -213,7 +213,7 @@ function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; o
   const used = removed.filter((e) => e.referenced), again = [...new Set(used.flatMap((e) => e.again ?? []))];
   const hint = [used.some((e) => !e.again) && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
     again.length && `${o.dryRun ? "files still needed would be removed" : "files still needed were removed"}; to make them again, with their media there - ${again.join("; ")}`,
-    kept.length && "the files in held are in use by an open reader (a cached picture, a Play): close it, then prune again",
+    kept.length && "the files in held are in use by an open reader (a cached picture, a Play) or a running render: close it or let it end, then prune again",
     held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
   if (!o.dryRun) for (const k of counted.keys()) if (k.startsWith(p.root + "|")) counted.delete(k);
   const result = { ...(o.dryRun ? { dry_run: true } : {}), removed: sum(removed), removed_referenced: removed.filter((e) => e.referenced).length, removed_stale: removed.filter((e) => e.stale).length,

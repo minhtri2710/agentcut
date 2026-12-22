@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, resolve } from "node:path";
-import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
 
 const tmp = makeTmp("storage");
@@ -27,6 +27,13 @@ const tree = (d: string) => JSON.stringify(readdirSync(d, { recursive: true, wit
 const fake = fakePath(join(tmp, "fake-uv"));
 writeFake(fake, `import { spawnSync } from "node:child_process";
 const job = JSON.parse(process.argv.at(-1));
+if (job.cmd === "separate") { // the voice stem is silence, the music stem the source
+  for (const [out, gain] of [[job.out, 0], [job.out_music, 1]]) {
+    const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-map", "0:a:0", "-af", "aresample=44100,volume=" + gain, "-ac", "2", "-c:a", "flac", "-f", "flac", out], { encoding: "utf8" });
+    if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
+  }
+  process.stdout.write(JSON.stringify({ samples: 1 })); process.exit(0);
+}
 if (job.cmd !== "matte") { process.stdout.write(JSON.stringify({ samples: [{ t: 0, x: 0.5, y: 0.5, kind: "face" }] })); process.exit(0); }
 const vf = "scale=" + job.w + ":" + job.h + ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,W/2),0,255)'";
 const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-an", "-vf", vf, "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-f", "mov", job.out], { encoding: "utf8" });
@@ -140,6 +147,91 @@ const pr: any = api.cache.prune(P, { area: "proxies" });
 releaseFile(prox[1]);
 check("proxies: a cleanup of the shared proxies removes those no reader holds, never other files there", px.dry_run && existsSync(prox[0]) === false && existsSync(prox[1]) && pr.removed.files === 1
   && existsSync(join(UC, "proxies", "notes.txt")) && existsSync(join(UC, "unrelated", "keep.bin")) && existsSync(join(UC, "models", "u2netp", "u2netp.onnx")), { px, pr });
+
+// ---------------------------------------------------------------- a running render's prepared files
+console.log("a render holds its mattes and stems until it ends");
+{
+  const { heldFiles } = await import("../src/holds.ts"), V = await import("../src/vision.ts"), { realpathSync } = await import("node:fs");
+  for (const x of V.STEM_MODELS) { mkdirSync(join(UC, "models", x.name), { recursive: true }); writeFileSync(V.modelFile(x.name), ""); }
+  const R = join(tmp, "inputs"), rc = join(R, ".agentcut", "cache"), gate = join(tmp, "gate-bin"), was = process.env.PATH, realFf = realBin("ffmpeg");
+  api.create(R, { width: 320, height: 180, fps: 24 });
+  ff("-f", "lavfi", "-i", "sine=frequency=330:duration=3", join(R, "media", "song.wav"));
+  await applyLatest(R, [{ op: "add_clip", track: "main", src: join(P, "media", "b.mp4"), id: "plain", duration: 2 }, { op: "add_clip", track: "main", src: join(P, "media", "a.mp4"), id: "cut", duration: 1 },
+    { op: "add_clip", track: "music", src: join(R, "media", "song.wav"), id: "song", duration: 3 }]);
+  await applyLatest(R, [{ op: "remove_background", id: "cut" }, { op: "separate_audio", id: "song", stem: "music" }]);
+  await api.prepare(R);
+  const full = api.openProject(R).load();
+  /** saves the timeline, with or without the clips that need the prepared files; no await, so a render's callback runs it while the render stands still */
+  const put = (withClips: boolean) => {
+    const q = api.openProject(R), next = structuredClone(full);
+    next.revision = q.load().revision;
+    if (!withClips) for (const t of next.tracks) t.clips = t.clips.filter((c) => c.id !== "cut" && c.id !== "song");
+    q.save(next, "edit", "test");
+  };
+  const digest = (f: string) => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-map", "0", "-f", "md5", "-"], { encoding: "utf8" }).stdout.trim();
+  /** what a run made, without its paths and times: the decoded output and the contact sheet's picture, or audio_check's numbers */
+  const made = (r: any) => r.output ? JSON.stringify([digest(r.output), r.contact_sheet && digest(r.contact_sheet), r.contact_sheet_error]) : JSON.stringify({ ...r, image: undefined });
+  const MATTE = /^matte-/, STEM = /^stems-.*\.music\.flac$/;
+  /** what p makes, or its error: a run that does not end within two minutes fails its row, not the suite */
+  const ended = async (p: Promise<any>): Promise<{ r?: any; e?: string }> => {
+    let timer: any;
+    try { return await Promise.race([p.then((r) => ({ r }), (e) => ({ e: String(e?.message ?? e) })), new Promise<{ e: string }>((ok) => { timer = setTimeout(() => ok({ e: "still running after 120 s" }), 120_000); })]); }
+    finally { clearTimeout(timer); }
+  };
+  /** run(cut) calls cut once while it runs: the clips are edited away and both this process and another prune. ends: the error of a run that does not finish */
+  const row = async (name: string, needs: RegExp[], run: (cut: () => void) => Promise<any>, ends?: string) => {
+    put(true); await api.prepare(R);
+    const calm = ends ? {} : await ended(run(() => {})), want = calm.r ? made(calm.r) : calm.e;
+    const names = readdirSync(rc).filter((n) => needs.some((x) => x.test(n))), real = names.map((n) => realpathSync(join(rc, n))), rels = names.map((n) => rel(R, join(rc, n)));
+    let seen: any;
+    const cut = () => {
+      put(false);
+      const here: any = api.cache.prune(R), kept = names.filter((n) => existsSync(join(rc, n)));
+      const other = runCli(["cache", "prune", "-p", R], { author: undefined }).json;
+      seen = { here: here.held, other: other?.held, kept, still: names.filter((n) => existsSync(join(rc, n))) };
+    };
+    const got = await ended(run(cut));
+    check(`${name}: its clips edited away, a cleanup by this process and one by another leave the files it needs, listed in held`,
+      names.length === needs.length && seen?.still.length === names.length && [seen.here, seen.other].every((h) => rels.every((x) => h?.includes(x))), { rels, seen });
+    const have = got.r && made(got.r);
+    check(ends ? "  it ends as asked" : "  it makes what it makes undisturbed", ends ? got.e === ends : have === want, { error: got.e, have, want });
+    const left = real.filter((f) => heldFiles().has(f)), after: any = api.cache.prune(R);
+    check("  once it ended it holds nothing, and a plain cleanup removes them", !left.length && !after.held.length && rels.every((x) => after.files.includes(x)), { left, after });
+  };
+  const first = (f: () => void) => (d: number) => { if (d === 1) f(); };
+  const video = (o: any) => api.render(R, { out: join(R, "renders", "o.mp4"), workers: 1, sheet: false, ...o });
+  /** f with an ffmpeg that stops, before it reads anything, where an argument holds mark, until cut is done */
+  const gated = async (mark: string, cut: () => void, f: () => Promise<any>) => {
+    const at = join(tmp, "gate.at"), go = join(tmp, "gate.go");
+    for (const x of [at, go]) rmSync(x, { force: true });
+    fakeBin(gate, "ffmpeg", `{ const fs = await import("node:fs"); if (process.argv.some((a) => a.includes(${JSON.stringify(mark)}))) { fs.writeFileSync(${JSON.stringify(at)}, ""); while (!fs.existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 10)); } }
+${passThrough(realFf)}`);
+    process.env.PATH = gate + delimiter + was;
+    const running = f().then((r) => ({ r }), (e) => ({ e }));
+    try { if (await until(() => existsSync(at), 60_000)) cut(); }
+    finally { writeFileSync(go, ""); await running; process.env.PATH = was; }
+    const end: any = await running;
+    if ("e" in end) throw end.e;
+    return end.r;
+  };
+  await row("a render whose matte is first needed at 2 s", [MATTE, STEM], (cut) => video({ progress: first(cut) }));
+  await row("a render, before its sound is mixed", [MATTE, STEM], (cut) => video({ onPart: cut }));
+  await row("a render by two workers", [MATTE, STEM], (cut) => video({ workers: 2, onPart: cut }));
+  await row("a quick Play", [MATTE, STEM], (cut) => video({ draft: true, scale: 0.25, preview: true, onPart: cut }));
+  await row("a render of an unsaved state", [MATTE, STEM], (cut) => api.stateRender(R, full, { out: join(R, "renders", "s.mp4"), start: 0, end: 3, progress: first(cut) }));
+  await row("an audio-only render", [STEM], (cut) => gated(".graph.txt", cut, () => api.render(R, { out: join(R, "renders", "o.wav") })));
+  await row("a render whose contact sheet is still to draw", [MATTE, STEM], (cut) => gated("freezedetect", cut, () => video({ sheet: true })));
+  await row("audio_check", [STEM], (cut) => gated(".graph.txt", cut, () => api.audioCheck(R)));
+  await row("a render that fails", [MATTE, STEM], (cut) => video({ progress: first(() => { cut(); throw new Error("stop here"); }) }), "stop here");
+  await row("a render that is cancelled", [MATTE, STEM], (cut) => { const c = new AbortController(); return video({ signal: c.signal, progress: first(() => { cut(); c.abort(new Error("cancelled here")); }) }); }, "cancelled here");
+  // a render lets go of its own hold only: another reader of the same files keeps its own
+  put(true); await api.prepare(R);
+  const both = readdirSync(rc).filter((n) => MATTE.test(n) || STEM.test(n)).map((n) => join(rc, n)), kept = () => both.map((f) => heldFiles().has(realpathSync(f))).join();
+  both.forEach(holdFile);
+  const third = await ended(video({})), mine = kept();
+  both.forEach(releaseFile);
+  check("a render that ends leaves another reader's hold on the same files", !!third.r && mine === "true,true" && kept() === "false,false", { e: third.e, mine, now: kept() });
+}
 
 { // one build of a proxy at a time across processes, and no cleanup through a linked proxies folder
   const LC = join(tmp, "uc-lock"), ffDir = join(tmp, "fake-ff"), runs = join(tmp, "ff.runs"), source = join(tmp, "big.mp4");
