@@ -700,6 +700,13 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     const swept = await jget("/api/storage/clean", { method: "POST", body: {} }), t5 = await jget("/api/transcript", { method: "POST", body: { asset: toneId } });
     check("  the Storage panel's Clean up keeps them: the panel shows the same words, no second engine run",
       swept.j.ok && JSON.stringify(t5.j.words) === JSON.stringify(t1.j.words) && readFileSync(runs, "utf8").trim().split("\n").length === 1, { swept: swept.j, runs: readFileSync(runs, "utf8") });
+    { // the panel's other Clean up: the area named in the body, previewed and then removed; an area there is not is refused
+      const lut = join(tmp, "cache", "luts", "a".repeat(64) + ".cube"), clean = (body: Record<string, unknown>) => jget("/api/storage/clean", { method: "POST", body });
+      mkdirSync(join(lut, ".."), { recursive: true }); writeFileSync(lut, "LUT");
+      const dry = await clean({ area: "shared", dry_run: true }), there = existsSync(lut), wrong = await clean({ area: "nowhere" }), real = await clean({ area: "shared" });
+      check("  /api/storage/clean area shared previews the user cache's LUTs, then removes them; an unknown area is bad_value",
+        dry.j.ok && dry.j.dry_run === true && dry.j.files.includes(lut) && there && wrong.j.error?.code === "bad_value" && real.j.ok && real.j.files.includes(lut) && !existsSync(lut), { dry: dry.j, wrong: wrong.j, real: real.j });
+    }
     const capd = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "add_captions", transcribe: toneId }], revision: (await api.info(dir)).revision } });
     const capWords = capd.j.ok ? (await api.info(dir, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === capd.j.results[0].id)?.words : null;
     check("  add_captions of that asset with no language or range uses the saved words: no second engine run",

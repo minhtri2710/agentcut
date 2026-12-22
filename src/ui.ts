@@ -268,7 +268,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });
       if (path === "/api/moments/find") return json(res, 200, { ok: true, ...api.moments.find(root, { query: str(body.query), tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined, asset: str(body.asset), includeExcluded: body.include_excluded === true, limit: typeof body.limit === "number" ? body.limit : 60 }) });
-      if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...api.cache.prune(root, { dryRun: body.dry_run === true }) }); // generated files nothing uses now; never user data or a held file
+      if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...api.cache.prune(root, { area: body.area === undefined ? undefined : String(body.area), dryRun: body.dry_run === true }) }); // generated files nothing uses now (area shared: the user cache's LUTs and analyses); never user data or a held file
     }
     json(res, 404, { ok: false, error: { code: "not_found", message: `${req.method} ${path}` } });
   }
