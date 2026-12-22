@@ -1067,16 +1067,17 @@ console.log("a preview render that fails stops its encoder");
   proto.spawn = function (o: any) { if (o.args?.includes("rawvideo")) encoders.push(this); return start.call(this, o); };
   const F = join(tmp, "feed-fails"), song = join(tmp, "feed.wav"), out = join(tmp, "feed.mp4");
   api.create(F, { width: 320, height: 180, fps: 24 });
+  let reached: any; // what held when a row's failure came: a row that never got there is a wrong setup, not a hang
   /** how f ends within 20 s, and whether every encoder it started had exited by then; one that had not is killed and free called, so that f ends */
   const ends = async (f: () => Promise<unknown>, free = () => {}) => {
-    encoders.length = 0;
+    encoders.length = 0; reached = undefined;
     const within = async (p: Promise<string>, s: number) => { let timer: any; try { return await Promise.race([p, new Promise<string>((r) => { timer = setTimeout(() => r(`still running after ${s} s`), s * 1000); })]); } finally { clearTimeout(timer); } };
-    const from = performance.now(), running = f().then(() => "done", (e) => String(e?.message ?? e)), how = await within(running, 20), ms = Math.round(performance.now() - from);
+    const from = performance.now(), running = f().then(() => "done", (e) => String(e?.message ?? e)), how = await within(running, 20), ms = Math.round(performance.now() - from), at = reached;
     const exited = encoders.map((c) => c.exitCode !== null || c.signalCode !== null);
     for (const c of encoders) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
     free();
     await within(running, 10);
-    return { how, exited, ms };
+    return { how, exited, ms, reached: at };
   };
   const fresh = async () => { ff("-f", "lavfi", "-i", "sine=duration=3", song); };
   await fresh();
@@ -1087,31 +1088,57 @@ console.log("a preview render that fails stops its encoder");
   await fresh();
   const stopped = await ends(() => play({ progress: (d: number) => { if (d === 24) throw new Error("stop here"); } }));
   check("a Play whose progress callback fails rejects with that error, its encoder exited", stopped.how === "stop here" && stopped.exited.join() === "true", stopped);
-  // the frames are all written before the sound fails, or fail while the sound waits for the encoder
-  // a frame is larger than a pipe holds: once one is written the encoder is reading, so it takes a stop as a running ffmpeg does
-  const px = Buffer.alloc(640 * 360 * 4), r: any = { fps: 24, W: 640, H: 360, frame: async () => {}, pixels: () => px, close: async () => {} };
-  const encode = (feed: (sink: any, signal?: AbortSignal) => Promise<void>, onFrame: (d: number) => void) => encodeFrames(r, 0, 0, 24, ["-c:v", "libx264"], out, { a: ["-c:a", "aac"], sr: 48000, feed }, onFrame);
+  // The rows below fail while the encoder runs and waits for its sound. Frame 1 goes in two parts, and the first is accepted once the encoder reads it, so by
+  // frame 3 it takes a stop as a running ffmpeg does. ffmpeg 8.0 takes no second frame before its sound: the later frames are a few bytes, which the pipe holds.
+  const px = Buffer.alloc(640 * 360 * 4), part = 900_000;
+  let written = 0;
+  const encode = (feed: (sink: any, signal?: AbortSignal) => Promise<void>, o: { frame?: (n: number) => Promise<void>; onFrame?: (d: number) => void; whole?: boolean } = {}) => {
+    let n = 0;
+    written = 0;
+    const r: any = { fps: 24, W: 640, H: 360, frame: async () => { await o.frame?.(++n); }, close: async () => {},
+      pixels: () => (o.whole ? px : written === 0 ? px.subarray(0, part) : written === 1 ? px.subarray(part) : px.subarray(0, 16)) };
+    return encodeFrames(r, 0, 0, 24, ["-c:v", "libx264"], out, { a: ["-c:a", "aac"], sr: 48000, feed }, (d) => { written = d; o.onFrame?.(d); });
+  };
+  /** a row's failure: 300 ms for the encoder to come to wait for its sound, then a note of what holds, then the error */
+  const fail = async (why: string, more: () => object = () => ({})) => {
+    await sleep(300);
+    reached = { written, running: encoders.length === 1 && encoders[0].exitCode === null && encoders[0].signalCode === null, ...more() };
+    throw new Error(why);
+  };
+  const third = (more?: () => object) => async (n: number) => { if (n === 3) await fail("no frame", more); };
+  /** the row's failure came with the encoder running and that many frames written, and the call ended with it, the encoder exited */
+  const failed = (x: any, why: string, frames: number) => x.reached?.written === frames && x.reached.running && x.how === why && x.exited.join() === "true";
   let drawn = () => {};
-  const all = new Promise<void>((ok) => { drawn = ok; });
-  const late = await ends(() => encode(async () => { await all; throw new Error("no sound"); }, (d) => { if (d === 24) drawn(); }));
-  check("  the sound fails after the last frame: the same", late.how === "no sound" && late.exited.join() === "true", late);
+  /** a feed that fails once frame d is written */
+  const after = (d: number) => { const p = new Promise<void>((ok) => { drawn = ok; }); return { feed: async () => { await p; await fail("no sound"); }, onFrame: (k: number) => { if (k === d) drawn(); } }; };
+  const last = after(24), late = await ends(() => encode(last.feed, last), () => drawn());
+  check(`  the sound fails after the last frame: the same (${JSON.stringify(late.reached)})`, failed(late, "no sound", 24), late);
+  // whole frames: where ffmpeg takes no second one before its sound, the frame's write waits for it, and the sound's failure has to end that wait
+  const early = after(1), stuck = await ends(() => encode(early.feed, { ...early, whole: true }), () => drawn());
+  check(`  the sound fails while whole frames are written: the same (${JSON.stringify(stuck.reached)})`, stuck.reached?.written >= 1 && failed(stuck, "no sound", stuck.reached.written), stuck);
   // some sound, then none: the encoder waits for more, and only the closed pipe ends the feed
-  const idle = await ends(() => encode((sink) => new Promise<void>((ok) => { sink.write(Buffer.alloc(9600)); sink.once("close", ok); }), (d) => { if (d === 2) throw new Error("no frame"); }));
-  check("  a frame fails while the encoder waits for the sound: the same", idle.how === "no frame" && idle.exited.join() === "true", idle);
-  // more sound than the pipe takes: the feed waits for a drain
-  let full = false;
-  const waits = await ends(() => encode((sink) => new Promise<void>((ok) => { full = !sink.write(Buffer.alloc(8 << 20)); sink.once("drain", ok).once("close", ok); }), (d) => { if (d === 2) throw new Error("no frame"); }));
-  check("  a frame fails while the sound waits for the encoder: the same", full && waits.how === "no frame" && waits.exited.join() === "true", waits);
+  const idle = await ends(() => encode((sink) => new Promise<void>((ok) => { sink.write(Buffer.alloc(9600)); sink.once("close", ok); }), { frame: third() }));
+  check(`  a frame fails while the encoder waits for the sound: the same (${JSON.stringify(idle.reached)})`, failed(idle, "no frame", 2), idle);
+  // sound until the encoder takes no more, so that the feed waits for a drain. Bun on Windows accepts every write at once (64 MiB measured), so no feed waits
+  // for a drain there: past the limit the feed waits for the pipe's close alone, and the row prints which wait it was
+  let sent = 0, waitsFor = "";
+  const waits = await ends(() => encode(async (sink) => {
+    const next = (...events: string[]) => new Promise<void>((ok) => { const go = () => { for (const e of events) sink.off(e, go); waitsFor = ""; ok(); }; for (const e of events) sink.on(e, go); });
+    while (!sink.destroyed && sent < 64 << 20) { sent += 65536; if (!sink.write(Buffer.alloc(65536))) { waitsFor = "drain"; await next("drain", "close"); } }
+    if (!sink.destroyed) { waitsFor = "close, as no write returned false"; await next("close"); }
+  }, { frame: third(() => ({ sent, waitsFor })) }));
+  check(`  a frame fails while the sound waits for the encoder: the same (${JSON.stringify(waits.reached)})`, waits.reached?.waitsFor && failed(waits, "no frame", 2), waits);
   // a mix whose ffmpeg runs until it is told to stop (or go is there), the encoder being the real one; the first frame is drawn once it runs
   const at = join(tmp, "mix.at"), go = join(tmp, "mix.go"), bin = join(tmp, "mix-bin"), was = process.env.PATH, real = realBin("ffmpeg"), tl = api.openProject(F).load();
   fakeBin(bin, "ffmpeg", `if (process.argv.some((a) => a.includes(".graph.txt"))) { const fs = await import("node:fs"); fs.writeFileSync(${JSON.stringify(at)}, String(process.pid)); while (!fs.existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 10)); }
 ${passThrough(real)}`);
-  r.frame = async () => { await until(() => existsSync(at) && readFileSync(at, "utf8"), 15_000); };
-  const mixing = await ends(() => encode(async (_, signal) => { process.env.PATH = bin + delimiter + was; await buildAudio(tl, join(tmp, "mix.wav"), 0, 3, signal); }, (d) => { if (d === 2) throw new Error("no frame"); }), () => writeFileSync(go, ""));
+  const mixerAt = () => (existsSync(at) ? Number(readFileSync(at, "utf8")) : 0);
+  const mixing = await ends(() => encode(async (_, signal) => { process.env.PATH = bin + delimiter + was; await buildAudio(tl, join(tmp, "mix.wav"), 0, 3, signal); },
+    { frame: async (n) => { await until(mixerAt, 15_000); await third(() => ({ mixing: mixerAt() > 0 && isAlive(mixerAt()) }))(n); } }), () => writeFileSync(go, ""));
   process.env.PATH = was;
   proto.spawn = start;
-  const mixer = existsSync(at) ? Number(readFileSync(at, "utf8")) : 0;
-  check("  a frame fails while the sound is mixed: the same, and the mix's ffmpeg is gone too", mixing.how === "no frame" && mixing.exited.join() === "true" && mixer > 0 && !isAlive(mixer), { ...mixing, mixer });
+  const mixer = mixerAt();
+  check(`  a frame fails while the sound is mixed: the same, and the mix's ffmpeg is gone too (${JSON.stringify(mixing.reached)})`, mixing.reached?.mixing && failed(mixing, "no frame", 2) && !isAlive(mixer), { ...mixing, mixer });
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
