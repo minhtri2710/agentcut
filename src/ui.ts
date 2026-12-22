@@ -393,7 +393,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     } finally { await removeTemp(scratch); }
   }
 
-  /** The words of an asset's sound (media seconds), kept in previews/ui/transcripts per file version, engine and model: whisper takes a while, the page asks again on every open. */
+  /** The words of an asset's sound (media seconds), kept in .agentcut/cache per file version (moments.ts wordsFor): whisper takes a while, the page asks again on every open. */
   async function transcript(id: unknown, signal: AbortSignal) {
     if (typeof id !== "string") throw new EditError("transcript takes {asset: id}", "bad_request");
     const a = asset(id);

@@ -4,9 +4,9 @@
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, resolve } from "node:path";
-import { fakePath, writeFake } from "./fake-bin.ts";
+import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
 
 const tmp = makeTmp("storage");
@@ -52,12 +52,12 @@ await api.render(P, { out: join(P, "renders", "cut.mp4"), workers: 1, sheet: fal
 const cache = join(P, ".agentcut", "cache"), pv = join(P, "previews");
 const matte = readdirSync(cache).find((n) => n.startsWith("matte-"))!;
 writeFileSync(join(cache, "subject-0123456789abcdef0123.json"), "{}".padEnd(3000));
-mkdirSync(join(pv, "ui", "library"), { recursive: true }); mkdirSync(join(pv, "ui", "transcripts")); mkdirSync(join(pv, "chat"));
+mkdirSync(join(pv, "ui", "library"), { recursive: true }); mkdirSync(join(pv, "chat"));
 const playOld = join(pv, "ui", playName(p, old, 0, 24, true)), playNow = join(pv, "ui", playName(p, tl, 0, 24, true));
 for (const f of [playOld, playNow]) writeFileSync(f, Buffer.alloc(5000));
 writeFileSync(join(pv, "ui", "library", `look-warm-0.0.1.jpg`), Buffer.alloc(800));
 writeFileSync(join(pv, "ui", "library", `look-warm-${VERSION}.jpg`), Buffer.alloc(800));
-writeFileSync(join(pv, "ui", "transcripts", "0123456789abcdef01234567.json"), "{}");
+writeFileSync(join(cache, "words-0123456789abcdef01234567.json"), "{}");
 writeFileSync(join(pv, "chat", `frame-r${old.revision}-0.500-abcdef.jpg`), Buffer.alloc(700));
 writeFileSync(join(pv, "chat", `frame-r${tl.revision}-0.500-abcdef.jpg`), Buffer.alloc(700));
 await api.frame(P, 0.5);
@@ -74,9 +74,10 @@ console.log("inventory");
 const info: any = api.cache.info(P);
 check("user data is listed by kind and never reclaimable: media, exports, fonts, history", info.user.media.files === 2 && info.user.renders.files === 1 && info.user.fonts.files === 1 && info.user.history.files >= 3
   && info.user.media.mb > 0, info.user);
-check("  generated files by kind: the matte the timeline uses, an analysis it does not", info.cache.kinds.matte.files === 1 && info.cache.kinds.matte.referenced === 1 && info.cache.kinds.subject.files === 1 && info.cache.kinds.subject.referenced === 0, info.cache.kinds);
-check("  previews by kind, with what is stale: a Play of an older revision, a library still of another version, a transcript of no current file, a chat frame of an older revision",
-  info.previews.kinds.play.files === 2 && info.previews.kinds.play.stale === 1 && info.previews.kinds.library.stale === 1 && info.previews.kinds.transcripts.stale === 1 && info.previews.kinds.chat.stale === 1
+check("  generated files by kind: the matte the timeline uses, an analysis it does not, a transcript of no current file (stale)", info.cache.kinds.matte.files === 1 && info.cache.kinds.matte.referenced === 1 && info.cache.kinds.subject.files === 1 && info.cache.kinds.subject.referenced === 0
+  && info.cache.kinds.words?.stale === 1 && info.cache.kinds.words.referenced === 0, info.cache.kinds);
+check("  previews by kind, with what is stale: a Play of an older revision, a library still of another version, a chat frame of an older revision",
+  info.previews.kinds.play.files === 2 && info.previews.kinds.play.stale === 1 && info.previews.kinds.library.stale === 1 && info.previews.kinds.chat.stale === 1
   && info.previews.kinds.frames.files >= 1, info.previews.kinds);
 check("  the user cache: proxies (their budget), LUTs, models (downloads: never removed by a cleanup); other folders are not AgentCut's and not counted",
   info.shared.proxies.files === 2 && info.shared.proxies.max_mb === 1024 && info.shared.luts.files === 1 && info.shared.models.files === 1 && info.shared.models.removable === false
@@ -249,21 +250,79 @@ console.log("bounded long sessions");
   check("  150 previews in one process: the memory it keeps grows by less than 64 MB", grown < 64, { grown });
 }
 
-{ // the words of a file the project uses are read back (moments, review, the Transcript panel): the previews cap takes frames before them, however old
+{ // the words of a file the project uses are not previews: one preview larger than the whole budget takes every other preview, never them
   const { capPreviews } = await import("../src/cache.ts"), { transcriptFile, readWords } = await import("../src/catalog.ts");
   const used = p.abs(Object.values(p.load().assets).find((a: any) => a.kind === "video" || a.kind === "audio")!.path), tf = transcriptFile(P, used);
   mkdirSync(join(tf, ".."), { recursive: true });
   writeFileSync(tf, JSON.stringify({ engine: "whisper", model: null, language: "en", words: [{ text: "hi", start: 0, end: 0.4 }] })); utimesSync(tf, 1000, 1000);
   const old = join(pv, "old-frame.jpg"), fresh = join(pv, "fresh-frame.jpg");
   writeFileSync(old, Buffer.alloc(30000)); utimesSync(old, 2000, 2000);
-  const before = api.cache.info(P).previews.kinds.transcripts;
-  const budget = (readdirSync(pv, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).reduce((n, d) => n + statSync(join(d.parentPath, d.name)).size, 0) + 10000) / (1 << 20);
-  process.env.AGENTCUT_PREVIEWS_MAX_MB = String(budget);
+  process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.02";
   writeFileSync(fresh, Buffer.alloc(30000));
   try { capPreviews(p, fresh); } finally { delete process.env.AGENTCUT_PREVIEWS_MAX_MB; }
-  check("the words of a file the project uses are referenced: a preview write over budget takes an old frame first and keeps them",
-    before?.referenced === 1 && !!readWords(P, used) && !existsSync(old) && existsSync(fresh), { before, words: !!readWords(P, used), old: existsSync(old) });
+  check("the words of a file the project uses survive one preview larger than the whole previews budget, which takes the old frame",
+    !!readWords(P, used) && !existsSync(old) && existsSync(fresh), { words: !!readWords(P, used), old: existsSync(old) });
+  const kind = api.cache.info(P).cache.kinds.words;
+  check("  they are listed in the project cache, referenced", kind?.referenced === 1 && kind.stale === 0, kind);
   rmSync(tf, { force: true }); rmSync(fresh, { force: true });
+}
+
+// ---------------------------------------------------------------- transcripts and moment catalogs, media present and away
+console.log("transcripts and moment catalogs");
+{
+  const { catalogFile, readCatalog, readWords, transcriptFile } = await import("../src/catalog.ts");
+  const Q = join(tmp, "words"), drive = join(tmp, "drive"), away = join(tmp, "drive-away"), talk = join(drive, "talk.wav"), runs = join(tmp, "asr.runs"), bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin");
+  const was = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
+  mkdirSync(drive); writeFileSync(model, "");
+  ff("-f", "lavfi", "-i", "sine=frequency=440:duration=2", talk);
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.appendFileSync(${JSON.stringify(runs)}, "run\\n");
+if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"result":{"language":"en"},"transcription":[{"text":" Hi","offsets":{"from":200,"to":500}}]}')});`);
+  const ran = () => readFileSync(runs, "utf8").trim().split("\n").length;
+  const engine = () => { process.env.PATH = `${bin}${delimiter}${was.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model; };
+  engine();
+  try {
+    api.create(Q, { width: 320, height: 180, fps: 24 });
+    await applyLatest(Q, [{ op: "import_media", path: talk, id: "talk" }]);
+    await api.moments.index(Q, { words: true });
+    const own = [transcriptFile(Q, talk), catalogFile(Q, talk)], names = own.map((f) => rel(Q, f)), qc = join(Q, ".agentcut", "cache");
+    const orphans = ["words-0123456789abcdef01234567.json", "moments-0123456789abcdef0123.json"].map((n) => join(qc, n));
+    const plant = () => orphans.forEach((f) => writeFileSync(f, "{}"));
+    // what info promises, what a dry run chooses and what the cleanup then removes
+    const clean = () => {
+      const i: any = api.cache.info(Q), d: any = api.cache.prune(Q, { dryRun: true }), r: any = api.cache.prune(Q);
+      return { i, d, r, same: JSON.stringify(d.files) === JSON.stringify(r.files) && i.reclaimable.files === r.removed.files };
+    };
+    const counts = (i: any) => JSON.stringify(["words", "moments"].map((k) => { const x = i.cache.kinds[k]; return x ? [x.files, x.referenced, x.stale] : null; }));
+
+    const here = clean();
+    check("a plain cleanup keeps the transcript and the moment catalog of a file the timeline names", own.every((f) => existsSync(f)) && !here.r.files.length && here.same, here.r);
+    check("  cache info counts both as referenced", counts(here.i) === "[[1,1,0],[1,1,0]]", here.i.cache.kinds);
+
+    await api.moments.index(Q, { words: true }); // made again if that cleanup took them: the rows below stand on their own
+    const before = ran();
+    plant(); renameSync(drive, away); // its folder: renaming the file itself changes its ctime, so its version
+    const gone = clean();
+    check("with the media away no transcript or catalog can be matched to a file: a cleanup keeps them all", [...own, ...orphans].every((f) => existsSync(f)) && !gone.r.files.length && gone.same, gone.r);
+    check("  they count as referenced, not stale", counts(gone.i) === "[[2,2,0],[2,2,0]]", gone.i.cache.kinds);
+    renameSync(away, drive);
+    const back = await api.moments.index(Q, { words: true });
+    check("  the media back: both are used again, with no engine run and nothing indexed again", ran() === before && back.already.join() === "talk" && !back.indexed.length && back.words.kept.join() === "talk", { runs: ran() - before, back });
+
+    plant();
+    const all = clean();
+    check("with every file readable, a transcript and a catalog of no current file go, and only they", orphans.every((f) => !existsSync(f)) && own.every((f) => existsSync(f)) && all.r.removed_stale === 2 && all.r.files.length === 2 && all.same, all.r);
+
+    await api.moments.index(Q, { words: true });
+    mkdirSync(join(tmp, "no-engine")); process.env.PATH = join(tmp, "no-engine"); delete process.env.AGENTCUT_WHISPER_MODEL;
+    const words = readWords(Q, talk);
+    engine();
+    check("with no transcription engine the saved words are still read", words?.words.length === 1 && words.words[0].text === "Hi", words);
+
+    plant();
+    const d0: any = api.cache.prune(Q, { maxMb: 0, dryRun: true }), r0: any = api.cache.prune(Q, { maxMb: 0 });
+    check("max_mb 0 takes them too, after the stale ones; the hint says what makes them again, which is not prepare", JSON.stringify(d0.files) === JSON.stringify(r0.files) && r0.removed_referenced === 2
+      && names.every((n) => r0.files.indexOf(n) >= 2) && !readWords(Q, talk) && !readCatalog(Q, talk) && [d0, r0].every((r) => /index_moments/.test(r.hint) && /transcri/.test(r.hint) && !/prepare/.test(r.hint)), { d0, r0 });
+  } finally { process.env.PATH = was.PATH; if (was.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = was.model; }
 }
 
 { // a temp folder in the OS tmpdir carries its pid, and the next one of its kind removes those of processes that are gone (SIGKILL skips their cleanup)

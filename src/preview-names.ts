@@ -1,7 +1,6 @@
-// The names of the files the UI keeps in previews/: a Play's draft, an asset's words, a library still. Each name holds what made it, so a name the
+// The names of generated files: a Play's draft, a library still and a chat frame in previews/, a media file's transcript and moment catalog in .agentcut/cache. Each name holds what made it, so a name the
 // current timeline would not ask for again is stale (cache.ts lists and removes those first). ui.ts and library.ts write by these names.
 import { createHash } from "node:crypto";
-import { join } from "node:path";
 import { PREVIEW_MIX } from "./audio.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { PREVIEW_ENCODE } from "./formats.ts";
@@ -72,8 +71,8 @@ export function playStale(name: string, namer: ReturnType<typeof playNamer>) {
   return !m || namer(Number(m[1]), Number(m[2]), m[3] !== undefined) !== name;
 }
 
-/** The words of the file at `abs` (as it is now) in previews/ui/transcripts. */
-export const transcriptName = (abs: string) => createHash("sha1").update(`${abs}|${fileStamp(abs)}|`).digest("hex").slice(0, 24) + ".json";
+/** The transcript of the file at `abs` (as it is now, or at the version `stamp`) in .agentcut/cache. */
+export const transcriptName = (abs: string, stamp = fileStamp(abs)) => "words-" + createHash("sha1").update(`${abs}|${stamp}|`).digest("hex").slice(0, 24) + ".json";
 
 /** A library item's still, made once per AgentCut version (the renderer it shows). */
 export const libraryName = (kind: string, name: string) => `${kind}-${name}-${VERSION}.jpg`;
@@ -83,9 +82,7 @@ export const libraryStale = (file: string) => !file.endsWith(`-${VERSION}.jpg`);
 export const chatFrameName = (revision: number, t: number, tag: string) => `frame-r${revision}-${t.toFixed(3)}-${tag}.jpg`;
 export const chatFrameStale = (name: string, revision: number) => Number(/^frame-r(\d+)-/.exec(name)?.[1]) !== revision;
 
-export const UI_PREVIEWS = (root: string) => join(root, "previews", "ui");
-
 /** What a moment catalog holds and how it is measured: part of its name, so a catalog made by other rules is never read. */
 export const CATALOG_VERSION = 2; // 2: a file whose container starts late is measured from its first frame
-/** The moment catalog of the file at `abs` (as it is now) in .agentcut/cache: a file replaced in place is another name. */
-export const catalogName = (abs: string) => "moments-" + createHash("sha1").update(`${abs}|${fileStamp(abs)}|${CATALOG_VERSION}|${STEP}|${ENV}`).digest("hex").slice(0, 20) + ".json";
+/** The moment catalog of the file at `abs` (as it is now, or at the version `stamp`) in .agentcut/cache: a file replaced in place is another name. */
+export const catalogName = (abs: string, stamp = fileStamp(abs)) => "moments-" + createHash("sha1").update(`${abs}|${stamp}|${CATALOG_VERSION}|${STEP}|${ENV}`).digest("hex").slice(0, 20) + ".json";
