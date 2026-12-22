@@ -5,6 +5,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { Popover } from "@astryxdesign/core/Popover";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { ListTodo } from "lucide-react";
+import { useState } from "react";
 import { t, type Key } from "./i18n.ts";
 import { cancelTask, startPrepare, startRender, stopPlay } from "./jobs.ts";
 import { ico } from "./kit.tsx";
@@ -48,13 +49,13 @@ function Row({ x }: { x: Task }) {
 
 export function TaskCenter() {
   useChannel("jobs");
-  const list = tasks(), n = runningCount();
+  const list = tasks(), n = runningCount(), [opened, setOpened] = useState(0); // how often the panel was opened: its content stays mounted while it is closed, so Storage is made anew each time to read the sizes as they are
   return (
-    <Popover label={t("tasks")} width={340} content={
+    <Popover label={t("tasks")} width={340} onOpenChange={(o) => { if (o) setOpened((x) => x + 1); }} content={
       <div id="taskpanel">
         <div className="ihead">{t("tasks")}</div>
         {list.length ? <ul id="tasklist">{list.map((x) => <Row key={x.id} x={x} />)}</ul> : <div className="mut">{t("taskNone")}</div>}
-        <Storage />
+        {opened > 0 && <Storage key={opened} />}
       </div>
     }>
       <Button id="tasksb" size="sm" variant="ghost" icon={ico(ListTodo)} label={n ? t("tasksRunning", n) : t("tasks")} tooltip={t("tasksTitle")} />

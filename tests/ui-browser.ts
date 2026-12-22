@@ -2259,7 +2259,7 @@ else ${passThrough(realBin("ffmpeg"))}`);
     mkdirSync(join(large, ".."), { recursive: true }); writeFileSync(large, ""); truncateSync(large, 5 * (1 << 30) + 1); // takes no room on APFS
     await press("Escape", "Escape", 27); await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
     await click("#tasksb");
-    const sharedShown = await untilPage("shared storage shown", `!!$("sto-all-preview") && !$("sto-all-preview").disabled`);
+    const sharedShown = await untilPage("shared storage shown", `!!$("sto-all-preview") && !window.__off("sto-all-preview")`);
     const says = await js(`$("storage").textContent`);
     check("Storage points out a project whose generated files pass 5 GB, and not a smaller one", quiet && await js(`!!$("sto-large") && $("sto-large").textContent`) === t("stoLarge", "5.0") && existsSync(large), says);
     rmSync(large);
@@ -2267,7 +2267,7 @@ else ${passThrough(realBin("ffmpeg"))}`);
     const sharedPlan = await untilPage("shared storage plan", `!!$("sto-all-clean") && /\\d/.test($("sto-all-clean").textContent)`);
     check("Storage has a Clean up of its own for what every project shares: it says so, and previews first, removing nothing yet", sharedShown && sharedPlan && says.includes(t("stoSharedNote")) && existsSync(lut) && existsSync(stale), says);
     await click("#sto-all-clean");
-    check("  then it removes the HDR LUT, and neither the project's files nor a file AgentCut did not make", await untilPage("shared storage cleaned", `!!$("sto-all-preview") && $("sto-all-preview").disabled`)
+    check("  then it removes the HDR LUT, and neither the project's files nor a file AgentCut did not make", await untilPage("shared storage cleaned", `!!$("sto-all-preview") && window.__off("sto-all-preview")`)
       && !existsSync(lut) && existsSync(theirs) && existsSync(stale), await js(`[$("msg").textContent, $("storage").textContent]`));
     rmSync(theirs, { force: true });
     if (!(await js(`!!$("sto-clean")`))) { await click("#sto-preview"); await untilPage("storage plan again", `!!$("sto-clean")`); }
