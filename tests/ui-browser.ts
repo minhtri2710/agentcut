@@ -79,8 +79,10 @@ console.log("containment profile");
   check("the write denies name the account's home even when HOME is something else", child.status === 0 && fakeHome !== real && child.stdout.includes(`(subpath "${real}/Library/Google")`) && child.stdout.includes(`(subpath "${real}/Library/LaunchAgents")`) && !child.stdout.includes(fakeHome),
     { status: child.status, real, err: child.stderr.slice(0, 200) });
 }
+// --disable-renderer-backgrounding: Chrome gives a hidden tab's process a background priority. With the host full of background work such a tab was
+// observed to hear its event stream after 53 s, the shown tab after 2 s, so a row that watches a hidden tab timed out on the scheduler, not on the page
 const chrome = launchChrome(CHROME, profile, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "--use-mock-keychain", "--password-store=basic",
-  "--no-default-browser-check", "--disable-gpu", "--window-size=1440,900", "about:blank"]);
+  "--no-default-browser-check", "--disable-renderer-backgrounding", "--disable-gpu", "--window-size=1440,900", "about:blank"]);
 const exited = new Promise<void>((ok) => chrome.once("close", () => ok()));
 console.log(`chrome pid ${chrome.pid}`);
 let ws: WebSocket | undefined, sessionId = "", seq = 0;
