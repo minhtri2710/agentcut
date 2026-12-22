@@ -157,12 +157,12 @@ export const scratchPid = (name: string) => { const m = SCRATCH_NAME.exec(name);
  *  (names without a pid, from before, cannot be attributed and stay for the OS). Housekeeping: a sweep error never fails the caller. */
 export function osTemp(kind: "libref" | "audio" | "vo" | "tts" | "asr") {
   const base = tmpdir(), re = new RegExp(`^agentcut-${kind}-(\\d+)-[A-Za-z0-9]{6}$`);
-  try {
-    for (const d of readdirSync(base, { withFileTypes: true })) {
-      const m = re.exec(d.name);
-      if (d.isDirectory() && m && !alive(Number(m[1]))) rmSync(join(base, d.name), { recursive: true, force: true });
-    }
-  } catch { /* unreadable or busy: the next one sweeps */ }
+  let left: { name: string; isDirectory(): boolean }[] = [];
+  try { left = readdirSync(base, { withFileTypes: true }); } catch { /* unreadable: the next one sweeps */ }
+  for (const d of left) {
+    const m = re.exec(d.name);
+    if (d.isDirectory() && m && !alive(Number(m[1]))) try { rmSync(join(base, d.name), { recursive: true, force: true }); } catch { /* busy or refused: passed over, the next one tries again */ }
+  }
   return mkdtempSync(join(base, `agentcut-${kind}-${process.pid}-`));
 }
 

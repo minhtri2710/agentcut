@@ -263,20 +263,34 @@ console.log("bounded long sessions");
   try { capPreviews(p, fresh); } finally { delete process.env.AGENTCUT_PREVIEWS_MAX_MB; }
   check("the words of a file the project uses are referenced: a preview write over budget takes an old frame first and keeps them",
     before?.referenced === 1 && !!readWords(P, used) && !existsSync(old) && existsSync(fresh), { before, words: !!readWords(P, used), old: existsSync(old) });
-  rmSync(tf); rmSync(fresh);
+  rmSync(tf, { force: true }); rmSync(fresh, { force: true });
 }
 
 { // a temp folder in the OS tmpdir carries its pid, and the next one of its kind removes those of processes that are gone (SIGKILL skips their cleanup)
-  const T = join(tmp, "os-tmp"), was = process.env.TMPDIR;
+  const T = join(tmp, "os-tmp"), VARS = ["TMPDIR", "TEMP", "TMP"], was = VARS.map((k) => process.env[k]); // Windows reads TEMP and TMP
+  const setTmp = () => VARS.forEach((k) => { process.env[k] = T; }), resetTmp = () => VARS.forEach((k, i) => { if (was[i] === undefined) delete process.env[k]; else process.env[k] = was[i]; });
   mkdirSync(T);
   const dead = join(T, "agentcut-audio-999999-AbCdEf"), live = join(T, `agentcut-audio-${process.pid}-GhIjKl`), old = join(T, "agentcut-audio-MnOpQr");
   for (const d of [dead, live, old]) { mkdirSync(d); writeFileSync(join(d, "a.wav"), "x"); }
   const tone = join(tmp, "os-tmp-tone.wav");
   ff("-f", "lavfi", "-i", "sine=duration=1", tone);
-  process.env.TMPDIR = T;
-  try { await api.audioCheck(undefined, { source: tone, out: join(tmp, "os-tmp-check.png") }); } finally { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; }
+  setTmp();
+  try { await api.audioCheck(undefined, { source: tone, out: join(tmp, "os-tmp-check.png") }); } finally { resetTmp(); }
   check("an OS temp folder of a gone process is removed by the next of its kind; a live process's and one with no pid stay; the new one is removed after its run",
     !existsSync(dead) && existsSync(live) && existsSync(old) && readdirSync(T).length === 2, readdirSync(T));
+  { // one it cannot remove (POSIX: a read-only folder inside; Windows: a file held open in it) does not stop the sweep of the others
+    const stuck = join(T, "agentcut-audio-999998-StUcKk"), next = join(T, "agentcut-audio-999999-NeXtXx"), pinned = join(stuck, "ro", "f");
+    mkdirSync(join(stuck, "ro"), { recursive: true }); writeFileSync(pinned, "x");
+    const win = process.platform === "win32", fd = win ? openSync(pinned, "r") : -1;
+    if (!win) chmodSync(join(stuck, "ro"), 0o500);
+    mkdirSync(next); writeFileSync(join(next, "f"), "x");
+    const { osTemp } = await import("../src/safe-write.ts");
+    setTmp();
+    let made = "";
+    try { made = osTemp("audio"); } finally { resetTmp(); if (win) closeSync(fd); else chmodSync(join(stuck, "ro"), 0o700); }
+    check("  a dead folder that cannot be removed is passed over: the sweep goes on to the next", !existsSync(next) && existsSync(made), readdirSync(T));
+    rmSync(stuck, { recursive: true, force: true }); rmSync(made, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------- the user cache is read when it is used
