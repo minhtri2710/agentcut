@@ -1,10 +1,11 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
 import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
 import { commit, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
@@ -612,17 +613,19 @@ type Request =
   | { kind: "beats"; path: string };
 type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
-/** The one cross-call cache: the beats of an audio file, one entry per path holding the mtime and size it was decoded at (a replaced file
+/** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
  *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
  *  most recently used files are kept. */
-const beatCache = new Map<string, { mtime: number; size: number; value: Awaited<ReturnType<typeof beats>> }>(), BEAT_CACHE_MAX = 64;
+const beatCache = new Map<string, { stamp: string; value: Awaited<ReturnType<typeof beats>> }>(), BEAT_CACHE_MAX = 64;
 export async function cachedBeats(path: string, signal?: AbortSignal) {
-  const st = statSync(path), hit = beatCache.get(path);
+  const stamp = fileStamp(path);
+  if (stamp === null) return beats(path, signal); // missing or refused: the decode says so (decode_failed), as an uncached read does
+  const hit = beatCache.get(path);
   beatCache.delete(path); // most recently used last: the least recently used goes first
-  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) { beatCache.set(path, hit); return hit.value; }
+  if (hit?.stamp === stamp) { beatCache.set(path, hit); return hit.value; }
   const value = await beats(path, signal);
   beatCache.delete(path);
-  beatCache.set(path, { mtime: st.mtimeMs, size: st.size, value });
+  beatCache.set(path, { stamp, value });
   if (beatCache.size > BEAT_CACHE_MAX) beatCache.delete(beatCache.keys().next().value!);
   return value;
 }

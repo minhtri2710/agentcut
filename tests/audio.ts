@@ -741,6 +741,11 @@ ${passThrough(realBin("ffmpeg"))}`);
   finally { process.env.PATH = realPath; }
   const n = existsSync(decodes) ? readFileSync(decodes, "utf8").trim().split("\n").length : 0;
   check("the beats of one unchanged file are decoded once for two analyze_beats calls, review's music beats and snap_to_beats", n === 1 && a.count === b.count && a.count > 0, { decodes: n, a: a?.count, b: b?.count });
+  // a file that is gone is the user's error, never an internal one: analyze_beats says decode_failed (as before the cache); review refuses the timeline first
+  rmSync(song);
+  const gone = await api.analyze.beats(song).catch((e: any) => e), rv = await api.review(BS, { beats: "music" }).catch((e: any) => e);
+  check("  a missing file: analyze_beats fails with decode_failed and review's music beats with invalid_timeline (EditErrors), not a raw ENOENT",
+    gone?.constructor?.name === "EditError" && gone.code === "decode_failed" && rv?.constructor?.name === "EditError" && rv.code === "invalid_timeline", { gone: [gone?.constructor?.name, gone?.code], rv: [rv?.constructor?.name, rv?.code] });
 }
 
 console.log("enhance_voice");
