@@ -1,9 +1,9 @@
 // What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
 // made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, moment catalogs; previews/: frames, sheets, strips, the
 // UI's Play drafts, transcripts, library stills and chat frames; the shared source proxies) and scratch (.agentcut/tmp). "Referenced" = needed by the
-// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests); "stale" = a generated file
-// the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the other
-// unreferenced ones, oldest first, and referenced ones (prepare rebuilds them) only when a size asks for it; never a file a live reader holds (holds.ts).
+// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the words of its files); "stale" =
+// a generated file the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the
+// other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; words are transcribed again) only when a size asks for it; never a file a live reader holds (holds.ts).
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
@@ -32,15 +32,17 @@ function previewKind(rel: string) {
   return top === "chat" && rel.includes(sep) ? "chat" : "frames";
 }
 
-/** Which previews the current timeline would not ask for again (by kind and file name); nothing is stale when the project cannot be read. */
-function staleness(p: Project): (kind: string, name: string) => boolean {
+/** By kind and file name: which named files the current timeline would not ask for again (stale), and which it reads back now (used: the words of
+ *  its files, which moments, review and the Transcript panel read; taken last, like a matte). Neither when the project cannot be read. */
+function byName(p: Project): { stale: (kind: string, name: string) => boolean; used: (kind: string, name: string) => boolean } {
   try {
     const tl = p.load(), namer = playNamer(p, tl);
     const paths = Object.values(tl.assets ?? {}).flatMap((a) => (a?.path ? [p.abs(a.path)] : []));
     const words = new Set(paths.map(transcriptName)), catalogs = new Set(paths.map(catalogName));
-    return (kind, name) => kind === "play" ? playStale(name, namer) : kind === "library" ? libraryStale(name)
-      : kind === "transcripts" ? !words.has(name) : kind === "chat" ? chatFrameStale(name, tl.revision) : kind === "moments" ? !catalogs.has(name) : false;
-  } catch (e) { if (e instanceof EditError) return () => false; throw e; }
+    return { stale: (kind, name) => kind === "play" ? playStale(name, namer) : kind === "library" ? libraryStale(name)
+      : kind === "transcripts" ? !words.has(name) : kind === "chat" ? chatFrameStale(name, tl.revision) : kind === "moments" ? !catalogs.has(name) : false,
+    used: (kind, name) => kind === "transcripts" && words.has(name) };
+  } catch (e) { if (e instanceof EditError) return { stale: () => false, used: () => false }; throw e; }
 }
 
 /** temp output of a write that is still running (pid in the name: safe-write.ts partPid) */
@@ -60,9 +62,9 @@ const areaRoot = (p: Project, dir: string) => plainArea(p.root, dir);
 export type Referenced = () => ReadonlySet<string>;
 
 function entries(p: Project, referenced: Referenced, area?: Area): Entry[] {
-  const ref = area === "previews" ? new Set<string>() : referenced(); // previews are never referenced: skip the timeline walk for the automatic preview cap
+  const ref = area === "previews" ? new Set<string>() : referenced(); // the files the timeline uses are in the cache dir: skip that walk for the automatic preview cap
   const out: Entry[] = [];
-  let stale: ReturnType<typeof staleness> | undefined;
+  let names: ReturnType<typeof byName> | undefined;
   for (const [a, dir] of [["cache", cacheDir(p.root)], ["previews", join(p.root, "previews")]] as const) {
     if (area && a !== area) continue;
     const root = areaRoot(p, dir);
@@ -71,8 +73,8 @@ function entries(p: Project, referenced: Referenced, area?: Area): Entry[] {
       if (!st?.isFile() || inFlight(f)) continue;
       const below = relative(dir, f), kind = a === "cache" ? cacheKind(basename(f)) : previewKind(below);
       const named = a === "previews" || kind === "moments"; // what made it is in its name
-      if (named) stale ??= staleness(p);
-      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind, referenced: ref.has(f), stale: named && stale!(kind, basename(f)) });
+      if (named) names ??= byName(p);
+      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind, referenced: ref.has(f) || (named && names!.used(kind, basename(f))), stale: named && names!.stale(kind, basename(f)) });
     }
   }
   return out;
@@ -203,7 +205,7 @@ function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; o
     removed.push(e);
   }
   const rel = (e: Entry) => relative(p.root, e.path).split(sep).join("/");
-  const hint = [removed.some((e) => e.referenced) && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
+  const hint = [removed.some((e) => e.referenced && e.area === "cache") && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
     kept.length && "the files in held are in use by an open reader (a cached picture, a Play): close it, then prune again",
     held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
   if (!o.dryRun) for (const k of counted.keys()) if (k.startsWith(p.root + "|")) counted.delete(k);

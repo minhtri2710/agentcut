@@ -222,6 +222,23 @@ console.log("bounded long sessions");
   check("  150 previews in one process: the memory it keeps grows by less than 64 MB", grown < 64, { grown });
 }
 
+{ // the words of a file the project uses are read back (moments, review, the Transcript panel): the previews cap takes frames before them, however old
+  const { capPreviews } = await import("../src/cache.ts"), { transcriptFile, readWords } = await import("../src/catalog.ts");
+  const used = p.abs(Object.values(p.load().assets).find((a: any) => a.kind === "video" || a.kind === "audio")!.path), tf = transcriptFile(P, used);
+  mkdirSync(join(tf, ".."), { recursive: true });
+  writeFileSync(tf, JSON.stringify({ language: "en", words: [{ text: "hi", start: 0, end: 0.4 }] })); utimesSync(tf, 1000, 1000);
+  const old = join(pv, "old-frame.jpg"), fresh = join(pv, "fresh-frame.jpg");
+  writeFileSync(old, Buffer.alloc(30000)); utimesSync(old, 2000, 2000);
+  const before = api.cache.info(P).previews.kinds.transcripts;
+  const budget = (readdirSync(pv, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).reduce((n, d) => n + statSync(join(d.parentPath, d.name)).size, 0) + 10000) / (1 << 20);
+  process.env.AGENTCUT_PREVIEWS_MAX_MB = String(budget);
+  writeFileSync(fresh, Buffer.alloc(30000));
+  try { capPreviews(p, fresh); } finally { delete process.env.AGENTCUT_PREVIEWS_MAX_MB; }
+  check("the words of a file the project uses are referenced: a preview write over budget takes an old frame first and keeps them",
+    before?.referenced === 1 && !!readWords(P, used) && !existsSync(old) && existsSync(fresh), { before, words: !!readWords(P, used), old: existsSync(old) });
+  rmSync(tf); rmSync(fresh);
+}
+
 // ---------------------------------------------------------------- the user cache is read when it is used
 console.log("the user cache is read when it is used");
 {
