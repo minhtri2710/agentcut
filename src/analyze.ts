@@ -4,6 +4,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
+import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
@@ -613,10 +614,9 @@ type Request =
 type Answers = { transcribe: Awaited<ReturnType<typeof transcribe>>; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the mtime and size it was decoded at (a replaced file
- *  replaces its entry, as probeCache does), so repeated snap_to_beats calls on one server decode a track once. Only `compute` reads it;
- *  a direct `beats` call (analyze_beats, review) never shares it. */
+ *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once. */
 const beatCache = new Map<string, { mtime: number; size: number; value: Awaited<ReturnType<typeof beats>> }>();
-async function cachedBeats(path: string, signal?: AbortSignal) {
+export async function cachedBeats(path: string, signal?: AbortSignal) {
   const st = statSync(path), hit = beatCache.get(path);
   if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.value;
   const value = await beats(path, signal);
@@ -639,6 +639,14 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
   return hit.value as Answers[R["kind"]];
 }
 
+/** The whole file's words the Transcript panel or index_moments saved for the file as it is now (catalog.ts readWords: default language and
+ *  model), for a request that asks for exactly that: no language and no range (whisper on a stretch is not a slice of the whole). */
+function savedWords(p: Project, r: Extract<Request, { kind: "transcribe" }>) {
+  if (r.language !== undefined || r.range !== undefined) return null;
+  const w = readWords(p.root, r.path);
+  return w && { source: r.path, language: w.language, text: w.words.map((x) => x.text).join(" "), words: w.words, skipped_leading: 0 };
+}
+
 /** Compute `r` into the memo. An abort rejects; a failure that is an EditError is kept for the op to throw. Speech goes to a temp folder
  *  (released by `release`), because the op copies it into media/ itself and every round discards what is staged there. */
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {
@@ -646,7 +654,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
   if (p.analyses.has(key)) throw new Error(`internal: the ${r.kind} analysis was requested again after it ran`);
   const tmp = r.kind === "tts" ? mkdtempSync(join(tmpdir(), "agentcut-vo-")) : undefined;
   try {
-    const value = r.kind === "transcribe" ? await transcribe(r.path, r.language, undefined, r.range, signal)
+    const value = r.kind === "transcribe" ? savedWords(p, r) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : await cachedBeats(r.path, signal);

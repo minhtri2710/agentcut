@@ -75,7 +75,7 @@ async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: Abor
   if (Array.isArray(b)) return { beats: b.map(Number).sort((x, y) => x - y), from: "option" };
   if (b === "music") {
     const out: number[] = [];
-    for (const c of musicClips(tl)) out.push(...beatsOnTimeline(c, (await AN.beats(tl.assets[c.asset].path, signal)).beats));
+    for (const c of musicClips(tl)) out.push(...beatsOnTimeline(c, (await AN.cachedBeats(tl.assets[c.asset].path, signal)).beats));
     if (!out.length) throw new EditError("no beats found on music tracks", "no_beats", "add music (track role=music) or pass beats as a list of timeline seconds");
     return { beats: out.sort((x, y) => x - y), from: "music" };
   }

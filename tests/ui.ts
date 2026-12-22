@@ -697,6 +697,10 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     check("/api/transcript: the words of the asset in media seconds; asked again, the saved words without a second engine run",
       t1.j.ok && JSON.stringify(t1.j.words) === '[{"text":"Hi","start":0.2,"end":0.5},{"text":"there","start":0.6,"end":0.9}]' && JSON.stringify(t2.j.words) === JSON.stringify(t1.j.words)
       && readFileSync(runs, "utf8").trim().split("\n").length === 1 && readdirSync(join(dir, "previews", "ui", "transcripts")).length === 1, { t1: t1.j, runs: readFileSync(runs, "utf8") });
+    const capd = await jget("/api/ops", { method: "POST", body: { ops: [{ op: "add_captions", transcribe: toneId }], revision: (await api.info(dir)).revision } });
+    const capWords = capd.j.ok ? (await api.info(dir, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === capd.j.results[0].id)?.words : null;
+    check("  add_captions of that asset with no language or range uses the saved words: no second engine run",
+      capd.status === 200 && JSON.stringify(capWords?.map((w: any) => w.text)) === '["Hi","there"]' && readFileSync(runs, "utf8").trim().split("\n").length === 1, { capd: capd.j, capWords, runs: readFileSync(runs, "utf8") });
     const bad = await jget("/api/transcript", { method: "POST", body: { asset: 5 } });
     check("  a request without an asset id is bad_request", bad.status === 400 && bad.j.error.code === "bad_request", bad);
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }

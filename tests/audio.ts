@@ -726,6 +726,23 @@ console.log("beats: the DSP hands the event loop back and stops on an abort");
   check(`an abort at the DSP's first yield rejects with the abort within 2 s, before the next yield (${yields} yield, ${Date.now() - t1} ms)`, err?.name === "AbortError" && yields === 1 && Date.now() - t1 < 2000, { name: err?.name, yields });
 }
 
+console.log("beats: one decode per file version across analyze_beats, review and snap_to_beats");
+{
+  const song = join(tmp, "beats-shared.wav"), decodes = join(tmp, "beats-decodes.log"), bbin = join(tmp, "beatsbin"), realPath = process.env.PATH!;
+  copyFileSync(join(tmp, "beats-clip.wav"), song);
+  fakeBin(bbin, "ffmpeg", `if (process.argv.includes("f32le")) (await import("node:fs")).appendFileSync(${JSON.stringify(decodes)}, "decode\\n");
+${passThrough(realBin("ffmpeg"))}`);
+  const BS = join(tmp, "beats-shared");
+  api.create(BS, { width: 320, height: 240, fps: 24 });
+  await applyLatest(BS, [{ op: "add_clip", track: "music", src: song, duration: 7 }]);
+  process.env.PATH = bbin + delimiter + realPath;
+  let a: any, b: any;
+  try { a = await api.analyze.beats(song); b = await api.analyze.beats(song); await api.review(BS, { beats: "music" }); await applyLatest(BS, [{ op: "snap_to_beats", track: "main", beats: song }]).catch(() => {}); }
+  finally { process.env.PATH = realPath; }
+  const n = existsSync(decodes) ? readFileSync(decodes, "utf8").trim().split("\n").length : 0;
+  check("the beats of one unchanged file are decoded once for two analyze_beats calls, review's music beats and snap_to_beats", n === 1 && a.count === b.count && a.count > 0, { decodes: n, a: a?.count, b: b?.count });
+}
+
 console.log("enhance_voice");
 const v = (await tracks()).find((t: any) => t.id === "voice");
 check("track carries the voice chain", v.denoise === 0.5 && v.compressor === "voice" && v.normalize === true && v.eq.includes("voice_clarity"), v);
