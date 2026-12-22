@@ -493,6 +493,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
         const r = await api.stateRender(root, tl, { out, start: first / fps, end: last / fps, signal, progress });
         if (pending !== w || timelineStamps(p, tl) !== stamp) { rmSync(out, { force: true }); throw new EditError(pending !== w ? "the edit was answered while this version was drawn" : "a file this version plays changed while it was drawn; the take was dropped", pending !== w ? "aborted" : "conflict"); }
         writeFile(out + ".json", JSON.stringify({ range: r.range, duration: r.duration, has_audio: r.has_audio, loudness: r.loudness, qa: r.qa }), root);
+        if (!a.takes.has(key)) { holdFile(out); holdFile(out + ".json"); } // a kept take is played again until its edit ends: cache cleanup leaves it (dropTakes lets go)
         a.takes.set(key, out);
         return r;
       },
@@ -507,6 +508,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   function dropTakes(w: NonNullable<typeof pending>) {
     for (const m of runner.list()) if (m.kind === "audition" && (m as Dict).proposal === w.id && m.status === "running") runner.cancel(m.id, "the edit was answered");
     for (const a of w.alts) for (const f of a.takes.values()) for (const g of [f, f + ".json"]) {
+      releaseFile(g);
       try { rmSync(g, { force: true }); } catch (e: any) { notice(`a version kept for the answered edit could not be removed (${g}): ${e?.message ?? e}`); }
     }
   }

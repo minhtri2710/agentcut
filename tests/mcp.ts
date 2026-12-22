@@ -818,6 +818,13 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
         && j0.result.has_audio === true && j1.result.has_audio === true && j0.result.loudness.integrated_lufs !== j1.result.loudness.integrated_lufs && typeof j1.result.loudness.integrated_lufs === "number" && m0.status === 200 && m0.type === "video/mp4" && m0.bytes > 1000 && m1.bytes > 1000,
         { j0, j1, jn, dur0, m0, m1 });
       check("  looking writes nothing of the project: no revision, no undo step, the edit still waits", disk().revision === rw && undoCount() === uw && (await chat()).proposal?.id === v.id && files() === 3, { rev: disk().revision, rw, files: files() });
+      { // a kept take is a file the page can play again until the edit is answered: a cleanup of previews/ leaves it and its facts
+        const api = await import("../src/api.ts");
+        const takes = readdirSync(join(RP, "previews", "chat")).filter((f) => f.startsWith("audition-")).length;
+        const pr: any = api.cache.prune(RP, { area: "previews" });
+        const left = readdirSync(join(RP, "previews", "chat")).filter((f) => f.startsWith("audition-")).length;
+        check("  a cleanup of previews/ while the edit waits leaves every kept take (its video and its facts) and names them held", takes === 6 && left === takes && pr.held.filter((f: string) => f.includes("/audition-")).length === takes, { takes, left, held: pr.held, removed: pr.files });
+      }
       const again = await audition(v.id, 1), jAgain = await getJob(again.j.id);
       check("  watching a version again is served from its kept take: done at once, the same file", again.status === 200 && jAgain.status === "done" && jAgain.url === j1.url, { again: again.j, jAgain });
       const part = await audition(v.id, 1, { start: 0.5, end: 1.5 }), jp = await finished(part.j.id);
