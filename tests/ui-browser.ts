@@ -551,6 +551,9 @@ try {
   await seekTo(2.5);
   // the playhead's edge is where the page puts the time; the "x.xx s" text is that time rounded
   check("clicking the ruler seeks the playhead to that time", Math.abs(await nowT() - 2.5) < 0.02 && Math.abs(parseFloat(await js(`$("time").textContent`)) - await nowT()) < 0.006, await js(`[$("time").textContent, $("ph").style.left]`));
+  // the release sends its request from a 0 ms timer: until that has run, nothing is in flight and an earlier row's picture of 2.5 s would end the wait
+  // below, so this seek's own request would be counted as the click's. A 0 ms timer set after the release runs after that one.
+  await js(`new Promise(function (ok) { setTimeout(ok, 0); })`);
   await untilPage("the seek picture answered and no request in flight", `window.__frameInflight === 0 && window.__frameDone.some(function (x) { return Math.abs(x - 2.5) < 6e-4; })`);
   // a click with no move between press and release asks for one picture, the exact one of where it landed: no light drag picture first
   await js(`(function(){ var f = window.fetch; window.__clickFrames = []; window.fetch = function (u) { if (String(u).indexOf("/api/frame?") === 0) window.__clickFrames.push(+new URL(String(u), location.href).searchParams.get("scale")); return f.apply(this, arguments); }; window.__unclick = function () { window.fetch = f; }; })()`);
@@ -1630,7 +1633,8 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await applyLatest(dir, [{ op: "add_clip", track: "keys", type: "color", color: "red", id: "kc", at: 0, duration: 2 }]);
     await untilPage("kc drawn", `${atRev(load().revision)} && !!${node("kc")}`);
     await js(`$("scroll").scrollLeft = 0; document.activeElement.blur(); window.__rb = []; window.__ft = []; (function(){ var f = window.fetch; window.fetch = function (u, o) {
-      if (String(u) === "/api/render") window.__rb.push(JSON.parse(o.body)); if (String(u).indexOf("/api/frame?") === 0) window.__ft.push(+new URL(String(u), location.href).searchParams.get("t")); return f.apply(this, arguments); }; })()`);
+      if (String(u) === "/api/render") window.__rb.push(JSON.parse(o.body)); if (String(u).indexOf("/api/frame?") === 0) window.__ft.push(+new URL(String(u), location.href).searchParams.get("t"));
+      if (window.__lightPicture && String(u).indexOf("/api/frame?") === 0 && String(u).indexOf("&light=1") > 0) return Promise.resolve(new Response(window.__lightPicture)); return f.apply(this, arguments); }; })()`);
     // the shortcut list: ? opens it over a keyboard-focused button (? is not a button's key), Escape closes it and gives the focus back
     await js(`$("tasksb").focus()`); // the Tab walk starts in the header, before the commands button
     check("Tab reaches the commands button in the header", await tabTo(`e.id === "cmdb"`), await js(`document.activeElement.id`));
@@ -1713,6 +1717,9 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await hit("k");
     check("  K stops it, and the next Play is at 1x", await untilPage("k stopped", stopped) && await js(`!$("vrate")`), await js(`[$("play").textContent, $("video").playbackRate]`));
     // J plays backwards from inside the range to its in mark: the playhead walks back, the viewer asks for the pictures on the way, then it stops at the mark
+    // The walk asks for its next picture once the last one is answered, so how many it asks for in its 0.8 s is the renderer's speed. Here its light requests
+    // are answered at once, with a picture drawn before it starts; the exact ones still go to the server.
+    await js(`fetch("/api/frame?t=1&scale=0.25&light=1").then(function (r) { if (!r.ok) throw new Error("no light picture: " + r.status); return r.blob(); }).then(function (b) { window.__lightPicture = b; })`);
     await js(`window.__ft = []`);
     await seekTo(1.8);
     // the click's own picture, asked on its release at the playhead's time (the request's t has 3 decimals): earlier requests may still be on their way
@@ -1728,7 +1735,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       { tJ, samples, rate: await js(`$("vrate") && $("vrate").textContent`) });
     check("  it stops at the in mark and shows that frame", await untilPage("j stopped", stopped, 4000) && Math.abs(await nowT() - A) < 1e-3 && await untilPage("frame at in", `$("vstat").textContent.indexOf("ms/frame") > 0`),
       { t: await nowT(), vstat: await js(`$("vstat").textContent`) });
-    const ft = await js(`window.__ft`) as number[];
+    const ft = await js(`window.__lightPicture = null; window.__ft`) as number[];
     check("  on the way the viewer asked for pictures going back in time, inside the range", ft.length >= 3 && ft.every((x) => x >= A - 1e-3 && x <= tJ + 1e-3) && ft[0] > ft[ft.length - 2], { ft, tJ, A });
     await hit("j");
     check("J at the in mark is refused with the reason, and nothing moves", await untilPage("j refused", `$("msg").textContent === ${off("aReverse", "offAtStart")}`) && await js(stopped) && Math.abs(await nowT() - A) < 1e-3,
