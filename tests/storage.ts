@@ -4,8 +4,8 @@
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
 import { fakePath, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
 
@@ -139,6 +139,30 @@ const pr: any = api.cache.prune(P, { area: "proxies" });
 releaseFile(prox[1]);
 check("proxies: a cleanup of the shared proxies removes those no reader holds, never other files there", px.dry_run && existsSync(prox[0]) === false && existsSync(prox[1]) && pr.removed.files === 1
   && existsSync(join(UC, "proxies", "notes.txt")) && existsSync(join(UC, "unrelated", "keep.bin")) && existsSync(join(UC, "models", "u2netp", "u2netp.onnx")), { px, pr });
+
+{ // one build of a proxy at a time across processes, and no cleanup through a linked proxies folder
+  const LC = join(tmp, "uc-lock"), ffDir = join(tmp, "fake-ff"), runs = join(tmp, "ff.runs"), source = join(tmp, "big.mp4");
+  mkdirSync(LC, { mode: 0o700 }); mkdirSync(ffDir); writeFileSync(source, Buffer.alloc(10000));
+  writeFake(fakePath(join(ffDir, "ffmpeg")), `const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(runs)}, "run\\n");
+await new Promise((r) => setTimeout(r, 1500)); fs.writeFileSync(process.argv.at(-1), "proxy");`);
+  const build = () => new Promise<number | null>((ok) => spawn(process.execPath, ["--no-install", "-e", `const x = await import(${JSON.stringify(resolve(import.meta.dir, "../src/proxy.ts"))});
+x.proxyFor({ path: ${JSON.stringify(source)}, w: 3840, h: 2160, seconds: 10, matrix: "bt709", version: "v", hw: () => Promise.resolve(false) }); await x.proxyBuilding();`],
+    { env: { ...process.env, AGENTCUT_CACHE: LC, PATH: ffDir + delimiter + process.env.PATH }, stdio: "inherit" }).once("exit", ok));
+  const count = () => (existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0);
+  await Promise.all([build(), build()]);
+  const built = readdirSync(join(LC, "proxies"));
+  check("proxies: two processes asking for the proxy of one source at once build it once", count() === 1 && built.length === 1 && /^[0-9a-f]{40}\.mp4$/.test(built[0]), { runs: count(), built });
+  rmSync(join(LC, "proxies", built[0])); writeFileSync(join(LC, "proxies", built[0] + ".lock"), "999999"); // the build lock of a process that was killed
+  await build();
+  check("  the build lock of a process that is gone is taken over: the next read builds it", count() === 2 && existsSync(join(LC, "proxies", built[0])) && !existsSync(join(LC, "proxies", built[0] + ".lock")), { runs: count(), now: readdirSync(join(LC, "proxies")) });
+  const SC = join(tmp, "uc-link"), elsewhere = join(tmp, "elsewhere"), victim = join(elsewhere, "a".repeat(40) + ".mp4");
+  mkdirSync(SC, { mode: 0o700 }); mkdirSync(elsewhere); writeFileSync(victim, "not AgentCut's"); symlinkSync(elsewhere, join(SC, "proxies"), "junction");
+  const was = process.env.AGENTCUT_CACHE;
+  process.env.AGENTCUT_CACHE = SC;
+  const linked: any = (() => { try { return api.cache.prune(P, { area: "proxies" }); } catch (e) { return e; } })();
+  process.env.AGENTCUT_CACHE = was;
+  check("  a proxies folder that is a link is refused (unsafe_cache_dir): nothing where it points is removed", linked?.code === "unsafe_cache_dir" && existsSync(victim), { linked: linked?.code ?? linked, victim: existsSync(victim) });
+}
 
 // ---------------------------------------------------------------- changed and missing files
 console.log("changed and missing files");

@@ -15,7 +15,7 @@ import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transc
 import type { Project } from "./project.ts";
 import { proxyInfo, pruneProxies } from "./proxy.ts";
 import { alive } from "./reaper.ts";
-import { IN_USE_WAIT_MS, partPid, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
+import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 import { cacheDir, outputFiles } from "./vision.ts";
 
@@ -55,16 +55,8 @@ function files(dir: string): string[] {
   return ents.flatMap((d) => { const f = join(dir, d.name); return d.isDirectory() ? files(f) : d.isFile() ? [f] : []; });
 }
 
-/** realpath of an area directory (null if absent). Fails closed unless it is exactly where it claims to be under the real
- *  project root: a symlinked area (or symlinked parent) would make prune delete files outside the project. */
-function areaRoot(p: Project, dir: string): string | null {
-  let real = "";
-  try { real = realpathSync(dir); } catch (e: any) { if (e.code === "ENOENT") return null; if (e.code !== "ELOOP") throw e; }
-  const rel = relative(p.root, dir);
-  if (real !== join(realpathSync(p.root), rel))
-    throw new EditError(`${rel} is not a plain directory inside the project (symlink?)`, "unsafe_cache_dir", `AgentCut never deletes through symlinks: replace ${rel} with a real directory`);
-  return real;
-}
+/** realpath of an area directory of the project (null if absent); a linked area fails closed (safe-write.ts plainArea) */
+const areaRoot = (p: Project, dir: string) => plainArea(p.root, dir);
 
 /** analyses the pending vision requests need, cached or not (none if a request no longer applies: prepare reports that) */
 function pendingFiles(p: Project, tl: Timeline) {
@@ -135,12 +127,7 @@ function parseAge(v: string | number): number {
 }
 
 /** the file's parent still resolves under its area root (a directory swapped for a symlink since the walk would not); false if already gone */
-function contained(e: Pick<Entry, "root" | "path">) {
-  let dir: string;
-  try { dir = realpathSync(dirname(e.path)); } catch (err: any) { if (err.code === "ENOENT") return false; throw err; }
-  if (dir !== e.root && !dir.startsWith(e.root + sep)) throw new EditError(`${relative(e.root, e.path)} resolves outside its cache area`, "unsafe_cache_dir", "AgentCut never deletes through symlinks");
-  return true;
-}
+const contained = (e: Pick<Entry, "root" | "path">) => insideArea(e.root, e.path);
 
 
 /** Remove what a dead process left behind (SIGKILL, crash, power loss; catchable stops clean up after themselves), run at the

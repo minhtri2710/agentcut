@@ -2,16 +2,18 @@
 // that keeps every frame's own timestamp, so a slot shows the same source frame from it as from the source (media.ts FrameSource). It is built in the
 // background the first time an interactive read (a quick Play, a drag) asks for the source, one build at a time, in the user cache (never the project),
 // which AGENTCUT_PROXY_MAX_MB bounds (oldest used first out; 0: no proxies). A proxy an open read holds (in any AgentCut process: holds.ts) is never removed.
+// One process builds a given proxy at a time: a build holds <proxy>.lock (its pid) and a process that finds it held by a live one leaves the build to it.
+// Every delete goes through the folder's real path (a linked proxies folder is refused) and waits out a file Windows holds open.
 // Imports node: and leaf modules only, so media.ts may import it.
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { stampOf } from "./file-stamp.ts";
 import { heldFiles, holdFile, releaseFile } from "./holds.ts";
 import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
 import { alive } from "./reaper.ts";
-import { commit, partPid, tmpSibling } from "./safe-write.ts";
+import { commit, createExclusive, insideArea, IN_USE_WAIT_MS, partPid, plainArea, tmpSibling, whileHeld } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
 export const PROXY_LONG_SIDE = 960;
@@ -54,13 +56,34 @@ export function proxyFor(s: ProxySource): string | null {
   return null;
 }
 
+/** The build lock of `file`: "<pid>" of the process building it. */
+const lockOf = (file: string) => `${file}.lock`;
+const lockPid = (lock: string) => { try { const pid = Number(readFileSync(lock, "utf8")); return Number.isInteger(pid) && pid > 0 ? pid : null; } catch { return null; } };
+/** Take the build lock of `file` (true), or leave the build to the live process that holds it (false). A lock whose process is gone is broken once (two
+ *  processes breaking it at once may both build: a second build at worst, never a damaged file, as each commits by rename). A user cache on a volume without
+ *  hard links builds unlocked, as before. */
+function lockBuild(file: string): boolean {
+  const lock = lockOf(file);
+  for (let tries = 0; tries < 2; tries++) {
+    try { if (createExclusive(lock, String(process.pid))) return true; }
+    catch (e: any) { if (e?.code === "unsupported_fs") return true; throw e; }
+    const pid = lockPid(lock);
+    if (pid !== null && alive(pid)) return false;
+    rmSync(lock, { force: true }); // killed mid-build (or not a lock AgentCut wrote): a dead pid holds nothing
+  }
+  return false;
+}
+const unlockBuild = (file: string) => { if (lockPid(lockOf(file)) === process.pid) rmSync(lockOf(file), { force: true }); };
+
 function build(s: ProxySource, file: string) {
-  let stopped = false, kill = () => {};
+  let stopped = false, kill = () => {}, locked = false;
   const stop = () => { stopped = true; kill(); };
   const done = (async () => {
     try {
       mkdirSync(proxyDir(), { recursive: true, mode: 0o700 });
       sweepParts();
+      if (!(locked = lockBuild(file))) return; // another process builds it: a later read finds the file
+      if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) return; // it finished between our look and the lock
       const hw = await s.hw(), part = tmpSibling(file), [w, h] = proxySize(s.w, s.h);
       if (stopped) return;
       const ch = spawnChild("ffmpeg", ["-v", "error", "-nostdin", ...(hw ? ["-hwaccel", "videotoolbox"] : []), "-copyts", "-protocol_whitelist", "file", "-i", s.path,
@@ -70,10 +93,11 @@ function build(s: ProxySource, file: string) {
       kill = () => terminate(ch);
       try { setPriority(ch.pid!, 10); } catch { /* not allowed here: it runs at the normal priority */ }
       const code = await new Promise<number | null>((ok) => { ch.once("error", () => ok(null)); ch.once("close", (c) => ok(c)); });
-      if (code === 0 && !stopped) { commit(part, file); cap(file); }
-      else { rmSync(part, { force: true }); if (!stopped) failed.add(file); }
-    } catch { failed.add(file); }
-    finally { building = null; }
+      if (code === 0 && !stopped) commit(part, file);
+      else { rmSync(part, { force: true }); if (!stopped) failed.add(file); return; }
+    } catch { failed.add(file); return; }
+    finally { if (locked) unlockBuild(file); building = null; }
+    try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
   })();
   building = { file, stop, done };
 }
@@ -86,48 +110,62 @@ export async function stopProxyBuild() { const b = building; if (b) { b.stop(); 
 /** The build that runs, to wait for (tests, profiles). */
 export const proxyBuilding = () => building?.done;
 
-/** Part files of builds whose process is gone (killed mid-build). */
+/** The folder's real path for a delete (null: no folder); a linked proxies folder is refused (unsafe_cache_dir). */
+const proxyRoot = () => plainArea(userCache(), proxyDir());
+/** Delete `x` from the folder whose real path is `root`: rechecked inside it on every try, waited for while Windows reports it open (until `until`).
+ *  false: still open when the wait ended. */
+function remove(root: string, f: string, until: number) {
+  try { whileHeld(() => { if (insideArea(root, f)) rmSync(f, { force: true }); }, until, ["EBUSY"]); return true; }
+  catch (e: any) { if (process.platform === "win32" && e?.code === "EBUSY") return false; throw e; }
+}
+
+/** Part files and build locks of builds whose process is gone (killed mid-build). */
 function sweepParts() {
-  for (const n of readdirSync(proxyDir())) { const pid = partPid(n); if (pid !== null && !alive(pid)) rmSync(join(proxyDir(), n), { force: true }); }
+  const root = proxyRoot();
+  if (root) for (const n of readdirSync(proxyDir())) {
+    const pid = n.endsWith(".lock") ? lockPid(join(proxyDir(), n)) : partPid(n);
+    if (pid !== null && !alive(pid)) remove(root, join(proxyDir(), n), 0);
+  }
 }
 
 /** The proxy files (by name: nothing else in the folder is counted or removed), least recently used first, each with its real path. */
-function proxies() {
+function proxies(root = proxyDir()) {
   const d = proxyDir();
   let names: string[];
   try { names = readdirSync(d); } catch { return []; }
-  let real = d;
-  try { real = realpathSync(d); } catch { /* removed meanwhile */ }
-  return names.filter((n) => NAME.test(n)).map((n) => ({ f: join(d, n), real: join(real, n), st: lstatSync(join(d, n), { throwIfNoEntry: false }) }))
+  return names.filter((n) => NAME.test(n)).map((n) => ({ f: join(d, n), real: join(root, n), st: lstatSync(join(d, n), { throwIfNoEntry: false }) }))
     .filter((x) => x.st?.isFile()).map((x) => ({ ...x, st: x.st! })).sort((a, b) => a.st.mtimeMs - b.st.mtimeMs);
 }
 
-/** Keep the proxies under AGENTCUT_PROXY_MAX_MB: the least recently used go first; the one just built and those an open read holds stay. */
+/** Keep the proxies under AGENTCUT_PROXY_MAX_MB: the least recently used go first; the one just built, those an open read holds and one held open (Windows) stay. */
 function cap(keep: string) {
-  const all = proxies(), hold = heldFiles();
+  const root = proxyRoot();
+  if (!root) return;
+  const all = proxies(root), hold = heldFiles();
   let total = all.reduce((t, x) => t + x.st.size, 0);
   for (const x of all) {
     if (total <= maxBytes()) break;
-    if (x.f === keep || hold.has(x.real)) continue;
-    rmSync(x.f, { force: true }); total -= x.st.size;
+    if (x.f === keep || hold.has(x.real) || !remove(root, x.f, 0)) continue;
+    total -= x.st.size;
   }
 }
 
 const mbOf = (n: number) => +(n / (1 << 20)).toFixed(2);
 /** The proxies' count, size and budget (cache.ts cacheInfo). */
 export function proxyInfo() {
-  const all = proxies();
+  const all = proxies(proxyRoot() ?? proxyDir());
   return { dir: proxyDir(), files: all.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0)), max_mb: maxMb(), oldest_days: all.length ? +((Date.now() - all[0].st.mtimeMs) / 864e5).toFixed(2) : null };
 }
 
-/** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. */
+/** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. One another
+ *  process holds open (Windows) is waited for IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. A linked proxies folder is refused. */
 export function pruneProxies(dryRun: boolean) {
-  const hold = heldFiles(), out: typeof all = [], kept: string[] = [], all = proxies();
+  const root = proxyRoot(), hold = heldFiles(), out: typeof all = [], kept: string[] = [], busy: string[] = [], all = root ? proxies(root) : [], until = Date.now() + IN_USE_WAIT_MS;
   for (const x of all) {
     if (hold.has(x.real) || x.f === building?.file) { kept.push(x.f); continue; }
-    if (!dryRun) rmSync(x.f, { force: true });
+    if (!dryRun && !remove(root!, x.f, until)) { busy.push(x.f); continue; }
     out.push(x);
   }
   return { ...(dryRun ? { dry_run: true } : {}), removed: { files: out.length, mb: mbOf(out.reduce((t, x) => t + x.st.size, 0)) }, removed_referenced: 0, removed_stale: 0,
-    files: out.map((x) => x.f), held: kept, in_use: [] as string[], left: { files: kept.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0) - out.reduce((t, x) => t + x.st.size, 0)) } };
+    files: out.map((x) => x.f), held: kept, in_use: busy, left: { files: all.length - out.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0) - out.reduce((t, x) => t + x.st.size, 0)) } };
 }

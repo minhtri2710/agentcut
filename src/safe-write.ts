@@ -196,6 +196,26 @@ const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 /** Block this thread for `ms` (a short wait inside a synchronous retry loop). */
 export const sleepSync = (ms: number) => { Atomics.wait(SLEEP, 0, 0, ms); };
 
+/** The real path of `dir`, a folder a cleanup deletes in (a cache area), or null when it does not exist. Fails closed (unsafe_cache_dir) unless it is
+ *  exactly `dir` below the real `base` (the project root or the user cache, which may itself be a link): a linked area or a linked parent would make the
+ *  cleanup delete files elsewhere. */
+export function plainArea(base: string, dir: string): string | null {
+  let real = "";
+  try { real = realpathSync(dir); } catch (e: any) { if (e.code === "ENOENT") return null; if (e.code !== "ELOOP") throw e; }
+  const rel = relative(base, dir);
+  if (real !== join(realpathSync(base), rel))
+    throw new EditError(`${rel} is not a plain directory inside ${base} (symlink?)`, "unsafe_cache_dir", `AgentCut never deletes through symlinks: replace ${rel} with a real directory`);
+  return real;
+}
+
+/** `path`'s parent still resolves under `root` (an area's real path from plainArea: a directory swapped for a link since would not); false if it is gone. */
+export function insideArea(root: string, path: string): boolean {
+  let dir: string;
+  try { dir = realpathSync(dirname(path)); } catch (e: any) { if (e.code === "ENOENT") return false; throw e; }
+  if (dir !== root && !dir.startsWith(root + sep)) throw new EditError(`${relative(root, path)} resolves outside its cache area`, "unsafe_cache_dir", "AgentCut never deletes through symlinks");
+  return true;
+}
+
 /** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
  *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */
 export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[]): T {
