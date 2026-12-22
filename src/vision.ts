@@ -14,6 +14,7 @@ import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
 import { lutSha, lutText } from "./hdr-lut.ts";
 import { own } from "./own.ts";
+import { userCache } from "./user-cache.ts";
 
 // pinned so cached results and mattes stay reproducible; opencv 4.12 ships the YuNet face detector (cv2.FaceDetectorYN), whose model is a separate download (FACE_MODEL)
 const CV = ["opencv-contrib-python-headless==4.12.0.88", "numpy==2.2.6"];
@@ -22,7 +23,6 @@ const ORT = ["onnxruntime==1.31.1", "numpy==2.5.4"];
 // follows the pins above: numpy 2.2.6 (CV) has no cp314 wheel and numpy 2.5.4 (REMBG) needs Python >= 3.12
 const PYTHON = ">=3.12,<3.14";
 
-const userCache = () => resolve(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"));
 /** Models live only in `<user cache>/models/<name>/<name>.onnx`: the helper runs with U2NET_HOME = the user cache, and rembg 2.0.86 keeps a
  *  matte model at `<U2NET_HOME>/models/<name>/<name>.onnx`; the face model sits in the same layout. Nothing under ~/.u2net is read. */
 export const modelFile = (name: string) => join(userCache(), "models", name, `${name}.onnx`);

@@ -4,12 +4,11 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { fileStamp } from "./file-stamp.ts";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { conversionCube, conversionOf, usesLut } from "./color.ts";
 import { writeFile } from "./safe-write.ts";
+import { userCache } from "./user-cache.ts";
 
-const userCache = () => resolve(process.env.AGENTCUT_CACHE ?? join(homedir(), ".cache", "agentcut"));
 const texts = new Map<string, { text: string; sha: string }>();
 const ready = new Map<string, string>(); // LUT file -> the stat version it had when this process saw it hold its text (a stat per use, its bytes read only when that changed)
 

@@ -2,7 +2,7 @@
 // scratch), which generated files the timeline uses now and which are stale, a preview of what a cleanup frees, the cleanup itself, and the files a live
 // reader holds (this process or another) that no cleanup removes. Isolated fixtures only (a tmp AGENTCUT_CACHE and project).
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -168,6 +168,21 @@ console.log("bounded long sessions");
   for (let i = 0; i < 150; i++) await api.frame(P, (i % 30) / 10, { scale: 0.25 });
   const grown = (process.memoryUsage().rss - rss0) / (1 << 20);
   check("  150 previews in one process: the memory it keeps grows by less than 64 MB", grown < 64, { grown });
+}
+
+// ---------------------------------------------------------------- the user cache is read when it is used
+console.log("the user cache is read when it is used");
+{
+  const A = join(tmp, "uc-a"), B = join(tmp, "uc-b");
+  mkdirSync(A, { mode: 0o700 }); mkdirSync(B, { mode: 0o700 });
+  const js = `process.env.AGENTCUT_CACHE = ${JSON.stringify(A)};
+const fonts = await import(${JSON.stringify(resolve(import.meta.dir, "../src/fonts.ts"))});
+process.env.AGENTCUT_CACHE = ${JSON.stringify(B)};
+await (await import(${JSON.stringify(resolve(import.meta.dir, "../src/canvas.ts"))})).loadCanvas();
+fonts.fontsKnown();`;
+  const r = spawnSync(process.execPath, ["--no-install", "-e", js], { encoding: "utf8" });
+  check("the font list is written to the user cache named when it is written, not the one named when fonts.ts was loaded",
+    r.status === 0 && existsSync(join(B, "font-families.json")) && !existsSync(join(A, "font-families.json")), { status: r.status, stderr: r.stderr.slice(-300) });
 }
 
 // ---------------------------------------------------------------- CLI
