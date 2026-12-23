@@ -403,14 +403,14 @@ console.log("required revision: every history-writing call names the state it wa
       label.length <= 120 && names.length >= 10 && names.every((n: string) => many.some((o) => o.op === n)) && long.code === "conflict" && long.message.includes(`"alice" ${label}; nothing was changed`), { label, message: long.message });
   }
 
-  api.undo(R, 1, 2, "carol"); // now 3: bob's edit sits on the redo stack
+  await api.undo(R, 1, 2, "carol"); // now 3: bob's edit sits on the redo stack
   const undone = await caught(() => api.apply(R, [{ op: "add_marker", t: 3 }], { revision: 2, author: "dave" }));
   check("an undo since the revision is listed with who undid it", undone.code === "conflict" && undone.details?.changes?.map((c: any) => `${c.author}:${c.label}`).join() === "carol:undo set_settings", { message: undone.message, details: undone.details });
   await api.apply(R, [{ op: "add_marker", t: 4 }], { revision: 3, author: "alice" }); // now 4: the redo stack is cleared
   const gone = await caught(() => api.apply(R, [{ op: "add_marker", t: 3 }], { revision: 2, author: "dave" }));
   check("an undo that an edit followed is not listed", gone.code === "conflict" && gone.details?.changes?.map((c: any) => `${c.author}:${c.label}`).join() === "alice:add_marker" && !gone.message.includes("carol"), { message: gone.message, details: gone.details });
-  api.undo(R, 1, 4, "carol"); // now 5: alice's last edit sits on the redo stack
-  api.redo(R, 1, 5, "erin"); // now 6: erin put it back
+  await api.undo(R, 1, 4, "carol"); // now 5: alice's last edit sits on the redo stack
+  await api.redo(R, 1, 5, "erin"); // now 6: erin put it back
   const redone = await caught(() => api.apply(R, [{ op: "add_marker", t: 5 }], { revision: 5, author: "dave" }));
   check("a redo since the revision is listed with who redid it, as 'redo <label>'", redone.code === "conflict" && redone.details?.changes?.map((c: any) => `${c.author}:${c.label}`).join() === "erin:redo add_marker" && redone.message.includes('"erin" redo add_marker'), { message: redone.message, details: redone.details });
 
@@ -1830,10 +1830,10 @@ console.log("op arguments, documented ranges, undo steps");
   const a1 = await api.apply(ha, [{ op: "add_marker", t: 1, label: "m1" }], { label: "one", author: "alice", revision: hmade.revision });
   const a2 = await api.apply(ha, [{ op: "add_marker", t: 2, label: "m2" }], { label: "two", author: "bob", revision: a1.revision });
   check("history lists each entry's label, author and the revision of the state it holds, oldest first, and how many each stack holds", same(listed(), { undo: [{ label: "one", author: "alice", revision: 0 }, { label: "two", author: "bob", revision: 1 }], redo: [], total: { undo: 2, redo: 0 }, cap: MAX_HISTORY }), api.history(ha));
-  const un2: any = api.undo(ha, 2, a2.revision, "carol");
+  const un2: any = await api.undo(ha, 2, a2.revision, "carol");
   check("undo reports each entry's author and who undid it", same(un2.undone, [{ label: "two", author: "bob", movedBy: "carol" }, { label: "one", author: "alice", movedBy: "carol" }]), un2);
   check("the redo stack keeps the authors and the mover", same(listed(), { undo: [], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }, { label: "one", author: "alice", movedBy: "carol", revision: 3 }], total: { undo: 0, redo: 2 }, cap: MAX_HISTORY }), api.history(ha));
-  const re2: any = api.redo(ha, 1, un2.revision, "dave");
+  const re2: any = await api.redo(ha, 1, un2.revision, "dave");
   check("redo reports the author and its own mover, and the entry moves back with both", same(re2.redone, [{ label: "one", author: "alice", movedBy: "dave" }])
     && same(listed(), { undo: [{ label: "one", author: "alice", movedBy: "dave", revision: 4 }], redo: [{ label: "two", author: "bob", movedBy: "carol", revision: 2 }], total: { undo: 1, redo: 1 }, cap: MAX_HISTORY }), { re2, h: api.history(ha) });
   const before = readFileSync(join(ha, "project.json"), "utf8"), count = () => readdirSync(join(ha, ".agentcut", "history", "undo")).length, n0 = count();
@@ -1855,7 +1855,7 @@ console.log("op arguments, documented ranges, undo steps");
   delete raw.author; delete raw.movedBy;
   writeFileSync(file, JSON.stringify(raw));
   check("an entry without an author field reads as unknown in history", api.history(ha).undo[0].author === "unknown" && api.history(ha).undo[0].label === "one", api.history(ha));
-  const old: any = api.undo(ha, 2, a64.revision, "erin");
+  const old: any = await api.undo(ha, 2, a64.revision, "erin");
   check("undo of entries including one without an author reports it as unknown", same(old.undone.map((x: any) => x.author), ["x".repeat(64), "unknown"]) && old.undone.every((x: any) => x.movedBy === "erin"), old);
   const redoDir = join(ha, ".agentcut", "history", "redo"), newest = join(redoDir, readdirSync(redoDir).sort().pop()!), moved = JSON.parse(readFileSync(newest, "utf8"));
   check("the entry that was unknown keeps that word when it moves", moved.author === "unknown" && moved.movedBy === "erin", moved);
@@ -1889,7 +1889,7 @@ console.log("empty batch, source-length wording, sub-frame clips, odd canvas dra
   api.create(E, { preset: "720p" });
   await applyLatest(E, [{ op: "add_marker", t: 1, label: "a" }]);
   const eb = await applyLatest(E, [{ op: "add_marker", t: 2, label: "b" }]);
-  const eu = api.undo(E, 1, eb.revision); // redo holds one entry
+  const eu = await api.undo(E, 1, eb.revision); // redo holds one entry
   const loaded = (await applyLatest(E, [], { dryRun: true })) as any;
   const empty: any = await applyLatest(E, []);
   check("an empty batch keeps the revision and returns no results", empty.ok && empty.revision === loaded.revision && empty.results.length === 0, { empty, loaded });
@@ -2141,7 +2141,7 @@ console.log("relink_asset");
   check("validate reports the clip past its media", r.issues.some((i: any) => i.level === "warning" && /\.duration$/.test(i.path)), r.issues);
 
   console.log("  undo");
-  api.undo(R, 1, r.revision);
+  await api.undo(R, 1, r.revision);
   check("undo restores the old record and the old file is still there", JSON.stringify((await rtl()).assets.av) === JSON.stringify(before) && existsSync(join(m, "a.mp4")));
 
   console.log("  in place");

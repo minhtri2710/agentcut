@@ -61,7 +61,7 @@ console.log("project lock (concurrent processes)");
   const L = join(tmp, "lock3", "lock"), stale = lockBody(deadPid());
   mkdirSync(join(tmp, "lock3"));
   writeFileSync(L, stale);
-  withLock(L, () => {
+  await withLock(L, () => {
     const mine = readFileSync(L, "utf8");
     reclaim(L, stale, lockBody(process.pid, "b".repeat(16)));
     check("a late reclaimer with a stale view cannot delete a live lock", readFileSync(L, "utf8") === mine && mine !== stale && readdirSync(join(tmp, "lock3")).join() === "lock");
@@ -86,7 +86,7 @@ console.log("project lock (concurrent processes)");
 
   // locks AgentCut did not write in this format, or whose holder cannot be judged (other host), are never reclaimed
   {
-    const D5 = join(tmp, "lock5"), L5 = join(D5, "lock"), code = (fn: () => unknown) => { try { fn(); } catch (e: any) { return e.code; } };
+    const D5 = join(tmp, "lock5"), L5 = join(D5, "lock"), code = async (fn: () => unknown) => { try { await fn(); } catch (e: any) { return e.code; } };
     mkdirSync(D5);
     const dead = deadPid();
     const cases: Record<string, string> = {
@@ -101,7 +101,7 @@ console.log("project lock (concurrent processes)");
     };
     for (const [name, body] of Object.entries(cases)) {
       writeFileSync(L5, body);
-      const c = code(() => withLock(L5, () => {}, 200));
+      const c = await code(() => withLock(L5, () => {}, 200));
       check(`lock '${name}': locked, file kept, nothing created beside it`, c === "locked" && readFileSync(L5, "utf8") === body && readdirSync(D5).join() === "lock", { c, files: readdirSync(D5) });
     }
     // a stale lock whose reclaim claim is malformed / from another host is not reclaimed either
@@ -109,7 +109,7 @@ console.log("project lock (concurrent processes)");
     for (const [name, body] of [["malformed", "crashed"], ["other host", lockBody(deadPid(), "c".repeat(16), "elsewhere")]] as const) {
       writeFileSync(L5, lockBody(deadPid(), id));
       writeFileSync(`${L5}.reclaim-${id}`, body);
-      const c = code(() => withLock(L5, () => {}, 200));
+      const c = await code(() => withLock(L5, () => {}, 200));
       check(`stale lock with a ${name} claim: locked, both files kept`, c === "locked" && existsSync(L5) && readFileSync(`${L5}.reclaim-${id}`, "utf8") === body, c);
       rmSync(`${L5}.reclaim-${id}`, { force: true });
     }
@@ -125,10 +125,10 @@ const fs = createRequire(import.meta.url)("node:fs"), real = { ...fs };
 ${stubs}
 const { withLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/project.ts"))});
 const { createExclusive } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/safe-write.ts"))});
-const attempt = (file, platform) => {
+const attempt = async (file, platform) => {
   const was = Object.getOwnPropertyDescriptor(process, "platform"), t = performance.now();
   Object.defineProperty(process, "platform", { value: platform });
-  let code; try { withLock(file, () => {}, 300); code = "acquired"; } catch (e) { code = e.code; } finally { Object.defineProperty(process, "platform", was); }
+  let code; try { await withLock(file, () => {}, 300); code = "acquired"; } catch (e) { code = e.code; } finally { Object.defineProperty(process, "platform", was); }
   return { code, ms: Math.round(performance.now() - t) };
 };
 ${body}
@@ -144,7 +144,7 @@ ${body}
     mkdirSync(D6);
     writeFileSync(L6, lockBody(process.pid));
     const j = child("lock-unreadable", `fs.readFileSync = (f, ...a) => { if (f === ${JSON.stringify(L6)}) throw ${fail("EACCES", "permission denied, open")}; return real.readFileSync(f, ...a); };`,
-      `console.log(JSON.stringify({ onWin: attempt(${JSON.stringify(L6)}, "win32"), off: attempt(${JSON.stringify(L6)}, "linux") }));`);
+      `console.log(JSON.stringify({ onWin: await attempt(${JSON.stringify(L6)}, "win32"), off: await attempt(${JSON.stringify(L6)}, "linux") }));`);
     check("a held lock that cannot be read: Windows waits it out and its deadline reports `locked`; elsewhere the read error comes at once",
       j.onWin?.code === "locked" && j.onWin.ms >= 250 && j.off?.code === "EACCES" && j.off.ms < 250 && readFileSync(L6, "utf8") === lockBody(process.pid), j);
   }
@@ -154,7 +154,7 @@ ${body}
     const D7 = join(tmp, "lock7");
     mkdirSync(D7);
     const j = child("link-refused", `fs.linkSync = () => { throw ${fail("EPERM", "operation not permitted, link")}; };`,
-      `const lock = attempt(${JSON.stringify(join(D7, "lock"))}, "win32");
+      `const lock = await attempt(${JSON.stringify(join(D7, "lock"))}, "win32");
 let made; try { made = createExclusive(${JSON.stringify(join(D7, "project.json"))}, "{}"); } catch (e) { made = e.code; }
 console.log(JSON.stringify({ lock, made }));`);
     check("a volume that refuses hard links (EPERM): on Windows the lock reports unsupported_fs at once, not `locked`; createExclusive reports it too",
@@ -166,7 +166,7 @@ console.log(JSON.stringify({ lock, made }));`);
     const D8 = join(tmp, "lock8"), L8 = join(D8, "lock");
     mkdirSync(D8);
     const j = child("lock-delete-pending", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L8)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };`,
-      `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L8)}, "win32") }));`);
+      `console.log(JSON.stringify({ lock: await attempt(${JSON.stringify(L8)}, "win32") }));`);
     check("a lock name still delete pending where hard links work: Windows waits it out and reports `locked`, not unsupported_fs",
       j.lock?.code === "locked" && j.lock.ms >= 250 && !readdirSync(D8).length, { j, files: readdirSync(D8) });
   }
@@ -180,13 +180,13 @@ console.log(JSON.stringify({ lock, made }));`);
 process.stderr.write = (s, ...a) => { notices.push(String(s)); return write(s, ...a); };
 fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L9)} && refusing && refusing--) throw ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
 Object.defineProperty(process, "platform", { value: "win32" });`,
-      `const run = (fn) => { const t = performance.now(); let out; try { out = withLock(${JSON.stringify(L9)}, fn, 300); } catch (e) { out = "threw " + (e.message ?? e); } return { out, ms: Math.round(performance.now() - t), left: fs.existsSync(${JSON.stringify(L9)}) }; };
-refusing = 3; const brief = run(() => "done");
-refusing = 3; const failed = run(() => { throw new Error("boom"); });
-refusing = Infinity; const long = run(() => "done");
+      `const run = async (fn) => { const t = performance.now(); let out; try { out = await withLock(${JSON.stringify(L9)}, fn, 300); } catch (e) { out = "threw " + (e.message ?? e); } return { out, ms: Math.round(performance.now() - t), left: fs.existsSync(${JSON.stringify(L9)}) }; };
+refusing = 3; const brief = await run(() => "done");
+refusing = 3; const failed = await run(() => { throw new Error("boom"); });
+refusing = Infinity; const long = await run(() => "done");
 const told = notices.some((n) => n.includes(${JSON.stringify(L9)}));
-refusing = 0; const next = run(() => "next");
-refusing = Infinity; const again = run(() => "again");
+refusing = 0; const next = await run(() => "next");
+refusing = Infinity; const again = await run(() => "again");
 refusing = 0; const t = performance.now(); while (fs.existsSync(${JSON.stringify(L9)}) && performance.now() - t < 5000) await new Promise((r) => setTimeout(r, 50));
 console.log(JSON.stringify({ brief, failed, long, told, next, again, later: fs.existsSync(${JSON.stringify(L9)}) }));`);
     check("Windows, a lock file held briefly at release: the call's result stands and the lock is removed once free",
@@ -195,7 +195,7 @@ console.log(JSON.stringify({ brief, failed, long, told, next, again, later: fs.e
       j.failed?.out === "threw boom" && !j.failed.left, j);
     check("Windows, a lock file held past the wait at release: the call's result stands and a notice names the lock",
       j.long?.out === "done" && j.long.left && j.told, j);
-    // a long-lived process (the MCP server) does not exit to free its lock: its next call, which waits synchronously so no timer runs meanwhile,
+    // a long-lived process (the MCP server) does not exit to free its lock: its next call
     // removes the lock it left once the file is free and takes it; a lock left again is removed by the background retry
     check("Windows, the next call in the same process takes the lock it left, without the process exiting",
       j.next?.out === "next" && !j.next.left, j);
@@ -217,10 +217,10 @@ globalThis.clearInterval = (t) => { if (t) t.cleared = true; };
 process.stderr.write = () => true;
 fs.rmSync = (p, ...a) => { if (p === ${JSON.stringify(L10)} && mode !== "free") throw mode === "eio" ? ${fail("EIO", "i/o error, unlink")} : ${fail("EPERM", "operation not permitted, unlink")}; return real.rmSync(p, ...a); };
 Object.defineProperty(process, "platform", { value: "win32" });`,
-      `const lock = (fn) => { try { return withLock(${JSON.stringify(L10)}, fn, 300); } catch (e) { return { code: e.code, message: e.message }; } };
-mode = "held"; lock(() => "a");
-const waited = lock(() => "never");
-mode = "free"; const b = lock(() => { mode = "held"; return "b"; });
+      `const lock = async (fn) => { try { return await withLock(${JSON.stringify(L10)}, fn, 300); } catch (e) { return { code: e.code, message: e.message }; } };
+mode = "held"; await lock(() => "a");
+const waited = await lock(() => "never");
+mode = "free"; const b = await lock(() => { mode = "held"; return "b"; });
 const [ta, tb] = timers;
 mode = "eio"; if (ta && !ta.cleared) ta.cb();
 mode = "free"; if (tb && !tb.cleared) tb.cb();
@@ -240,7 +240,7 @@ process.stderr.write = (t, ...a) => { if (String(t).includes("could not remove")
     const D11 = join(tmp, "lock11"), L11 = join(D11, "lock");
     mkdirSync(D11);
     const j = child("probe-busy", `fs.linkSync = (a, b) => { if (b === ${JSON.stringify(L11)}) throw ${fail("EPERM", "operation not permitted, link")}; return real.linkSync(a, b); };
-${once("EPERM", "link-probe")}`, `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L11)}, "win32"), notices }));`);
+${once("EPERM", "link-probe")}`, `console.log(JSON.stringify({ lock: await attempt(${JSON.stringify(L11)}, "win32"), notices }));`);
     check("Windows, a lock name delete pending whose link probe is briefly held on removal: still `locked` at the deadline, no probe file left, no notice",
       j.lock?.code === "locked" && j.notices === 0 && !readdirSync(D11).length, { j, files: readdirSync(D11) });
   }
@@ -248,7 +248,7 @@ ${once("EPERM", "link-probe")}`, `console.log(JSON.stringify({ lock: attempt(${J
     const D12 = join(tmp, "lock12"), L12 = join(D12, "lock");
     mkdirSync(D12);
     writeFileSync(L12, lockBody(process.pid));
-    const j = child("temp-busy", once("EBUSY", ".part-"), `console.log(JSON.stringify({ lock: attempt(${JSON.stringify(L12)}, "linux"), notices }));`);
+    const j = child("temp-busy", once("EBUSY", ".part-"), `console.log(JSON.stringify({ lock: await attempt(${JSON.stringify(L12)}, "linux"), notices }));`);
     check("a held lock whose temps are briefly held on removal: `locked` at the deadline, only the lock left, no notice",
       j.lock?.code === "locked" && j.notices === 0 && readdirSync(D12).join() === "lock", { j, files: readdirSync(D12) });
   }
@@ -803,7 +803,7 @@ console.log("history: damaged project.json, failed saves, clock steps");
     check(`the error for a project.json that is ${what} says that undo needs no revision there`, /undo needs no revision/.test(damaged.hint ?? ""), { code: damaged.code, hint: damaged.hint });
     const viaApply: any = await api.apply(d, [{ op: "add_marker", t: 9 }], { revision: 2 }).catch((x: any) => x);
     check(`info and apply both fail on a project.json that is ${what}, with the same code (${what === "not JSON" ? "bad_json" : "bad_revision"})`, damaged.code === (what === "not JSON" ? "bad_json" : "bad_revision") && viaApply.code === damaged.code, { info: damaged.code, apply: viaApply.code });
-    let r: any; try { r = api.undo(d, 1, undefined); } catch (e: any) { r = { error: e.code ?? e.message }; }
+    let r: any; try { r = await api.undo(d, 1, undefined); } catch (e: any) { r = { error: e.code ?? e.message }; }
     check(`undo restores the last good version over a project.json that is ${what}`, r.undone?.[0]?.label === "e2" && markers(d) === 1 && Number.isInteger((await api.info(d)).revision), r);
     rmSync(d, { recursive: true, force: true });
   }

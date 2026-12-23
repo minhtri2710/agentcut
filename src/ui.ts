@@ -207,7 +207,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (req.method === "GET" && path === "/api/change") { // one history entry's change: read-only, from the history itself
       const stack = url.searchParams.get("stack"), revision = Number(url.searchParams.get("revision"));
       if ((stack !== "undo" && stack !== "redo") || !Number.isInteger(revision) || revision < 0) throw new EditError("stack must be undo or redo, revision a whole number >= 0", "bad_request");
-      return json(res, 200, { ok: true, ...api.change(root, stack, revision) });
+      return json(res, 200, { ok: true, ...(await api.change(root, stack, revision)) });
     }
     if (req.method === "GET" && path.startsWith("/api/thumb/")) {
       const a = asset(path.slice("/api/thumb/".length));
@@ -279,8 +279,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       const rev = body.revision; // as sent: no revision is missing_revision, and anything but a whole number >= 0 is bad_revision that echoes it
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says
       if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal }));
-      if (path === "/api/undo") return json(res, 200, { ok: true, ...api.undo(root, body.steps ?? 1, rev, UI_AUTHOR) }); // steps: the history panel undoes back to an entry
-      if (path === "/api/redo") return json(res, 200, { ok: true, ...api.redo(root, body.steps ?? 1, rev, UI_AUTHOR) });
+      if (path === "/api/undo") return json(res, 200, { ok: true, ...(await api.undo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) }); // steps: the history panel undoes back to an entry
+      if (path === "/api/redo") return json(res, 200, { ok: true, ...(await api.redo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) });
       if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame)) });
       if (path === "/api/chat/proposal") return proposal(body, res, gone.signal); // answered later: settle
       if (path === "/api/chat/audition") return json(res, 200, { ok: true, ...audition(body) });

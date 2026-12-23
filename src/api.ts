@@ -290,7 +290,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       if (!o.dryRun && list.length) { // an empty batch applies nothing: no revision, no undo entry, redo stays
         o.signal?.throwIfAborted();
         const names = [...new Set(list.map((x) => x.op))].join(", "); // the label keeps whole op names within 120 chars
-        dropped = p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author, o.why ?? autoWhy(results)).dropped; saved = true;
+        dropped = (await p.save(next, o.label ?? (names.length <= 120 ? names : names.slice(0, names.lastIndexOf(", ", 120))), o.author, o.why ?? autoWhy(results), o.signal)).dropped; saved = true;
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
       const speech = p.speechEstimated ? { speech_estimated: true, speech_note: "a dry run speaks nothing: each voiceover is silence of an estimated length; the real speech is made (and any provider used) only when the batch is saved" } : {};
@@ -696,12 +696,12 @@ export async function render(project: string | undefined, o: {
 
 /** author: who undoes or redoes (required, like apply's): each moved entry is reported as {label, author, movedBy} with its own author and this one as movedBy. */
 /** revision: the one the caller saw, required (missing_revision) unless project.json is damaged: then undo (not redo) restores the last good version and needs none. */
-export const undo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.undo(steps, revision, author); return { undone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
-export const redo = (project: string | undefined, steps: number, revision: number | undefined, author?: string) => { const p = openProject(project); const r = p.redo(steps, revision, author); return { redone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(p.load())), ...historyDropped(r.dropped) }; };
+export const undo = async (project: string | undefined, steps: number, revision: number | undefined, author?: string, signal?: AbortSignal) => { const r = await openProject(project).undo(steps, revision, author, signal); return { undone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(r.state)), ...historyDropped(r.dropped) }; };
+export const redo = async (project: string | undefined, steps: number, revision: number | undefined, author?: string, signal?: AbortSignal) => { const r = await openProject(project).redo(steps, revision, author, signal); return { redone: r.entries, requested: r.requested, done: r.done, revision: r.revision, duration: M.totalDuration(M.resolve(r.state)), ...historyDropped(r.dropped) }; };
 export const history = (project?: string) => openProject(project).history();
 /** What one history entry changed (changes.ts), with the revision and duration of the states on each side: the page's activity list opens one entry at a time */
-export const change = (project: string | undefined, stack: "undo" | "redo", revision: number) => {
-  const { entry, before, after } = openProject(project).change(stack, revision);
+export const change = async (project: string | undefined, stack: "undo" | "redo", revision: number) => {
+  const { entry, before, after } = await openProject(project).change(stack, revision);
   const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
   return { entry, stack, before: side(before), after: side(after), ...diffTimelines(before, after) };
 };
@@ -756,15 +756,15 @@ export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.cachedBe
   subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
 
 export const feedback = {
-  add: (a: M.Dict) => FB.addNote(a as any),
+  add: (a: M.Dict, signal?: AbortSignal) => FB.addNote(a as any, signal),
   list: (status = "open", kind?: string) => ({ notes: FB.listNotes({ status, kind }) }),
-  summary: (sinceDays?: number, limit?: number) => FB.summary({ sinceDays, limit }),
-  report: (out?: string, sinceDays?: number) => {
-    const md = FB.summaryMarkdown(FB.summary({ sinceDays }));
+  summary: (sinceDays?: number, limit?: number, signal?: AbortSignal) => FB.summary({ sinceDays, limit, signal }),
+  report: async (out?: string, sinceDays?: number, signal?: AbortSignal) => {
+    const md = FB.summaryMarkdown(await FB.summary({ sinceDays, signal }));
     if (out) { writeFile(presolve(out), md); return { report: presolve(out) }; }
     return { markdown: md };
   },
-  resolve: (id: string, status?: "resolved" | "wontfix" | "open", note?: string) => FB.resolveNote(id, status, note),
+  resolve: (id: string, status?: "resolved" | "wontfix" | "open", note?: string, signal?: AbortSignal) => FB.resolveNote(id, status, note, signal),
 };
 
 /** Compute the derived assets the timeline needs (mattes, vision analyses) and apply the pending vision requests. Slow:

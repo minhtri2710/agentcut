@@ -11,7 +11,7 @@ import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
 import { EditError, similarity } from "./model.ts";
 import { notice } from "./notice.ts";
 import { own } from "./own.ts";
-import { withLock } from "./project.ts";
+import { tryLock, withLock } from "./project.ts";
 import { appendFile, ensureDir, writeFile } from "./safe-write.ts";
 import { VERSION } from "./version.ts";
 
@@ -30,7 +30,8 @@ const dir = () => ensureDir(home(), join(home(), "feedback"));
 const notesFile = () => join(dir(), "notes.json");
 const eventsFile = () => join(dir(), "events.jsonl"), olderEventsFile = () => join(dir(), "events.1.jsonl");
 /** One cross-process lock for the store: the notes read-modify-write, and the events rotation (two processes must not rotate at once). */
-const locked = <T>(fn: () => T, waitMs?: number): T => withLock(join(dir(), "lock"), fn, waitMs);
+const lockFile = () => join(dir(), "lock");
+const locked = <T>(fn: () => T, signal?: AbortSignal) => withLock(lockFile(), fn, undefined, signal);
 const telemetryOn = () => process.env.AGENTCUT_TELEMETRY !== "0";
 
 const HOME = homedir();
@@ -66,7 +67,7 @@ export function recordEvent(ev: Record<string, unknown>) {
     // lands in one file or the other
     const due = () => size(f) > MAX_EVENTS_BYTES / 2;
     let why = "";
-    if (due()) try { locked(() => { if (due()) renameSync(f, older); }, 0); } catch (e: any) { why = e?.code ?? "error"; }
+    if (due()) try { tryLock(lockFile(), () => { if (due()) renameSync(f, older); }); } catch (e: any) { why = e?.code ?? "error"; }
     // while it cannot rotate (a volume without hard links, a lock that stays held) the file stops at the cap
     if (size(f) >= MAX_EVENTS_BYTES) throw new EditError(`${f} reached ${MAX_EVENTS_BYTES} bytes and could not be rotated (${why})`, "events_full", `check that ${dir()} is on a volume with hard links and that no AgentCut process is stuck holding its lock`);
     // one O_APPEND write, which takes no lock: an event never waits for (or is dropped because of) another process
@@ -113,7 +114,7 @@ function saveNotes(n: Note[]) {
 }
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-export function addNote(input: { kind?: string; title: string; details?: string; area?: string; severity?: string; suggestion?: string; source?: string }) {
+export async function addNote(input: { kind?: string; title: string; details?: string; area?: string; severity?: string; suggestion?: string; source?: string }, signal?: AbortSignal) {
   const kind = input.kind ?? "friction";
   if (!(FEEDBACK_KINDS as readonly string[]).includes(kind)) throw new EditError(`unknown feedback kind '${kind}'`, "bad_kind", `kinds: ${FEEDBACK_KINDS.join(", ")}`);
   const severity = input.severity ?? (kind === "bug" ? "high" : "medium");
@@ -146,7 +147,7 @@ export function addNote(input: { kind?: string; title: string; details?: string;
     });
     saveNotes(notes);
     return { id, merged: false, count: 1, message: "recorded - thank you" };
-  });
+  }, signal);
 }
 
 export function listNotes(o: { status?: string; kind?: string } = {}) {
@@ -155,7 +156,7 @@ export function listNotes(o: { status?: string; kind?: string } = {}) {
 }
 const score = (n: Note) => n.count * SEV_W[n.severity] * (n.kind === "bug" ? 2 : 1);
 
-export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" = "resolved", resolution?: string) {
+export async function resolveNote(id: string, status: "resolved" | "wontfix" | "open" = "resolved", resolution?: string, signal?: AbortSignal) {
   return locked(() => {
     const notes = loadNotes();
     const n = notes.find((x) => x.id === id);
@@ -164,20 +165,20 @@ export function resolveNote(id: string, status: "resolved" | "wontfix" | "open" 
     if (resolution) n.resolution = resolution;
     saveNotes(notes);
     return { id, status };
-  });
+  }, signal);
 }
 
 // ------------------------------------------------------------------ summary
 /** Both files, read under the store's lock so no rotation moves the newer file into the older one between the two reads. */
-function readEvents(sinceDays?: number): any[] {
+async function readEvents(sinceDays?: number, signal?: AbortSignal): Promise<any[]> {
   const cut = sinceDays ? Date.now() - sinceDays * 86400e3 : 0;
   const read = (f: string) => { try { return readFileSync(f, "utf8").split("\n"); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; } };
   const both = () => [olderEventsFile(), eventsFile()].flatMap(read);
   let reading = false, lines: string[];
-  try { lines = locked(() => { reading = true; return both(); }); }
+  try { lines = await locked(() => { reading = true; return both(); }, signal); }
   catch (e: any) {
     // a store where the lock cannot be made (read-only, no hard links) cannot be rotated either, as rotating takes that lock: read it as it is
-    if (reading || e?.code === "locked") throw e;
+    if (reading || e?.code === "locked" || signal?.aborted) throw e;
     lines = both();
   }
   return lines.filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
@@ -185,9 +186,9 @@ function readEvents(sinceDays?: number): any[] {
 }
 const pct = (xs: number[], p: number) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 
-export function summary(o: { sinceDays?: number; limit?: number } = {}) {
+export async function summary(o: { sinceDays?: number; limit?: number; signal?: AbortSignal } = {}) {
   const limit = o.limit ?? 10;
-  const ev = readEvents(o.sinceDays);
+  const ev = await readEvents(o.sinceDays, o.signal);
   const calls = ev.filter((e) => e.type === "call");
   const jobs = ev.filter((e) => e.type === "job"); // a failed background job: an error event for the tables below, not a second call
   const renders: RenderEvent[] = ev.filter((e) => e.type === "render");
@@ -248,7 +249,7 @@ export function summary(o: { sinceDays?: number; limit?: number } = {}) {
   };
 }
 
-export function summaryMarkdown(s: ReturnType<typeof summary>): string {
+export function summaryMarkdown(s: Awaited<ReturnType<typeof summary>>): string {
   const L = [`# AgentCut improvement backlog`, ``, `Generated ${new Date().toISOString()} by AgentCut ${VERSION} on ${platform()} from ${s.calls} recorded calls (error rate ${(s.error_rate * 100).toFixed(1)}%) and ${s.open_notes.length} open agent notes.`, ``, `## Do next (ranked)`];
   s.recommendations.forEach((r, i) => L.push(`${i + 1}. ${r.text}  _(${r.evidence})_`));
   if (!s.recommendations.length) L.push("_Nothing yet - keep using AgentCut and report friction with report_feedback._");

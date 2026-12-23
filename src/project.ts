@@ -12,7 +12,7 @@ import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
 import { alive } from "./reaper.ts";
 import { WHY_BAD, WHY_MAX } from "./why.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, lexists, notWritable, outside, probeLinks, sleepSync, whileHeld, writeFile } from "./safe-write.ts";
+import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, isInUse, lexists, notWritable, outside, probeLinks, whenFree, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -172,50 +172,83 @@ export function reclaim(file: string, held: string, token: string) {
  *  the lock that is retried; a lock never seen held then reports what the last try met. */
 const deletePending = (e: any) => process.platform === "win32" && ["EPERM", "EACCES"].includes(e?.cause?.code ?? e?.code);
 
-/** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
- *  does not acquire the lock checks the deadline and sleeps, so a reclaim that cannot progress never spins. */
-export function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS): T {
-  const token = `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, until = Date.now() + waitMs;
-  for (let busy = false, pending = false, probed = false, last: unknown; ;) {
-    try {
-      if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!IN_USE_CODES.includes(e?.code)) throw e; } // still held: wait as for any lock
-      if (createExclusive(file, token)) break;
-      busy = true;
-      const held = readOr(file);
-      if (held !== null) reclaim(file, held, token);
-    } catch (e: any) {
-      if (!deletePending(e)) throw e;
-      last = e;
-      // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
-      // made: the lock's name is delete pending, so another process just held it)
-      if (e.code === "unsupported_fs" && !probed) { probed = true; probeLinks(dirname(file)); pending = true; }
-    }
-    // a lock seen held is `locked` (retry), whatever the last try met; a name only seen delete pending is `locked` too, with no file to delete; only a
-    // lock never seen at all reports the error every try met
-    if (Date.now() > until) {
-      if (busy) throw leftover.has(file)
-        ? new EditError(`${file} is this process's own lock, which it could not remove: another program holds the file open`, "locked", "retry once that program lets go of it")
-        : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
-      throw pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : last;
-    }
-    sleepSync(5);
+/** What the tries at one lock met, for the error of a caller that gives up */
+interface Tries { token: string; busy: boolean; pending: boolean; probed: boolean; last?: unknown }
+const newTries = (): Tries => ({ token: `${process.pid} ${randomBytes(8).toString("hex")} ${HOST}`, busy: false, pending: false, probed: false });
+/** One try at the lock `file`, without waiting: true when this call holds it. A dead holder's lock is reclaimed, for the next try to take. */
+function tryAcquire(file: string, t: Tries): boolean {
+  try {
+    if (leftover.has(file)) try { dropLeftover(file); } catch (e: any) { if (!IN_USE_CODES.includes(e?.code)) throw e; } // still held: wait as for any lock
+    if (createExclusive(file, t.token)) return true;
+    t.busy = true;
+    const held = readOr(file);
+    if (held !== null) reclaim(file, held, t.token);
+  } catch (e: any) {
+    if (!deletePending(e)) throw e;
+    t.last = e;
+    // a refused link is also what a volume without hard links gives: once, a link beside the lock settles it (refused: that error, at once;
+    // made: the lock's name is delete pending, so another process just held it)
+    if (e.code === "unsupported_fs" && !t.probed) { t.probed = true; probeLinks(dirname(file)); t.pending = true; }
   }
-  try { return fn(); }
-  finally { release(file, token, Math.min(waitMs, IN_USE_WAIT_MS)); }
+  return false;
+}
+/** A lock seen held is `locked` (retry), whatever the last try met; a name only seen delete pending is `locked` too, with no file to delete; only a
+ *  lock never seen at all reports the error every try met */
+function notAcquired(file: string, t: Tries) {
+  if (t.busy) return leftover.has(file)
+    ? new EditError(`${file} is this process's own lock, which it could not remove: another program holds the file open`, "locked", "retry once that program lets go of it")
+    : new EditError(`${file} is held by another AgentCut process`, "locked", `retry; if no AgentCut process is running, delete ${file}`);
+  return t.pending ? new EditError(`${file} is still being released by another AgentCut process`, "locked", "retry") : t.last;
+}
+/** `fn` while the lock is held. It must not wait: what a returned promise still does would run after the lock is gone. */
+function section<T>(fn: () => T): T {
+  const out = fn();
+  if (typeof (out as { then?: unknown } | null | undefined)?.then === "function") throw new Error("a locked section must be synchronous");
+  return out;
+}
+
+/** Cross-process mutex on `file` (its directory exists), whose content is "<pid> <id> <host>" (id unique per acquisition). Every iteration that
+ *  does not acquire the lock checks the deadline and pauses, so a reclaim that cannot progress never spins. The pauses leave the event loop free, so
+ *  the lock also keeps this process's own calls apart. `fn` runs without a wait from the moment the lock is taken: nothing else of this process
+ *  runs meanwhile, its exit included. `signal` ends the wait, never a section that has begun or its result. */
+export async function withLock<T>(file: string, fn: () => T, waitMs = LOCK_WAIT_MS, signal?: AbortSignal): Promise<T> {
+  const t = newTries(), until = Date.now() + waitMs;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (tryAcquire(file, t)) break;
+    if (Date.now() > until) throw notAcquired(file, t);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  try { return section(fn); }
+  finally { await release(file, t.token, Math.min(waitMs, IN_USE_WAIT_MS)); }
+}
+
+/** withLock for a caller that does not wait: `locked` at once when another holds it (a dead holder's lock is reclaimed and taken). */
+export function tryLock<T>(file: string, fn: () => T): T {
+  const t = newTries();
+  if (!tryAcquire(file, t) && !tryAcquire(file, t)) throw notAcquired(file, t);
+  try { return section(fn); }
+  finally { void release(file, t.token, 0); }
 }
 
 /** lock file -> a lock this process could not remove at release: its token, and the background retry for it (one per file) */
 const leftover = new Map<string, { token: string; retry?: ReturnType<typeof setInterval> }>();
 /** Remove the lock `file` if it still holds `token`. Never throws: the call it guarded has run, and its result or its own error stands. On Windows
  *  another process (a scanner without delete sharing) may hold the file: that is waited out for `waitMs` (the caller's own lock wait, at most
- *  IN_USE_WAIT_MS); a lock still held then is left in `leftover`, and removed by this process's next withLock on it (which waits synchronously, so
- *  no timer runs meanwhile) or by a retry every second, which does not keep this process alive (once it exits, its dead pid makes the lock
- *  reclaimable by the next AgentCut run). */
-function release(file: string, token: string, waitMs: number) {
+ *  IN_USE_WAIT_MS); a lock still held then is left in `leftover`, and removed by this process's next try at it or by a retry every second, which
+ *  does not keep this process alive (once it exits, its dead pid makes the lock reclaimable by the next AgentCut run). The first try is made before
+ *  this returns its promise. A try of this process during the wait may remove the lock and take it anew: the record is then no longer this call's,
+ *  which leaves the lock and its retry to the newer one. */
+async function release(file: string, token: string, waitMs: number) {
   const left = { token } as { token: string; retry?: ReturnType<typeof setInterval> };
+  forget(file);
   leftover.set(file, left);
-  try { whileHeld(() => dropLeftover(file), Date.now() + waitMs, IN_USE_CODES); return; }
-  catch (e: any) { notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); this process or the next AgentCut run removes it later`); }
+  const mine = () => leftover.get(file) === left;
+  try { await whenFree(() => { if (mine()) dropLeftover(file); }, Date.now() + waitMs, IN_USE_CODES); return; }
+  catch (e: any) {
+    if (!mine()) return;
+    notice(`agentcut: could not remove the lock ${file} (${e?.code ?? e?.message}); this process or the next AgentCut run removes it later`);
+  }
   left.retry = setInterval(() => {
     try { dropLeftover(file); }
     catch (e: any) {
@@ -339,16 +372,17 @@ export class Project {
 
   /** Write tl if it is based on the revision on disk (else EditError "conflict"); returns the new revision, and how many of the oldest undo entries
    *  the cap removed (dropped). `author` is who made the change: the history entry records it (missing_author / bad_author otherwise). */
-  save(tl: Timeline, label: string, author: string | undefined, why?: string): { revision: number; dropped: number } {
+  async save(tl: Timeline, label: string, author: string | undefined, why?: string, signal?: AbortSignal): Promise<{ revision: number; dropped: number }> {
     checkVersion(tl, "the timeline to save", "save only a timeline loaded from the project");
     const by = checkAuthor(author), because = checkWhy(why);
     resolve(tl);
+    const base = revisionOf(tl);
     return this.locked(() => {
       const cur = readFileSync(this.file, "utf8");
       const disk = revisionOf(parse(cur), () => this.highestStored());
-      this.checkRevision(revisionOf(tl), disk);
+      this.checkRevision(base, disk);
       this.entries("undo"); this.entries("redo"); // both stacks verified before the first write
-      const pushed = this.push("undo", cur, disk, label, by, undefined, because);
+      const pushed = this.push("undo", cur, disk, label, by, undefined, because, 0);
       tl.revision = disk + 1;
       // invariant: after a save the redo stack is empty, or the save did not happen. The stack is moved aside before the write (a failure there throws with nothing
       // written), put back if the write fails (history stays as it was), and removed afterwards; a removal that fails leaves an unread dir, never a replayable stack.
@@ -356,23 +390,35 @@ export class Project {
       try {
         const redo = this.stack("redo"), to = join(dirname(redo), `.redo-${randomBytes(8).toString("hex")}`);
         renameSync(redo, to); aside = to;
-        this.write(tl);
+        this.write(tl, 0);
       } catch (e) {
-        if (aside) try { renameSync(aside, join(dirname(aside), "redo")); } catch { /* redo stays gone: empty, never stale */ }
+        let restored = true;
+        if (aside) try { renameSync(aside, join(dirname(aside), "redo")); } catch { restored = false; /* redo stays gone: empty, never stale */ }
         rmSync(pushed, { force: true });
-        throw e;
+        tl.revision = base;
+        // a section that could not put the redo stack back has changed the history: it is not run again
+        throw restored || !isInUse(e) ? e : new EditError((e as EditError).message, "not_writable", (e as EditError).hint);
       }
       try { rmSync(aside, { recursive: true, force: true }); } catch { /* inert: no stack reads this name */ }
       return { revision: tl.revision, dropped: this.prune("undo") };
-    });
+    }, signal);
   }
 
-  private write(tl: Timeline) { writeFile(this.file, JSON.stringify(tl, null, 2), this.root); }
+  private write(tl: Timeline, until?: number) { writeFile(this.file, JSON.stringify(tl, null, 2), this.root, until); }
 
   /** history and the lock live under .agentcut: a permission failure anywhere in the locked call (making the dirs, the lock, a history entry) is the named not_writable. */
-  private locked<T>(fn: () => T): T {
-    try { return withLock(join(this.plainDir(".agentcut"), "lock"), fn); }
-    catch (e: any) { throw notWritable(e) ?? e; }
+  private async locked<T>(section: () => T, signal?: AbortSignal): Promise<T> {
+    // A section that met a file in use (isInUse) before it changed anything lets the lock go, waits with the event loop free, and runs again from
+    // the start (it reads the revision anew), for IN_USE_WAIT_MS in all. A section marks nothing else that way: it passes until = 0 only to writes
+    // whose failure it rolls back whole.
+    for (let wait = 1, until: number | undefined; ; wait = Math.min(wait * 2, 50)) {
+      try { return await withLock(join(this.plainDir(".agentcut"), "lock"), section, undefined, signal); }
+      catch (e: any) {
+        if (!isInUse(e) || Date.now() >= (until ??= Date.now() + IN_USE_WAIT_MS)) throw notWritable(e) ?? e;
+        await new Promise((r) => setTimeout(r, wait));
+        signal?.throwIfAborted();
+      }
+    }
   }
 
   /** root/<parts> as a real directory: an existing component that is not a real directory (a symlink) is refused before anything is created or written there. */
@@ -403,10 +449,10 @@ export class Project {
   }
   /** The next name is one more than the highest in the stack (padded to 19 digits): the order is the numeric value and never depends on the clock. Returns the new path.
    *  `revision` is the revision of the state `content` holds (for a project.json with no valid revision, the number it is taken to have): the field is written here and read only in readEntry. */
-  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string, why?: string) {
+  private push(name: string, content: string, revision: number, label: string, author: string, movedBy?: string, why?: string, until?: number) {
     const last = this.entries(name).reduce((m, f) => { const n = BigInt(basename(f, ".json")); return n > m ? n : m; }, 0n);
     const file = join(this.stack(name), `${(last + 1n).toString().padStart(19, "0")}.json`);
-    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), ...(why === undefined ? {} : { why }), timeline: content }), this.root);
+    writeFile(file, JSON.stringify({ label, time: Date.now(), revision, author, ...(movedBy === undefined ? {} : { movedBy }), ...(why === undefined ? {} : { why }), timeline: content }), this.root, until);
     return file;
   }
   /** Drop the oldest entries above the cap; returns how many went, which the call reports (history_dropped), so the loss is never silent. Called only after the project
@@ -447,7 +493,7 @@ export class Project {
     return top < 0 ? undefined : top;
   }
   // restored snapshots get a fresh revision, so the revision only ever increases
-  private step(from: string, to: string, steps: number, base: number | undefined, mover: string | undefined) {
+  private async step(from: string, to: string, steps: number, base: number | undefined, mover: string | undefined, signal?: AbortSignal) {
     if (!Number.isInteger(steps) || steps < 1) throw new EditError(`steps must be a whole number >= 1, got ${JSON.stringify(steps) ?? steps}`, "bad_value", `e.g. ${from} 1; asking for more than the history holds ${from}s what is there and reports it`);
     const by = checkAuthor(mover);
     return this.locked(() => {
@@ -469,19 +515,21 @@ export class Project {
       this.entries(to); // the stack this call writes to is verified before the first write
       let dropped = 0;
       for (const sn of snaps) {
-        const pushed = this.push(to, cur, rev, sn.label, sn.author, by, sn.why);
+        // only the first step can be run again (locked): after it, a file in use is waited for where it is
+        const until = sn === snaps[0] ? 0 : undefined;
+        const pushed = this.push(to, cur, rev, sn.label, sn.author, by, sn.why, until);
         sn.tl.revision = ++rev;
-        try { this.write(sn.tl); } catch (err) { rmSync(pushed, { force: true }); throw err; } // the snapshot stays where it was until the project file is written
+        try { this.write(sn.tl, until); } catch (err) { rmSync(pushed, { force: true }); throw err; } // the snapshot stays where it was until the project file is written
         unlinkSync(sn.file);
         dropped += this.prune(to);
         cur = readFileSync(this.file, "utf8");
       }
-      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by, ...(sn.why === undefined ? {} : { why: sn.why }) })), revision: rev, requested: steps, done: snaps.length, dropped };
-    });
+      return { entries: snaps.map((sn): HistoryEntry => ({ label: sn.label, author: sn.author, movedBy: by, ...(sn.why === undefined ? {} : { why: sn.why }) })), revision: rev, requested: steps, done: snaps.length, dropped, state: snaps.at(-1)!.tl };
+    }, signal);
   }
   /** base: the revision the caller saw, required (missing_revision), except for an undo while project.json is unreadable (a redo there fails with the file's error); any other revision on disk is a conflict. `author` is who undoes or redoes: the moved entry keeps its own author and records this one as movedBy. */
-  undo(steps = 1, base?: number, author?: string) { return this.step("undo", "redo", steps, base, author); }
-  redo(steps = 1, base?: number, author?: string) { return this.step("redo", "undo", steps, base, author); }
+  undo(steps = 1, base?: number, author?: string, signal?: AbortSignal) { return this.step("undo", "redo", steps, base, author, signal); }
+  redo(steps = 1, base?: number, author?: string, signal?: AbortSignal) { return this.step("redo", "undo", steps, base, author, signal); }
   /** The last 20 entries of each stack, how many each holds, and the most it keeps. An entry that cannot be read is a named error whose hint speaks of project.json only as far as this call's own read of it: any failure of that read is "unfit". */
   history() {
     const listed = new Set<string>(), total = { undo: 0, redo: 0 };
@@ -520,7 +568,7 @@ export class Project {
    *  The undo stack and project.json are one chain, oldest first: an undo entry's change led from its state to the entry above it, or to project.json.
    *  Redo goes the other way: the newest redo entry is what redo puts over project.json, each one below it what the next redo puts over the one above.
    *  not_found when the stack no longer holds a state of that revision (it was undone, redone, or the cap dropped it). Creates nothing in the history. */
-  change(stack: "undo" | "redo", revision: number): { entry: ListedEntry; before: Timeline; after: Timeline } {
+  change(stack: "undo" | "redo", revision: number): Promise<{ entry: ListedEntry; before: Timeline; after: Timeline }> {
     return this.locked(() => {
       const files = this.entries(stack, false), at = `${stack}/`;
       let k = -1, d: ReturnType<typeof Project.readEntry> | undefined;

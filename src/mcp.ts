@@ -258,8 +258,8 @@ export function buildServer() {
     return propose(review, { alternatives: a.alternatives, project: proj(a.project), revision: a.revision, allow_invalid: a.allow_invalid, author: who(), why: a.why }, signal);
   }));
   s.registerTool("validate", { description: "Check the timeline: issues with level, JSON path, message, hint.", inputSchema: { project: P } }, wrap((a) => api.validate(proj(a.project))));
-  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.undo(proj(a.project), a.steps, a.revision, who())));
-  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a) => api.redo(proj(a.project), a.steps, a.revision, who())));
+  s.registerTool("undo", { description: "Undo the last N edit batches (steps: a whole number >= 1; fewer are undone when the history holds fewer: result.requested and result.done say how many). result.undone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who undid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a, signal) => api.undo(proj(a.project), a.steps, a.revision, who(), signal)));
+  s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a, signal) => api.redo(proj(a.project), a.steps, a.revision, who(), signal)));
 
   s.registerTool("preview_frame", {
     description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16).",
@@ -413,13 +413,13 @@ export function buildServer() {
       severity: z.enum(SEVERITIES).optional(),
       suggestion: z.string().optional().describe("how it could work instead"),
     },
-  }, wrap((a) => api.feedback.add({ ...a, source: "mcp" })));
+  }, wrap((a, signal) => api.feedback.add({ ...a, source: "mcp" }, signal)));
   s.registerTool("feedback_summary", {
     description: "Ranked improvement backlog built from agent notes + automatically logged errors, guessed names, rejected batches, slow calls and render speed. markdown=true returns a report.",
     inputSchema: { days: z.number().optional(), markdown: z.boolean().default(false) },
-  }, async (a) => { try { return a.markdown ? { content: [text(api.feedback.report(undefined, a.days).markdown!)] } : ok(api.feedback.summary(a.days)); } catch (e) { return fail(e); } });
+  }, async (a, extra) => { try { return a.markdown ? { content: [text((await api.feedback.report(undefined, a.days, extra.signal)).markdown!)] } : ok(await api.feedback.summary(a.days, undefined, extra.signal)); } catch (e) { return fail(e); } });
   s.registerTool("resolve_feedback", { description: "Mark a feedback note resolved/wontfix after improving AgentCut.", inputSchema: { id: z.string(), status: z.enum(["resolved", "wontfix", "open"]).default("resolved"), note: z.string().optional() } },
-    wrap((a) => api.feedback.resolve(a.id, a.status, a.note)));
+    wrap((a, signal) => api.feedback.resolve(a.id, a.status, a.note, signal)));
   const stale = Object.keys(TOOL_POLICY).filter((n) => !registered.has(n));
   if (stale.length) throw new Error(`TOOL_POLICY names tools that are not registered: ${stale.join(", ")}`);
   return s;

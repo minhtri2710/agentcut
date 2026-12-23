@@ -283,8 +283,8 @@ export async function main(argv = process.argv.slice(2)) {
         });
         break;
       }
-      case "undo": res = api.undo(P, num(pos[0], "steps") ?? 1, based(true), who()); break; // its revision is checked under the project lock: a project.json that cannot be read needs none
-      case "redo": res = api.redo(P, num(pos[0], "steps") ?? 1, based(true), who()); break;
+      case "undo": res = await api.undo(P, num(pos[0], "steps") ?? 1, based(true), who(), signal); break; // its revision is checked under the project lock: a project.json that cannot be read needs none
+      case "redo": res = await api.redo(P, num(pos[0], "steps") ?? 1, based(true), who(), signal); break;
       case "ui": {
         const { startDashboard, startUi } = await import("./ui.ts");
         const port = num(f.port, "--port"), dir = pos[0] ?? P;
@@ -351,12 +351,12 @@ export async function main(argv = process.argv.slice(2)) {
       case "capabilities": case "caps": res = api.capabilities(); break;
       case "feedback": {
         const sub = pos.shift() ?? "summary";
-        if (sub === "add") res = api.feedback.add({ ...kv(pos), ...Object.fromEntries(["kind", "title", "details", "area", "severity", "suggestion"].filter((k) => f[k] !== undefined).map((k) => [k, f[k]])), source: "cli" });
+        if (sub === "add") res = await api.feedback.add({ ...kv(pos), ...Object.fromEntries(["kind", "title", "details", "area", "severity", "suggestion"].filter((k) => f[k] !== undefined).map((k) => [k, f[k]])), source: "cli" }, signal);
         else if (sub === "list") res = api.feedback.list(f.status ?? "open", f.kind);
         else if (sub === "summary" || sub === "report") {
-          if (f.md !== undefined || sub === "report") { const r = api.feedback.report(typeof f.md === "string" ? f.md : undefined, num(f.days, "--days")); if (r.markdown && !f.pretty) { console.log(r.markdown); return; } res = r; }
-          else res = api.feedback.summary(num(f.days, "--days"), num(f.limit, "--limit"));
-        } else if (sub === "resolve") res = api.feedback.resolve(need(pos[0], "ID", "feedback resolve ID [--status wontfix]", { hint: "the note ids are in agentcut feedback list, e.g. agentcut feedback resolve fb001" }), f.status, f.note);
+          if (f.md !== undefined || sub === "report") { const r = await api.feedback.report(typeof f.md === "string" ? f.md : undefined, num(f.days, "--days"), signal); if (r.markdown && !f.pretty) { console.log(r.markdown); return; } res = r; }
+          else res = await api.feedback.summary(num(f.days, "--days"), num(f.limit, "--limit"), signal);
+        } else if (sub === "resolve") res = await api.feedback.resolve(need(pos[0], "ID", "feedback resolve ID [--status wontfix]", { hint: "the note ids are in agentcut feedback list, e.g. agentcut feedback resolve fb001" }), f.status, f.note, signal);
         else return emit({ ok: false, error: { code: "usage", message: `unknown feedback command '${sub}'`, hint: "feedback add|list|summary|resolve" } }, 2);
         break;
       }

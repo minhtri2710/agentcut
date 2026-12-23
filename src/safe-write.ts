@@ -230,17 +230,34 @@ export function insideArea(root: string, path: string): boolean {
   return true;
 }
 
-/** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` (there: another process holds the file open) and
- *  Date.now() is before `until`; then its last error is thrown. Elsewhere, and for any other error, it runs once. */
+/** Whether a try that failed with `e` is made again: on Windows, with one of `codes` (another process holds the file open), before `until`. */
+const retried = (e: any, until: number, codes: readonly string[]) => process.platform === "win32" && codes.includes(e?.code) && Date.now() < until;
+const longer = (wait: number) => Math.min(wait * 2, 50);
+/** Run `fn` again, with growing pauses, while it fails on Windows with one of `codes` and Date.now() is before `until`; then its last error is
+ *  thrown. Elsewhere, and for any other error, it runs once. The pauses block the thread: where a server can wait, use whenFree. */
 export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[]): T {
-  for (let wait = 1; ; wait = Math.min(wait * 2, 50)) {
+  for (let wait = 1; ; wait = longer(wait)) {
     try { return fn(); }
     catch (e: any) {
-      if (process.platform !== "win32" || !codes.includes(e?.code) || Date.now() >= until) throw e;
+      if (!retried(e, until, codes)) throw e;
       sleepSync(wait);
     }
   }
 }
+/** whileHeld with pauses that leave the event loop free. */
+export async function whenFree<T>(fn: () => T, until: number, codes: readonly string[]): Promise<T> {
+  for (let wait = 1; ; wait = longer(wait)) {
+    try { return fn(); }
+    catch (e: any) {
+      if (!retried(e, until, codes)) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+/** The errors commit gave for a target Windows kept in use (isInUse). */
+const inUse = new WeakSet<object>();
+/** `e` is commit's refusal of a target Windows kept in use: nothing was replaced, and a later try may work. */
+export const isInUse = (e: unknown) => inUse.has(e as object);
 /** Delete the file `path` of a cache area whose real path is `root` (plainArea): rechecked inside it on every try (a folder swapped for a link during the wait
  *  is refused), waited for until `until` while Windows reports it open. "gone": its folder is no longer there; "in_use": still open when the wait ended. */
 export function removeInArea(root: string, path: string, until: number): "removed" | "gone" | "in_use" {
@@ -254,8 +271,8 @@ function isDirectory(file: string) {
 
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
  *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
- *  IN_USE_WAIT_MS, then refused with not_writable. */
-export function commit(tmp: string, file: string) {
+ *  IN_USE_WAIT_MS (until `until`; 0: one try), then refused with not_writable, which isInUse tells apart. */
+export function commit(tmp: string, file: string, until = Date.now() + IN_USE_WAIT_MS) {
   try {
     whileHeld(() => {
       try { renameSync(tmp, file); }
@@ -264,14 +281,13 @@ export function commit(tmp: string, file: string) {
         if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
         throw e;
       }
-    }, Date.now() + IN_USE_WAIT_MS, IN_USE_CODES);
+    }, until, IN_USE_CODES);
   } catch (e: any) {
-    if (process.platform === "win32" && e.code === "EBUSY") {
-      const dir = dirname(resolve(file));
-      throw new EditError(`cannot write in ${dir} (EBUSY)`, "not_writable",
-        `close any program using ${file}, then retry`, file);
-    }
-    throw notWritable(e) ?? e;
+    const refusal = process.platform === "win32" && e.code === "EBUSY"
+      ? new EditError(`cannot write in ${dirname(resolve(file))} (EBUSY)`, "not_writable", `close any program using ${file}, then retry`, file)
+      : notWritable(e) ?? e;
+    if (process.platform === "win32" && IN_USE_CODES.includes(e.code)) inUse.add(refusal);
+    throw refusal;
   }
 }
 
@@ -282,15 +298,15 @@ export function createFile(file: string, data: string | Uint8Array, mode?: numbe
 
 /** `make` puts the content at the new name `tmp`, then it replaces `file`. If `make` fails with EEXIST the name was not ours and is left
  *  alone; any other failure, and a failed rename, removes the temp file. */
-function place(tmp: string, file: string, make: () => void) {
+function place(tmp: string, file: string, make: () => void, until?: number) {
   try { make(); } catch (e: any) { if (e.code !== "EEXIST") rmSync(tmp, { force: true }); throw e; }
-  try { commit(tmp, file); } catch (e) { rmSync(tmp, { force: true }); throw e; }
+  try { commit(tmp, file, until); } catch (e) { rmSync(tmp, { force: true }); throw e; }
 }
 
-/** Write `file` atomically: readers see the old or the new content, never a part. */
-export function writeFile(file: string, data: string | Uint8Array, base?: string) {
+/** Write `file` atomically: readers see the old or the new content, never a part. `until`: how long a file in use is waited for (commit). */
+export function writeFile(file: string, data: string | Uint8Array, base?: string, until?: number) {
   const tmp = tmpSibling(file, base);
-  place(tmp, file, () => createFile(tmp, data));
+  place(tmp, file, () => createFile(tmp, data), until);
 }
 
 /** Copy `src` to `file` the same way (the content lands under a new name first, then replaces `file`). */
