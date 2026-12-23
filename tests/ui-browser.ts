@@ -2477,7 +2477,7 @@ process.stdout.write(${lines({ type: "user", message: { content: [{ type: "tool_
     {
       const lines2 = (o: object) => "process.stdout.write(JSON.stringify(" + JSON.stringify(o).replace(/"@([\w.]+)@"/g, "$1") + ") + '\\n');";
       fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8");
-const cfg = JSON.parse(after("--mcp-config")).mcpServers.agentcut;
+const cfg = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8")).mcpServers.agentcut;
 const ch = (await import("node:child_process")).spawn(cfg.command, cfg.args, { env: { ...process.env, ...cfg.env }, stdio: ["pipe", "pipe", "inherit"] });
 let buf = "", n = 0; const waits = new Map();
 ch.stdout.on("data", (c) => { buf += c; for (let i; (i = buf.indexOf("\\n")) >= 0;) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); waits.get(m.id)?.(m); } catch { /* not a JSON-RPC line: the server logs nothing else there */ } } });
@@ -2758,7 +2758,7 @@ ch.stdin.end(); await new Promise((ok) => ch.on("close", ok));`);
     // stand-in agent records the message it got and its server's env, then exits
     {
       const got = join(tmp, "chat-limits.json");
-      fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(after("--mcp-config")).mcpServers.agentcut;
+      fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8")).mcpServers.agentcut;
 fs.writeFileSync(${JSON.stringify(got)}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null }));
 process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s3", result: "ok" }) + "\\n");`);
       const firstClip = load().tracks.find((t: any) => t.id === "main").clips[0].id;

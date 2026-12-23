@@ -36,6 +36,8 @@ check("guide topic returns topic text and refuses unknown topic",
   && (await call("guide", { topic: "no-such-topic" })).json?.error?.code === "bad_value");
 // the fake agent writes its arguments (then its message) with writeFileSync: the file exists a moment before it is whole, so a reader waits for the whole of it
 const argsWritten = (f: string) => { try { JSON.parse(readFileSync(f, "utf8")); return true; } catch { return false; } };
+/** the agentcut server claude was given: the config file its argv names, there while the run is */
+const mcpServer = (args: string[]) => JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers.agentcut;
 const msgWritten = (f: string) => existsSync(f) && readFileSync(f, "utf8").length > 0;
 const created = await call("create_project", { path: join(tmp, "p"), preset: "youtube" });
 check("create_project", created.json.ok);
@@ -595,7 +597,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const s = await post("/api/chat", { message: "edit", cli: "claude", review });
     await until(() => argsWritten(argsAt), 20_000);
     const a: string[] = JSON.parse(readFileSync(argsAt, "utf8"));
-    return { started: s.j.ok === true, server: JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut, prompt: a[a.indexOf("--append-system-prompt") + 1] };
+    return { started: s.j.ok === true, server: mcpServer(a), prompt: a[a.indexOf("--append-system-prompt") + 1] };
   };
   const stop = async () => { await post("/api/chat/stop", {}); await until(async () => !(await chat()).busy, 10_000); };
   const after: (() => void)[] = [];
@@ -940,13 +942,13 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   try {
     const plain = await post("/api/chat", { message: "edit", cli: "claude", review: false });
     await until(() => argsWritten(argsAt), 20_000);
-    const a0: string[] = JSON.parse(readFileSync(argsAt, "utf8")), env0 = JSON.parse(a0[a0.indexOf("--mcp-config") + 1]).mcpServers.agentcut.env;
+    const a0: string[] = JSON.parse(readFileSync(argsAt, "utf8")), env0 = mcpServer(a0).env;
     check("chat limits are off by default: no scope reaches the run's server or the agent", plain.j.ok && env0.AGENTCUT_SCOPE === undefined && !/limited this conversation/.test(a0[a0.indexOf("--append-system-prompt") + 1]), env0);
     await stop(); rmSync(argsAt, { force: true });
     const scope = { range: [2, 4], clips: ["box"] };
     const run = await post("/api/chat", { message: "edit within limits", cli: "claude", review: false, scope });
     await until(() => argsWritten(argsAt), 20_000);
-    const a: string[] = JSON.parse(readFileSync(argsAt, "utf8")), server = JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
+    const a: string[] = JSON.parse(readFileSync(argsAt, "utf8")), server = mcpServer(a);
     check("a message with limits: the run's locked server gets them (AGENTCUT_SCOPE) and the agent is told", run.j.ok && JSON.parse(server.env.AGENTCUT_SCOPE).range.join() === "2,4"
       && server.env.AGENTCUT_LOCK_PROJECT === "1" && /limited this conversation's edits: only clips that play within 2-4 s/.test(a[a.indexOf("--append-system-prompt") + 1]), server.env);
     const agent = new Client({ name: "chat-agent", version: "1" });
@@ -980,7 +982,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     await post("/api/chat/review", { on: true });
     await post("/api/chat", { message: "review", cli: "claude", review: true, scope: { clips: ["box"] } });
     await until(() => argsWritten(argsAt), 20_000);
-    const ar: string[] = JSON.parse(readFileSync(argsAt, "utf8")), rs = JSON.parse(ar[ar.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
+    const ar: string[] = JSON.parse(readFileSync(argsAt, "utf8")), rs = mcpServer(ar);
     const reviewer = new Client({ name: "chat-agent", version: "1" });
     await reviewer.connect(new StdioClientTransport({ command: rs.command, args: rs.args, env: { ...process.env as Record<string, string>, ...rs.env } }));
     const r1 = disk().revision, prop = await callOn(reviewer)("apply_ops", { revision: r1, ops: [{ op: "remove_clip", id: "box" }] });
