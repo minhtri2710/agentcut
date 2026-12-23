@@ -138,7 +138,8 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   }
 }
 
-export async function closeFrameCache(root?: string): Promise<void> {
+/** keepStores: leave the process's decoded frames (another editor in it goes on using them) */
+export async function closeFrameCache(root?: string, keepStores = false): Promise<void> {
   const closing = [...closingFrames].filter(([entry]) => root === undefined || entry.root === root).map(([, promise]) => promise);
   for (const [key, entry] of frameCache) {
     if (root !== undefined && entry.root !== root) continue;
@@ -148,7 +149,7 @@ export async function closeFrameCache(root?: string): Promise<void> {
     closing.push(closeFrameEntry(entry));
   }
   await Promise.all(closing);
-  if (root === undefined || frameCache.size === 0) { frameStore.clear(); stillStore.clear(); clearReadCost(); } // a project's close leaves other projects' frames to the cap
+  if (!keepStores && (root === undefined || frameCache.size === 0)) { frameStore.clear(); stillStore.clear(); clearReadCost(); } // a project's close leaves other projects' frames to the cap
 }
 
 export const frameCacheSize = (root?: string) => [...frameCache.values()].filter((entry) => root === undefined || entry.root === root).length;

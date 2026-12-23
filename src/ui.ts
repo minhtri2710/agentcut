@@ -64,6 +64,14 @@ const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail reques
 /** the page's heavy reads (waveforms, sheets, review, transcripts, layout): a burst, or another tab of the same editor, queues instead of decoding all at once */
 const COMPUTE_CONCURRENCY = 2;
 const limitCompute = makeLimiter(COMPUTE_CONCURRENCY);
+/** how long an editor the dashboard opened goes unused (no request or page, no job, no chat run) before it stops */
+const EDITOR_IDLE_MS = 30 * 60_000;
+/** the projects of the editors open in this process: a proxy build (one per process) goes on while one of them uses its source */
+const openProjects = new Set<Project>();
+const usesFile = (p: Project, abs: string) => {
+  try { return Object.values(p.load().assets).some((a) => !!a.path && p.abs(a.path) === abs); }
+  catch { return false; } // a project that cannot be read holds no build back
+};
 
 
 /** The chat folders of the open editors: they hold a run's review token, so an exit or an interrupt removes them, which no close event does. */
@@ -86,12 +94,13 @@ function untilExit(remove: () => void) {
   return () => { atExit.delete(remove); if (!atExit.size) unhook(); };
 }
 
-export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number } = {}) {
+/** idle: stop once unused for `ms`; `stopped` is told before the server closes, so its owner never hands out a closing editor */
+export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number; idle?: { ms: number; stopped: () => void } } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
   const root = p.root;
   const clients = new Set<ServerResponse>();
-  const runner = new JobRunner();
+  const runner = new JobRunner(() => rest());
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   let importing: JobRecord | null = null; // the running folder import: one at a time
@@ -106,6 +115,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   function chatFolder() {
     if (scratch && existsSync(scratch.dir)) return scratch.dir;
     scratch?.release();
+    chat.session = undefined; // a CLI finds its conversation by the folder it runs in: a new folder starts a new one
     const dir = osTemp("chat");
     scratch = { dir, release: untilExit(() => {
       chat.ctl?.abort(); // Windows cannot remove a running process's folder
@@ -134,7 +144,23 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   const fileUrl = (abs: string) => "/files/" + relative(root, abs).split(sep).map(encodeURIComponent).join("/");
   const plays = playSessions({ p, runner, cacheDir, broadcast, fileUrl, sendFile });
 
-  const server = serve(route);
+  // Unused: no response open (a page's event stream, a waiting review, a media or play stream, an upload) and no request still worked on, no job, no chat run.
+  // Jobs and chat runs start in a request and outlive it, so the time is set when a request, a job or a run ends, and dropped when a request arrives.
+  let busy = 0, idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const rest = () => {
+    clearTimeout(idleTimer);
+    if (!o.idle || closed || busy || runner.hasRunning() || chat.ctl) return;
+    idleTimer = setTimeout(() => { o.idle!.stopped(); server.closeAllConnections?.(); server.close(); }, o.idle.ms);
+    idleTimer.unref?.();
+  };
+  const server = serve(async (req, res) => {
+    clearTimeout(idleTimer);
+    busy += 2; // the response until it closes, and the handler until it returns: either may outlast the other
+    const ended = () => { busy--; rest(); };
+    res.once("close", ended);
+    try { await route(req, res); }
+    finally { ended(); }
+  });
 
   async function route(req: IncomingMessage, res: ServerResponse) {
     const g = guard(req, res, server);
@@ -601,14 +627,15 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (closed) throw new EditError("the editor is closing", "aborted");
     if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
     const ctl = new AbortController(), token = chat.review ? randomBytes(24).toString("hex") : undefined;
-    const run = runChat(cli, root, chatFolder(), frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
+    const folder = chatFolder(); // before chat.session is read: a new folder drops it
+    const run = runChat(cli, root, folder, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
       if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
       broadcast("chat", e);
     }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
     chat.ctl = ctl; chat.token = token; chat.scope = scope; running = run;
     ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
     broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
-    run.finally(() => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; expire("the chat run ended", "aborted"); broadcast("chatmode", chatMode()); }); // a page whose stream came back mid-run was told busy on connect and never hears this run's done
+    run.finally(() => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; expire("the chat run ended", "aborted"); broadcast("chatmode", chatMode()); rest(); }); // a page whose stream came back mid-run was told busy on connect and never hears this run's done
     return { started: true, ...(frame ? { frame } : {}) };
   }
 
@@ -656,7 +683,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let lastRev = -1;
   // one push at a time, in the order the changes were seen: state() waits for Skia on the first text project, and two quick saves must not end with the older state sent last
   let pushing: Promise<void> = Promise.resolve();
-  watchFile(p.file, { interval: 150 }, () => {
+  const sync = () => {
     pushing = pushing.then(async () => {
       try {
         const s = await state();
@@ -665,21 +692,27 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       }
       catch (e: any) { broadcast("error", errJson(e)); }
     });
-  });
+  };
+  watchFile(p.file, { interval: 150 }, sync);
+  openProjects.add(p);
   server.on("close", () => {
     closed = true;
-    unwatchFile(p.file);
+    clearTimeout(idleTimer);
+    unwatchFile(p.file, sync); // only its own: a newer editor of this project may already watch the file
+    openProjects.delete(p);
     chat.ctl?.abort();
     void Promise.resolve(running).finally(async () => { if (scratch) { await removeTemp(scratch.dir); scratch.release(); } }); // once the agent is gone
     expire("the editor closed", "aborted");
     runner.abortAll();
     for (const c of clients) c.end();
     clients.clear();
-    void api.closeFrameCache(root);
-    void stopProxyBuild();
+    void api.closeFrameCache(root, openProjects.size > 0); // the decoded frames are the process's: kept while another editor is open
+    // the build stops with the last editor, or with the one whose project alone uses its source
+    void stopProxyBuild((file) => !openProjects.size || (usesFile(p, file) && ![...openProjects].some((other) => usesFile(other, file))));
   });
   const port = (server.address() as any).port;
-  return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server };
+  rest();
+  return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server, use: rest }; // use: the time starts over
 }
 
 /** The checks every request passes first (DNS-rebinding / cross-origin guards: only our own host, only our own pages' requests, same-origin writes, no path traversal); the URL and its path, or
@@ -718,8 +751,8 @@ function serve(route: (req: IncomingMessage, res: ServerResponse) => Promise<unk
 }
 
 /** `agentcut ui` on a folder that holds no project: the projects in its subfolders, each with a picture, to open, duplicate or create. Opening one starts its editor
- *  (startUi, on a free port, once per project) and the page goes there. */
-export async function startDashboard(dir: string, o: { port?: number } = {}) {
+ *  (startUi, on a free port, one per project) and the page goes there. An editor unused for editorIdleMs stops; opening its project again starts a new one. */
+export async function startDashboard(dir: string, o: { port?: number; editorIdleMs?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new EditError(`${dir} is not a folder`, "not_found", "pass a project folder, or a folder of projects");
   const root = realpathSync(dir);
@@ -772,8 +805,10 @@ export async function startDashboard(dir: string, o: { port?: number } = {}) {
     }
     if (path === "/api/open") {
       const d = folder(body.name);
-      if (!editors.has(d)) editors.set(d, startUi(d, { port: 0 }).catch((e) => { editors.delete(d); throw e; }));
-      return json(res, 200, { ok: true, url: (await editors.get(d)!).url });
+      if (!editors.has(d)) editors.set(d, startUi(d, { port: 0, idle: { ms: o.editorIdleMs ?? EDITOR_IDLE_MS, stopped: () => editors.delete(d) } }).catch((e) => { editors.delete(d); throw e; }));
+      const editor = await editors.get(d)!;
+      editor.use(); // the page it is about to load has the whole time to connect
+      return json(res, 200, { ok: true, url: editor.url });
     }
     return json(res, 404, { ok: false, error: { code: "not_found", message: "no such route" } });
   });
