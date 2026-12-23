@@ -29,6 +29,13 @@ export function has(bin: string): boolean {
 
 export const compiled = (path: string) => path.includes("$bunfs") || path.includes("~BUN");
 
+/** One turn of the event loop, then throws if `signal` has aborted: between steps of synchronous work, so other requests are answered and a
+ *  caller that went away is heard. */
+export async function turn(signal?: AbortSignal) {
+  await new Promise((r) => setImmediate(r));
+  signal?.throwIfAborted();
+}
+
 /** The compiled Windows binary ships as agentcut.exe with icudtl.dat beside it: Skia lays out text with that ICU data, which the binary cannot carry,
  *  and without it the first text aborts the process (exit 3, no JSON). A copy without it refuses every command, naming the file. */
 export function installComplete() {

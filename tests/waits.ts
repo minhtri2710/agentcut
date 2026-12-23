@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { request } from "node:http";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, resolve } from "node:path";
 import { fakeBin } from "./fake-bin.ts";
@@ -475,6 +476,140 @@ console.log(JSON.stringify(res));`);
   check("  the voice file is committed last: waited for, then the pair is ready", freed(j.pair) && j.pair.ready && !j.pair.left.length, j.pair ?? j);
   check("a proxy build stopped while its file waits ends at once, leaves no file, and is built again later", j.proxy?.ms < 2000 && !j.proxy.left.length && j.proxy.again && j.proxy.built === 1, j.proxy ?? j);
   check("a project copy that waits is not listed or opened until it is whole", freed(j.copy) && String(j.copy.seen?.listed) === "one" && j.copy.seen.open === "not_found" && String(j.copy.after) === "one,two", j.copy ?? j);
+}
+
+console.log("a contact sheet, a motion strip, a frame and the subject helper, while the caller waits or has gone");
+{
+  const R = await import("../src/render.ts"), proto = R.Renderer.prototype as any;
+  const { onCanvas, frame, close } = proto;
+  const d = await project("sheet");
+  const shot = (i: number) => ({ op: "add_clip" as const, track: "main", src: media, duration: 1, ...(i ? { transition: "crossfade" } : {}) });
+  await api.apply(d, [...[0, 1, 2, 3, 4, 5].map(shot),
+    { op: "add_clip", track: "text", text: "seen", at: 0.5, duration: 2 },
+    { op: "add_clip", track: "text", text: "never", at: 1, duration: 1, x: -5000 }], { revision: 1 }); // a title no frame shows: every one of its frames is probed
+  const spin = () => { for (const end = performance.now() + 15; performance.now() < end;); }; // each probe and tile takes longer than a slice of work, on any machine
+  let probes: string[] = [], tiles = 0, turns = 0, turnsAt: number[] = [], drew = new Set<any>(), onProbe = () => {}, onTile = () => {};
+  proto.onCanvas = function (this: any, L: any, t: number, prev?: any) {
+    turnsAt.push(turns);
+    probes.push(`${L.c.id}|${prev?.c.id ?? ""}|${t}`);
+    setImmediate(() => turns++); // runs before the next probe only if the loop is free between the two
+    onProbe();
+    spin();
+    return onCanvas.call(this, L, t, prev);
+  };
+  proto.frame = function (this: any, ...a: any[]) { tiles++; drew.add(this); onTile(); spin(); return frame.apply(this, a); };
+  const reset = () => { probes = []; turnsAt = []; turns = tiles = 0; drew = new Set(); onProbe = onTile = () => {}; };
+  /** abort from the loop's next turn: a caller that goes away is only heard when the loop is free */
+  const leave = (ctl: AbortController) => () => { setImmediate(() => ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" }))); };
+  const files = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
+  const closed = () => [...drew].every((r) => r.closed);
+  try {
+    const out = join(tmp, "sheet-out");
+    mkdirSync(out);
+    reset();
+    await within(60_000, api.sheet(d, { out: join(out, "all.jpg") }));
+    const all = probes.length, between = turnsAt.slice(1).filter((n, i) => n > turnsAt[i]).length;
+    check("while a sheet is planned the loop turns between one probe and the next", all > 30 && between === all - 1, { probes: all, between });
+    check("  each title and transition is probed at most once at each frame", new Set(probes).size === all, { probes: all, frames: new Set(probes).size });
+
+    reset();
+    let ctl = new AbortController();
+    onProbe = () => { if (probes.length === 2) leave(ctl)(); };
+    let got = await within(60_000, code(api.sheet(d, { out: join(out, "planning.jpg"), signal: ctl.signal })));
+    check("a sheet cancelled while it is planned stops at the next probe: aborted, nothing drawn, no file", got === "aborted" && probes.length <= 3 && tiles === 0 && !files(out).includes("planning.jpg"), { got, probes: probes.length, all, tiles });
+
+    for (const [what, run] of [
+      ["a sheet cancelled while it is drawn", (signal: AbortSignal) => api.sheet(d, { out: join(out, "drawing.jpg"), times: Array.from({ length: 12 }, (_, i) => 0.1 + i / 4), signal })],
+      ["a motion strip cancelled while it is drawn", (signal: AbortSignal) => api.motion(d, { out: join(out, "strip.jpg"), signal })],
+    ] as const) {
+      reset();
+      ctl = new AbortController();
+      onTile = () => { if (tiles === 1) leave(ctl)(); };
+      got = await within(60_000, code(run(ctl.signal)));
+      check(`${what} stops at the next tile: aborted, every Renderer closed, no file`, got === "aborted" && tiles <= 4 && drew.size > 0 && closed() && String(files(out)) === "all.jpg", { got, tiles, renderers: drew.size, closed: closed(), files: files(out) });
+    }
+
+    reset();
+    ctl = new AbortController();
+    onProbe = () => { if (probes.length === 2) leave(ctl)(); };
+    const mp4 = join(out, "cut.mp4"), before = files(join(d, "previews")).length;
+    const r: any = await within(120_000, api.render(d, { out: mp4, draft: true, signal: ctl.signal }));
+    check("a render cancelled while its sheet is planned is done: the sheet is skipped at the next probe and marked, no sheet file", existsSync(mp4) && /^skipped/.test(r.contact_sheet_error) && !r.contact_sheet && probes.length <= 3 && files(join(d, "previews")).length === before, { r: r.contact_sheet_error, probes: probes.length });
+
+    reset();
+    ctl = new AbortController();
+    onTile = () => ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
+    got = await within(60_000, code(api.frame(d, 0.5, { out: join(out, "frame.jpg"), signal: ctl.signal })));
+    check("a preview frame cancelled while it is drawn writes no file", got === "aborted" && !existsSync(join(out, "frame.jpg")) && closed(), { got });
+
+    // the chat's frame note: the person's page goes away, or the editor closes, while the frame is drawn
+    const bin = join(tmp, "chat-bin"), ran = join(tmp, "chat-ran");
+    fakeBin(bin, "claude", `(await import("node:fs")).appendFileSync(${JSON.stringify(ran)}, "run\\n");
+process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s", result: "ok" }) + "\\n");`);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${path}`;
+    try {
+      for (const how of ["the page goes away", "the editor closes"]) {
+        rmSync(ran, { force: true });
+        reset();
+        const ui = await startUi(d, { port: 0 }), rev = await revision(d), notes = join(d, "previews", "chat");
+        const sockets: Promise<unknown>[] = [];
+        ui.server.on("connection", (s) => sockets.push(new Promise((ok) => s.once("close", ok))));
+        let open = () => {}, reached = () => {};
+        const held = new Promise<void>((ok) => (open = ok)), at = new Promise<void>((ok) => (reached = ok));
+        let drawn: Promise<unknown> = Promise.resolve();
+        const spy = proto.frame;
+        proto.frame = function (this: any, ...a: any[]) { reached(); return (drawn = held.then(() => frame.apply(this, a))); };
+        const body = JSON.stringify({ message: "what is this?", review: false, cli: "claude", frame: { revision: rev, t: 0.5, region: [0, 0, 1, 1], consent: true } });
+        const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/chat", method: "POST", headers: { "content-type": "application/json" } });
+        rq.on("error", () => {});
+        rq.end(body);
+        await within(20_000, at);
+        if (how === "the page goes away") rq.destroy();
+        else { ui.server.closeAllConnections(); ui.server.close(); }
+        await within(20_000, Promise.all(sockets));
+        open();
+        await within(20_000, drawn);
+        await sleep(500); // long enough for a stand-in agent that had been started to have written
+        proto.frame = spy;
+        const sent = existsSync(ran), left = files(notes);
+        let again: any = { ok: true };
+        if (how === "the page goes away") {
+          again = await (await fetch(`${ui.url}api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "again", review: false, cli: "claude" }) })).json();
+          await within(20_000, (async () => { while (!existsSync(ran)) await sleep(20); })());
+          ui.server.closeAllConnections();
+          await new Promise((ok) => ui.server.close(ok));
+        }
+        check(`a chat message with a frame, when ${how} while it is drawn: no agent is started, no picture is left, the chat is not left busy`, !sent && !left.length && again.ok === true && closed(), { sent, left, again });
+        rmSync(notes, { recursive: true, force: true });
+      }
+    } finally { process.env.PATH = path; }
+  } finally { Object.assign(proto, { onCanvas, frame, close }); }
+
+  // analyze_subject: the helper is a stand-in uv that never answers
+  const pidFile = join(tmp, "subject-pid");
+  const uv = fakeBin(join(tmp, "subject-uv"), "uv", `(await import("node:fs")).writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+await new Promise((r) => setTimeout(r, 60000));`);
+  const model = join(process.env.AGENTCUT_CACHE!, "models", "face_detection_yunet_2023mar", "face_detection_yunet_2023mar.onnx");
+  mkdirSync(join(model, ".."), { recursive: true });
+  writeFileSync(model, "");
+  const was = process.env.AGENTCUT_UV, ctl = new AbortController();
+  process.env.AGENTCUT_UV = uv;
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let pid = 0;
+  try {
+    const run = tracked(code(api.analyze.subject(media, undefined, false, undefined, ctl.signal)));
+    await within(20_000, (async () => { while (!existsSync(pidFile) || !readFileSync(pidFile, "utf8")) await sleep(20); })());
+    pid = Number(readFileSync(pidFile, "utf8"));
+    ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
+    const got = await within(10_000, run.p).catch((e) => e.message);
+    const end = Date.now() + 10_000;
+    while (alive(pid) && Date.now() < end) await sleep(20);
+    check("a cancelled analyze_subject is aborted and its helper process is gone", got === "aborted" && !alive(pid), { got, alive: alive(pid) });
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    if (was === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = was;
+  }
 }
 
 // ---------------------------------------------------------------- hashing a media file, and listing the system voices
