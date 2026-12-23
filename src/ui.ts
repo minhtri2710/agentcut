@@ -112,6 +112,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   function chatFolder() {
     if (scratch && existsSync(scratch.dir)) return scratch.dir;
     scratch?.release();
+    chat.session = undefined; // a CLI finds its conversation by the folder it runs in: a new folder starts a new one
     const dir = osTemp("chat");
     scratch = { dir, release: untilExit(() => {
       chat.ctl?.abort(); // Windows cannot remove a running process's folder
@@ -607,7 +608,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (closed) throw new EditError("the editor is closing", "aborted");
     if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
     const ctl = new AbortController(), token = chat.review ? randomBytes(24).toString("hex") : undefined;
-    const run = runChat(cli, root, chatFolder(), frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
+    const folder = chatFolder(); // before chat.session is read: a new folder drops it
+    const run = runChat(cli, root, folder, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
       if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
       broadcast("chat", e);
     }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts

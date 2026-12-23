@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { ARGS, fakeBin } from "./fake-bin.ts";
-import { check, failures, isAlive, makeTmp, removeTmp, until } from "./harness.ts";
+import { check, failures, isAlive, makeTmp, removeTmp, settled, until } from "./harness.ts";
 
 const tmp = makeTmp("chat");
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -211,6 +211,19 @@ console.log("the folder taken away mid-run");
     const next = await e.run("claude");
     check("a run whose folder was removed still ends, and the next message runs", up && await e.idle() && !!next && !next.error, { next });
   } finally { rmSync(hold, { force: true }); await e.close(); }
+}
+
+console.log("the folder taken away between runs");
+{ // the next run works in a new folder, where the CLI holds no conversation: it is not asked to resume one
+  const e = await editor("proj-resume");
+  try {
+    const first = await e.run("claude"), folder = dirname(recorded().cwd);
+    await e.run("claude");
+    const kept = recorded().args.includes("--resume");
+    await settled(() => rmSync(folder, { recursive: true, force: true }));
+    const next = await e.run("claude"), args: string[] = recorded().args;
+    check("after the chat folder was taken away the next message starts a new conversation", !!first && kept && !!next && !next.error && dirname(recorded().cwd) !== folder && !args.includes("--resume"), { kept, args, next });
+  } finally { await e.close(); }
 }
 
 console.log("the editor interrupted");
