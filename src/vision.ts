@@ -398,7 +398,7 @@ export function subjectSummary(samples: Sample[]): { subject: "face" | "saliency
 }
 /** Standalone analysis (analyze_subject): computes on a cache miss; a missing face model needs `allowDownload`. */
 export async function analyzeSubject(path: string, o: Parameters<typeof subjectJob>[1], allowDownload = false, signal?: AbortSignal) {
-  const d = await withHashes(() => subjectJob(path, o), signal), { cached } = await compute(d, undefined, undefined, allowDownload), samples = subjectSamples(d);
+  const d = await withHashes(() => subjectJob(path, o), signal), { cached } = await compute(d, undefined, signal, allowDownload), samples = subjectSamples(d);
   return { source: path, fps: d.job.fps, samples, cached, ...subjectSummary(samples) };
 }
 
