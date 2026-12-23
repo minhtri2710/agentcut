@@ -72,6 +72,16 @@ await applyLatest(P, [{ op: "import_media", path: join(src, "b.png"), id: "bee" 
   })());
 }
 
+{ // select imports only what it names; a cancel after the first probe imports nothing and a later run takes the whole plan
+  const C = join(tmp, "cancel-proj"); api.create(C, { width: 320, height: 180, fps: 24 });
+  const ctl = new AbortController();
+  const running = api.importFiles(C, { paths: [src], revision: 0, author: "test", signal: ctl.signal, progress: () => ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" })) });
+  check("a cancelled import ends aborted and imports nothing", (await code(running)) === "aborted" && (await rev(C)) === 0);
+  const one: any = await api.importFiles(C, { paths: [src], select: ["b.png"], revision: 0, author: "test" });
+  check("  select imports only the named files and marks the other new ones not selected", one.imported === 1 && one.items.find((i: any) => i.name === "b.png").status === "imported"
+    && one.items.find((i: any) => i.name === "a.mp4").status === "skipped" && one.items.find((i: any) => i.name === "a.mp4").reason === "not selected", one.items.map((i: any) => [i.name, i.status]));
+}
+
 { // a file named on its own is probed, whatever its extension: only a folder walk filters by name
   const named = join(tmp, "named"); mkdirSync(named);
   const ts = join(named, "interview.ts"), lot = join(named, "anim.lottie");
