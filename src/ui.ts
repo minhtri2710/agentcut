@@ -29,7 +29,7 @@ import { own } from "./own.ts";
 import { makeLimiter, run } from "./proc.ts";
 import { Project, requireRevision, UI_AUTHOR } from "./project.ts";
 import { PROXY_LONG_SIDE, stopProxyBuild } from "./proxy.ts";
-import { copyFile, ensureDir, lexists, linkRefusal, notWritable, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
+import { copyFile, ensureDir, IN_USE_CODES, lexists, linkRefusal, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFile } from "./safe-write.ts";
 import { safeName } from "./ingest.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
@@ -66,6 +66,26 @@ const COMPUTE_CONCURRENCY = 2;
 const limitCompute = makeLimiter(COMPUTE_CONCURRENCY);
 
 
+/** The chat folders of the open editors: they hold a run's review token, so an exit or an interrupt removes them, which no close event does. */
+const atExit = new Set<() => void>();
+const onExit = () => { for (const f of atExit) f(); };
+const onInterrupt = (sig: NodeJS.Signals) => {
+  onExit();
+  unhook();
+  if (!process.listenerCount(sig)) try { process.kill(process.pid, sig); } catch { process.exit(129); } // nobody else handles it: end by the signal, as before (Windows cannot raise SIGHUP)
+};
+const unhook = () => { process.off("exit", onExit).off("SIGINT", onInterrupt).off("SIGTERM", onInterrupt).off("SIGHUP", onInterrupt); };
+/** `remove` runs if this process ends before the returned release is called. */
+function untilExit(remove: () => void) {
+  if (!atExit.size) {
+    process.on("exit", onExit).on("SIGINT", onInterrupt).on("SIGTERM", onInterrupt);
+    // a closed terminal's hangup; not without a terminal on stdout: `nohup agentcut ui` ignores it, and a handler would undo that
+    if (process.stdout.isTTY) process.on("SIGHUP", onInterrupt);
+  }
+  atExit.add(remove);
+  return () => { atExit.delete(remove); if (!atExit.size) unhook(); };
+}
+
 export async function startUi(project: string | undefined, o: { port?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
@@ -81,6 +101,18 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   const waves = new Map<string, Promise<number[]>>();
   const cacheDir = join(root, "previews", "ui");
   const chat: { ctl?: AbortController; session?: string; cli?: ChatCli; review: boolean; token?: string; scope?: Scope } = { review: false }; // the chat panel's agent run (one at a time), the conversation it continues and the CLI that holds it; review: its edits wait for the person (off unless they turn it on), token: the review-mode run's, which its MCP server sends its batches with
+  let scratch: { dir: string; release: () => void } | undefined; // the agent CLIs' private folder, outside the project: made for the first run, removed when the editor closes
+  let running: Promise<void> | undefined, closed = false;
+  function chatFolder() {
+    if (scratch && existsSync(scratch.dir)) return scratch.dir;
+    scratch?.release();
+    const dir = osTemp("chat");
+    scratch = { dir, release: untilExit(() => {
+      chat.ctl?.abort(); // Windows cannot remove a running process's folder
+      try { whileHeld(() => rmSync(dir, { recursive: true, force: true }), Date.now() + 1000, IN_USE_CODES); } catch (e: any) { notice(`agentcut: could not remove ${dir} (${e.code ?? e.message})`); }
+    }) };
+    return dir;
+  }
   /** the batch the review-mode run waits on (one at a time: its MCP call holds until it is answered); applying: approved, being saved */
   /** one choice of the waiting batch: its label, ops, the expect that binds its apply, and the states its previews draw (in memory only, never saved) */
   type Alt = { label: string; ops: Dict[]; expect: api.Expect; before: Timeline; next: Timeline; frames: Map<string, Promise<{ data: Buffer } | { error: string }>>; stamps: { before: string; next: string }; takes: Map<string, string> };
@@ -566,13 +598,14 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
       if (review !== chat.review) throw new EditError(`review mode is ${chat.review ? "on" : "off"} now, not as this page showed it; nothing was sent`, "conflict", "the panel shows the current mode: check it and send again");
     }
+    if (closed) throw new EditError("the editor is closing", "aborted");
     if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
     const ctl = new AbortController(), token = chat.review ? randomBytes(24).toString("hex") : undefined;
-    const run = runChat(cli, root, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
+    const run = runChat(cli, root, chatFolder(), frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
       if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
       broadcast("chat", e);
     }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope); // throws missing_dependency before anything starts
-    chat.ctl = ctl; chat.token = token; chat.scope = scope;
+    chat.ctl = ctl; chat.token = token; chat.scope = scope; running = run;
     ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
     broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
     run.finally(() => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; expire("the chat run ended", "aborted"); broadcast("chatmode", chatMode()); }); // a page whose stream came back mid-run was told busy on connect and never hears this run's done
@@ -634,8 +667,10 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     });
   });
   server.on("close", () => {
+    closed = true;
     unwatchFile(p.file);
     chat.ctl?.abort();
+    void Promise.resolve(running).finally(async () => { if (scratch) { await removeTemp(scratch.dir); scratch.release(); } }); // once the agent is gone
     expire("the editor closed", "aborted");
     runner.abortAll();
     for (const c of clients) c.end();
