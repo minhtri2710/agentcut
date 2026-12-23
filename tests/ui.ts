@@ -574,6 +574,10 @@ const xo = await new Promise<number>((ok) => {
   rq.end(JSON.stringify({ ops: [], revision: 0 }));
 });
 check("cross-origin POST refused", xo === 403);
+const planned = await jget("/api/import/plan", { method: "POST", body: { paths: [join(media, "p.jpg")] } });
+const extra = [await jget("/api/import/plan", { method: "POST", body: { paths: [media], folder: media } }), await jget("/api/import", { method: "POST", body: { paths: [media], folder: media, revision: 0 } })];
+check("an import request with an argument it does not take is bad_arg, for the plan and the import", planned.status === 200 && planned.j.items.length === 1
+  && extra.every((r) => r.status === 422 && r.j.error.code === "bad_arg" && /'folder'/.test(r.j.error.message)), [planned.j, extra.map((r) => [r.status, r.j.error])]);
 // a 3-byte character split across two request writes; the rejected op echoes its name back, so no revision moves
 const splitRev = (await api.info(dir)).revision;
 const split = await new Promise<string>((ok) => {

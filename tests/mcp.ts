@@ -112,17 +112,17 @@ const sum = await call("feedback_summary", {});
 check("summary has auto-logged guess 'fly_in'", sum.json.naming_misses?.some((m: any) => m.guess === "fly_in"), sum.json.naming_misses);
 check("summary ranks the note", sum.json.recommendations?.[0]?.text.includes("detach audio"), sum.json.recommendations);
 check("markdown report", String((await call("feedback_summary", { markdown: true })).json).includes("# AgentCut improvement backlog"));
-{ // import_files: the plan, then the import as a job at the revision read; the Drive link is read only with allow_network
+{ // import_files: the plan, then the import as a job at the revision read
   const IP = join(tmp, "imp"), dir = join(tmp, "imp-src");
   mkdirSync(dir, { recursive: true });
   copyFileSync(join(tmp, "p.png"), join(dir, "p.png")); copyFileSync(join(tmp, "a.mp4"), join(dir, "a.mp4"));
   await call("create_project", { path: IP, preset: "square" });
   const pl = await call("import_files", { project: IP, paths: [dir], plan_only: true });
-  const nd = await call("import_files", { project: IP, drive: "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND", plan_only: true });
+  const nd = await call("import_files", { project: IP, paths: [dir], folder: dir, plan_only: true });
   const nr = await call("import_files", { project: IP, paths: [dir] });
   const im = await call("import_files", { project: IP, paths: [dir], revision: pl.json.revision, wait_seconds: 60 });
-  check("import_files plans a folder, needs a revision, refuses Drive without allow_network, and imports as a job",
-    pl.json.ok && pl.json.counts.new === 2 && nd.json.error?.code === "network_not_allowed" && nr.json.error?.code === "missing_revision"
+  check("import_files plans a folder, needs a revision, refuses an unknown argument, and imports as a job",
+    pl.json.ok && pl.json.counts.new === 2 && /unrecognized/i.test(JSON.stringify(nd.json)) && nr.json.error?.code === "missing_revision"
     && im.json.status === "done" && im.json.result.imported === 2 && im.json.result.revision === pl.json.revision + 1, { pl: pl.json, nd: nd.json, nr: nr.json, im: im.json });
   const pk = await call("package_project", { project: IP, output: join(tmp, "imp-portable"), revision: im.json.result.revision });
   const pkNo = await call("package_project", { project: IP, output: join(tmp, "imp-portable-2") });
@@ -479,9 +479,8 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     lc.json.error?.code === "forbidden" && lo.json.error?.code === "forbidden" && lp.json.error?.code === "forbidden"
     && lv.json.error?.code === "forbidden" && le.json.error?.code === "forbidden" && li.json.ok === true,
     { lc: lc.json.error?.code, lo: lo.json.error?.code, lp: lp.json.error?.code, lv: lv.json.error?.code, le: le.json.error?.code, li: li.json.ok });
-  const ld = await callL("import_files", { drive: "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND", allow_network: true, plan_only: true });
   const lf = await callL("import_files", { paths: [join(tmp, "p.png")], plan_only: true });
-  check("locked MCP import_files refuses Google Drive (even a plan, even with allow_network) and paths outside the project", ld.json.error?.code === "forbidden" && lf.json.error?.code === "forbidden", { ld: ld.json, lf: lf.json });
+  check("locked MCP import_files refuses paths outside the project (even a plan)", lf.json.error?.code === "forbidden", lf.json);
   const lrev = (await callL("project_info", {})).json.revision;
   const lpo = await callL("package_project", { output: join(tmp, "locked-pkg"), revision: lrev });
   const lpi = await callL("package_project", { output: join(LP, "renders", "pkg"), revision: lrev });

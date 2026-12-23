@@ -74,7 +74,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
   const runner = new JobRunner();
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
-  let importing: JobRecord | null = null; // the running folder or Drive import: one at a time
+  let importing: JobRecord | null = null; // the running folder import: one at a time
   let indexing: JobRecord | null = null; // the running moment index: a second request joins it
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const thumbs = new Map<string, Promise<Buffer>>();
@@ -262,8 +262,8 @@ export async function startUi(project: string | undefined, o: { port?: number } 
       }
       if (path === "/api/render") return json(res, 200, { ok: true, ...(body.play ? plays.start(body) : render(body)) });
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(consentOf(body.allow_download)) });
-      // the Media tab's folder and Drive import: the plan (writes nothing), then the import of the files the person kept, as a job
-      if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { ...importSource(body), signal: gone.signal })) });
+      // the Media tab's folder import: the plan (writes nothing), then the import of the files the person kept, as a job
+      if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { paths: importPaths(body, []) })) });
       if (path === "/api/import") return json(res, 200, { ok: true, ...importJob(body) });
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });
@@ -300,23 +300,22 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     return v;
   }
 
-  /** what the page asks to import: paths (a list of strings) or drive (a link, with allow_network: true, the person's tick for reading Drive) */
-  function importSource(body: Dict) {
-    if (body.paths !== undefined && (!Array.isArray(body.paths) || !body.paths.every((x: unknown) => typeof x === "string"))) throw new EditError("paths must be a list of file or folder paths", "bad_request");
-    if (body.drive !== undefined && typeof body.drive !== "string") throw new EditError("drive must be a Google Drive folder link", "bad_request");
-    if (body.allow_network !== undefined && typeof body.allow_network !== "boolean") throw new EditError("allow_network must be true or false", "bad_request");
-    return { paths: body.paths as string[] | undefined, drive: body.drive as string | undefined, allowNetwork: body.allow_network === true };
+  /** what the page asks to import: paths, a list of strings; more: the other fields its request may carry */
+  function importPaths(body: Dict, more: string[]): string[] {
+    refuseUnknown(Object.keys(body), ["paths", ...more], "import");
+    if (!Array.isArray(body.paths) || !body.paths.every((x: unknown) => typeof x === "string")) throw new EditError("paths must be a list of file or folder paths", "bad_request");
+    return body.paths as string[];
   }
   /** the planned import as a job: one at a time (a second asks again once it ends) */
   function importJob(body: Dict) {
-    const src = importSource(body);
+    const paths = importPaths(body, ["select", "copy", "revision"]);
     if (body.select !== undefined && (!Array.isArray(body.select) || !body.select.every((x: unknown) => typeof x === "string"))) throw new EditError("select must be a list of names from the plan", "bad_request");
     if (importing) throw new EditError("an import is already running", "busy", "wait for it to end, or cancel it in the task center");
     requireRevision(body.revision);
     let last = 0;
     const managed = runner.start({
       kind: "import",
-      run: (progress, signal) => api.importFiles(root, { ...src, select: body.select, copy: body.copy === true, revision: body.revision, author: UI_AUTHOR, signal, progress }),
+      run: (progress, signal) => api.importFiles(root, { paths, select: body.select, copy: body.copy === true, revision: body.revision, author: UI_AUTHOR, signal, progress }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
       onFinally: (j) => { importing = null; broadcast("job", j); },
     });

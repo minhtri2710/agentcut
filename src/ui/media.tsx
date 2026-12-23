@@ -10,8 +10,7 @@ import { t, type Key } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { changed, st, total, useChannel } from "./state.ts";
 import { cancelAll, cancelItem, clearFinished, enqueue, importAnyway, queue, resume, retryItem, totals, type QItem, type QState } from "./uploads.ts";
-import { batch, closePlan, pickAll, planImport, startImport, togglePick, type PlanRow } from "./batch.ts";
-import { show } from "./messages.ts";
+import { batch, closePlan, offered, pickAll, planImport, startImport, togglePick, type PlanRow } from "./batch.ts";
 import { Moments } from "./moments.tsx";
 
 /** the drag type that carries an asset id from the media pool to a lane */
@@ -59,21 +58,20 @@ function Queue() {
   );
 }
 
-const P_TEXT: Record<string, Key> = { new: "pNew", in_project: "pInProject", duplicate: "pDuplicate", downloaded: "pDownloaded", unsupported: "pUnsupported", failed: "pFailed", imported: "pImported", skipped: "pSkipped" };
+const P_TEXT: Record<string, Key> = { new: "pNew", in_project: "pInProject", duplicate: "pDuplicate", unsupported: "pUnsupported", failed: "pFailed", imported: "pImported", skipped: "pSkipped" };
 const rowText = (x: PlanRow) => t(P_TEXT[x.status] ?? "pFailed", x.status === "duplicate" ? x.duplicate_of ?? "" : x.asset ?? x.reason ?? "");
 
-/** the plan of a folder or Drive import: a row per file with what happens to it; the new ones are ticked, and Import sends the ticked ones */
+/** the plan of a folder import: a row per file with what happens to it; the new ones are ticked, and Import sends the ticked ones */
 function Plan() {
   const p = batch.plan;
   if (!p) return null;
-  const n = p.rows.filter((x) => x.status === "new" || x.status === "downloaded").length;
+  const n = p.rows.filter(offered).length;
   return (
     <div id="mplan">
       <div className="row"><b>{t("planTitle", p.rows.length, n)}</b><span className="grow" />
         <Button size="sm" variant="ghost" id="pclose" label={t("planClose")} isDisabled={!!batch.job} onClick={closePlan} /></div>
-      {p.truncated?.length ? <div className="mut">{t("planTruncated", p.truncated.join(", "))}</div> : null}
       <ul id="plist">{p.rows.map((x) => {
-        const can = (x.status === "new" || x.status === "downloaded") && !batch.job;
+        const can = offered(x) && !batch.job;
         return (
           <li key={x.source + x.name} className={"prow " + x.status} data-name={x.name} data-status={x.status}>
             {can ? <CheckboxInput label={x.name} value={batch.picked.has(x.source)} onChange={(on: boolean) => togglePick(x.source, on)} />
@@ -91,27 +89,6 @@ function Plan() {
   );
 }
 
-/** the Drive link box: nothing is read from Drive until its box is ticked */
-function DriveForm() {
-  const [link, setLink] = useState(""), [allow, setAllow] = useState(false);
-  const go = (e: React.FormEvent) => {
-    e.preventDefault();
-    const l = link.trim();
-    if (!l) return;
-    if (!allow) { show("err", t("importNeedsNetwork")); return; }
-    planImport({ drive: l, allow_network: true });
-  };
-  return (
-    <form id="mdrive" className="col" onSubmit={go}>
-      <div className="row">
-        <TextInput htmlName="drive" size="sm" label={t("importDrive")} isLabelHidden placeholder={t("importDrive")} hasSpellCheck={false} value={link} onChange={setLink} width="100%" />
-        <Button type="submit" size="sm" label={t("importPlanBtn")} isDisabled={batch.busy} />
-      </div>
-      <CheckboxInput id="mdrivenet" label={t("importNetwork")} value={allow} onChange={setAllow} />
-    </form>
-  );
-}
-
 export function Media() {
   const [path, setPath] = useState("");
   const assets = st.S ? Object.entries(st.S.timeline.assets) : [], q = st.mediaQuery.toLowerCase();
@@ -120,7 +97,7 @@ export function Media() {
   const importPath = (e: React.FormEvent) => {
     e.preventDefault();
     const p = path.trim();
-    if (p) planImport({ paths: [p] }); // a file or a folder: the plan shows what each file becomes before anything is imported
+    if (p) planImport([p]); // a file or a folder: the plan shows what each file becomes before anything is imported
   };
   return (
     <div id="media" className="pbody" onDragOver={(e) => { if (hasFiles(e)) e.preventDefault(); }}
@@ -130,7 +107,6 @@ export function Media() {
         <TextInput htmlName="path" size="sm" label={t("importBtn")} isLabelHidden placeholder={t("importPath")} hasSpellCheck={false} value={path} onChange={setPath} width="100%" />
         <Button type="submit" size="sm" label={t("importPlanBtn")} isDisabled={batch.busy} />
       </form>
-      <DriveForm />
       <Plan />
       <SegmentedControl id="mkind" label={t("mediaKind")} size="sm" value={st.mediaKind || "all"} onChange={(v) => { st.mediaKind = v === "all" ? "" : (v as typeof st.mediaKind); changed(); }}>
         <SegmentedControlItem value="all" label={t("kindAll")} />
