@@ -1,7 +1,6 @@
-// The Media tab's import of a folder (or several paths) or a public Google Drive folder: the server's plan first (every file, what would happen to it,
-// why one is left out), then the import of the files the person keeps ticked, as one job in the task center (cancel there). Drive is read only after
-// the person ticks the box that lets the server reach drive.google.com. The import lands at the revision the plan was read at: a project that
-// changed meanwhile is a conflict, and the plan is read again.
+// The Media tab's import of a folder (or several paths): the server's plan first (every file, what would happen to it,
+// why one is left out), then the import of the files the person keeps ticked, as one job in the task center (cancel there). The import lands
+// at the revision the plan was read at: a project that changed meanwhile is a conflict, and the plan is read again.
 import { api } from "./api.ts";
 import { t } from "./i18n.ts";
 import { fail, show } from "./messages.ts";
@@ -11,19 +10,19 @@ import type { Dict, Job } from "./types.ts";
 
 export type PlanRow = { source: string; name: string; bytes: number | null; status: string; asset?: string; duplicate_of?: string; reason?: string };
 export const batch = {
-  plan: null as null | { rows: PlanRow[]; revision: number; truncated?: string[]; ask: Dict },
+  plan: null as null | { rows: PlanRow[]; revision: number; paths: string[] },
   picked: new Set<string>(),
   busy: false, // a plan or an import is being asked for
   job: null as string | null,
 };
-const offered = (r: PlanRow) => r.status === "new" || r.status === "downloaded";
+export const offered = (r: PlanRow) => r.status === "new";
 
-/** read the plan of `ask` ({paths} or {drive, allow_network}) */
-export function planImport(ask: Dict) {
+/** read the plan of `paths` */
+export function planImport(paths: string[]) {
   if (batch.busy) return;
   batch.busy = true; changed();
-  api("/api/import/plan", ask).then((r) => {
-    batch.plan = { rows: r.items as PlanRow[], revision: r.revision as number, truncated: r.truncated as string[] | undefined, ask };
+  api("/api/import/plan", { paths }).then((r) => {
+    batch.plan = { rows: r.items as PlanRow[], revision: r.revision as number, paths };
     batch.picked = new Set(batch.plan.rows.filter(offered).map((x) => x.source));
   }, fail).finally(() => { batch.busy = false; changed(); });
 }
@@ -37,8 +36,8 @@ export function startImport() {
   const p = batch.plan;
   if (!p || batch.busy || batch.job || !batch.picked.size) return;
   batch.busy = true; changed();
-  api("/api/import", { ...p.ask, select: [...batch.picked], revision: p.revision }).then((j) => { batch.job = j.id as string; settle(j as Job); },
-    (e) => { fail(e); if (e.code === "conflict") planImport(p.ask); }).finally(() => { batch.busy = false; changed(); });
+  api("/api/import", { paths: p.paths, select: [...batch.picked], revision: p.revision }).then((j) => { batch.job = j.id as string; settle(j as Job); },
+    (e) => { fail(e); if (e.code === "conflict") planImport(p.paths); }).finally(() => { batch.busy = false; changed(); });
 }
 
 /** the import job's news (jobs.ts onJob): its end fills the plan with what happened */

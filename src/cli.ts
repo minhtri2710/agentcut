@@ -11,11 +11,11 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "allow-network", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "drive", "select", "tags", "asset", "protect"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -27,9 +27,9 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              (undo needs no revision only while project.json is damaged; prepare takes none)
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
              --why TEXT (apply/op, optional): one line, up to 500 characters, on why the batch was made; history, undo and redo list it with the entry (apply_direction and apply_template record their own when none is given)
-Import:      import PATH... | --drive LINK --allow-network  [--plan] [--select a,b] [--copy]  (files and folders, or a public Google Drive folder, in one batch:
+Import:      import PATH... [--plan] [--select a,b] [--copy]  (files and folders, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
-             files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author. Drive is read only with --allow-network)
+             files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author)
 Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] (default: hook, shots, text and transitions; check tiles and uncovered) · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
 Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
              layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
@@ -297,11 +297,10 @@ export async function main(argv = process.argv.slice(2)) {
       case "history": res = api.history(P); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "import": {
-        if (f.drive !== undefined && pos.length) throw new EditError("import takes PATH... or --drive LINK, not both", "usage", "run one import per source");
-        const src = f.drive !== undefined ? { drive: String(f.drive) } : { paths: [need(pos[0], "PATH", "import PATH... (files or folders) | --drive LINK --allow-network", { file: true }), ...pos.slice(1)] };
+        const paths = [need(pos[0], "PATH", "import PATH... (files or folders)", { file: true }), ...pos.slice(1)];
         const select = f.select === undefined ? undefined : String(f.select).split(",").map((s) => s.trim()).filter(Boolean);
-        if (f.plan) { res = await api.importPlan(P, { ...src, allowNetwork: f["allow-network"], signal }); break; }
-        res = await api.importFiles(P, { ...src, select, copy: f.copy, allowNetwork: f["allow-network"], revision: based(), author: who(), signal, progress });
+        if (f.plan) { res = await api.importPlan(P, { paths }); break; }
+        res = await api.importFiles(P, { paths, select, copy: f.copy, revision: based(), author: who(), signal, progress });
         break;
       }
       case "beats": {

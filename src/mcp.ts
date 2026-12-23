@@ -336,19 +336,18 @@ export function buildServer() {
     return waitJob(startJob("prepare", project, (progress, signal) => api.prepare(project, { progress, signal, allowDownload: a.allow_download, author })), a.wait_seconds, signal);
   });
   s.registerTool("import_files", {
-    description: "Import many files at once: files and folders (paths), or a public Google Drive folder (drive: its link; read only with allow_network=true, from drive.google.com, no sign-in). plan_only=true lists every file and what would happen to it (new, in_project, duplicate, downloaded, unsupported or failed, with the reason) and writes nothing. Otherwise the new files (or select: names from the plan) are downloaded, probed and imported as one batch (one undo step; needs revision); a file that fails is reported and left out. Runs as a job like render (render_status, cancel_job); copy=true copies local files into media/.",
-    inputSchema: { project: P, paths: z.array(z.string()).optional(), drive: z.string().optional(), plan_only: z.boolean().default(false), select: z.array(z.string()).optional(), copy: z.boolean().default(false),
-      allow_network: z.boolean().default(false), revision: REV, wait_seconds: z.number().default(30) },
+    description: "Import many files at once: files and folders (paths). plan_only=true lists every file and what would happen to it (new, in_project, duplicate, unsupported or failed, with the reason) and writes nothing. Otherwise the new files (or select: names from the plan) are probed and imported as one batch (one undo step; needs revision); a file that fails is reported and left out. Runs as a job like render (render_status, cancel_job); copy=true copies the files into media/.",
+    inputSchema: z.strictObject({ project: P, paths: z.array(z.string()), plan_only: z.boolean().default(false), select: z.array(z.string()).optional(), copy: z.boolean().default(false),
+      revision: REV, wait_seconds: z.number().default(30) }),
   }, async (a, { signal }) => {
     let project: string;
     try {
       project = proj(a.project);
-      if (a.drive !== undefined && lockedRoot) throw new EditError("import_files cannot read Google Drive while this MCP session is locked to the open project", "forbidden", "ask the person to import the Drive folder in the editor or with the CLI");
-      if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths, drive: a.drive, allowNetwork: a.allow_network, signal }));
+      if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths }));
       requireRevision(a.revision); // before the job starts: a call with no revision does nothing
     } catch (e) { return fail(e); }
     const author = who();
-    return waitJob(startJob("import", project, (progress, signal) => api.importFiles(project, { paths: a.paths, drive: a.drive, select: a.select, copy: a.copy, allowNetwork: a.allow_network, revision: a.revision, author, signal, progress })), a.wait_seconds, signal);
+    return waitJob(startJob("import", project, (progress, signal) => api.importFiles(project, { paths: a.paths, select: a.select, copy: a.copy, revision: a.revision, author, signal, progress })), a.wait_seconds, signal);
   });
   s.registerTool("package_project", {
     description: "A portable copy of the project: a NEW folder (output; outside the project, or under its renders/) holding the current timeline and every file it uses (media, font, subtitle and LUT files, fonts/, cached mattes and stems) under relative paths, so it opens, plays, renders and edits on another machine with the originals gone. The current state only: revision 0, no undo history. The original is only read. Assets no clip uses are left out unless include_unused. Result: files, bytes, shared (the same bytes named twice, copied once), omitted [{kind, name, reason}] (missing files are named, never skipped silently), warnings, pending, system_fonts (font families the copy needs installed). When locked to a project, output must be under its renders/.",
@@ -380,7 +379,7 @@ export function buildServer() {
   }, wrap((a) => api.exportCaptions(proj(a.project), { out: a.output, format: a.format, ids: a.ids })));
   s.registerTool("render_status", { description: "Status/result of a background job: render, prepare, import or index_moments (waits up to wait_seconds; cancelling this call leaves the job running). status is running, done, failed or cancelled. A prepare that is downloading a model shows download {model, bytes, total_bytes} while it runs.", inputSchema: { job_id: z.string(), wait_seconds: z.number().default(30) } }, (a) => waitJob(a.job_id, a.wait_seconds));
   s.registerTool("cancel_job", {
-    description: `Stop a running render, prepare, import or index_moments job and wait until it has stopped (an import keeps the Drive files it already downloaded into media/, and the next plan lists them as downloaded): its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
+    description: `Stop a running render, prepare, import or index_moments job and wait until it has stopped: its part file, temp files and reserved output name are gone when this returns. A cancel takes effect until a render's output is written; after that the render is done (the output stays, the contact sheet and loudness are skipped and marked), except that a cancel which lands in the subtitle mux ends the job cancelled and leaves the output without its subtitle stream (error.hint names the file). Replies with the status the job reached: cancelled (error.code aborted), or done / failed if it finished first. A finished job is returned unchanged while the server keeps it (the newest ${JOBS_KEPT} finished jobs); an unknown or forgotten job_id is not_found.`,
     inputSchema: { job_id: z.string() },
   }, async (a) => {
     const m = runner.cancel(a.job_id, "the job was cancelled");

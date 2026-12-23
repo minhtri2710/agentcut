@@ -1374,11 +1374,6 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await click("#pclose");
       await untilPage("import 2 seen", `${atRev(load().revision)} && !$("mplan")`);
     }
-    { // a Drive link: nothing is asked of the server until the person ticks the box that lets it read Google Drive
-      await js(`window.importBodies = []; (function(){ var f = window.fetch; window.fetch = function(u, o){ if (String(u).indexOf("/api/import") >= 0) window.importBodies.push(JSON.parse(o.body)); return f.apply(this, arguments); }; })()`);
-      await js(`(function(){__set(document.querySelector("#mdrive input[name=drive]"), "https://drive.google.com/drive/folders/1dXHMtnc8Hjd4p2MxyerlVMVaVQb-EcND"); document.querySelector("#mdrive button").click();})()`);
-      check("a Drive link without the box ticked asks for the tick and sends nothing", await untilPage("drive tick", `$("msg").textContent === ${JSON.stringify(t("importNeedsNetwork"))}`) && await js(`window.importBodies.length === 0`), { msg: await js(`$("msg").textContent`), sent: await js(`window.importBodies`) });
-    }
     const before = Object.keys(load().assets).length;
     await js(`(async function(){
       var b = await fetch("/media/" + encodeURIComponent(${JSON.stringify(jpgId)})).then(function (r) { return r.blob(); }), dt = new DataTransfer();

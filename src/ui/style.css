@@ -96,7 +96,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #mplan{display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:8px;background:var(--raised);font-size:11px}
 #plist{list-style:none;margin:0;padding:0;max-height:320px;overflow:auto}
 .prow{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:4px 0;border-top:1px solid var(--line)}.prow .pstate{flex-basis:100%;overflow-wrap:anywhere}
-.prow.failed .pstate{color:#ff8f87}#mdrive{display:flex;flex-direction:column;gap:4px}
+.prow.failed .pstate{color:#ff8f87}
 #moments{gap:6px}
 #mresults{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .moment{display:flex;gap:8px;align-items:flex-start}

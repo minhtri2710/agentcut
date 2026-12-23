@@ -777,64 +777,46 @@ export const prepare = (project?: string, o: { progress?: (done: number, total: 
   return PREP.prepare(p, o).then(({ dropped, ...r }) => ({ ...r, ...historyDropped(dropped) }));
 };
 export const prepareStatus = (project?: string) => PREP.prepareStatus(openProject(project));
-/** What an import of many files would do: every file under `paths` (files and folders), or in the public Drive folder `drive` (allowNetwork must be true: nothing is fetched without it). Writes nothing. */
-export async function importPlan(project: string | undefined, o: { paths?: string[]; drive?: string; allowNetwork?: boolean; fetch?: ING.Fetch; signal?: AbortSignal }) {
+/** What an import of many files would do: every file under `paths` (files and folders). Writes nothing. */
+export async function importPlan(project: string | undefined, o: { paths: string[] }) {
   const p = openProject(project);
-  return { project: p.root, revision: p.load().revision, ...(await planOf(p, o)) };
-}
-async function planOf(p: Project, o: { paths?: string[]; drive?: string; allowNetwork?: boolean; fetch?: ING.Fetch; signal?: AbortSignal }) {
-  if ((o.paths === undefined) === (o.drive === undefined)) throw new M.EditError("give paths (files or folders) or drive (a public Google Drive folder link), not both", "bad_request");
-  if (o.drive === undefined) return ING.planLocal(p, o.paths!);
-  if (o.allowNetwork !== true) throw new M.EditError("reading a Google Drive folder needs allow_network=true: nothing was fetched", "network_not_allowed",
-    "pass allow_network=true (CLI --allow-network) to read the public folder from drive.google.com; or download it yourself and import the local folder");
-  return ING.planDrive(p, o.drive, { fetch: o.fetch, signal: o.signal });
+  return { project: p.root, revision: p.load().revision, ...ING.planLocal(p, o.paths) };
 }
 
-/** The planned import: the files chosen (`select`, names from the plan; default every new and downloaded one) are downloaded (Drive) and probed a few at a time,
- *  then imported in one batch at `revision` (one undo step). A file that fails to download or probe is reported and left out; the others are imported.
- *  Downloads land in media/ before the batch: a cancelled or failed run keeps them, and the next plan lists them as downloaded (imported without downloading
- *  them again). copy: local files are copied into media/ (never over another file). Asking for a file the plan does not offer to import is bad_value. */
-export async function importFiles(project: string | undefined, o: { paths?: string[]; drive?: string; select?: string[]; copy?: boolean; allowNetwork?: boolean; revision: number | undefined; author: string;
-  fetch?: ING.Fetch; signal?: AbortSignal; progress?: (done: number, total: number) => void }) {
+/** The planned import: the files chosen (`select`, names from the plan; default every new one) are probed a few at a time, then imported in one batch at
+ *  `revision` (one undo step). A file that fails to probe is reported and left out; the others are imported. copy: files are copied into media/ (never over
+ *  another file). Asking for a file the plan does not offer to import is bad_value. */
+export async function importFiles(project: string | undefined, o: { paths: string[]; select?: string[]; copy?: boolean; revision: number | undefined; author: string;
+  signal?: AbortSignal; progress?: (done: number, total: number) => void }) {
   checkAuthor(o.author); requireRevision(o.revision);
   const p = openProject(project);
-  p.checkRevision(o.revision, p.load().revision); // before any download: an import on a stale view does nothing
-  const plan = await planOf(p, o), items = plan.items, offered = items.filter((i) => i.status === "new" || i.status === "downloaded");
+  p.checkRevision(o.revision, p.load().revision); // before any probe: an import on a stale view does nothing
+  const items = ING.planLocal(p, o.paths).items, offered = items.filter((i) => i.status === "new");
   if (o.select !== undefined) {
     if (!Array.isArray(o.select) || o.select.some((s) => typeof s !== "string")) throw new M.EditError("select must be a list of names from the plan", "bad_value");
     const bad = o.select.filter((s) => !offered.some((i) => i.name === s || i.source === s));
     if (bad.length) throw new M.EditError(`not files this import offers: ${bad.slice(0, 5).map((s) => JSON.stringify(s)).join(", ")}${bad.length > 5 ? ` and ${bad.length - 5} more` : ""}`, "bad_value",
-      "select names (or sources) the plan lists as new or downloaded (import_plan); files already in the project, duplicates and unsupported files are not imported");
+      "select names (or sources) the plan lists as new (import_plan); files already in the project, duplicates and unsupported files are not imported");
   }
   const want = new Set(o.select ?? offered.map((i) => i.source)), picked = (i: ING.PlanItem) => want.has(i.name) || want.has(i.source), chosen = offered.filter(picked);
   for (const i of offered) if (!picked(i)) { i.status = "skipped"; i.reason = "not selected"; }
-  const total = chosen.reduce((n, i) => n + (i.status === "new" && i.source.startsWith("drive:") ? Math.max(1, i.bytes ?? 1) : 0), 0) + chosen.length;
   let done = 0;
-  const tick = (n: number) => { done += n; o.progress?.(done, total); };
-  // downloads two at a time (Drive throttles more), probes four at a time; each failure stays with its file
-  const down = makeLimiter(2), look = makeLimiter(4);
-  // every file settles before the call ends: a cancel returns only once no download or probe of it is still running
+  const look = makeLimiter(4); // probes four at a time; each failure stays with its file
+  // every file settles before the call ends: a cancel returns only once no probe of it is still running
   await Promise.allSettled(chosen.map(async (i) => {
-    if (i.status === "new" && i.source.startsWith("drive:")) {
-      let got = 0;
-      try { i.media = await down(() => { o.signal?.throwIfAborted(); return ING.downloadDrive(p, i, { fetch: o.fetch, signal: o.signal, onBytes: (n) => { tick(n - got); got = n; } }); }); i.status = "downloaded"; }
-      catch (e: any) { if (o.signal?.aborted) throw o.signal.reason; i.status = "failed"; i.reason = e?.message ?? String(e); return; }
-      finally { tick(Math.max(1, i.bytes ?? 1) - got); }
-    }
-    try { await look(() => { o.signal?.throwIfAborted(); return probeMedia(i.media ?? i.source); }); }
+    try { await look(() => { o.signal?.throwIfAborted(); return probeMedia(i.source); }); }
     catch (e: any) { if (o.signal?.aborted) throw o.signal.reason; i.status = "failed"; i.reason = e?.message ?? String(e); }
-    finally { tick(1); }
+    finally { o.progress?.(++done, chosen.length); }
   }));
   o.signal?.throwIfAborted();
-  const go = chosen.filter((i) => i.status === "new" || i.status === "downloaded");
-  const local = o.drive === undefined;
+  const go = chosen.filter((i) => i.status === "new");
   let r: M.Dict | undefined;
   if (go.length) {
-    r = await apply(p.root, go.map((i) => ({ op: "import_media", path: i.media ?? i.source, ...(local && o.copy ? { copy: true } : {}) })),
+    r = await apply(p.root, go.map((i) => ({ op: "import_media", path: i.source, ...(o.copy ? { copy: true } : {}) })),
       { revision: o.revision, author: o.author, signal: o.signal, label: `import ${go.length} file${go.length > 1 ? "s" : ""}` });
     go.forEach((i, k) => { i.status = "imported"; i.asset = r!.results[k].asset; });
   }
-  return { ok: true, project: p.root, revision: r?.revision ?? o.revision, imported: go.length, items, counts: ING.counts(items), ...(plan.truncated ? { truncated: plan.truncated } : {}), ...(r?.history_dropped ? { history_dropped: r.history_dropped, history_hint: r.history_hint } : {}) };
+  return { ok: true, project: p.root, revision: r?.revision ?? o.revision, imported: go.length, items, counts: ING.counts(items), ...(r?.history_dropped ? { history_dropped: r.history_dropped, history_hint: r.history_hint } : {}) };
 }
 
 /** The moment catalog (moments.ts): index measures the project's media once per file version (a background job: one file at a time, low priority); find searches it. */
