@@ -196,6 +196,8 @@ agentcut ui promo --port 4810    # mở http://127.0.0.1:4810/
 
 Web UI chỉ nghe trên `127.0.0.1`: timeline, viewer, inspector, trình sửa keyframe, mở/tách/gộp compound, prepare, render. Mọi thao tác trên UI đi qua cùng API với kiểm tra revision, nên trang cũ nhận `conflict` thay vì ghi đè việc của agent; thay đổi do CLI/MCP ghi được server phát hiện và đẩy lên trang qua Server-Sent Events. Mô hình bảo mật của UI và các ranh giới tin cậy khác: [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
+Trên một thư mục chứa nhiều project, lệnh này mở dashboard, mỗi project mở ra có server riêng. Server không còn tab nào mở và không còn việc nào đang chạy trong 30 phút thì tự dừng; mở lại project từ dashboard sẽ có server mới ở địa chỉ mới (tab hay link cũ không dùng được nữa, cuộc trò chuyện với agent đang dở không còn).
+
 ## Vòng phản hồi từ agent (tự cải thiện)
 
 Agent là người dùng chính, nên app có sẵn hai kênh để biết cần cải thiện gì:

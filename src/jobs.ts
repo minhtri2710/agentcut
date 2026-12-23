@@ -42,6 +42,9 @@ export class JobRunner {
   private readonly cancelled = new WeakSet<ManagedJob>();
   private shuttingDown = false;
 
+  /** settled: told after each started job has ended */
+  constructor(private readonly settled: () => void = () => {}) {}
+
   get(id: string): ManagedJob | undefined { return this.items.get(id); }
   hasRunning(): boolean { for (const j of this.items.values()) if (j.record.status === "running") return true; return false; }
   /** every job kept, oldest first: what a page that reconnects reads to catch up */
@@ -88,6 +91,7 @@ export class JobRunner {
         record.finished = Date.now();
         this.retain(id, managed);
         o.onFinally?.(record);
+        this.settled();
       });
     return managed;
   }

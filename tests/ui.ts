@@ -5,6 +5,7 @@ import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { gunzipSync } from "node:zlib";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
@@ -1881,6 +1882,133 @@ ${passThrough(realBin("ffmpeg"))}`);
     rmSync(holdBuild, { force: true });
     for (const u of editors) if (u.server.listening) await close(u);
     process.env.PATH = was;
+  }
+}
+
+// ---------------------------------------------------------------- an editor the dashboard opened stops once nobody uses it
+console.log("idle editors");
+{
+  const { startDashboard } = await import("../src/ui.ts");
+  const IDLE = 2000, home = join(tmp, "idle-projects"), bin = join(tmp, "idle-bin");
+  const holdAll = join(tmp, "idle-hold"), holdChat = join(tmp, "idle-hold-chat"), reached = join(tmp, "idle-reached"), record = join(tmp, "idle-claude.json");
+  const waitWhile = (f: string) => `for (let i = 0; i < 2400 && fs.existsSync(${JSON.stringify(f)}); i++) await new Promise((r) => setTimeout(r, 25));`;
+  fakeBin(bin, "ffmpeg", `${ARGS}if (fs.existsSync(${JSON.stringify(holdAll)})) { fs.appendFileSync(${JSON.stringify(reached)}, "x"); ${waitWhile(holdAll)} }
+${passThrough(realBin("ffmpeg"))}`);
+  fakeBin(bin, "claude", `${ARGS}fs.readFileSync(0);
+const config = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8"));
+fs.writeFileSync(${JSON.stringify(record + ".part")}, JSON.stringify({ cwd: process.cwd(), token: config.mcpServers.agentcut.env.AGENTCUT_REVIEW_TOKEN }));
+fs.renameSync(${JSON.stringify(record + ".part")}, ${JSON.stringify(record)});
+${waitWhile(holdChat)}
+process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s1", result: "ok" }) + "\\n");`);
+  const still = join(media, "p.jpg");
+  mkdirSync(home);
+  for (const name of ["alpha", "beta"]) {
+    api.create(join(home, name), { preset: "square" });
+    await applyLatest(join(home, name), [{ op: "add_clip", track: "main", src: still, duration: 2 }]);
+  }
+  /** is a server there? A connection that sends no request: asking must not count as use */
+  const listening = (port: number) => new Promise<boolean>((ok) => { const s = connect(port, "127.0.0.1"); s.once("connect", () => { s.destroy(); ok(true); }); s.once("error", () => ok(false)); });
+  const stopped = (port: number, ms = IDLE + 15_000) => until(async () => !(await listening(port)), ms, 50);
+  const was = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${was}`;
+  const db = await startDashboard(home, { port: 0, editorIdleMs: IDLE }), plain = await startUi(join(home, "beta"), { port: 0 });
+  const open = async (name = "alpha") => Number(new URL((await jget("/api/open", { port: db.port, method: "POST", body: { name } })).j.url).port);
+  const post = (port: number, path: string, body: unknown) => jget(path, { port, method: "POST", body });
+  const page = async (port: number) => {
+    const ctl = new AbortController(), res = await fetch(`http://127.0.0.1:${port}/api/events`, { signal: ctl.signal });
+    res.body!.getReader().read().catch(() => {});
+    return () => ctl.abort();
+  };
+  try {
+    { // two opens at once, one server; opening in time keeps it and starts the time over; after the stop, a new one
+      const [a, b] = await Promise.all([open(), open()]);
+      check("two opens at once give one server", a === b, [a, b]);
+      await sleep(IDLE / 2);
+      const again = await open(), t0 = performance.now();
+      const gone = await stopped(a), after = performance.now() - t0;
+      check("opening again in time gives the same address and starts the time over: it stops that long after", again === a && gone && after >= IDLE - 100, { a, again, gone, after });
+      const next = await open(), st = await jget("/api/state", { port: next });
+      check("  opening a stopped project starts a server that works", st.status === 200 && st.j.project === realpathSync(join(home, "alpha")) && await listening(next), { next, status: st.status });
+      check("  and that one stops too", await stopped(next), next);
+    }
+    { // what goes with a stopped editor, and what stays
+      const other = await open("beta"), leave = await page(other), port = await open();
+      rmSync(record, { force: true });
+      const sent = await post(port, "/api/chat", { review: false, message: "hi", cli: "claude" });
+      await until(() => existsSync(record), 15_000);
+      const folder = existsSync(record) ? dirname(JSON.parse(readFileSync(record, "utf8")).cwd) : "";
+      const gone = await stopped(port);
+      check("an editor with no page and no work stops: its port refuses and its chat folder is gone", sent.j.ok && gone && !!folder && await until(() => !existsSync(folder), 10_000), { sent: sent.j, gone, folder });
+      const list = await jget("/api/projects", { port: db.port }), beta = await jget("/api/state", { port: other });
+      check("  the dashboard and another project's open editor still answer", list.status === 200 && beta.status === 200 && beta.j.project === realpathSync(join(home, "beta")), [list.status, beta.status]);
+      leave();
+      await stopped(other);
+    }
+    /** `begin` starts some use of alpha's editor and answers how to end it: the editor outlives the time while it goes on, and stops that long after it ended */
+    const held = async (name: string, begin: (port: number) => Promise<() => unknown>) => {
+      const port = await open();
+      let end: () => unknown = () => {};
+      try {
+        end = await begin(port);
+        await sleep(IDLE * 1.75);
+        const kept = await listening(port);
+        await end();
+        const t0 = performance.now(), gone = await stopped(port), after = performance.now() - t0;
+        check(`${name} keeps the editor open past the time; it stops that long after it ended`, kept && gone && after >= IDLE - 100, { kept, gone, after });
+      } finally { rmSync(holdAll, { force: true }); rmSync(holdChat, { force: true }); await end(); }
+    };
+    await held("a connected page", page);
+    await held("a running job (an export)", async (port) => {
+      writeFileSync(holdAll, "");
+      const job = (await post(port, "/api/render", { draft: true })).j;
+      return async () => {
+        rmSync(holdAll, { force: true });
+        await until(async () => !(await listening(port)) || (await jget("/api/jobs/" + job.id, { port })).j.status !== "running", 60_000, 200);
+      };
+    });
+    await held("an upload in progress", async (port) => {
+      const rq = request({ agent: false, port, path: "/api/upload?name=slow.jpg", method: "POST", headers: { "content-type": "application/octet-stream", "content-length": "10" } });
+      const answered = new Promise((ok) => { rq.on("response", (r) => { r.resume(); r.on("end", ok); }); rq.on("error", ok); });
+      rq.write(Buffer.alloc(5));
+      return async () => { if (!rq.writableEnded) rq.end(Buffer.alloc(5)); await answered; };
+    });
+    await held("a request still worked on after its page left (a thumbnail)", async (port) => {
+      const asset = Object.keys((await jget("/api/state", { port })).j.timeline.assets)[0];
+      rmSync(reached, { force: true });
+      writeFileSync(holdAll, "");
+      const rq = request({ agent: false, port, path: "/api/thumb/" + asset });
+      rq.on("error", () => {});
+      rq.end();
+      await until(() => existsSync(reached), 15_000);
+      rq.destroy();
+      return () => rmSync(holdAll, { force: true });
+    });
+    await held("a chat run with no page", async (port) => {
+      rmSync(record, { force: true });
+      writeFileSync(holdChat, "");
+      await post(port, "/api/chat", { review: false, message: "hi", cli: "claude" });
+      await until(() => existsSync(record), 15_000);
+      return () => rmSync(holdChat, { force: true });
+    });
+    await held("a chat run with an edit waiting for review", async (port) => {
+      rmSync(record, { force: true });
+      writeFileSync(holdChat, "");
+      await post(port, "/api/chat/review", { on: true });
+      await post(port, "/api/chat", { review: true, message: "hi", cli: "claude" });
+      await until(() => existsSync(record), 15_000);
+      const token = JSON.parse(readFileSync(record, "utf8")).token, revision = (await jget("/api/state", { port })).j.revision;
+      const answer = post(port, "/api/chat/proposal", { token, revision, author: "agent", ops: [{ op: "add_marker", t: 0.5, label: "x" }] }).catch((e) => ({ status: 0, j: String(e) }));
+      let id: string | undefined;
+      await until(async () => (id = (await jget("/api/chat", { port })).j.proposal?.id), 15_000);
+      return async () => {
+        if (id) { await post(port, "/api/chat/reject", { id }).catch(() => {}); id = undefined; await answer; }
+        rmSync(holdChat, { force: true });
+      };
+    });
+    check("an editor started on one project (`agentcut ui`) does not stop by itself", await listening(plain.port));
+  } finally {
+    rmSync(holdAll, { force: true }); rmSync(holdChat, { force: true });
+    for (const s of [db.server, plain.server]) { s.closeAllConnections?.(); await new Promise((ok) => s.close(ok)); }
   }
 }
 
