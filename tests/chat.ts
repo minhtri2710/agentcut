@@ -161,6 +161,43 @@ for (const cli of ["claude", "pi", "omp", "devin"]) {
   } finally { rmSync(hold, { force: true }); rmSync(mode, { force: true }); await e.close(); }
 }
 
+console.log("an ACP agent that does not answer");
+const PHASES = ["initialize", "session/new", "session/load", "session/set_mode"];
+const gonePids = async () => {
+  const list = [pids, pids + ".child"].filter((f) => existsSync(f)).map((f) => Number(readFileSync(f, "utf8").trim()));
+  const ok = list.length === (WIN ? 1 : 2) && await until(() => list.every((p) => !isAlive(p)), 5_000);
+  for (const p of list) if (isAlive(p)) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  return ok;
+};
+const hang = (phase: string) => { rmSync(pids, { force: true }); rmSync(pids + ".child", { force: true }); rmSync(seen, { force: true }); writeFileSync(mode, phase); };
+for (const [kind, options] of [["deadline", { chatSetupMs: 5_000 }], ["stop", {}]] as const) {
+  for (const phase of PHASES) {
+    const e = await editor(`acp-${kind}-${phase.replace("/", "-")}`, options);
+    try {
+      if (phase === "session/load") await e.run("devin"); // a session to load
+      hang(phase);
+      const n = e.events.length, sent = await e.call("/api/chat", { review: true, message: "hi", cli: "devin" });
+      const asked = await until(() => existsSync(seen) && readFileSync(seen, "utf8").includes(phase + "\n"), 15_000);
+      if (kind === "stop") await e.call("/api/chat/stop", {});
+      await until(() => e.events.slice(n).some((x) => x.kind === "done"), kind === "stop" ? 8_000 : 15_000);
+      const done = e.events.slice(n).find((x) => x.kind === "done"), gone = await gonePids();
+      rmSync(mode, { force: true });
+      const next = await e.run("devin");
+      check(kind === "stop" ? `Stop ends an agent hanging in ${phase} that ignores SIGTERM${WIN ? "" : ", its own child too"}; the next message runs`
+        : `no answer to ${phase} within the deadline ends the run naming it, the agent${WIN ? "" : " and its child"} gone; the next message runs`,
+        sent.ok && asked && gone && (kind === "stop" ? done?.stopped === true : !!done?.error?.includes(phase) && /New chat|sign/.test(done.error)) && !!next && !next.error, { asked, gone, done, next });
+    } finally { rmSync(mode, { force: true }); await e.call("/api/chat/stop", {}).catch(() => {}); await e.close(); }
+  }
+}
+{
+  const e = await editor("acp-slow-prompt", { chatSetupMs: 5_000 });
+  try {
+    writeFileSync(mode, "slow prompt");
+    const done = await e.run("devin", 20_000);
+    check("the deadline is for setting up only: a prompt answered later than it still finishes", !!done && !done.error && !done.stopped, done);
+  } finally { rmSync(mode, { force: true }); await e.close(); }
+}
+
 console.log("the editor interrupted");
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) { // Ctrl-C, a kill or a closed terminal ends `agentcut ui` with no close event. Emitted in the editor's own process, so Windows runs the rows too.
   const dir = join(tmp, `proj-${signal}`), script = join(tmp, `${signal}.ts`);

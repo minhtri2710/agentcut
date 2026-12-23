@@ -86,7 +86,7 @@ function untilExit(remove: () => void) {
   return () => { atExit.delete(remove); if (!atExit.size) unhook(); };
 }
 
-export async function startUi(project: string | undefined, o: { port?: number } = {}) {
+export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
   const root = p.root;
@@ -604,7 +604,7 @@ export async function startUi(project: string | undefined, o: { port?: number } 
     const run = runChat(cli, root, chatFolder(), frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
       if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
       broadcast("chat", e);
-    }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope); // throws missing_dependency before anything starts
+    }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
     chat.ctl = ctl; chat.token = token; chat.scope = scope; running = run;
     ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
     broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);

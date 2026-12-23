@@ -104,17 +104,28 @@ const ACP_TOOL = /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/;
 export const acpAllowed = (toolCall: any) => ACP_TOOL.test(String(toolCall?.name ?? toolCall?._meta?.["cognition.ai/permissionRule"] ?? ""));
 
 const CODE_MODE = "accept-edits";
+/** how long an ACP agent may take to answer each call that sets a run up (not session/prompt: an answer takes as long as it takes) */
+export const ACP_SETUP_MS = 60_000;
+
 /** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the locked agentcut MCP server,
  *  select Code mode, answer permission requests, and stream chat events. Code mode asks for every shell command and for any write outside its folder (the scratch one);
- *  smart mode runs what a model judges safe without asking, and ask/plan modes block agentcut's writes. */
-function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, review?: Review, scope?: Scope): Promise<{ session?: string; error?: string }> {
+ *  smart mode runs what a model judges safe without asking, and ask/plan modes block agentcut's writes. A setup call not answered in `setupMs` rejects. */
+function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, setupMs: number, review?: Review, scope?: Scope): Promise<{ session?: string; error?: string }> {
   let next = 0, replaying = false, said = "", closed: string | undefined;
   const waits = new Map<number, (m: any) => void>(), shown = new Set<string>();
   const write = (o: unknown) => { if (ch.stdin?.writable) ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...(o as object) }) + "\n"); };
-  const call = (method: string, params: unknown) => {
+  const call = (method: string, params: unknown, ms?: number) => {
     if (closed !== undefined) return Promise.resolve({ error: { message: closed } });
-    return new Promise<any>((ok) => { const id = ++next; waits.set(id, ok); write({ id, method, params }); });
+    return new Promise<any>((ok, late) => {
+      const id = ++next, timer = ms === undefined ? undefined : setTimeout(() => {
+        waits.delete(id);
+        late(new Error(`the agent did not answer ${method} within ${ms / 1000} s: check that it is signed in (run it once in a terminal), then send again, or press New chat to start a new conversation`));
+      }, ms);
+      waits.set(id, (m) => { clearTimeout(timer); ok(m); });
+      write({ id, method, params });
+    });
   };
+  const setup = (method: string, params: unknown) => call(method, params, setupMs);
   const flush = () => { if (said.trim()) on({ kind: "text", text: said.trim() }); said = ""; };
   const rl = createInterface({ input: ch.stdout! });
   const settleClosed = (why: string) => {
@@ -147,19 +158,19 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
   });
   const fail = (r: any) => r?.error?.message ?? String(r?.error ?? "");
   return (async () => {
-    const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
+    const init = await setup("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
     if (init.error) return { error: fail(init) };
     const servers = [{ name: "agentcut", ...mcpCommand(), env: Object.entries(serverEnv(root, review, scope)).map(([name, value]) => ({ name, value })) }];
     let sid = session, fresh = false, modes: any;
-    if (sid) { replaying = true; const r = await call("session/load", { sessionId: sid, cwd, mcpServers: servers }); replaying = false; if (r.error) sid = undefined; else modes = r.result?.modes; }
+    if (sid) { replaying = true; const r = await setup("session/load", { sessionId: sid, cwd, mcpServers: servers }); replaying = false; if (r.error) sid = undefined; else modes = r.result?.modes; }
     if (!sid) {
-      const r = await call("session/new", { cwd, mcpServers: servers });
+      const r = await setup("session/new", { cwd, mcpServers: servers });
       if (r.error || !r.result?.sessionId) return { error: fail(r) || "the agent started no session" };
       sid = r.result.sessionId as string; fresh = true; modes = r.result.modes;
       on({ kind: "session", session: sid });
     }
     if (modes?.currentModeId !== CODE_MODE) {
-      const m = await call("session/set_mode", { sessionId: sid, modeId: CODE_MODE });
+      const m = await setup("session/set_mode", { sessionId: sid, modeId: CODE_MODE });
       if (m.error) return { session: sid, error: `the agent did not switch to its ${CODE_MODE} mode: ${fail(m)}` };
     }
     const r = await call("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: fresh ? `${instructions(root, review, scope)}\n\n${message}` : message }] });
@@ -172,7 +183,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
  *  its result and lives on for a moment, so the end it reported is kept until its process is gone, and whoever hears done can start the next run.
  *  scratch: the editor's private folder; the CLI works in its own folder there, holding the run's config (which carries the review token) from before it
  *  starts until before done, when the folder is emptied. review: its edits wait for the person (Review). scope: what its edits may change (changes.ts Scope). */
-export function runChat(cli: ChatCli, root: string, scratch: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal, review?: Review, scope?: Scope): Promise<void> {
+export function runChat(cli: ChatCli, root: string, scratch: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal, review?: Review, scope?: Scope, setupMs = ACP_SETUP_MS): Promise<void> {
   if (!has(cli)) throw new EditError(`agent CLI '${cli}' not found`, "missing_dependency", INSTALL);
   const L = chatLaunch(cli, root, scratch, session, review, scope);
   // the folder itself stays for the editor's life: a process a run left can still hold it as its working folder, which Windows will not remove
@@ -194,9 +205,9 @@ export function runChat(cli: ChatCli, root: string, scratch: string, message: st
     const end = (e: ChatEvent) => { if (e.kind === "done") done ??= e; else on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
-    if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, review, scope).then(
+    if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, setupMs, review, scope).then(
       (r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); },
-      (e) => { err += String(e); terminate(ch); });
+      (e) => { if (!signal.aborted) end({ kind: "done", error: e.message }); terminate(ch); });
     else {
       ch.stdin.end(message); // on stdin: in argv a message that starts with '-' would be read as an option
       const last = {}, parse = L.protocol === "claude" ? chatEvents : (l: string) => piEvents(l, last);
