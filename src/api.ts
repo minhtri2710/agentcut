@@ -627,7 +627,7 @@ async function renderStill(project: string | undefined, out: string, o: { start?
 export async function render(project: string | undefined, o: {
   out?: string; start?: number | string; end?: number | string; scale?: number; quality?: string; draft?: boolean;
   sheet?: boolean; workers?: number; fast?: boolean; codec?: string; alpha?: boolean; subtitles?: boolean; progress?: (d: number, n: number) => void;
-  /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed in range-bounded pieces with no loudness master, and no QA (encode.ts RenderOpts.preview) */
+  /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed bounded to the range with no loudness master, and no QA (encode.ts RenderOpts.preview) */
   preview?: boolean; onPart?: (part: string) => void;
   /** the saved timeline to draw, when the caller named its output from one it already read (the UI's Play: its file name holds that snapshot): not read again, so a commit between the two reads cannot put another revision's picture under that name */
   timeline?: M.Timeline;

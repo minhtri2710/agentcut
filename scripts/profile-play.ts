@@ -2,8 +2,7 @@
 // Where a UI quick Play's time goes: the same api.render call the UI's server makes for one (ui.ts render: draft, scale 0.25, preview, one process), run N
 // times serially over [start, end), timed by stage: the renderer's frame() (of it: the decoders' waits) and pixels() (the RGBA read for the encoder), the
 // rest of the wall time (the encoder's backpressure and the sound's mix: they run beside the drawing, so are not split apart here), the part file's first
-// bytes (what a page waits for before the first picture), and the sound's mix alone afterwards (audio.ts buildAudio over the same pieces encode.ts feedMix
-// mixes, as a separate run). Writes nothing in the project but its previews/ui cache files, which are removed. One machine, not a gate.
+// bytes (what a page waits for before the first picture), and the sound's mix alone afterwards (audio.ts buildAudio with the Play's bounds, as a separate run). Writes nothing in the project but its previews/ui cache files, which are removed. One machine, not a gate.
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -53,17 +52,13 @@ try {
       size: r.size_bytes ?? null, warnings: r.warnings ?? [] });
     console.log(JSON.stringify(rows.at(-1)));
   }
-  // the sound alone: the pieces feedMix mixes (a short first one, then doubling to the longest), each timed
-  const pieces: number[] = [];
+  // the sound alone: the whole range in one bounded mix, to a file
   const t0 = performance.now();
-  for (let a = start, len = PREVIEW_MIX.first; a < end - 1e-9; len = Math.min(len * 2, PREVIEW_MIX.longest)) {
-    const b = Math.min(end, a + len), t = performance.now();
-    await buildAudio(await withHashes(() => api.drawable(new Project(dir), structuredClone(tl))), join(scratch, "piece.wav"), a, b, undefined, PREVIEW_MIX.bounds);
-    pieces.push(Math.round(performance.now() - t)); a = b;
-  }
+  await buildAudio(await withHashes(() => api.drawable(new Project(dir), structuredClone(tl))), join(scratch, "mix.wav"), start, end, undefined, PREVIEW_MIX.bounds);
+  const mixMs = Math.round(performance.now() - t0);
   const result = { project: dir, range: [start, end], fps, runs: rows, summary: { wallMs: stat(rows.map((r) => r.wallMs)), firstBytesMs: stat(rows.map((r) => r.firstBytesMs)),
     frameMs: stat(rows.map((r) => r.perFrameMs.frame)), decodeWaitMs: stat(rows.map((r) => r.perFrameMs.decodeWait)), pixelsMs: stat(rows.map((r) => r.perFrameMs.pixels)), restMs: stat(rows.map((r) => r.perFrameMs.rest)), realtime: stat(rows.map((r) => r.realtime)) },
-    audioAlone: { piecesMs: pieces, totalMs: Math.round(performance.now() - t0), firstPieceMs: pieces[0] ?? null } };
+    audioAlone: { mixMs } };
   console.log(JSON.stringify({ summary: result.summary, audioAlone: result.audioAlone }));
   if (arg("--out")) writeFileSync(resolve(arg("--out")!), JSON.stringify(result, null, 1));
 } finally { rmSync(scratch, { recursive: true, force: true }); }

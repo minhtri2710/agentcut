@@ -11,7 +11,6 @@ import { gzipSync } from "node:zlib";
 import { peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
-import { PREVIEW_MIX } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
 import { parseScope, type Scope } from "./changes.ts";
