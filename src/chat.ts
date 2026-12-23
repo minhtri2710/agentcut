@@ -41,8 +41,8 @@ const mcpServers = (root: string, review?: Review, scope?: Scope) => ({ mcpServe
  *  claude: no built-in tools, only this MCP server (its config read by path: argv is visible to other users), its tools allowed without asking, only the
  *  user's own settings. pi: .pi/mcp.json names the server (the folder trusted for the run), tools limited to codemode (a sandboxed script runner that
  *  sees only allowed tools) and agentcut's. omp: .mcp.json names it, no built-in tools. devin: ACP on stdio, given the locked server in session/new,
- *  Code mode, only agentcut MCP tools granted; devin reads config and rules from every folder up to a repository root, so its folder is one (an empty
- *  .git/HEAD), and nothing in a shared temp dir above it is read. */
+ *  Code mode, only agentcut MCP tools granted; inside a repository devin reads config and rules from every folder up to its root, so its folder is a root
+ *  itself (an empty .git/HEAD). */
 type Launch = { args: string[]; cwd: string; files: [string, string][] };
 interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; launch: (cwd: string, servers: string, session: string | undefined, prompt: string) => Omit<Launch, "cwd"> }
 const CLIS = {
