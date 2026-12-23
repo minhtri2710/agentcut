@@ -617,7 +617,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   /** one message to the chat agent: its events go to every page as "chat"; the conversation goes on from the session it reports.
    *  review: the mode the sending page shows; a page that missed a change (another tab, a dropped stream) is refused, so no run starts in a mode the person did not see.
    *  scope: what this run's edits may change (changes.ts), enforced by its MCP server and on each proposal. frame: the picture the person points at, sent only with
-   *  consent: true (else bad_request, nothing sent); gone: the page or the editor went away, so no picture is kept and no run starts; it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/. */
+   *  consent: true (else bad_request, nothing sent); it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/.
+   *  gone: the request closed (the page left, or the editor is closing) before the frame was ready: no picture is kept and no run starts. */
   async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown, gone?: AbortSignal) {
     if (typeof message !== "string" || !message.trim() || message.length > 20_000) throw new EditError("a chat message is text of 1 to 20000 characters", "bad_request");
     if (!isChatCli(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
