@@ -239,7 +239,7 @@ if (process.platform === "win32") {
   };
   const holders: [string, (file: string) => Promise<() => Promise<unknown>>][] = [
     ["this process, fs/promises open (play-session)", async (f) => { const h = await open(f, "r"); await h.read(Buffer.alloc(16), 0, 16, 0); return () => h.close(); }],
-    ["this process, a paused createReadStream (ui sendFile)", async (f) => { const rs = createReadStream(f, { highWaterMark: 1024 }); await new Promise((ok) => rs.once("readable", ok)); return () => new Promise<void>((ok) => rs.close(() => ok())); }],
+    ["this process, a paused createReadStream (ui sendFile)", async (f) => { const rs = createReadStream(f, { highWaterMark: 1024 }); await new Promise((ok) => rs.once("readable", () => ok(null))); return () => new Promise<void>((ok) => rs.close(() => ok())); }],
     ["another process, powershell sharing Read|Write|Delete", (f) => powershell(f, "ReadWrite, Delete")],
     ["another process, powershell sharing Read|Write", (f) => powershell(f, "ReadWrite")],
     ["another process, powershell sharing nothing", (f) => powershell(f, "None")],
