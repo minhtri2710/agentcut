@@ -128,10 +128,11 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
       return renderCachedFrame({ ...o, tl: p.load() }, retries + 1);
     }
     try {
-      const canvas = await cur.r.frame(tt, guides);
+      const canvas = await cur.r.frame(tt, guides, o.signal);
       return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format) };
     } catch (e) {
-      if (!cur.failed) {
+      // a request that was cancelled is no failure of the Renderer
+      if (!cur.failed && !(o.signal?.aborted && e === o.signal.reason)) {
         cur.failed = true;
         retireFrameEntry(key, cur);
       }

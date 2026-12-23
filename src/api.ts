@@ -370,7 +370,7 @@ export async function frameImage(project: string | undefined, t: number | string
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
-  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
+  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides, o.signal)).data };
 }
 
 /** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG; not when `signal` has aborted), and the clips drawn in region
@@ -382,7 +382,7 @@ export async function frameNote(project: string | undefined, revision: number, t
   const tt = M.frameTime(tl, t, "t");
   const { Renderer, encodeStill } = await renderMod(), r = new Renderer(await ready(p, tl, signal), scaleOf(undefined, 0.5));
   let data: Buffer, clips;
-  try { data = encodeStill(await r.frame(tt), "jpeg"); clips = await r.clipsAt(tt, region); }
+  try { data = encodeStill(await r.frame(tt, false, signal), "jpeg"); clips = await r.clipsAt(tt, region); }
   finally { await r.close(); }
   // written last: nothing is awaited after the write, so a caller that goes away leaves no picture behind
   await turn(signal);

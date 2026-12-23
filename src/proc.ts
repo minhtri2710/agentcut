@@ -262,6 +262,16 @@ export function makeLimiter(max: number) {
   };
 }
 
+/** `work`, or `signal`'s reason as soon as it aborts (the work goes on: what it holds is the caller's to stop). No listener stays on the signal. */
+export function unlessAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((ok, fail) => {
+    const stop = () => { signal.removeEventListener("abort", stop); fail(signal.reason); };
+    if (signal.aborted) stop(); else signal.addEventListener("abort", stop);
+    void work.finally(() => signal.removeEventListener("abort", stop)).then(ok, fail);
+  });
+}
+
 /** Stop `ch` with `terminate` when `signal` aborts. */
 export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal) {
   if (!signal) return;

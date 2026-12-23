@@ -4,7 +4,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } fro
 import { extname } from "node:path";
 import { gradeChain, type Grade } from "./color.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
-import { run, spawnChild } from "./proc.ts";
+import { run, spawnChild, unlessAborted } from "./proc.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { frameStore, stillStore } from "./frame-store.ts";
 import { holdFile, releaseFile } from "./holds.ts";
@@ -382,13 +382,19 @@ class FrameStream {
     const end = () => { this.ended = true; this.wake?.(); };
     s.on("end", end); s.on("close", end); s.on("error", end); proc.on("error", end);
   }
-  async read(): Promise<Buffer | null> {
-    const n = this.frameBytes;
-    while (this.len < n && !this.ended) {
-      this.proc.stdout!.resume();
-      await new Promise<void>((r) => (this.wake = r));
-      this.wake = null;
-    }
+  /** The next frame (null: the stream ended). An aborted wait takes nothing from the stream: the next read gets the same frame. */
+  async read(signal?: AbortSignal): Promise<Buffer | null> {
+    const n = this.frameBytes, stop = () => this.wake?.();
+    signal?.addEventListener("abort", stop);
+    try {
+      while (this.len < n && !this.ended) {
+        signal?.throwIfAborted();
+        this.proc.stdout!.resume();
+        await new Promise<void>((r) => (this.wake = r));
+        this.wake = null;
+      }
+    } finally { signal?.removeEventListener("abort", stop); }
+    signal?.throwIfAborted();
     if (this.len < n) return null;
     const out = this.bufs[(this.flip ^= 1)];
     let off = 0;
@@ -729,18 +735,18 @@ export class FrameSource {
   }
 
   /** One frame: an image, or the clip's first slot (the frame its first slot shows when it plays). endOk: a clean ffmpeg exit with no frame (the in-point is at or past the video's end) answers null instead of an error. */
-  private async decodeStill(endOk = false, mode: "still" | "reach" = "still", at?: number): Promise<Buffer | null> {
+  private async decodeStill(endOk = false, mode: "still" | "reach" = "still", at?: number, signal?: AbortSignal): Promise<Buffer | null> {
     const o = this.o;
     const a = o.kind === "image" ? ["-v", "error", "-nostdin", ...this.picture(this.vf), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"] : this.args(0, mode, at);
     const n = this.w * this.h * 4;
     // async so several layers / contact-sheet tiles decode concurrently
-    const r = await this.exec(a);
+    const r = await this.exec(a, signal);
     if (endOk && r.status === 0 && !r.out.length) return null;
     if (r.status !== 0 || r.out.length < n) {
       // FFmpeg 8.0 cannot decode a lossy WebP with transparency (its ALPH chunk); 7.1 and 9.0 can. It is that bug only when the file alone does
       // not decode either: a failure elsewhere (a filter) keeps ffmpeg's message
       const v = extname(o.path).toLowerCase() === ".webp" ? parseFfmpegVersion(ffmpegVersion()) : null;
-      if (v?.[0] === 8 && v[1] === 0 && (await this.exec(["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"])).status !== 0)
+      if (v?.[0] === 8 && v[1] === 0 && (await this.exec(["-v", "error", "-nostdin", "-i", o.path, "-frames:v", "1", "-f", "null", "-"], signal)).status !== 0)
         throw new EditError(`cannot decode ${o.path} with FFmpeg ${v.join(".")}: this may be FFmpeg 8.0.x's bug with lossy WebP with transparency (${r.err.slice(0, 200).trim()})`, "decode_failed",
           "if another program opens the file, install FFmpeg 9.0 or newer, or 7.1 or older; if none does, the file itself is damaged");
       throw new EditError(`cannot decode ${o.path}: ${r.err.slice(0, 300)}`, "decode_failed");
@@ -748,24 +754,27 @@ export class FrameSource {
     return r.out.subarray(0, n);
   }
 
-  /** One ffmpeg run to its end through ffmpeg() (close() waits for it): its exit status, stdout and the start of its stderr. */
-  private exec(a: string[]) {
-    return new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
-      const p = this.ffmpeg(a);
+  /** One ffmpeg run to its end through ffmpeg() (close() waits for it): its exit status, stdout and the start of its stderr. An abort kills it. */
+  private async exec(a: string[], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const p = this.ffmpeg(a);
+    const done = new Promise<{ status: number | null; out: Buffer; err: string }>((res) => {
       const chunks: Buffer[] = []; let err = "";
       p.stdout!.on("data", (d: Buffer) => chunks.push(d));
       p.stderr!.on("data", (d) => { if (err.length < 2000) err += d; });
       p.on("error", (e) => res({ status: -1, out: Buffer.alloc(0), err: String(e) }));
       p.on("close", (status) => res({ status, out: Buffer.concat(chunks), err }));
     });
+    try { return await unlessAborted(done, signal); }
+    catch (e) { p.kill("SIGKILL"); throw e; }
   }
 
   /** The last frame of the clip's own stream (null: none), the one a clip that plays to the end of the picture holds: the clip's command started two slots before the end, keeping the final frame. */
-  private async tailFrame(): Promise<Buffer | null> {
-    return (this.tail ??= { frame: await this.decodeTail() }).frame;
+  private async tailFrame(signal?: AbortSignal): Promise<Buffer | null> {
+    return (this.tail ??= { frame: await this.decodeTail(signal) }).frame;
   }
 
-  private async decodeTail(): Promise<Buffer | null> {
+  private async decodeTail(signal?: AbortSignal): Promise<Buffer | null> {
     const o = this.o, end = o.srcDuration;
     // a source with no known length has no slot to start from: its last second, whichever frame the grid starts at
     const a = end ? this.args(Math.max(0, Math.floor((end - this.tailIn(end)) * o.rate) - 2), "tail")
@@ -774,8 +783,9 @@ export class FrameSource {
     p.stderr!.resume();
     const fs = new FrameStream(p, this.w * this.h * 4);
     let out: Buffer | null = null;
-    for (let f = await fs.read(); f; f = await fs.read()) out = Buffer.from(f); // read() hands out a reused buffer
-    try { p.stdout!.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ }
+    try {
+      for (let f = await fs.read(signal); f; f = await fs.read(signal)) out = Buffer.from(f); // read() hands out a reused buffer
+    } finally { try { p.stdout!.destroy(); p.kill("SIGKILL"); } catch { /* ignore */ } }
     return out;
   }
 
@@ -810,37 +820,38 @@ export class FrameSource {
   }
 
   /** The frame a freeze holds: the one at the in-point (wrapped into the source for a loop clip); at or past the video's end, its last frame, as a playing clip holds it (a source that ends well inside its probed length stays decode_failed). */
-  private async frozenFrame(): Promise<Buffer> {
+  private async frozenFrame(signal?: AbortSignal): Promise<Buffer> {
     const o = this.o;
     let at = o.srcIn ?? 0;
     if (o.loop && o.srcDuration) at %= o.srcDuration;
     // the still below reads only the pass of slot 0, which can end before the picture starts (an in-point in a late video's lead-in) and then holds no frame of its own: a loop first reads its in-point
     // inside one pass, which alone tells a source that ends well inside its probed length from that gap
     const passes = !!o.loop && !!o.srcDuration;
-    if (passes && !(await this.decodeStill(true, "reach")) && this.endedEarly(at, true)) throw this.gone("the source ended before the frozen frame", at);
-    const f = await this.decodeStill(true);
+    if (passes && !(await this.decodeStill(true, "reach", undefined, signal)) && this.endedEarly(at, true)) throw this.gone("the source ended before the frozen frame", at);
+    const f = await this.decodeStill(true, "still", undefined, signal);
     if (f) return f;
     // an empty still of a loop whose reach read held is the gap before the pass's picture: the clip shows the tail frame there, as it does while it plays
     if (!passes && this.endedEarly(at, true)) throw this.gone("the source ended before the frozen frame", at);
-    const last = await this.tailFrame();
+    const last = await this.tailFrame(signal);
     if (!last) throw this.gone("the source has no frame", at);
     return last;
   }
 
-  /** u: source seconds since the in-point (>= 0). */
-  async readAt(u: number): Promise<Buffer> {
+  /** u: source seconds since the in-point (>= 0). An abort rejects with the signal's reason and leaves the source as good as before: a running stream stays where it got to. */
+  async readAt(u: number, signal?: AbortSignal): Promise<Buffer> {
+    signal?.throwIfAborted();
     const o = this.o;
     if (o.kind === "image") {
       if (this.still) return this.still;
       const kept = this.storeKey ? stillStore.get(this.storeKey, 0) : undefined; // a still a closed layer decoded (a seek away and back)
       if (kept) return (this.still = kept);
-      this.still = (await this.decodeStill())!;
+      this.still = (await this.decodeStill(false, "still", undefined, signal))!;
       if (this.storeKey) stillStore.put(this.storeKey, 0, this.still);
       return this.still;
     }
-    if (o.freeze) return (this.still ??= await this.frozenFrame());
-    const frame = await this.readFrame(u);
-    await this.lengthCheck; // started beside the first spawn: no frame of a loop source is handed out before its length is known to hold
+    if (o.freeze) return (this.still ??= await this.frozenFrame(signal));
+    const frame = await this.readFrame(u, signal);
+    if (this.lengthCheck) await unlessAborted(this.lengthCheck, signal); // started beside the first spawn: no frame of a loop source is handed out before its length is known to hold
     return frame;
   }
 
@@ -851,7 +862,7 @@ export class FrameSource {
     READ_COST.set(key, { ...c, [part]: c[part] === undefined ? ms : c[part]! + COST_SMOOTH * (ms - c[part]!) });
   }
 
-  private async readFrame(u: number): Promise<Buffer> {
+  private async readFrame(u: number, signal?: AbortSignal): Promise<Buffer> {
     const o = this.o;
     if (this.hwTry) { this.hwTry = false; this.hw &&= await videoToolbox("decode"); } // before the first hwaccel stream: a VideoToolbox that hangs would hang it for good
     const k = Math.max(0, Math.round(u * o.rate));
@@ -870,14 +881,16 @@ export class FrameSource {
         this.spawnAt(k);
       }
     }
-    const catching = spawnedAt === null && from >= 0 && !!this.storeKey; // a running stream catching up: its pace is measured, and a jump that proves dear is given to a new decoder
+    // a running stream catching up (one that has put out a frame: an aborted read can leave one still starting, whose wait is not its pace): its pace is measured, and a jump that proves dear is given to a new decoder
+    const catching = spawnedAt === null && from >= 0 && !!this.storeKey && !!this.tip;
     while (this.pos < k) {
       if (this.pos + 1 > this.passEnd) { this.spawnAt(this.pos + 1); clean = false; continue; } // a loop clip: the next pass starts at its own first slot
       if (this.dry) { this.pos++; this.tip = this.hold; continue; }
       if (catching && spawnedAt === null && c?.spawn !== undefined && this.pos - from >= COST_PROBE_FRAMES && (k - this.pos) * ((performance.now() - t0) / (this.pos - from)) > c.spawn) {
         spawnedAt = k; clean = false; this.spawnAt(k); continue; // the frames decoded so far cost more per frame than a new decoder costs altogether
       }
-      const f = await this.stream!.read();
+      signal?.throwIfAborted();
+      const f = await this.stream!.read(signal);
       if (!f) {
         const end = await this.ended!;
         if (end.retry && this.hw) { this.hw = false; clean = false; this.spawnAt(k); continue; } // retry once in software
@@ -887,7 +900,7 @@ export class FrameSource {
         const at = (o.srcIn ?? 0) + k / o.rate;
         if (this.endedEarly(at)) throw this.gone(`the source ended after ${this.pos + 1} frames`, at, end.all);
         if (this.wraps) { // a loop clip: the stream ended before its pass did (a file shorter than the pass, or a pass that starts after the picture): its last frame holds to the pass's end
-          const held = await this.tailFrame() ?? this.tip;
+          const held = await this.tailFrame(signal) ?? this.tip;
           if (!held) throw this.gone("the source has no frame", at, end.all);
           this.dry = true; this.hold = held;
           continue;
@@ -896,7 +909,7 @@ export class FrameSource {
         // (the source's last frame, which the tail read keeps: `fps` gives a last frame that ends inside its own slot no slot of the stream, so the stream's newest is the one before it.
         // A source that ends before the tail's first slot (two slots before its probed length) has no tail and holds its stream's newest frame. A reverse clip has only its stream's.
         // `tip` stays the frame at `pos`)
-        this.ending = o.reverse ? this.tip : await this.tailFrame() ?? this.tip;
+        this.ending = o.reverse ? this.tip : await this.tailFrame(signal) ?? this.tip;
         if (!this.ending) throw this.gone("the source has no frame", at, end.all);
         this.eof = true;
         return this.ending;

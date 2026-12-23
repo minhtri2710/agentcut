@@ -2306,6 +2306,52 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   await api.render(dirR, { ...opts, out: o("undo") });
   check("  after an undo the saved revision draws what the snapshot drew (the name of that content is the old file's)", vmd5(o("undo")) === vmd5(o("old")));
 }
+// ---------------------------------------------------------------- a cancelled frame stops its decoder read
+console.log("cancelled decoder reads");
+{
+  /** the listeners a signal holds now (added less removed) */
+  const counted = (signal: AbortSignal) => {
+    const on = new Set<unknown>(), add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (type: string, f: any, o?: any) => { on.add(f); add(type, f, o); };
+    signal.removeEventListener = (type: string, f: any, o?: any) => { on.delete(f); remove(type, f, o); };
+    return on;
+  };
+  const bin = join(tmp, "cancel-bin"), hold = join(tmp, "cancel-hold"), reached = join(tmp, "cancel-reached");
+  fakeBin(bin, "ffmpeg", `${ARGS}if (args.includes("-vf") && fs.existsSync(${JSON.stringify(hold)})) { fs.appendFileSync(${JSON.stringify(reached)}, "x"); for (let i = 0; i < 2400 && fs.existsSync(${JSON.stringify(hold)}); i++) await new Promise((r) => setTimeout(r, 25)); }
+${passThrough(realBin("ffmpeg"))}`);
+  const src = join(media, "a.mp4"), pic = join(media, "p.jpg");
+  const cases: [string, any[]][] = [
+    ["plain video", [{ op: "add_clip", track: "main", src, duration: 3 }]],
+    ["compound", [{ op: "add_clip", track: "main", src, duration: 3 }, { op: "make_compound", ids: ["vid1"] }]],
+    ["freeze frame", [{ op: "add_clip", track: "main", src, duration: 3 }, { op: "freeze_frame", id: "vid1", at: 1.5, duration: 1.5 }]],
+    ["several live layers", [{ op: "add_clip", track: "main", src, duration: 3 }, { op: "add_clip", track: "overlay", src, at: 0, duration: 3, size: ["40%", "40%"], position: "top_left" },
+      { op: "add_clip", track: "overlay", src: pic, at: 1.5, duration: 1.5, size: ["30%", "30%"], position: "bottom_right" }]],
+  ];
+  const was = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${was}`;
+  try {
+    for (const [name, ops] of cases) {
+      const d = join(tmp, "cancel-" + name.replaceAll(" ", "-"));
+      api.create(d, { preset: "square" });
+      await applyLatest(d, ops);
+      const get = (t: number, signal?: AbortSignal) => api.frameImage(d, t, { scale: 0.25, format: "png", reuse: true, signal });
+      await get(0.2);
+      rmSync(reached, { force: true });
+      writeFileSync(hold, "");
+      const ctl = new AbortController(), listening = counted(ctl.signal), pending = get(2.6, ctl.signal).then(() => "drawn", (e) => e.name);
+      await until(() => existsSync(reached), 15_000);
+      ctl.abort();
+      const ended = await Promise.race([pending, sleep(10_000).then(() => "still reading")]);
+      rmSync(hold, { force: true });
+      const next = (await get(1.8)).data, size = api.frameCacheSize(d);
+      const fresh = (await api.frameImage(d, 1.8, { scale: 0.25, format: "png" })).data;
+      check(`${name}: an aborted request ends while its decoder is still silent, keeps the Renderer and leaves no listener, and the next picture is a fresh Renderer's`,
+        ended === "AbortError" && size === 1 && next.equals(fresh) && listening.size === 0, { ended, size, same: next.equals(fresh), listeners: listening.size });
+      await api.closeFrameCache(d);
+    }
+  } finally { rmSync(hold, { force: true }); process.env.PATH = was; }
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);
