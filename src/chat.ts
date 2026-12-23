@@ -3,11 +3,12 @@
 // claude, pi and omp print JSON lines; devin speaks ACP (Agent Client Protocol) on stdio, and this side answers its permission requests.
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { type Scope, scopeText } from "./changes.ts";
 import { EditError } from "./model.ts";
 import { has, selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
-import { ensureDir, writeFile } from "./safe-write.ts";
+import { createFile, ensureDir, removeTemp } from "./safe-write.ts";
 
 /** the frame the person pointed at with a message (ui.ts chatFrame): the revision and time, the region (0..1 of the frame), the clips drawn there, the picture */
 export type FrameNote = { revision: number; t: number; region: [number, number, number, number]; image: string; url: string; clips: { id: string; type: string; track: string; clip_t: number; source_t: number | null }[] };
@@ -27,28 +28,31 @@ export const mcpCommand = (): { command: string; args: string[] } => selfCommand
 /** review: the person reviews each edit before it applies (ui.ts): the MCP server sends apply_ops there with this run's token, and refuses every other tool that writes
  *  or fetches (undo, redo, prepare, render, exports, tts, a subject download, cache prune) */
 export type Review = { url: string; token: string };
-const instructions = (root: string, review?: Review, scope?: Scope) => `You are the editing assistant inside the AgentCut UI. The open project is ${root}; edit it only with the agentcut MCP tools (read guide first if unsure). A human watches the same timeline and may edit too: take the revision from project_info before writing.${review ? " The human reviews each apply_ops batch before it applies: the call returns once they approved it, or fails with 'rejected' (do not resend it unchanged: ask what they want). Until then undo, redo, prepare, render, export_timeline, export_captions, tts, analyze_subject with allow_download and cache prune are refused: ask the human to run them. A dry run speaks no voiceover: its length is an estimate. When the request leaves real choices (two looks, two cut points), offer them with propose_alternatives: the human compares and picks one." : ""}${scope ? ` The human limited this conversation's edits: ${scopeText(scope)}. A batch that changes anything else (also through a ripple, an attachment or a computed length) is refused as out_of_scope; undo, redo and prepare are refused too. Ask the human when an edit needs more.` : ""}`;
+const instructions = (root: string, review?: Review, scope?: Scope) => `You are the editing assistant inside the AgentCut UI. The open project is ${root}; edit it only with the agentcut MCP tools (read guide first if unsure). Your working folder is a private scratch folder, not the project: give every file path as an absolute path. A human watches the same timeline and may edit too: take the revision from project_info before writing.${review ? " The human reviews each apply_ops batch before it applies: the call returns once they approved it, or fails with 'rejected' (do not resend it unchanged: ask what they want). Until then undo, redo, prepare, render, export_timeline, export_captions, tts, analyze_subject with allow_download and cache prune are refused: ask the human to run them. A dry run speaks no voiceover: its length is an estimate. When the request leaves real choices (two looks, two cut points), offer them with propose_alternatives: the human compares and picks one." : ""}${scope ? ` The human limited this conversation's edits: ${scopeText(scope)}. A batch that changes anything else (also through a ripple, an attachment or a computed length) is refused as out_of_scope; undo, redo and prepare are refused too. Ask the human when an edit needs more.` : ""}`;
 /** the env of the locked agentcut MCP server a run starts */
 const serverEnv = (root: string, review?: Review, scope?: Scope): Record<string, string> => ({ AGENTCUT_PROJECT: root, AGENTCUT_LOCK_PROJECT: "1",
   ...(review ? { AGENTCUT_REVIEW_URL: review.url, AGENTCUT_REVIEW_TOKEN: review.token } : {}), ...(scope ? { AGENTCUT_SCOPE: JSON.stringify(scope) } : {}) });
 const mcpServers = (root: string, review?: Review, scope?: Scope) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: serverEnv(root, review, scope) } } });
 
 /** How each CLI the panel can drive runs one message (in the order the panel offers them): its name in the install hint, the JSON it prints (claude's
- *  stream-json, pi's json mode, which omp shares, or ACP on stdio), and its argv, working folder and the config files it reads there (written before each run).
+ *  stream-json, pi's json mode, which omp shares, or ACP on stdio), and its argv and the config files it reads (written before each run into its working
+ *  folder, private to the editor and outside the project, so nothing a project holds is loaded from there; removed when the run ends).
  *  Each keeps the same rule: the agentcut MCP server is the only tool set it may use to change anything, and the CLI's own config is not touched.
- *  claude: no built-in tools, only this MCP server, its tools allowed without asking. pi: a scratch folder whose .pi/mcp.json names the server (trusted for the run),
- *  tools limited to codemode (a sandboxed script runner that sees only allowed tools) and agentcut's. omp: a scratch folder whose .mcp.json names it, no built-in tools.
- *  devin: ACP on stdio from a scratch folder, given the locked server in session/new, Code mode, only agentcut MCP tools granted. */
+ *  claude: no built-in tools, only this MCP server (its config read by path: argv is visible to other users), its tools allowed without asking, only the
+ *  user's own settings. pi: .pi/mcp.json names the server (the folder trusted for the run), tools limited to codemode (a sandboxed script runner that
+ *  sees only allowed tools) and agentcut's. omp: .mcp.json names it, no built-in tools. devin: ACP on stdio, given the locked server in session/new,
+ *  Code mode, only agentcut MCP tools granted; inside a repository devin reads config and rules from every folder up to its root, so its folder is a root
+ *  itself (an empty .git/HEAD). */
 type Launch = { args: string[]; cwd: string; files: [string, string][] };
-interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; launch: (root: string, scratch: string, servers: string, session: string | undefined, prompt: string) => Launch }
+interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; launch: (cwd: string, servers: string, session: string | undefined, prompt: string) => Omit<Launch, "cwd"> }
 const CLIS = {
-  claude: { name: "Claude Code (claude)", protocol: "claude", launch: (root, scratch, servers, session, prompt) => ({ cwd: root, files: [], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", servers,
-    "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", prompt, ...(session ? ["--resume", session] : [])] }) },
-  pi: { name: "pi", protocol: "pi", launch: (_root, scratch, servers, session, prompt) => ({ cwd: scratch, files: [[join(scratch, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
+  claude: { name: "Claude Code (claude)", protocol: "claude", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, "mcp.json"), servers]], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", join(cwd, "mcp.json"),
+    "--setting-sources", "user", "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", prompt, ...(session ? ["--resume", session] : [])] }) },
+  pi: { name: "pi", protocol: "pi", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
     "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", prompt, ...(session ? ["--session", session] : [])] }) },
-  omp: { name: "omp", protocol: "pi", launch: (_root, scratch, servers, session, prompt) => ({ cwd: scratch, files: [[join(scratch, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
+  omp: { name: "omp", protocol: "pi", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
     "--no-context-files", "--no-lsp", "--append-system-prompt", prompt, ...(session ? ["--resume", session] : [])] }) },
-  devin: { name: "devin", protocol: "acp", launch: (_root, scratch) => ({ cwd: scratch, files: [], args: ["acp", "--process-model", "in-process"] }) },
+  devin: { name: "devin", protocol: "acp", launch: (cwd) => ({ files: [[join(cwd, ".git", "HEAD"), ""]], args: ["acp", "--process-model", "in-process"] }) },
 } satisfies Record<string, CliSpec>;
 export type ChatCli = keyof typeof CLIS;
 /** the CLIs the panel can drive, in the order it offers them */
@@ -57,10 +61,11 @@ export const isChatCli = (c: unknown): c is ChatCli => (CHAT_CLIS as readonly un
 const names = CHAT_CLIS.map((c) => CLIS[c].name);
 const INSTALL = `install one of these agent CLIs and sign in once: ${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}; then reload this page`;
 
-/** How `cli` runs one message: its argv, working folder, the config files it reads there, and the protocol it speaks. scope: what the run may change (its MCP server enforces it). */
-export function chatLaunch(cli: ChatCli, root: string, session?: string, review?: Review, scope?: Scope): Launch & { protocol: CliSpec["protocol"] } {
-  const spec: CliSpec = CLIS[cli];
-  return { ...spec.launch(root, join(root, ".agentcut", "chat", cli), JSON.stringify(mcpServers(root, review, scope)), session, instructions(root, review, scope)), protocol: spec.protocol };
+/** How `cli` runs one message: its argv, working folder (its own below `scratch`, the editor's private folder), the config files it reads there, and
+ *  the protocol it speaks. scope: what the run may change (its MCP server enforces it). */
+export function chatLaunch(cli: ChatCli, root: string, scratch: string, session?: string, review?: Review, scope?: Scope): Launch & { protocol: CliSpec["protocol"] } {
+  const spec: CliSpec = CLIS[cli], cwd = join(scratch, cli);
+  return { cwd, ...spec.launch(cwd, JSON.stringify(mcpServers(root, review, scope)), session, instructions(root, review, scope)), protocol: spec.protocol };
 }
 
 const toolName = (n: unknown) => String(n).replace(/^mcp__agentcut_{1,2}/, ""); // claude, pi and devin: mcp__agentcut__<tool>; omp: mcp__agentcut_<tool>
@@ -99,18 +104,28 @@ const ACP_TOOL = /^mcp_{1,2}agentcut_{1,2}[a-z_]+$/;
 export const acpAllowed = (toolCall: any) => ACP_TOOL.test(String(toolCall?.name ?? toolCall?._meta?.["cognition.ai/permissionRule"] ?? ""));
 
 const CODE_MODE = "accept-edits";
+/** how long an ACP agent may take to answer each call that sets a run up (not session/prompt: an answer takes as long as it takes) */
+export const ACP_SETUP_MS = 60_000;
 
 /** One message over ACP: initialize, load the session (its replayed history is not shown) or start one with the locked agentcut MCP server,
  *  select Code mode, answer permission requests, and stream chat events. Code mode asks for every shell command and for any write outside its folder (the scratch one);
- *  smart mode runs what a model judges safe without asking, and ask/plan modes block agentcut's writes. */
-function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, review?: Review, scope?: Scope): Promise<{ session?: string; error?: string }> {
+ *  smart mode runs what a model judges safe without asking, and ask/plan modes block agentcut's writes. A setup call not answered in `setupMs` rejects. */
+function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, setupMs: number, review?: Review, scope?: Scope): Promise<{ session?: string; error?: string }> {
   let next = 0, replaying = false, said = "", closed: string | undefined;
   const waits = new Map<number, (m: any) => void>(), shown = new Set<string>();
   const write = (o: unknown) => { if (ch.stdin?.writable) ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...(o as object) }) + "\n"); };
-  const call = (method: string, params: unknown) => {
+  const call = (method: string, params: unknown, ms?: number) => {
     if (closed !== undefined) return Promise.resolve({ error: { message: closed } });
-    return new Promise<any>((ok) => { const id = ++next; waits.set(id, ok); write({ id, method, params }); });
+    return new Promise<any>((ok, late) => {
+      const id = ++next, timer = ms === undefined ? undefined : setTimeout(() => {
+        waits.delete(id);
+        late(new Error(`the agent did not answer ${method} within ${ms / 1000} s: check that it is signed in (run it once in a terminal), then send again, or press New chat to start a new conversation`));
+      }, ms);
+      waits.set(id, (m) => { clearTimeout(timer); ok(m); });
+      write({ id, method, params });
+    });
   };
+  const setup = (method: string, params: unknown) => call(method, params, setupMs);
   const flush = () => { if (said.trim()) on({ kind: "text", text: said.trim() }); said = ""; };
   const rl = createInterface({ input: ch.stdout! });
   const settleClosed = (why: string) => {
@@ -143,19 +158,19 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
   });
   const fail = (r: any) => r?.error?.message ?? String(r?.error ?? "");
   return (async () => {
-    const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
+    const init = await setup("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
     if (init.error) return { error: fail(init) };
     const servers = [{ name: "agentcut", ...mcpCommand(), env: Object.entries(serverEnv(root, review, scope)).map(([name, value]) => ({ name, value })) }];
     let sid = session, fresh = false, modes: any;
-    if (sid) { replaying = true; const r = await call("session/load", { sessionId: sid, cwd, mcpServers: servers }); replaying = false; if (r.error) sid = undefined; else modes = r.result?.modes; }
+    if (sid) { replaying = true; const r = await setup("session/load", { sessionId: sid, cwd, mcpServers: servers }); replaying = false; if (r.error) sid = undefined; else modes = r.result?.modes; }
     if (!sid) {
-      const r = await call("session/new", { cwd, mcpServers: servers });
+      const r = await setup("session/new", { cwd, mcpServers: servers });
       if (r.error || !r.result?.sessionId) return { error: fail(r) || "the agent started no session" };
       sid = r.result.sessionId as string; fresh = true; modes = r.result.modes;
       on({ kind: "session", session: sid });
     }
     if (modes?.currentModeId !== CODE_MODE) {
-      const m = await call("session/set_mode", { sessionId: sid, modeId: CODE_MODE });
+      const m = await setup("session/set_mode", { sessionId: sid, modeId: CODE_MODE });
       if (m.error) return { session: sid, error: `the agent did not switch to its ${CODE_MODE} mode: ${fail(m)}` };
     }
     const r = await call("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: fresh ? `${instructions(root, review, scope)}\n\n${message}` : message }] });
@@ -166,15 +181,23 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
 
 /** Run `cli` on one message in the project `root`, each event to `on`. Its done event (stopped when `signal` aborted it) is the last one: a CLI prints
  *  its result and lives on for a moment, so the end it reported is kept until its process is gone, and whoever hears done can start the next run.
- *  review: its edits wait for the person (Review). scope: what its edits may change (changes.ts Scope). */
-export function runChat(cli: ChatCli, root: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal, review?: Review, scope?: Scope): Promise<void> {
+ *  scratch: the editor's private folder; the CLI works in its own folder there, holding the run's config (which carries the review token) from before it
+ *  starts until before done, when the folder is emptied. review: its edits wait for the person (Review). scope: what its edits may change (changes.ts Scope). */
+export function runChat(cli: ChatCli, root: string, scratch: string, message: string, session: string | undefined, on: (e: ChatEvent) => void, signal: AbortSignal, review?: Review, scope?: Scope, setupMs = ACP_SETUP_MS): Promise<void> {
   if (!has(cli)) throw new EditError(`agent CLI '${cli}' not found`, "missing_dependency", INSTALL);
-  const L = chatLaunch(cli, root, session, review, scope);
-  ensureDir(root, L.cwd);
-  for (const [f, text] of L.files) writeFile(f, text, root);
-  // group: the agent CLI starts its own tool processes, which the reaper then stops with it. Started here, not in the executor, so a refusal
-  // (reaper_lost, unsafe_runtime_dir) throws to the caller as a missing CLI does
-  const ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
+  const L = chatLaunch(cli, root, scratch, session, review, scope);
+  // the folder itself stays for the editor's life: a process a run left can still hold it as its working folder, which Windows will not remove
+  mkdirSync(L.cwd, { recursive: true, mode: 0o700 });
+  const left = () => existsSync(L.cwd) ? readdirSync(L.cwd).map((n) => join(L.cwd, n)) : []; // a temp cleaner, or an interrupt, may have taken the folder
+  const clear = () => { for (const f of left()) rmSync(f, { recursive: true, force: true }); };
+  clear(); // what an earlier run left or wrote there is never loaded
+  let ch: ChildProcessWithoutNullStreams;
+  try {
+    for (const [f, text] of L.files) { ensureDir(L.cwd, dirname(f)); createFile(f, text, 0o600); }
+    // group: the agent CLI starts its own tool processes, which the reaper then stops with it. Started here, not in the executor, so a refusal
+    // (reaper_lost, unsafe_runtime_dir) throws to the caller as a missing CLI does
+    ch = spawnChild(cli, L.args, { cwd: L.cwd, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams;
+  } catch (e) { clear(); throw e; }
   return new Promise((ok) => {
     stopOnAbort(ch, signal);
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
@@ -182,13 +205,16 @@ export function runChat(cli: ChatCli, root: string, message: string, session: st
     const end = (e: ChatEvent) => { if (e.kind === "done") done ??= e; else on(e); };
     ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
     ch.on("error", (e) => { err += e.message; });
-    if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, review, scope).then((r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); }, (e) => { err += String(e); terminate(ch); });
+    if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, setupMs, review, scope).then(
+      (r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); },
+      (e) => { if (!signal.aborted) end({ kind: "done", error: e.message }); terminate(ch); });
     else {
       ch.stdin.end(message); // on stdin: in argv a message that starts with '-' would be read as an option
       const last = {}, parse = L.protocol === "claude" ? chatEvents : (l: string) => piEvents(l, last);
       createInterface({ input: ch.stdout }).on("line", (l) => { for (const e of parse(l)) end(e); });
     }
-    ch.on("close", (code) => {
+    ch.on("close", async (code) => {
+      for (const f of left()) await removeTemp(f);
       on(done ?? (signal.aborted ? { kind: "done", stopped: true } : { kind: "done", error: err.trim().split("\n").pop() || `${cli} exited ${code}` }));
       ok();
     });

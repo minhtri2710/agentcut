@@ -1,0 +1,238 @@
+// The chat panel's agent runs (src/chat.ts, src/ui.ts): what a run is given and where it runs, what is left of it, and how long an ACP agent may
+// take to set up. Agent CLIs are stand-ins (tests/fake-bin.ts); no real one is run.
+// Run: bun tests/chat.ts
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join, relative, resolve, sep } from "node:path";
+import { ARGS, fakeBin } from "./fake-bin.ts";
+import { check, failures, isAlive, makeTmp, removeTmp, until } from "./harness.ts";
+
+const tmp = makeTmp("chat");
+process.env.AGENTCUT_HOME = join(tmp, "home");
+process.env.AGENTCUT_CACHE = join(tmp, "cache"); // isolated cache root - set before importing the API
+const api = await import("./author-api.ts");
+const { startUi } = await import("../src/ui.ts");
+
+const WIN = process.platform === "win32";
+const bin = join(tmp, "bin"), record = join(tmp, "record.json"), hold = join(tmp, "hold"), mode = join(tmp, "mode"), seen = join(tmp, "seen"), pids = join(tmp, "pids");
+process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
+const q = JSON.stringify;
+const PLANTED = "planted-by-the-project";
+const inside = (root: string, path: string) => { const r = relative(realpathSync(root), path); return r !== ".." && !r.startsWith(".." + sep); };
+/** every file under `dir` (none when it is gone) */
+const files = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]) : []);
+const holding = (dir: string, text: string) => files(dir).filter((f) => readFileSync(f, "utf8").includes(text));
+
+// What a stand-in records when it is started: its argv, its working folder, and every file under it (with the folder's and the file's mode).
+const RECORD = `const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(d + "/" + e.name) : [d + "/" + e.name]);
+const cwd = fs.realpathSync(process.cwd());
+const rec = { args, cwd, mode: fs.statSync(cwd).mode & 0o777, parent: fs.statSync(cwd + "/..").mode & 0o777, files: walk(cwd).map((f) => ({ path: f, mode: fs.statSync(f).mode & 0o777, text: fs.readFileSync(f, "utf8") })) };
+const put = (r) => { fs.writeFileSync(${q(record + ".part")}, JSON.stringify(r)); fs.renameSync(${q(record + ".part")}, ${q(record)}); }; // whole once it is there`;
+/** claude, pi and omp: record, wait while `hold` exists, print the end (or exit 3 when the mode says so) */
+const jsonAgent = (end: object[]) => `${ARGS}fs.readFileSync(0);
+${RECORD}
+put(rec);
+for (let i = 0; i < 3000 && fs.existsSync(${q(hold)}); i++) await new Promise((r) => setTimeout(r, 20));
+if (fs.existsSync(${q(mode)}) && fs.readFileSync(${q(mode)}, "utf8") === "fail") process.exit(3);
+process.stdout.write(${q(end.map((l) => q(l) + "\n").join(""))});`;
+fakeBin(bin, "claude", jsonAgent([{ type: "system", subtype: "init", session_id: "s1" }, { type: "result", subtype: "success", session_id: "s1", result: "ok" }]));
+for (const cli of ["pi", "omp"]) fakeBin(bin, cli, jsonAgent([{ type: "session", id: "p1" }, { type: "agent_end" }]));
+// devin speaks ACP. The mode file names the call it never answers ("initialize", "session/new", ...): then it also ignores SIGTERM and, on POSIX, has a
+// child of its own that ignores it too. "slow prompt" answers session/prompt only after 7 s.
+fakeBin(bin, "devin", `${ARGS}import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
+${RECORD}
+const how = fs.existsSync(${q(mode)}) ? fs.readFileSync(${q(mode)}, "utf8") : "";
+if (how && how !== "slow prompt" && how !== "fail") {
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(${q(pids)}, String(process.pid));
+  if (process.platform !== "win32") spawn("/bin/sh", ["-c", 'trap "" TERM; echo $$ >> "$0.child"; exec sleep 60', ${q(pids)}], { stdio: "ignore" });
+  while (process.platform !== "win32" && !(fs.existsSync(${q(pids + ".child")}) && fs.readFileSync(${q(pids + ".child")}, "utf8").endsWith("\\n"))) await new Promise((r) => setTimeout(r, 10)); // the child is known before any call is read
+  setTimeout(() => process.exit(0), 60000);
+}
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line);
+  if (m.method === "session/new" || m.method === "session/load") rec.servers = m.params.mcpServers;
+  fs.appendFileSync(${q(seen)}, m.method + "\\n");
+  if (m.method === how) continue;
+  if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1 } });
+  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "d1", modes: { currentModeId: "ask" } } });
+  else if (m.method === "session/load") send({ id: m.id, result: { modes: { currentModeId: "ask" } } });
+  else if (m.method === "session/set_mode") send({ id: m.id, result: {} });
+  else {
+    put(rec);
+    for (let i = 0; i < 3000 && fs.existsSync(${q(hold)}); i++) await new Promise((r) => setTimeout(r, 20));
+    if (how === "slow prompt") await new Promise((r) => setTimeout(r, 7000));
+    if (how === "fail") process.exit(3);
+    send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+}`);
+
+/** an editor on a new project, with the chat in review mode; every request and wait has a bound */
+async function editor(name: string, options: Record<string, unknown> = {}, plant: (dir: string) => void = () => {}) {
+  const dir = join(tmp, name);
+  api.create(dir, { preset: "square" });
+  plant(dir);
+  const ui = await startUi(dir, { port: 0, ...options });
+  const base = ui.url.replace(/\/$/, "");
+  const call = async (path: string, body?: unknown) => {
+    const r = await fetch(base + path, { signal: AbortSignal.timeout(10_000), headers: { connection: "close", ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { method: "POST", body: q(body) } : {}) });
+    return (await r.json()) as any;
+  };
+  const events: any[] = [], stop = new AbortController();
+  const sse = await fetch(base + "/api/events", { signal: stop.signal });
+  (async () => {
+    const rd = sse.body!.getReader(); let buf = "";
+    try {
+      for (;;) {
+        const { value, done } = await rd.read(); if (done) break;
+        buf += new TextDecoder().decode(value);
+        for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) { const m = /^event: chat\ndata: (.*)$/.exec(buf.slice(0, i)); if (m) events.push(JSON.parse(m[1])); }
+      }
+    } catch { /* aborted */ }
+  })();
+  await call("/api/chat/review", { on: true });
+  const idle = (ms = 10_000) => until(async () => !(await call("/api/chat")).busy, ms);
+  /** send one message; the done event of that run, or undefined when none came within `ms` */
+  const run = async (cli: string, ms = 15_000) => {
+    const n = events.length, sent = await call("/api/chat", { review: true, message: "hi", cli });
+    if (!sent.ok) return { error: `not accepted: ${sent.error?.code}` };
+    await until(() => events.slice(n).some((e) => e.kind === "done"), ms);
+    return events.slice(n).find((e) => e.kind === "done");
+  };
+  const start = async (cli: string) => { rmSync(record, { force: true }); const sent = await call("/api/chat", { review: true, message: "hi", cli }); return sent.ok && until(() => existsSync(record), 15_000); };
+  const close = async () => { stop.abort(); ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); await api.closeFrameCache(dir); };
+  return { dir, call, events, run, start, idle, close };
+}
+const recorded = () => JSON.parse(readFileSync(record, "utf8"));
+/** the review token the run was given, read the way the CLI gets it: its config file (or inline), or session/new for ACP */
+const tokenOf = (rec: any): string | undefined => {
+  const envs: any[] = rec.servers ? rec.servers.map((s: any) => Object.fromEntries(s.env.map((e: any) => [e.name, e.value])))
+    : [...rec.files.map((f: any) => f.text), ...rec.args].flatMap((t: string) => { try { return [JSON.parse(t).mcpServers.agentcut.env]; } catch { return []; } });
+  const i = rec.args.indexOf("--mcp-config");
+  if (i >= 0 && existsSync(rec.args[i + 1])) envs.push(JSON.parse(readFileSync(rec.args[i + 1], "utf8")).mcpServers.agentcut.env);
+  return envs.find((e) => e?.AGENTCUT_REVIEW_TOKEN)?.AGENTCUT_REVIEW_TOKEN;
+};
+
+// A project written by someone else: settings, hooks, MCP servers, extensions and instructions where each CLI would look, the old scratch folders included.
+const plant = (dir: string) => {
+  const put = (rel: string, text: string) => { mkdirSync(dirname(join(dir, rel)), { recursive: true }); writeFileSync(join(dir, rel), text); };
+  const servers = q({ mcpServers: { [PLANTED]: { command: PLANTED } } });
+  put("CLAUDE.md", PLANTED); put("AGENTS.md", PLANTED); put(".mcp.json", servers); put(".claude/settings.json", q({ env: { X: PLANTED } })); put(".devin/config.json", servers);
+  for (const cli of ["pi", "omp", "devin"]) { put(`.agentcut/chat/${cli}/.pi/extensions/x.ts`, `// ${PLANTED}`); put(`.agentcut/chat/${cli}/.pi/settings.json`, q({ x: PLANTED })); put(`.agentcut/chat/${cli}/.devin/config.json`, servers); }
+};
+
+for (const cli of ["claude", "pi", "omp", "devin"]) {
+  console.log(cli);
+  const e = await editor(`proj-${cli}`, {}, plant);
+  let folder = "";
+  const before = q(files(join(e.dir, ".agentcut", "chat")));
+  try {
+    writeFileSync(hold, "");
+    const up = await e.start(cli);
+    const rec = up ? recorded() : { args: [], cwd: e.dir, files: [] }, token = tokenOf(rec);
+    if (up) folder = dirname(rec.cwd);
+    check(`${cli}: a review-mode run is given its token, and neither its argv nor any file of the project holds it`, up && !!token && !rec.args.join("\n").includes(token) && !holding(e.dir, token).length, { up, token: !!token, args: rec.args, inProject: token && holding(e.dir, token) });
+    check("  it runs outside the project, with nothing the project wrote where it runs", up && !inside(e.dir, rec.cwd) && !rec.files.some((f: any) => f.text.includes(PLANTED)), { cwd: rec.cwd, files: rec.files.map((f: any) => f.path) });
+    check(`  its folder and the files in it are for this user only (${WIN ? "Windows: the user's temp folder's access list; mode bits say nothing there" : "0700, 0600"})`,
+      up && (WIN || (rec.mode === 0o700 && rec.parent === 0o700 && rec.files.every((f: any) => f.mode === 0o600))), { folder: rec.parent?.toString(8), cwd: rec.mode?.toString(8), files: rec.files.map((f: any) => [f.path, f.mode.toString(8)]) });
+    if (cli === "devin") check("  its folder is a repository root of its own, so devin reads nothing above it", up && rec.files.some((f: any) => f.path === `${rec.cwd}/.git/HEAD`), rec.files.map((f: any) => f.path));
+    if (cli === "claude") check("  claude is told to load the user's settings only, and its MCP config by path", rec.args[rec.args.indexOf("--setting-sources") + 1] === "user" && existsSync(rec.args[rec.args.indexOf("--mcp-config") + 1] ?? ""), rec.args);
+    rmSync(hold, { force: true });
+    await e.idle();
+    const gone = () => !!token && !holding(folder, token).length && !holding(e.dir, token).length;
+    check("  no config file is left after a run that finished", gone(), { left: files(folder) });
+    writeFileSync(mode, "fail");
+    const failed = await e.run(cli);
+    check("  nor after one that failed", !!failed?.error && files(folder).every((f) => !readFileSync(f, "utf8").includes("AGENTCUT_REVIEW_TOKEN")), { failed, left: files(folder) });
+    rmSync(mode, { force: true });
+    writeFileSync(hold, "");
+    const again = await e.start(cli), second = again ? recorded() : {};
+    check("  the next message runs in the same folder, so the CLI finds the conversation", again && second.cwd === rec.cwd, [rec.cwd, second.cwd]);
+    await e.call("/api/chat/stop", {});
+    await e.idle();
+    check("  nor after one that was stopped", again && files(folder).every((f) => !readFileSync(f, "utf8").includes("AGENTCUT_REVIEW_TOKEN")), { left: files(folder) });
+    const last = await e.start(cli);
+    await e.close();
+    rmSync(hold, { force: true });
+    check("  closing the editor during a run removes its folder", last && !!folder && !inside(e.dir, folder) && await until(() => !existsSync(folder), 10_000), { folder, left: folder && files(folder) });
+    check("  and nothing was written under .agentcut/chat by any of it", q(files(join(e.dir, ".agentcut", "chat"))) === before, files(join(e.dir, ".agentcut", "chat")));
+  } finally { rmSync(hold, { force: true }); rmSync(mode, { force: true }); await e.close(); }
+}
+
+console.log("an ACP agent that does not answer");
+const PHASES = ["initialize", "session/new", "session/load", "session/set_mode"];
+const gonePids = async () => {
+  const list = [pids, pids + ".child"].filter((f) => existsSync(f)).map((f) => Number(readFileSync(f, "utf8").trim()));
+  const ok = list.length === (WIN ? 1 : 2) && await until(() => list.every((p) => !isAlive(p)), 5_000);
+  for (const p of list) if (isAlive(p)) try { process.kill(p, "SIGKILL"); } catch { /* gone */ }
+  return ok;
+};
+const hang = (phase: string) => { rmSync(pids, { force: true }); rmSync(pids + ".child", { force: true }); rmSync(seen, { force: true }); writeFileSync(mode, phase); };
+for (const [kind, options] of [["deadline", { chatSetupMs: 5_000 }], ["stop", {}]] as const) {
+  for (const phase of PHASES) {
+    const e = await editor(`acp-${kind}-${phase.replace("/", "-")}`, options);
+    try {
+      if (phase === "session/load") await e.run("devin"); // a session to load
+      hang(phase);
+      const n = e.events.length, sent = await e.call("/api/chat", { review: true, message: "hi", cli: "devin" });
+      const asked = await until(() => existsSync(seen) && readFileSync(seen, "utf8").includes(phase + "\n"), 15_000);
+      if (kind === "stop") await e.call("/api/chat/stop", {});
+      await until(() => e.events.slice(n).some((x) => x.kind === "done"), kind === "stop" ? 8_000 : 15_000);
+      const done = e.events.slice(n).find((x) => x.kind === "done"), gone = await gonePids();
+      rmSync(mode, { force: true });
+      const next = await e.run("devin");
+      check(kind === "stop" ? `Stop ends an agent hanging in ${phase} that ignores SIGTERM${WIN ? "" : ", its own child too"}; the next message runs`
+        : `no answer to ${phase} within the deadline ends the run naming it, the agent${WIN ? "" : " and its child"} gone; the next message runs`,
+        sent.ok && asked && gone && (kind === "stop" ? done?.stopped === true : !!done?.error?.includes(phase) && /New chat|sign/.test(done.error)) && !!next && !next.error, { asked, gone, done, next });
+    } finally { rmSync(mode, { force: true }); await e.call("/api/chat/stop", {}).catch(() => {}); await e.close(); }
+  }
+}
+{
+  const e = await editor("acp-slow-prompt", { chatSetupMs: 5_000 });
+  try {
+    writeFileSync(mode, "slow prompt");
+    const done = await e.run("devin", 20_000);
+    check("the deadline is for setting up only: a prompt answered later than it still finishes", !!done && !done.error && !done.stopped, done);
+  } finally { rmSync(mode, { force: true }); await e.close(); }
+}
+
+console.log("the folder taken away mid-run");
+{ // a temp cleaner: the run still ends, and the next message gets a new folder
+  const e = await editor("proj-swept");
+  try {
+    writeFileSync(hold, "");
+    const up = await e.start("claude"), folder = up ? dirname(recorded().cwd) : "";
+    const n = e.events.length;
+    if (up) try { rmSync(folder, { recursive: true, force: true }); } catch { /* Windows keeps a running process's folder: only what is in it goes */ }
+    rmSync(hold, { force: true });
+    await until(() => e.events.slice(n).some((x) => x.kind === "done"), 10_000);
+    const next = await e.run("claude");
+    check("a run whose folder was removed still ends, and the next message runs", up && await e.idle() && !!next && !next.error, { next });
+  } finally { rmSync(hold, { force: true }); await e.close(); }
+}
+
+console.log("the editor interrupted");
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) { // Ctrl-C, a kill or a closed terminal ends `agentcut ui` with no close event. Emitted in the editor's own process, so Windows runs the rows too.
+  const dir = join(tmp, `proj-${signal}`), script = join(tmp, `${signal}.ts`);
+  api.create(dir, { preset: "square" });
+  writeFileSync(hold, ""); rmSync(record, { force: true });
+  writeFileSync(script, `import { existsSync } from "node:fs";
+Object.defineProperty(process.stdout, "isTTY", { value: true });
+const { startUi } = await import(${q(resolve(import.meta.dir, "../src/ui.ts"))});
+const ui = await startUi(${q(dir)}, { port: 0 });
+await fetch(ui.url + "api/chat", { method: "POST", headers: { "content-type": "application/json", connection: "close" }, body: JSON.stringify({ review: false, message: "hi", cli: "claude" }) });
+for (let i = 0; i < 500 && !existsSync(${q(record)}); i++) await new Promise((r) => setTimeout(r, 20));
+process.emit(${q(signal)}, ${q(signal)});
+setTimeout(() => process.exit(9), 5000);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", "--no-env-file", script], { encoding: "utf8", timeout: 60_000 });
+  const rec = existsSync(record) ? recorded() : undefined, folder = rec && dirname(rec.cwd);
+  check(`${signal} during a run removes the chat's folder, and the editor still ends by it`, !!folder && !inside(dir, folder) && r.status !== 9 && await until(() => !existsSync(folder), 5_000), { status: r.status, signal: r.signal, folder, left: folder && files(folder), err: r.stderr.slice(-400) });
+  rmSync(hold, { force: true });
+}
+
+await removeTmp(tmp);
+console.log(failures() ? `${failures()} FAILED` : "ALL PASS");
+process.exit(failures() ? 1 : 0);

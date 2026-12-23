@@ -155,7 +155,7 @@ export const scratchPid = (name: string) => { const m = SCRATCH_NAME.exec(name);
 /** A new temp folder of `kind` in the OS tmpdir, `agentcut-<kind>-<pid>-<mkdtemp suffix>` (its owner removes it when done). A SIGKILL skips that, so
  *  the folders of `kind` whose process is gone are removed first: direct child folders of tmpdir with exactly that name whose pid is not `alive`
  *  (names without a pid, from before, cannot be attributed and stay for the OS). Housekeeping: a sweep error never fails the caller. */
-export function osTemp(kind: "libref" | "audio" | "vo" | "tts" | "asr") {
+export function osTemp(kind: "libref" | "audio" | "vo" | "tts" | "asr" | "chat") {
   const base = tmpdir(), re = new RegExp(`^agentcut-${kind}-(\\d+)-[A-Za-z0-9]{6}$`);
   let left: { name: string; isDirectory(): boolean }[] = [];
   try { left = readdirSync(base, { withFileTypes: true }); } catch { /* unreadable: the next one sweeps */ }

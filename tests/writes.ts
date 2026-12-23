@@ -99,11 +99,12 @@ console.log("a project directory that is a link: refused, the target is unchange
     const p = await project("dir-chat-link"), t = outside("target"), before = snap(t);
     mkdirSync(join(p, ".agentcut"), { recursive: true });
     symlinkSync(t, join(p, ".agentcut", "chat"));
+    const scratch = join(tmp, "chat-scratch"); mkdirSync(scratch);
     const prevPath = process.env.PATH;
     process.env.PATH = `${bin}${delimiter}${prevPath}`;
     try {
-      const c = await code(() => runChat("pi", p, "hi", undefined, () => {}, new AbortController().signal));
-      check(".agentcut/chat as a link: runChat pi -> unsafe_path, the target is unchanged", c === "unsafe_path" && snap(t) === before, { c, now: snap(t) });
+      const c = await code(() => runChat("pi", p, scratch, "hi", undefined, () => {}, new AbortController().signal));
+      check(".agentcut/chat as a link: runChat pi runs without it, the target is unchanged", c === "ok" && snap(t) === before && !readdirSync(join(scratch, "pi")).length, { c, now: snap(t) });
     } finally { process.env.PATH = prevPath; }
   }
 }

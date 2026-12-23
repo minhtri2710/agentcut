@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { gunzipSync } from "node:zlib";
-import { basename, delimiter, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { containmentProblem, spawnsChromeDirectly } from "./chrome.ts";
 import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, probeJson, removeTmp, rewriteInPlace, settled, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
 
@@ -1523,24 +1523,25 @@ console.log("chat scope");
 console.log("chat");
 {
   const { acpAllowed, chatLaunch, chatEvents, piEvents } = await import("../src/chat.ts");
-  const a = chatLaunch("claude", "/p/root", "s0").args, mcp = JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers.agentcut;
+  const claude = chatLaunch("claude", "/p/root", "/s", "s0"), a = claude.args, mcp = JSON.parse(claude.files[0][1]).mcpServers.agentcut;
   check("chatArgs: streamed JSON, no built-in tools, only the agentcut MCP server for the project, its tools allowed, the session resumed",
     a[0] === "-p" && a[1] === "--output-format" && a[a.indexOf("--output-format") + 1] === "stream-json" && a[a.indexOf("--tools") + 1] === "" && a.includes("--strict-mcp-config")
-    && a[a.indexOf("--allowedTools") + 1] === "mcp__agentcut" && a[a.indexOf("--permission-mode") + 1] === "dontAsk" && a[a.indexOf("--resume") + 1] === "s0"
+    && a[a.indexOf("--allowedTools") + 1] === "mcp__agentcut" && a[a.indexOf("--permission-mode") + 1] === "dontAsk" && a[a.indexOf("--resume") + 1] === "s0" && a[a.indexOf("--setting-sources") + 1] === "user"
+    && claude.cwd === join("/s", "claude") && claude.files[0][0] === join(claude.cwd, "mcp.json") && a[a.indexOf("--mcp-config") + 1] === claude.files[0][0]
     && mcp.env.AGENTCUT_PROJECT === "/p/root" && existsSync(mcp.args[mcp.args.length - 1]) && mcp.args[mcp.args.length - 1].endsWith("mcp.ts"), a);
-  const pi = chatLaunch("pi", "/p/root", "s0"), omp = chatLaunch("omp", "/p/root", "s0"), named = (f: [string, string][]) => f.map(([p, t]) => [p, JSON.parse(t).mcpServers.agentcut.env.AGENTCUT_PROJECT]);
+  const pi = chatLaunch("pi", "/p/root", "/s", "s0"), omp = chatLaunch("omp", "/p/root", "/s", "s0"), named = (f: [string, string][]) => f.map(([p, t]) => [p, JSON.parse(t).mcpServers.agentcut.env.AGENTCUT_PROJECT]);
   check("chatLaunch pi: a scratch folder whose .pi/mcp.json names the project's server, trusted for the run; only codemode and agentcut's tools; the session resumed",
-    pi.cwd === join("/p/root", ".agentcut", "chat", "pi") && JSON.stringify(named(pi.files)) === JSON.stringify([[join(pi.cwd, ".pi", "mcp.json"), "/p/root"]])
+    pi.cwd === join("/s", "pi") && JSON.stringify(named(pi.files)) === JSON.stringify([[join(pi.cwd, ".pi", "mcp.json"), "/p/root"]])
     && pi.args.includes("--approve") && pi.args[pi.args.indexOf("--tools") + 1] === "codemode,mcp__agentcut*" && pi.args[pi.args.indexOf("--mode") + 1] === "json" && pi.args[pi.args.indexOf("--session") + 1] === "s0", pi);
   check("chatLaunch omp: a scratch .mcp.json, no built-in tools or extensions; the session resumed",
-    omp.cwd === join("/p/root", ".agentcut", "chat", "omp") && JSON.stringify(named(omp.files)) === JSON.stringify([[join(omp.cwd, ".mcp.json"), "/p/root"]]) && omp.args.includes("--no-tools") && omp.args.includes("--no-extensions")
+    omp.cwd === join("/s", "omp") && JSON.stringify(named(omp.files)) === JSON.stringify([[join(omp.cwd, ".mcp.json"), "/p/root"]]) && omp.args.includes("--no-tools") && omp.args.includes("--no-extensions")
     && omp.args[omp.args.indexOf("--resume") + 1] === "s0", omp);
   const rv = { url: "http://127.0.0.1:1/api/chat/proposal", token: "t0" }, envOf = (f: [string, string][]) => JSON.parse(f[0][1]).mcpServers.agentcut.env;
-  const cR = chatLaunch("claude", "/p/root", undefined, rv).args, piR = chatLaunch("pi", "/p/root", undefined, rv), ompR = chatLaunch("omp", "/p/root", undefined, rv);
+  const cl = chatLaunch("claude", "/p/root", "/s", undefined, rv), cR = cl.args, piR = chatLaunch("pi", "/p/root", "/s", undefined, rv), ompR = chatLaunch("omp", "/p/root", "/s", undefined, rv);
   check("chatLaunch in review mode: each CLI's locked server gets the review address and token in its config, and the instructions say edits wait for review; without it neither",
-    [JSON.parse(cR[cR.indexOf("--mcp-config") + 1]).mcpServers.agentcut.env, envOf(piR.files), envOf(ompR.files)].every((e) => e.AGENTCUT_REVIEW_URL === rv.url && e.AGENTCUT_REVIEW_TOKEN === "t0" && e.AGENTCUT_LOCK_PROJECT === "1")
+    [envOf(cl.files), envOf(piR.files), envOf(ompR.files)].every((e) => e.AGENTCUT_REVIEW_URL === rv.url && e.AGENTCUT_REVIEW_TOKEN === "t0" && e.AGENTCUT_LOCK_PROJECT === "1")
     && /reviews each apply_ops/.test(cR[cR.indexOf("--append-system-prompt") + 1]) && /reviews each apply_ops/.test(piR.args[piR.args.indexOf("--append-system-prompt") + 1])
-    && envOf(pi.files).AGENTCUT_REVIEW_URL === undefined && !/reviews each/.test(a[a.indexOf("--append-system-prompt") + 1]), { cR, piR });
+    && !cR.join().includes("t0") && envOf(pi.files).AGENTCUT_REVIEW_URL === undefined && !/reviews each/.test(a[a.indexOf("--append-system-prompt") + 1]), { cR, piR });
   const pe = (lines: unknown[]) => { const last = {}; return JSON.stringify(lines.flatMap((o) => piEvents(JSON.stringify(o), last))); };
   check("piEvents: the session, a finished assistant message's text and tool calls (server prefix dropped), tool results, the end with the session; a failed model request ends with its error",
     pe([{ type: "session", id: "p1" }, { type: "message_update" }, { type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "ok" }, { type: "toolCall", name: "mcp__agentcut_project_info", arguments: { a: 1 } }] } },
@@ -1560,12 +1561,14 @@ console.log("chat");
     && ev({ type: "assistant", message: { content: [{ type: "text", text: "ok" }, { type: "tool_use", name: "mcp__agentcut__apply_ops", input: { revision: 0 } }] } }) === '[{"kind":"text","text":"ok"},{"kind":"tool","name":"apply_ops","input":{"revision":0}}]'
     && ev({ type: "user", message: { content: [{ type: "tool_result", is_error: true, content: [{ type: "text", text: "conflict" }] }] } }) === '[{"kind":"tool_result","ok":false,"text":"conflict"}]'
     && ev({ type: "result", subtype: "success", session_id: "s1", result: "done" }) === '[{"kind":"done","session":"s1"}]' && ev({ type: "rate_limit" }) === "[]" && JSON.stringify(chatEvents("not json")) === "[]");
+  const outsideProject = (cwd: string) => !cwd.startsWith(realpathSync(dir));
   {
     const bin = join(tmp, "chat-bin"), argsFile = join(tmp, "chat.args"), slow = join(tmp, "chat.slow");
     // records its arguments (one a line), stdin and working folder, then prints JSON lines (or waits 30 s while `slow` exists)
     const agent = (argsAt: string, stdin: string | null, lines: object[], waitIf?: string) => `${ARGS}fs.writeFileSync(${JSON.stringify(argsAt)}, args.map((a) => a + "\\n").join(""));
 ${stdin ? `fs.writeFileSync(${JSON.stringify(stdin)}, fs.readFileSync(0));` : "fs.readFileSync(0);"}
 fs.writeFileSync(${JSON.stringify(argsAt + ".cwd")}, fs.realpathSync(process.cwd()) + "\\n");
+if (fs.existsSync(".pi/mcp.json")) fs.copyFileSync(".pi/mcp.json", ${JSON.stringify(argsAt + ".mcp")});
 ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) => setTimeout(r, 30000));\n` : ""}process.stdout.write(${JSON.stringify(lines.map((l) => JSON.stringify(l) + "\n").join(""))});`;
     fakeBin(bin, "claude", agent(argsFile, argsFile + ".msg", [{ type: "system", subtype: "init", session_id: "s1" }, { type: "assistant", message: { content: [{ type: "text", text: "Hello" }, { type: "tool_use", name: "mcp__agentcut__project_info", input: {} }] } },
       { type: "user", message: { content: [{ type: "tool_result", content: "rev 3" }] } }, { type: "result", subtype: "success", session_id: "s1", result: "Hello" }], slow));
@@ -1580,8 +1583,8 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       // a page that connected while the run was ending was told busy and can have missed its done event, so the end is also the mode's own news
       const lastUser = events.findLastIndex((e) => e.event === "chat" && e.data.kind === "user");
       check("  when the run ends the server says so on the stream (chatmode busy false after the user event), for a page whose stream came back mid-run", await waitEvent((e) => e.event === "chatmode" && e.data.busy === false && events.indexOf(e) > lastUser), events.slice(lastUser).map((e) => [e.event, e.data.kind ?? e.data.busy]));
-      check("  in the project folder, with the message on stdin (a leading '-' is not an option), and the next message resumes its session", await idle() && (await jget("/api/chat")).j.session === "s1"
-        && readFileSync(argsFile + ".msg", "utf8") === "- hi there" && !readFileSync(argsFile, "utf8").includes("hi there") && readFileSync(argsFile + ".cwd", "utf8").trim() === realpathSync(dir) && (await jget("/api/chat", { method: "POST", body: { review: false, message: "more" } })).j.ok && await idle()
+      check("  outside the project, with the message on stdin (a leading '-' is not an option), and the next message resumes its session", await idle() && (await jget("/api/chat")).j.session === "s1"
+        && readFileSync(argsFile + ".msg", "utf8") === "- hi there" && !readFileSync(argsFile, "utf8").includes("hi there") && outsideProject(readFileSync(argsFile + ".cwd", "utf8").trim()) && (await jget("/api/chat", { method: "POST", body: { review: false, message: "more" } })).j.ok && await idle()
         && readFileSync(argsFile, "utf8").includes("--resume\ns1\n"), readFileSync(argsFile, "utf8"));
       writeFileSync(slow, "");
       const run = await jget("/api/chat", { method: "POST", body: { review: false, message: "slow" } }), again = await jget("/api/chat", { method: "POST", body: { review: false, message: "x" } });
@@ -1642,7 +1645,7 @@ process.env.XDG_RUNTIME_DIR = ${JSON.stringify(rt)};
 let unhandled; process.on("unhandledRejection", (e) => { unhandled = e?.code ?? String(e); });
 const { runChat } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/chat.ts"))});
 let thrown, events = 0;
-try { runChat("claude", ${JSON.stringify(root)}, "hi", undefined, () => events++, new AbortController().signal).finally(() => {}); } catch (e) { thrown = e.code; }
+try { runChat("claude", ${JSON.stringify(root)}, ${JSON.stringify(rt)}, "hi", undefined, () => events++, new AbortController().signal).finally(() => {}); } catch (e) { thrown = e.code; }
 await new Promise((r) => setTimeout(r, 300));
 console.log(JSON.stringify({ thrown, unhandled, events }));
 process.exit(0);
@@ -1666,7 +1669,7 @@ process.exit(0);
       await jget("/api/chat", { method: "POST", body: { review: false, message: "hi", cli: "pi" } });
       check("POST /api/chat with cli pi: run in its scratch folder, whose .pi/mcp.json names this project's server; its text, tool call, result and end reach the page",
         await idle() && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Pi here"
-        && readFileSync(piArgs + ".cwd", "utf8").trim() === realpathSync(join(dir, ".agentcut", "chat", "pi")) && JSON.parse(readFileSync(join(dir, ".agentcut", "chat", "pi", ".pi", "mcp.json"), "utf8")).mcpServers.agentcut.env.AGENTCUT_PROJECT === dir, since(n));
+        && outsideProject(readFileSync(piArgs + ".cwd", "utf8").trim()) && basename(readFileSync(piArgs + ".cwd", "utf8").trim()) === "pi" && JSON.parse(readFileSync(piArgs + ".mcp", "utf8")).mcpServers.agentcut.env.AGENTCUT_PROJECT === dir, since(n));
       await jget("/api/chat", { method: "POST", body: { review: false, message: "again", cli: "pi" } });
       check("  the next pi message resumes its session", await idle() && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
       await jget("/api/chat", { method: "POST", body: { review: false, message: "now claude", cli: "claude" } });
@@ -1721,7 +1724,7 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
         check("ACP: initialize offers the agent no file system and no terminal; the agent process and its session run in the chat scratch folder with only the agentcut server, locked to this project; smart mode is switched to Code (accept-edits)",
           done1 && JSON.stringify(sent("initialize")?.clientCapabilities) === '{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}'
           && sent("session/new")?.mcpServers?.length === 1 && srv.name === "agentcut" && env.AGENTCUT_PROJECT === dir && env.AGENTCUT_LOCK_PROJECT === "1"
-          && sent("session/new")?.cwd === join(dir, ".agentcut", "chat", "devin") && started === realpathSync(join(dir, ".agentcut", "chat", "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
+          && outsideProject(started) && basename(started) === "devin" && sent("session/new")?.cwd.endsWith(join(basename(dirname(started)), "devin")) && sent("session/set_mode")?.modeId === "accept-edits" && sent("session/prompt")?.prompt?.[0]?.text?.endsWith("hi devin"), l1);
         check("  an agentcut tool's permission is allowed once; another rule is rejected whatever its title says; a file read request is refused with -32601",
           answer(101)?.result?.outcome?.optionId === "yes" && answer(102)?.result?.outcome?.optionId === "no" && answer(103)?.error?.code === -32601 && !answer(103)?.result, [answer(101), answer(102), answer(103)]);
         check("  its streamed text, tool call (once, named from its tool_call's _meta, server prefix dropped) and result reach the page, then done with the session",
