@@ -125,8 +125,11 @@ const untilFile = async (fn: (tl: any) => unknown, ms = 8000) => {
   console.log("    (timed out waiting for project.json: " + String(fn).slice(0, 110) + ")"); await dumpTrace("file");
   return false;
 };
+/** waits out an entrance (a running animation that ends, on the element or around it: a dialog travels and scales in), so the point measured is the point pressed */
+const still = (el: string) => js(`Promise.allSettled(document.getAnimations().filter(function (a) { var n = ${el}, to = a.effect && a.effect.target; return a.playState === "running" && isFinite(a.effect.getComputedTiming().endTime) && !!to && to.contains(n); }).map(function (a) { return a.finished; })).then(function () { return true; })`);
 /** real mouse input at the centre of the element (or of a point inside it), scrolled into view first as a person would (focusable lane headers let Tab scroll the timeline) */
 const click = async (sel: string, o: { dx?: number; shift?: boolean; count?: number } = {}) => {
+  await still(`document.querySelector(${JSON.stringify(sel)})`);
   const b = await js(`(function(){var n=document.querySelector(${JSON.stringify(sel)}); n.scrollIntoView({block:"nearest"}); var r=n.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
   const x = b.x + (o.dx ?? 0), modifiers = o.shift ? 8 : 0;
   for (let n = 1; n <= (o.count ?? 1); n++) {
@@ -168,6 +171,7 @@ const seekTo = async (sec: number) => {
 };
 /** a real click on the clip with this id (scrolled into view first: many lanes can push it out of the timeline's box) */
 const clickClip = async (id: string) => {
+  await still(node(id));
   const b = await js(`(function(){var n=${node(id)}; n.scrollIntoView({block:"nearest"}); var r=n.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
   await page("Input.dispatchMouseEvent", { type: "mousePressed", x: b.x, y: b.y, button: "left", clickCount: 1 });
   await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button: "left", clickCount: 1 });
@@ -792,18 +796,43 @@ try {
   await viewport(1440);
   await press("Escape", "Escape", 27);
   check("  Escape closes the player and unloads the video", await untilPage("draft player closed", `!$("render-player").open && !$("render-video")`), await js(`[$("render-player").open, !!$("render-video")]`));
+  { // the player has its full size before the video's metadata: its bytes are held (the DevTools Fetch domain) while the dialog is measured
+    const held: string[] = [];
+    const listen = (m: MessageEvent) => { const msg = JSON.parse(String(m.data)); if (msg.sessionId === sessionId && msg.method === "Fetch.requestPaused") held.push(msg.params.requestId); };
+    ws!.addEventListener("message", listen);
+    const boxes = () => js(`[].map.call([$("render-video"), document.querySelector('#render-player button[aria-label="Close"]')], function (n) { var r = n.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round); })`);
+    let before: unknown, after: unknown, waiting = false;
+    try {
+      await page("Network.enable");
+      await page("Network.setCacheDisabled", { cacheDisabled: true });
+      await page("Fetch.enable", { patterns: [{ urlPattern: "*/files/renders/*" }] });
+      await click("#view-output");
+      waiting = await until(() => held.length > 0, 8000)
+        && await untilPage("player settled, no metadata", `$("render-player").open && !!$("render-video") && $("render-video").readyState === 0 && !$("render-player").getAnimations().length`);
+      if (waiting) before = await boxes();
+      await page("Fetch.disable");
+      if (await untilPage("held metadata", `$("render-video").readyState >= 1`)) after = await boxes();
+    } finally {
+      await page("Fetch.disable").catch(() => {});
+      await page("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+      ws!.removeEventListener("message", listen);
+    }
+    check("  the video's metadata arriving moves neither the video nor the Close button", waiting && !!after && JSON.stringify(before) === JSON.stringify(after), { waiting, before, after });
+    await press("Escape", "Escape", 27);
+    await untilPage("player closed after the held metadata", `!$("render-player").open && !$("render-video")`);
+  }
   await click("#view-output");
   await untilPage("draft player again", `$("render-player").open && !!$("render-video")`);
   const closeBtn = `#render-player button[aria-label="Close"]`;
   check("  its Close button closes it too", await untilPage("Close button", `!!document.querySelector(${JSON.stringify(closeBtn)})`)
     && (await click(closeBtn), await untilPage("draft player closed by Close", `!$("render-player").open && !$("render-video")`)), await js(`[$("render-player").open, !!$("render-video")]`));
   await click("#play");
-  await untilPage("timeline playing", `$("play").textContent === "Stop"`, 120_000);
+  const playing = await untilPage("timeline playing", `$("play").textContent === "Stop"`, 120_000);
   await click("#view-output");
-  await untilPage("player over the timeline", `$("render-player").open`);
+  const overPlay = await untilPage("player over the timeline", `$("render-player").open`);
   // read once, as soon as the player is open: the timeline's draft lasts seconds, and its own end would stop it too
-  check("viewing the render stops the timeline's playback first", await js(`$("play").textContent === "Play" && $("video").paused && $("video").style.display === "none"`),
-    await js(`[$("render-player").open, $("play").textContent, $("video").paused]`));
+  check("viewing the render stops the timeline's playback first", playing && overPlay && await js(`$("play").textContent === "Play" && $("video").paused && $("video").style.display === "none"`),
+    { playing, overPlay, now: await js(`[$("render-player").open, $("play").textContent, $("video").paused]`) });
   await press("Escape", "Escape", 27);
   await untilPage("draft player closed after the stop", `!$("render-player").open`);
   // a Play still being prepared would start the timeline's video behind the player: the request is held here, so the button is seen while it waits
@@ -2009,6 +2038,7 @@ process.stdout.write(${JSON.stringify([{ type: "system", subtype: "init", sessio
       check("  the stale review offers to run again on the current revision", await untilPage("rerun", `!!$("rerunreview") && $("rerunreview").textContent === ${JSON.stringify(t("rerunReview", bad.revision))}`), await js(`$("review").textContent.slice(0, 200)`));
       await js(`(function(){var o=$("ops"); __set(o, JSON.stringify([{op:"update_clip",id:"actr",set:{opacity:1}}])); $("applyo").click();})()`);
       await untilFile((tl) => clipIn(tl, "actr")?.opacity === 1);
+      await untilPage("fix seen", atRev(load().revision)); // the issues listed above the button change with it
       const fixed = await api.info(dir, "json");
       const ready = fixed.errors ? t("readyBlocked", fixed.errors) : fixed.warnings ? t("readyWarn", fixed.warnings) : t("readyOk");
       await click("#rerunreview");
