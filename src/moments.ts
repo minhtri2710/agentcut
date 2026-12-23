@@ -12,9 +12,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { asrIdentity, currentWords, transcribe, transcribeEngine } from "./analyze.ts";
 import { inp } from "./ffinput.ts";
-import { lutFile } from "./hdr-lut.ts";
+import { holdLut } from "./hdr-lut.ts";
+import { releaseFile } from "./holds.ts";
 import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
-import { type Asset, clone, conversionChain, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
+import { type Asset, clone, conversionChain, conversionOf, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
@@ -64,8 +65,8 @@ function measure(f: Uint8Array, w: number, h: number, prev: Uint8Array | null, s
   s.luma.push(r3(mean / 255)); s.contrast.push(r3(std / 255)); s.sharp.push(r3(lap / ((w - 2) * (h - 2)) / (std + 4))); s.motion.push(prev ? r3(diff / n / 255) : 0); s.hash.push(hex8(hi) + hex8(lo));
 }
 
-/** The one decode of a file: grey samples on stdout (streamed: memory does not grow with the length), cuts and sound levels on stderr. */
-async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, onSample?: (n: number) => void) {
+/** The one decode of a file (lut: the LUT its conversion to BT.709 reads, held by the caller): grey samples on stdout (streamed: memory does not grow with the length), cuts and sound levels on stderr. */
+async function scan(abs: string, a: Asset, hw: boolean, lut: string | null, signal?: AbortSignal, onSample?: (n: number) => void) {
   const picture = a.kind === "video" || a.kind === "image", still = a.kind === "image", sound = a.kind === "audio" || (a.kind === "video" && a.has_audio === true);
   const [w, h] = picture ? frameSize(Number(a.width), Number(a.height)) : [0, 0];
   const graph: string[] = [];
@@ -74,7 +75,7 @@ async function scan(abs: string, a: Asset, hw: boolean, signal?: AbortSignal, on
     // the picture as the editor shows it: read with its matrix, PQ/HLG/BT.2020 converted to BT.709, after the resize (the measures are of a 192 px grey picture)
     const { convert, matrix } = pictureColour(a, Number(a.width), Number(a.height));
     const view = [...(matrix ? [`setparams=colorspace=${matrix}`] : []), `scale=${w}:${h}:flags=area`,
-      ...(convert ? conversionChain(convert, usesLut(convert) ? filterPath(lutFile(convert)) : undefined) : []), "format=gray"].join(",");
+      ...(convert ? conversionChain(convert, lut ? filterPath(lut) : undefined) : []), "format=gray"].join(",");
     graph.push(still ? `${pick}${view}[v]`
       : `${pick}${view},split[c][s];[c]scdet=threshold=${CUT_SCORE},nullsink;[s]fps=fps=${1 / STEP}:start_time=0[v]`);
   }
@@ -175,9 +176,12 @@ const length = (a: Asset) => Number(a.kind === "video" ? (a.video_duration ?? a.
 async function build(abs: string, a: Asset, signal?: AbortSignal, onFrac?: (f: number) => void): Promise<Catalog> {
   const t0 = performance.now(), duration = length(a), expect = Math.max(1, duration / STEP);
   const tryHw = a.kind === "video" && HWACCEL && (await videoToolbox("decode"));
-  let r = await scan(abs, a, tryHw, signal, (n) => onFrac?.(Math.min(1, n / expect)));
-  let decoder = tryHw ? "videotoolbox" : "software";
-  if (!r.ok && tryHw) { r = await scan(abs, a, false, signal, (n) => onFrac?.(Math.min(1, n / expect))); decoder = "software"; }
+  const convert = conversionOf(a), lut = convert && usesLut(convert) ? holdLut(convert) : null; // until the last ffmpeg that reads it has exited: a scan settles only then
+  let r: Awaited<ReturnType<typeof scan>>, decoder = tryHw ? "videotoolbox" : "software";
+  try {
+    r = await scan(abs, a, tryHw, lut, signal, (n) => onFrac?.(Math.min(1, n / expect)));
+    if (!r.ok && tryHw) { r = await scan(abs, a, false, lut, signal, (n) => onFrac?.(Math.min(1, n / expect))); decoder = "software"; }
+  } finally { if (lut) releaseFile(lut); }
   if (!r.ok) throw new EditError(`cannot index ${abs}: ${r.error}`, "decode_failed", "check the file plays (probe_media, preview_frame)");
   const dur = a.kind === "image" ? 0 : duration || r3((r.audio?.rms.length ?? r.samples.luma.length) * STEP);
   return { version: CATALOG_VERSION, source: abs, kind: a.kind, duration: r3(dur), step: STEP, size: r.size, decoder, made: Date.now(), seconds: r3((performance.now() - t0) / 1000),

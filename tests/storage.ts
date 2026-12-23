@@ -4,7 +4,7 @@
 // Run: bun tests/storage.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, resolve } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, sleep, until } from "./harness.ts";
@@ -87,7 +87,7 @@ check("  previews by kind, with what is stale: a Play of an older revision, a li
   info.previews.kinds.play.files === 2 && info.previews.kinds.play.stale === 1 && info.previews.kinds.library.stale === 1 && info.previews.kinds.chat.stale === 1
   && info.previews.kinds.frames.files >= 1, info.previews.kinds);
 check("  the user cache: proxies (their budget), LUTs, models (downloads: never removed by a cleanup); other folders are not AgentCut's and not counted",
-  info.shared.proxies.files === 2 && info.shared.proxies.max_mb === 1024 && info.shared.luts.files === 1 && info.shared.models.files === 1 && info.shared.models.removable === false
+  info.shared.proxies.files === 2 && info.shared.proxies.max_mb === 1024 && info.shared.luts.files === 1 && info.shared.luts.removable === true && info.shared.analyses.removable === true && info.shared.models.files === 1 && info.shared.models.removable === false
   && !JSON.stringify(info.shared).includes("unrelated"), info.shared);
 check("  ages: the oldest and newest file of each area", typeof info.cache.oldest_days === "number" && typeof info.previews.newest_days === "number");
 const dry: any = api.cache.prune(P, { dryRun: true });
@@ -165,12 +165,35 @@ releaseFile(prox[1]);
 check("proxies: a cleanup of the shared proxies removes those no reader holds, never other files there", px.dry_run && existsSync(prox[0]) === false && existsSync(prox[1]) && pr.removed.files === 1
   && existsSync(join(UC, "proxies", "notes.txt")) && existsSync(join(UC, "unrelated", "keep.bin")) && existsSync(join(UC, "models", "u2netp", "u2netp.onnx")), { px, pr });
 
+// ---------------------------------------------------------------- a run looked at while it stands still
+const gate = join(tmp, "gate-bin"), realPath = process.env.PATH, realFf = realBin("ffmpeg");
+/** what p makes, or its error: a run that does not end within two minutes fails its row, not the suite */
+const ended = async (p: Promise<any>): Promise<{ r?: any; e?: string }> => {
+  let timer: any;
+  try { return await Promise.race([p.then((r) => ({ r }), (e) => ({ e: String(e?.message ?? e) })), new Promise<{ e: string }>((ok) => { timer = setTimeout(() => ok({ e: "still running after 120 s" }), 120_000); })]); }
+  finally { clearTimeout(timer); }
+};
+/** f with an ffmpeg that stops, before it reads anything, where an argument holds mark, until cut is done */
+const gated = async (mark: string, cut: () => void, f: () => Promise<any>) => {
+  const at = join(tmp, "gate.at"), go = join(tmp, "gate.go");
+  for (const x of [at, go]) rmSync(x, { force: true });
+  fakeBin(gate, "ffmpeg", `{ const fs = await import("node:fs"); if (process.argv.some((a) => a.includes(${JSON.stringify(mark)}))) { fs.writeFileSync(${JSON.stringify(at)}, ""); while (!fs.existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 10)); } }
+${passThrough(realFf)}`);
+  process.env.PATH = gate + delimiter + realPath;
+  const running = f().then((r) => ({ r }), (e) => ({ e }));
+  try { if (await until(() => existsSync(at), 60_000)) cut(); }
+  finally { writeFileSync(go, ""); await running; process.env.PATH = realPath; }
+  const end: any = await running;
+  if ("e" in end) throw end.e;
+  return end.r;
+};
+
 // ---------------------------------------------------------------- a running render's prepared files
 console.log("a render holds its mattes and stems until it ends");
 {
   const { heldFiles } = await import("../src/holds.ts"), V = await import("../src/vision.ts"), { realpathSync } = await import("node:fs");
   for (const x of V.STEM_MODELS) { mkdirSync(join(UC, "models", x.name), { recursive: true }); writeFileSync(V.modelFile(x.name), ""); }
-  const R = join(tmp, "inputs"), rc = join(R, ".agentcut", "cache"), gate = join(tmp, "gate-bin"), was = process.env.PATH, realFf = realBin("ffmpeg");
+  const R = join(tmp, "inputs"), rc = join(R, ".agentcut", "cache");
   api.create(R, { width: 320, height: 180, fps: 24 });
   ff("-f", "lavfi", "-i", "sine=frequency=330:duration=3", join(R, "media", "song.wav"));
   await applyLatest(R, [{ op: "add_clip", track: "main", src: join(P, "media", "b.mp4"), id: "plain", duration: 2 }, { op: "add_clip", track: "main", src: join(P, "media", "a.mp4"), id: "cut", duration: 1 },
@@ -189,12 +212,6 @@ console.log("a render holds its mattes and stems until it ends");
   /** what a run made, without its paths and times: the decoded output and the contact sheet's picture, or audio_check's numbers */
   const made = (r: any) => r.output ? JSON.stringify([digest(r.output), r.contact_sheet && digest(r.contact_sheet), r.contact_sheet_error]) : JSON.stringify({ ...r, image: undefined });
   const MATTE = /^matte-/, STEM = /^stems-.*\.music\.flac$/;
-  /** what p makes, or its error: a run that does not end within two minutes fails its row, not the suite */
-  const ended = async (p: Promise<any>): Promise<{ r?: any; e?: string }> => {
-    let timer: any;
-    try { return await Promise.race([p.then((r) => ({ r }), (e) => ({ e: String(e?.message ?? e) })), new Promise<{ e: string }>((ok) => { timer = setTimeout(() => ok({ e: "still running after 120 s" }), 120_000); })]); }
-    finally { clearTimeout(timer); }
-  };
   /** run(cut) calls cut once while it runs: the clips are edited away and both this process and another prune. ends: the error of a run that does not finish */
   const row = async (name: string, needs: RegExp[], run: (cut: () => void) => Promise<any>, ends?: string) => {
     put(true); await api.prepare(R);
@@ -217,20 +234,6 @@ console.log("a render holds its mattes and stems until it ends");
   };
   const first = (f: () => void) => (d: number) => { if (d === 1) f(); };
   const video = (o: any) => api.render(R, { out: join(R, "renders", "o.mp4"), workers: 1, sheet: false, ...o });
-  /** f with an ffmpeg that stops, before it reads anything, where an argument holds mark, until cut is done */
-  const gated = async (mark: string, cut: () => void, f: () => Promise<any>) => {
-    const at = join(tmp, "gate.at"), go = join(tmp, "gate.go");
-    for (const x of [at, go]) rmSync(x, { force: true });
-    fakeBin(gate, "ffmpeg", `{ const fs = await import("node:fs"); if (process.argv.some((a) => a.includes(${JSON.stringify(mark)}))) { fs.writeFileSync(${JSON.stringify(at)}, ""); while (!fs.existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 10)); } }
-${passThrough(realFf)}`);
-    process.env.PATH = gate + delimiter + was;
-    const running = f().then((r) => ({ r }), (e) => ({ e }));
-    try { if (await until(() => existsSync(at), 60_000)) cut(); }
-    finally { writeFileSync(go, ""); await running; process.env.PATH = was; }
-    const end: any = await running;
-    if ("e" in end) throw end.e;
-    return end.r;
-  };
   await row("a render whose matte is first needed at 2 s", [MATTE, STEM], (cut) => video({ progress: first(cut) }));
   await row("a render, before its sound is mixed", [MATTE, STEM], (cut) => video({ onPart: cut }));
   await row("a render by two workers", [MATTE, STEM], (cut) => video({ workers: 2, onPart: cut }));
@@ -248,6 +251,150 @@ ${passThrough(realFf)}`);
   const third = await ended(video({})), mine = kept();
   both.forEach(releaseFile);
   check("a render that ends leaves another reader's hold on the same files", !!third.r && mine === "true,true" && kept() === "false,false", { e: third.e, mine, now: kept() });
+}
+
+// ---------------------------------------------------------------- what every project shares: the HDR LUTs and the analyses made with no project open
+/** a cleanup of the shared area, or the code it was refused with */
+const shared = (o: Record<string, unknown> = {}): any => { try { return api.cache.prune(P, { area: "shared", ...o }); } catch (e: any) { return { code: e.code ?? String(e) }; } };
+console.log("the shared area");
+{
+  const SU = join(tmp, "uc-shared"), was = process.env.AGENTCUT_CACHE, hex = (c: string, n: number) => c.repeat(n);
+  const put = (...at: string[]) => { const f = join(SU, ...at); mkdirSync(join(f, ".."), { recursive: true, mode: 0o700 }); writeFileSync(f, "x".repeat(3000)); return f; };
+  mkdirSync(SU, { mode: 0o700 });
+  process.env.AGENTCUT_CACHE = SU;
+  try {
+    const goes = [put("luts", hex("a", 64) + ".cube"), put("luts", hex("b", 64) + ".cube"), put("luts", `${hex("a", 64)}.part-999999-${hex("c", 12)}.cube`), put("vision", `subject-${hex("d", 20)}.json`), put("vision", `subject-${hex("d", 20)}.part-999999-${hex("e", 12)}.json`)];
+    const mine = [put("luts", `${hex("a", 64)}.part-${process.pid}-${hex("c", 12)}.cube`), put("vision", `subject-${hex("d", 20)}.part-${process.pid}-${hex("e", 12)}.json`)]; // this process is alive: the CLI below is another one
+    const stays = [...mine, put("luts", "my-look.cube"), put("luts", hex("F", 64) + ".cube"), put("luts", "sub", hex("a", 64) + ".cube"), put("vision", "subject-mine.json"), put("vision", `matte-${hex("d", 20)}.mov`), put("vision", "notes.txt"),
+      put("models", "u2netp", "u2netp.onnx"), put("proxies", hex("a", 40) + ".mp4"), put("font-families.json"), put("held", `${process.pid}.json`), put("helper-runs", "vision-999999-AbCdEf", "helper.py")];
+    const elsewhere = join(tmp, "shared-elsewhere"), linked = join(SU, "luts", hex("9", 64) + ".cube");
+    mkdirSync(elsewhere); writeFileSync(join(elsewhere, "theirs.txt"), "mine"); symlinkSync(elsewhere, linked, "junction");
+    const project = tree(P), all = () => goes.every((f) => existsSync(f)) && stays.every((f) => existsSync(f));
+    const i: any = api.cache.info(P).shared;
+    check("cache info counts the LUTs and analyses AgentCut made, and says a cleanup may remove them", i.luts.files === 3 && i.analyses.files === 2 && i.luts.removable === true && i.analyses.removable === true && i.models.removable === false, i);
+    const plain: any = [api.cache.prune(P, { dryRun: true }), api.cache.prune(P, { maxMb: 0, dryRun: true })];
+    check("  a plain cleanup, max_mb 0 too, names none of them", plain.every((r: any) => !r.files.some((f: string) => f.includes("uc-shared"))) && all(), plain.map((r: any) => r.files));
+    const refused = [shared({ maxMb: 0 }), shared({ olderThan: "1d" }), shared({ maxMb: 0, dryRun: true })].map((r) => r.code);
+    const cliRefused = runCli(["cache", "prune", "--area", "shared", "--max-mb", "0", "-p", P], { author: undefined }).json?.error;
+    check("  max_mb and older_than are refused (bad_value), nothing removed", refused.every((c) => c === "bad_value") && /pruned whole/.test(cliRefused?.message ?? "") && all(), { refused, cliRefused });
+    const dry = shared({ dryRun: true }), held0 = tree(SU);
+    check("  a dry run names every generated LUT and analysis, and removes nothing", dry.dry_run === true && JSON.stringify([...(dry.files ?? [])].sort()) === JSON.stringify([...goes].sort()) && dry.removed.files === goes.length && all() && tree(SU) === held0, dry);
+    const run: any = runCli(["cache", "prune", "--area", "shared", "-p", P], { author: undefined }).json;
+    check("  the cleanup, by the CLI, removes the same files; models, proxies, fonts, other names, links and what a live process is writing stay",
+      run?.ok && JSON.stringify(run.files) === JSON.stringify(dry.files) && JSON.stringify(run.removed) === JSON.stringify(dry.removed) && JSON.stringify(run.left) === JSON.stringify(dry.left) && !run.held.length && !run.in_use.length
+      && goes.every((f) => !existsSync(f)) && stays.every((f) => existsSync(f)) && readdirSync(elsewhere).join() === "theirs.txt" && existsSync(join(linked, "theirs.txt")), { run, gone: stays.filter((f) => !existsSync(f)) });
+    check("  no project file changes", tree(P) === project);
+    check("  with nothing left to remove it says so", (({ removed, files }) => removed?.files === 0 && files?.length === 0)(shared()), shared());
+    for (const name of ["luts", "vision"]) { // a folder that is a link: refused before anything goes, in the other folder too
+      const LU = join(tmp, `uc-linked-${name}`), there = join(tmp, `linked-${name}`), file = name === "luts" ? hex("a", 64) + ".cube" : `subject-${hex("d", 20)}.json`, other = name === "luts" ? join(LU, "vision", `subject-${hex("d", 20)}.json`) : join(LU, "luts", hex("a", 64) + ".cube");
+      mkdirSync(LU, { mode: 0o700 }); mkdirSync(there); writeFileSync(join(there, file), "theirs"); symlinkSync(there, join(LU, name), "junction");
+      mkdirSync(join(other, "..")); writeFileSync(other, "x");
+      process.env.AGENTCUT_CACHE = LU;
+      const codes = [shared().code, shared({ dryRun: true }).code], li: any = api.cache.info(P).shared[name === "luts" ? "luts" : "analyses"];
+      process.env.AGENTCUT_CACHE = SU;
+      check(`  a linked ${name} folder is refused (unsafe_cache_dir), and cache info says so; nothing is removed`, codes.every((c) => c === "unsafe_cache_dir") && li.removable === false && li.refused?.code === "unsafe_cache_dir"
+        && existsSync(join(there, file)) && existsSync(other), { codes, li });
+    }
+  } finally { process.env.AGENTCUT_CACHE = was; }
+}
+
+console.log("a LUT is held by what reads it");
+{
+  const { FrameSource } = await import("../src/media.ts"), { heldFiles } = await import("../src/holds.ts"), { lutSha } = await import("../src/hdr-lut.ts"), { proxyBuilding, stopProxyBuild } = await import("../src/proxy.ts"), { realpathSync } = await import("node:fs");
+  const LU = join(tmp, "uc-luts"), dir = join(tmp, "hdr"), was = process.env.AGENTCUT_CACHE, lutOf = (kind: string) => join(LU, "luts", `${lutSha(kind + "+2020")}.cube`), PQ = lutOf("pq"), HLG = lutOf("hlg");
+  mkdirSync(LU, { mode: 0o700 }); mkdirSync(dir);
+  const clip = (name: string, trc: string, size: string) => { const f = join(dir, name);
+    ff("-f", "lavfi", "-i", `testsrc2=s=${size}:r=30:d=0.4,format=yuv422p10le,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=${trc}`, "-c:v", "prores_ks", "-profile:v", "0", f); return f; };
+  const pq = clip("pq.mov", "smpte2084", "160x90"), hlg = clip("hlg.mov", "arib-std-b67", "160x90"), big = clip("big.mov", "smpte2084", "1920x1080"), broken = join(dir, "broken.mov");
+  writeFileSync(broken, Buffer.alloc(5000, 1));
+  /** a source of `path` read as `like` was probed */
+  const source = async (path: string, o: Record<string, unknown> = {}, like = path) => { const f: any = await api.probe(like);
+    return new FrameSource({ path, kind: "video", srcW: f.width, srcH: f.height, srcFps: f.fps, rate: 30, fit: "fill", box: [64, 36], srcDuration: f.video_duration ?? f.duration, codec: f.codec, facts: f, ...o } as any); };
+  const picture = async (path: string, u: number) => { const s = await source(path); try { return Buffer.from(await s.readAt(u)); } finally { await s.close(); } };
+  /** run(cut) calls cut while its reader still needs `lut`: this process and another clean the shared area. as: how it is to end */
+  const row = async (name: string, lut: string, run: (cut: () => void) => Promise<any>, as: (got: { r?: any; e?: string }) => unknown) => {
+    let seen: any;
+    const got = await ended(run(() => {
+      const here = shared(), other: any = runCli(["cache", "prune", "--area", "shared", "-p", P], { author: undefined }).json;
+      seen = { here: here.held ?? here.code, other: other?.held ?? other?.error?.code, still: existsSync(lut) };
+    }));
+    check(`${name}: a cleanup of the shared area by this process and one by another leave its LUT, listed in held`, seen?.still && [seen.here, seen.other].every((h) => Array.isArray(h) && h.includes(lut)), seen);
+    check("  it ends as it would undisturbed", as(got), got);
+    const left = existsSync(lut) && heldFiles().has(realpathSync(lut)), after = shared();
+    check("  once it has ended nothing holds the LUT: the next cleanup removes it", !left && !!after.files?.includes(lut) && !existsSync(lut), { left, after });
+  };
+  process.env.AGENTCUT_CACHE = LU;
+  try {
+    for (const [kind, path, lut] of [["PQ", pq, PQ], ["HLG", hlg, HLG]] as const) {
+      const before = await picture(path, 0.1), gone = shared(), missing = !existsSync(lut), after = await picture(path, 0.1);
+      check(`${kind}: after a cleanup took the LUT, the same process writes it again and draws the same picture`, !!gone.files?.includes(lut) && missing && existsSync(lut) && after.equals(before), { gone, missing });
+    }
+    const start = await picture(pq, 0);
+    await row("a source opened on a PQ clip that seeks back after the cleanup", PQ, async (cut) => { const s = await source(pq); try { await s.readAt(0.3); cut(); return Buffer.from(await s.readAt(0)); } finally { await s.close(); } }, (g) => g.r?.equals(start));
+    await row("a source opened on an HLG clip, before its first read", HLG, async (cut) => { const s = await source(hlg); try { cut(); return (await s.readAt(0)).length; } finally { await s.close(); } }, (g) => g.r === 64 * 36 * 4);
+    await row("a source whose read fails", PQ, async (cut) => { const s = await source(broken, {}, pq); try { cut(); return await s.readAt(0); } finally { await s.close(); } }, (g) => g.e?.includes("decode failed"));
+    await row("a source closed during a read, until its ffmpeg has exited", PQ, async (cut) => { const s = await source(pq), reading = s.readAt(0.3).then(() => "read", () => "stopped"), closing = s.close(); cut(); await closing; void s.close(); return reading; }, (g) => g.r === "stopped");
+    { // two readers of one LUT: the first to close lets go of its own hold only
+      const a = await source(pq), b = await source(pq);
+      await a.close(); await a.close();
+      const one = shared(), still = existsSync(PQ);
+      await b.close();
+      check("a source that closes, twice even, leaves another reader's hold on the same LUT", still && !!one.held?.includes(PQ) && !!shared().files?.includes(PQ), one);
+    }
+    const refused = await source(pq, { filters: [{ type: "no-such-filter" }] }).then(() => "opened", (e) => e.code), free = shared();
+    check("a source refused when it is opened holds no LUT", refused === "bad_filter" && !!free.files?.includes(PQ), { refused, free });
+
+    const build = async (path = big) => { const s = await source(path, { interactive: true }, big); await s.close(); await proxyBuilding(); return readdirSync(join(LU, "proxies")).filter((n) => n.endsWith(".mp4")).length; };
+    await row("a proxy build that is stopped", PQ, (cut) => gated("proxies", () => { cut(); void stopProxyBuild(); }, build), (g) => g.r === 0);
+    await row("a proxy build that fails", PQ, (cut) => gated("proxies", cut, () => build(broken)), (g) => g.r === 0);
+    await row("a proxy build", PQ, (cut) => gated("proxies", cut, build), (g) => g.r === 1);
+    const quick = await source(big, { interactive: true }), with0 = shared(), drawn = await quick.readAt(0).then((b) => b.length, String);
+    await quick.close();
+    check("  a source that reads the finished proxy holds no LUT, and draws without it", !!with0.files?.includes(PQ) && !with0.held?.length && drawn === 64 * 36 * 4 && !existsSync(PQ), { with0, drawn });
+
+    const M = join(tmp, "hdr-moments"), damaged = join(dir, "damaged.mov");
+    writeFileSync(damaged, readFileSync(hlg));
+    api.create(M, { width: 320, height: 180, fps: 30 });
+    await applyLatest(M, [{ op: "import_media", path: hlg, id: "good" }, { op: "import_media", path: damaged, id: "damaged" }]);
+    writeFileSync(damaged, Buffer.alloc(5000, 1));
+    const ctl = new AbortController(), index = (asset: string, signal?: AbortSignal) => api.moments.index(M, { assets: [asset], signal });
+    await row("a moment scan that is cancelled", HLG, (cut) => gated("scdet", () => { cut(); ctl.abort(new Error("cancelled here")); }, () => index("good", ctl.signal)), (g) => g.e === "cancelled here");
+    await row("a moment scan that fails", HLG, (cut) => gated("scdet", cut, () => index("damaged")), (g) => g.r?.failed.length === 1 && !g.r.indexed.length);
+    await row("a moment scan", HLG, (cut) => gated("scdet", cut, () => index("good")), (g) => g.r?.indexed.join() === "good" && !g.r.failed.length);
+  } finally { process.env.AGENTCUT_CACHE = was; }
+
+  { // another process's cleanup between the look at the LUT and the hold: a holds.ts whose holdFile finds the file removed stands in for it
+    const src = (f: string) => JSON.stringify(resolve(import.meta.dir, "../src", f));
+    // the user cache is reached through a link, as holds are matched by real path
+    const via = join(tmp, "uc-luts-link");
+    symlinkSync(LU, via, "junction");
+    const r = spawnSync(process.execPath, ["--no-install", "-e", `const fs = await import("node:fs"), text = fs.readFileSync(${src("holds.ts")}, "utf8").replace("export function holdFile(file: string) {", "export function holdFile(file: string) { rmSync(file, { force: true });");
+Bun.plugin({ name: "holds", setup(b) { b.onLoad({ filter: /[\\\\/]src[\\\\/]holds\\.ts$/ }, () => ({ contents: text, loader: "ts" })); } });
+const { holdLut, lutText } = await import(${src("hdr-lut.ts")}), { heldFiles } = await import(${src("holds.ts")}), file = holdLut("hlg+2020");
+console.log(fs.readFileSync(file, "utf8") === lutText("hlg+2020"), heldFiles().has(fs.realpathSync(file)));`], { encoding: "utf8", env: { ...process.env, AGENTCUT_CACHE: via } });
+    check("a LUT removed between the look and the hold is written again before it is read, and is held", r.stdout.trim() === "true true", { out: r.stdout, err: r.stderr.slice(-400) });
+  }
+}
+
+console.log("a large project is pointed out");
+{
+  const L = join(tmp, "large"), GB = 1 << 30;
+  api.create(L, { width: 320, height: 180, fps: 24 });
+  /** a file of `bytes` that takes no room on the disk (NTFS: only once it is marked sparse) */
+  const sparse = (f: string, bytes: number) => {
+    mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, "");
+    if (process.platform === "win32") { const r = spawnSync("fsutil", ["sparse", "setflag", f], { encoding: "utf8" }); if (r.status !== 0) throw new Error(`fsutil: ${r.stdout}${r.stderr}`); }
+    truncateSync(f, bytes);
+  };
+  const a = join(L, ".agentcut", "cache", "matte-0123456789abcdef0123.mov"), b = join(L, "previews", "big.jpg");
+  sparse(a, 4 * GB); sparse(b, GB);
+  const at: any = api.cache.info(L);
+  sparse(b, GB + 1);
+  const over: any = api.cache.info(L), kept = existsSync(a) && existsSync(b);
+  check("cache info has no warning at 5 GB of generated files, cache and previews together", at.total.mb === 5120 && at.warnings === undefined, at.warnings);
+  check("  one byte more: one warning that names the size and the command that frees space; nothing is removed", over.warnings?.length === 1 && /5\.0 GB/.test(over.warnings[0]) && /agentcut cache prune/.test(over.warnings[0]) && kept, over.warnings);
+  api.cache.prune(L);
+  check("  after that command it is gone", (api.cache.info(L) as any).warnings === undefined && !existsSync(a) && !existsSync(b));
 }
 
 { // one build of a proxy at a time across processes, and no cleanup through a linked proxies folder

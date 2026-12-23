@@ -1,6 +1,6 @@
 // What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
 // made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, transcripts, moment catalogs; previews/: frames, sheets, strips, the
-// UI's Play drafts, library stills and chat frames; the shared source proxies) and scratch (.agentcut/tmp). "Referenced" = needed by the
+// UI's Play drafts, library stills and chat frames; the user cache's source proxies, HDR LUTs and analyses made with no project open) and scratch (.agentcut/tmp). "Referenced" = needed by the
 // current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away); "stale" =
 // a generated file the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the
 // other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; transcripts and catalogs take a new engine run or index) only when a size asks for it; never a file a live reader holds (holds.ts).
@@ -12,16 +12,18 @@ import { heldFiles } from "./holds.ts";
 import { EditError } from "./model.ts";
 import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transcriptName } from "./preview-names.ts";
 import type { Project } from "./project.ts";
-import { proxyInfo, pruneProxies } from "./proxy.ts";
+import { proxyFiles, proxyInfo } from "./proxy.ts";
 import { alive } from "./reaper.ts";
-import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, scratchPid, scratchRoot, whileHeld, writeFile } from "./safe-write.ts";
+import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, removeInArea, scratchPid, scratchRoot, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 import { cacheDir, helperRuns, runPid } from "./vision.ts";
 
 const MB = 1 << 20;
 const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
 type Area = "cache" | "previews";
-export const PRUNE_AREAS = ["cache", "previews", "proxies"] as const;
+/** A project whose generated files (cache and previews) pass this is pointed out in cache info. A notice only: nothing is removed because of it. */
+const LARGE_PROJECT_GB = 5, GB = 1 << 30;
+export const PRUNE_AREAS = ["cache", "previews", "proxies", "shared"] as const;
 /** real: the file's real path (its area's real root + its path below it: areas are never reached through a link), as holds.ts lists held files */
 interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; again?: string; referenced: boolean; stale: boolean }
 
@@ -90,6 +92,26 @@ const days = (ms: number) => +((Date.now() - ms) / 864e5).toFixed(2);
 /** regular files under dir, summed (no area checks: the dir is only read) */
 const sizeOf = (dir: string) => sum(files(dir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })));
 
+/** The user cache's folders that area shared cleans, with the names AgentCut gives files there (hdr-lut.ts; vision.ts: only a subject analysis is made with no
+ *  project open), and those of a write a process that is gone left behind. Any other file there is not AgentCut's: not counted, never removed. */
+const SHARED = {
+  luts: { dir: "luts", name: /^[0-9a-f]{64}(\.part-\d+-[0-9a-f]{12})?\.cube$/ },
+  analyses: { dir: "vision", name: /^subject-[0-9a-f]{20}(\.part-\d+-[0-9a-f]{12})?\.json$/ },
+};
+type SharedFile = Pick<Entry, "root" | "path" | "real" | "bytes"> & { building?: boolean };
+/** The files of one shared folder a cleanup may choose from; a linked folder is refused (unsafe_cache_dir). */
+function sharedFiles(k: keyof typeof SHARED): SharedFile[] {
+  const dir = join(userCache(), SHARED[k].dir), root = plainArea(userCache(), dir);
+  if (!root) return [];
+  return readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && SHARED[k].name.test(d.name) && !inFlight(d.name))
+    .map((d) => ({ root, path: join(dir, d.name), real: join(root, d.name), bytes: lstatSync(join(dir, d.name), { throwIfNoEntry: false })?.size ?? 0 }));
+}
+/** The folder in cache info: a linked one is not read and is reported refused, as the proxies' is, rather than failing the whole info. */
+function sharedInfo(k: keyof typeof SHARED) {
+  try { return { ...sum(sharedFiles(k)), removable: true }; }
+  catch (e) { if (!(e instanceof EditError)) throw e; return { ...sum([]), removable: false, refused: e.toJSON() }; }
+}
+
 /** What the project and the user cache hold, by owner and kind, and what a cleanup (cache prune with no size) would free now. Reads only. */
 export function cacheInfo(p: Project, referenced: Referenced) {
   const es = entries(p, referenced), area = (a: string) => es.filter((e) => e.area === a);
@@ -105,16 +127,17 @@ export function cacheInfo(p: Project, referenced: Referenced) {
   // render scratch dirs: not pruned by size or age (a render may be using them); `cache prune` and each render or prepare remove those of a process that is gone (sweepStale), so they are counted apart from `total`
   const tmpDir = scratchRoot(p.root), tmp = areaRoot(p, tmpDir) ? files(tmpDir).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 })) : [];
   const hold = heldFiles(), reclaim = es.filter((e) => !e.referenced && !hold.has(e.real));
-  const uc = userCache(), runs = deadRuns();
+  const uc = userCache(), runs = deadRuns(), made = es.reduce((n, e) => n + e.bytes, 0), gb = (mb: number) => (mb / 1024).toFixed(1);
   return {
     project: p.root, total: sum(es), reclaimable: sum(reclaim),
+    ...(made > LARGE_PROJECT_GB * GB ? { warnings: [`this project's generated files (cache and previews) take ${gb(made / MB)} GB, more than ${LARGE_PROJECT_GB} GB: 'agentcut cache prune' (MCP: cache action=prune) frees ${gb(sum(reclaim).mb)} GB now; with --max-mb N (max_mb) it also takes files the timeline still uses`] } : {}),
     cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) },
     /** the person's files: counted, never removed by a cleanup */
     user: { media: sizeOf(join(p.root, "media")), renders: sizeOf(join(p.root, "renders")), fonts: sizeOf(join(p.root, "fonts")), history: sizeOf(join(p.root, ".agentcut", "history")) },
-    /** the user cache every project shares: proxies are removable (cache prune area=proxies), downloads and the HDR LUTs are not removed by AgentCut;
+    /** the user cache every project shares: proxies are removable (cache prune area=proxies), the HDR LUTs and the analyses made with no project open too (area=shared); downloads are never removed;
      *  helper_runs: the vision helper's run dirs a gone process left (cache prune, prepare and render remove them) */
-    shared: { dir: uc, proxies: proxyInfo(), luts: { ...sizeOf(join(uc, "luts")), removable: false },
-      models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: { ...sizeOf(join(uc, "vision")), removable: false },
+    shared: { dir: uc, proxies: proxyInfo(), luts: sharedInfo("luts"),
+      models: { ...sizeOf(join(uc, "models")), removable: false }, analyses: sharedInfo("analyses"),
       helper_runs: { dir: helperRuns(), dirs: runs.length, ...sum(runs.flatMap(files).map((f) => ({ bytes: lstatSync(f, { throwIfNoEntry: false })?.size ?? 0 }))), removable: true } },
   };
 }
@@ -173,16 +196,31 @@ export function sweepStale(p: Project) {
   return sum(swept);
 }
 
-/** Delete generated files of the project (area: cache or previews; both by default), or the shared source proxies (area proxies). Only files older than
+/** Delete generated files of the project (area: cache or previews; both by default), or, whole, what every project shares and AgentCut makes again: the source proxies (area proxies), or the HDR LUTs and the analyses made with no project open (area shared). Only files older than
  *  olderThan (if given) are eligible. Without maxMb: every eligible unreferenced file. With maxMb: eligible files until the total is <= maxMb - stale first,
  *  then the other unreferenced ones, oldest first, and referenced ones (the hint says what makes them again) only if that is not enough. A file a live reader holds (holds.ts:
- *  a cached picture's matte, a running render's mattes and stems, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
+ *  a cached picture's matte or LUT, a running render's mattes and stems, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
  *  for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. dryRun: the same choice, nothing removed. User data is never in an area. */
 export function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; waitMs?: number; dryRun?: boolean } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
   if (o.area !== undefined && !PRUNE_AREAS.includes(o.area)) throw new EditError(`unknown cache area ${JSON.stringify(o.area)}`, "bad_value", `one of ${PRUNE_AREAS.join(", ")}`);
-  if (o.area === "proxies") { if (o.maxMb !== undefined || o.olderThan !== undefined) throw new EditError("the proxies are pruned whole: max_mb and older_than are for the project's areas", "bad_value", "AGENTCUT_PROXY_MAX_MB bounds them as they are made"); return pruneProxies(!!o.dryRun); }
+  if (o.area === "proxies" || o.area === "shared") {
+    const [what, hint] = o.area === "proxies" ? ["proxies are", "AGENTCUT_PROXY_MAX_MB bounds them as they are made"] : ["shared LUTs and analyses are", "leave both out: they are made again when needed"];
+    if (o.maxMb !== undefined || o.olderThan !== undefined) throw new EditError(`the ${what} pruned whole: max_mb and older_than are for the project's areas`, "bad_value", hint);
+    return pruneShared(o.area === "proxies" ? proxyFiles() : [...sharedFiles("luts"), ...sharedFiles("analyses")], !!o.dryRun);
+  }
   return pruneEntries(p, referenced, { ...o, area: o.area }).result;
+}
+
+/** Remove every one of `all` (files of the user cache) that no reader holds and this process is not building; dryRun: name them, remove nothing. */
+function pruneShared(all: SharedFile[], dryRun: boolean) {
+  const hold = heldFiles(), until = Date.now() + IN_USE_WAIT_MS, out: SharedFile[] = [], held: string[] = [], busy: string[] = [];
+  for (const x of all) {
+    if (hold.has(x.real) || x.building) held.push(x.path);
+    else if (!dryRun && removeInArea(x.root, x.path, until) === "in_use") busy.push(x.path);
+    else out.push(x);
+  }
+  return { ...(dryRun ? { dry_run: true } : {}), removed: sum(out), removed_referenced: 0, removed_stale: 0, files: out.map((x) => x.path), held, in_use: busy, left: sum(all.filter((x) => !out.includes(x))) };
 }
 
 function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; waitMs?: number; dryRun?: boolean }) {
@@ -195,17 +233,9 @@ function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; o
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
     if (hold.has(e.real)) { kept.push(e); continue; }
     if (o.dryRun) { total -= e.bytes; removed.push(e); continue; }
-    // Windows cannot delete a file another process holds open (EBUSY): one still held when the wait is over stays, listed in in_use.
-    // Containment is rechecked on every attempt inside whileHeld so a directory swapped for a symlink during a retry wait is refused.
-    let deleted = false;
-    try {
-      whileHeld(() => {
-        if (!contained(e)) return;
-        rmSync(e.path, { force: true });
-        deleted = true;
-      }, until, ["EBUSY"]);
-    } catch (x: any) { if (process.platform === "win32" && x?.code === "EBUSY") { held.push(e); continue; } throw x; }
-    if (!deleted) continue;
+    const done = removeInArea(e.root, e.path, until); // one still open (Windows) when the wait is over stays, listed in in_use
+    if (done === "in_use") held.push(e);
+    if (done !== "removed") continue;
     total -= e.bytes;
     removed.push(e);
   }

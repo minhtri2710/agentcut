@@ -227,6 +227,9 @@ process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) 
     n2.json.ok === true && n2.json.cached === false && runs() === 3 && subj(pcache(D4)).length === 1 && subj(pcache(D3)).length === 1 && subj(userVision).length === 1, n2.json);
   const n3 = await call3("analyze_subject", { path: a4, project: join(tmp, "no-such-project") });
   check("MCP analyze_subject with a project arg that is not a project -> no_project, helper not run", n3.json.ok === false && n3.json.error.code === "no_project" && runs() === 3, n3.json);
+  const kept = subj(pcache(D3)).length, sd = await call3("cache", { action: "prune", area: "shared", dry_run: true, project: D3 }), there = subj(userVision).length, sr = await call3("cache", { action: "prune", area: "shared", project: D3 });
+  check("MCP cache prune area=shared: the dry run names the analysis made with no project open, the cleanup removes it; the projects' own stay",
+    sd.json.ok === true && sd.json.dry_run === true && sd.json.removed.files === 1 && there === 1 && sr.json.ok === true && JSON.stringify(sr.json.files) === JSON.stringify(sd.json.files) && subj(userVision).length === 0 && subj(pcache(D3)).length === kept && kept > 0, { sd: sd.json, sr: sr.json });
   await c3.close();
 }
 // A-14/A-40/A-39: the remembered project, job errors, view_image, create_project height, schema bounds

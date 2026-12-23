@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { stampOf } from "./file-stamp.ts";
+import { holdLut } from "./hdr-lut.ts";
 import { heldFiles, holdFile, releaseFile } from "./holds.ts";
 import { EditError } from "./model.ts";
 import { notice } from "./notice.ts";
@@ -15,7 +16,7 @@ import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
 import { alive } from "./reaper.ts";
-import { commit, createExclusive, insideArea, IN_USE_WAIT_MS, partPid, plainArea, tmpSibling, whileHeld } from "./safe-write.ts";
+import { commit, createExclusive, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
 export const PROXY_LONG_SIDE = 960;
@@ -31,7 +32,9 @@ const proxyDir = () => join(userCache(), "proxies");
  *  HD rule to name it), the FFmpeg that reads it (another may decode other pixels), and whether its build may decode with VideoToolbox. */
 export interface ProxySource { path: string; w: number; h: number; seconds?: number; matrix: string; version: string; hw: () => Promise<boolean>;
   /** an HDR source's conversion to BT.709 (media.ts conversionChain, its LUT file named by its content): applied after the resize, the proxy is BT.709 and read as such */
-  conversion?: string[] }
+  conversion?: string[];
+  /** the conversion's key when it reads a LUT: that LUT is held from cache cleanup until the build has ended */
+  lut?: string }
 
 /** The proxy's picture size: the long side PROXY_LONG_SIDE, the aspect kept, even sides. */
 export function proxySize(w: number, h: number): [number, number] {
@@ -87,6 +90,7 @@ const unlockBuild = (file: string) => { if (lockPid(lockOf(file)) === process.pi
 function build(s: ProxySource, file: string) {
   let stopped = false, kill = () => {}, locked = false;
   const stop = () => { stopped = true; kill(); };
+  const lut = s.lut && holdLut(s.lut); // here, not in the task below: a cleanup may run before that starts
   const done = Promise.resolve().then(async () => { // from the next tick: one that ends before its first await clears `building` after it is set below, not before
     try {
       mkdirSync(proxyDir(), { recursive: true, mode: 0o700 });
@@ -105,7 +109,7 @@ function build(s: ProxySource, file: string) {
       if (code === 0 && !stopped) commit(part, file);
       else { rmSync(part, { force: true }); if (!stopped) failed.add(file); return; }
     } catch { failed.add(file); return; }
-    finally { if (locked) unlockBuild(file); building = null; }
+    finally { if (lut) releaseFile(lut); if (locked) unlockBuild(file); building = null; }
     try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
   });
   building = { file, stop, done };
@@ -121,19 +125,13 @@ export const proxyBuilding = () => building?.done;
 
 /** The folder's real path for a delete (null: no folder); a linked proxies folder is refused (unsafe_cache_dir). */
 const proxyRoot = () => plainArea(userCache(), proxyDir());
-/** Delete `x` from the folder whose real path is `root`: rechecked inside it on every try, waited for while Windows reports it open (until `until`).
- *  false: still open when the wait ended. */
-function remove(root: string, f: string, until: number) {
-  try { whileHeld(() => { if (insideArea(root, f)) rmSync(f, { force: true }); }, until, ["EBUSY"]); return true; }
-  catch (e: any) { if (process.platform === "win32" && e?.code === "EBUSY") return false; throw e; }
-}
 
 /** Part files and build locks of builds whose process is gone (killed mid-build). */
 function sweepParts() {
   const root = proxyRoot();
   if (root) for (const n of readdirSync(proxyDir())) {
     const pid = n.endsWith(".lock") ? lockPid(join(proxyDir(), n)) : partPid(n);
-    if (pid !== null && !alive(pid)) remove(root, join(proxyDir(), n), 0);
+    if (pid !== null && !alive(pid)) removeInArea(root, join(proxyDir(), n), 0);
   }
 }
 
@@ -154,7 +152,7 @@ function cap(keep: string) {
   let total = all.reduce((t, x) => t + x.st.size, 0);
   for (const x of all) {
     if (total <= maxBytes()) break;
-    if (x.f === keep || hold.has(x.real) || !remove(root, x.f, 0)) continue;
+    if (x.f === keep || hold.has(x.real) || removeInArea(root, x.f, 0) === "in_use") continue;
     total -= x.st.size;
   }
 }
@@ -170,15 +168,8 @@ export function proxyInfo() {
     removable: !refused, ...(refused ? { refused } : {}) };
 }
 
-/** Remove every proxy no open read holds (dryRun: name them, remove nothing); the next interactive read of a source builds its proxy again. One another
- *  process holds open (Windows) is waited for IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. A linked proxies folder is refused. */
-export function pruneProxies(dryRun: boolean) {
-  const root = proxyRoot(), hold = heldFiles(), out: typeof all = [], kept: string[] = [], busy: string[] = [], all = root ? proxies(root) : [], until = Date.now() + IN_USE_WAIT_MS;
-  for (const x of all) {
-    if (hold.has(x.real) || x.f === building?.file) { kept.push(x.f); continue; }
-    if (!dryRun && !remove(root!, x.f, until)) { busy.push(x.f); continue; }
-    out.push(x);
-  }
-  return { ...(dryRun ? { dry_run: true } : {}), removed: { files: out.length, mb: mbOf(out.reduce((t, x) => t + x.st.size, 0)) }, removed_referenced: 0, removed_stale: 0,
-    files: out.map((x) => x.f), held: kept, in_use: busy, left: { files: all.length - out.length, mb: mbOf(all.reduce((t, x) => t + x.st.size, 0) - out.reduce((t, x) => t + x.st.size, 0)) } };
+/** The proxies a cleanup may choose from (cache.ts prune), least recently used first. building: this process is making it now. A linked proxies folder is refused. */
+export function proxyFiles() {
+  const root = proxyRoot();
+  return root ? proxies(root).map((x) => ({ root, path: x.f, real: x.real, bytes: x.st.size, building: x.f === building?.file })) : [];
 }

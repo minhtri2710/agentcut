@@ -241,6 +241,12 @@ export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[
     }
   }
 }
+/** Delete the file `path` of a cache area whose real path is `root` (plainArea): rechecked inside it on every try (a folder swapped for a link during the wait
+ *  is refused), waited for until `until` while Windows reports it open. "gone": its folder is no longer there; "in_use": still open when the wait ended. */
+export function removeInArea(root: string, path: string, until: number): "removed" | "gone" | "in_use" {
+  try { return whileHeld(() => { if (!insideArea(root, path)) return "gone"; rmSync(path, { force: true }); return "removed"; }, until, ["EBUSY"]); }
+  catch (e: any) { if (process.platform === "win32" && e?.code === "EBUSY") return "in_use"; throw e; }
+}
 /** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
 function isDirectory(file: string) {
   try { return lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; }
