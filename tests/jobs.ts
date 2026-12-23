@@ -405,16 +405,16 @@ const matte = readdirSync(cache).find((f) => f.startsWith("matte-"))!;
 writeFileSync(join(cache, "subject-0123456789abcdef0123.json"), JSON.stringify({ samples: [] }).padEnd(4096));
 const info0: any = api.cache.info(P);
 check("cache info: sizes per area, the matte referenced, the orphan not", info0.cache.files === 2 && info0.cache.referenced.files === 1 && info0.previews.files >= 1, info0);
-const pr1: any = api.cache.prune(P);
+const pr1: any = await api.cache.prune(P);
 check("prune (default): removes only unreferenced cache files", pr1.removed.files >= 2 && existsSync(join(cache, matte)) && !existsSync(join(cache, "subject-0123456789abcdef0123.json")) && pr1.removed_referenced === 0, pr1);
 check("prepared project still previews after a default prune", !!(await api.frame(P, 1, { out: png })).image);
-const pr2: any = api.cache.prune(P, { maxMb: 0 });
+const pr2: any = await api.cache.prune(P, { maxMb: 0 });
 check("prune max_mb=0 removes referenced files too, with a prepare hint", !existsSync(join(cache, matte)) && pr2.removed_referenced >= 1 && /prepare/.test(pr2.hint), pr2);
 const nf: any = await api.frame(P, 1, { out: png }).catch((e) => e);
 check("after pruning the matte, preview asks for prepare again", nf.code === "not_prepared", nf);
 await api.prepare(P);
 check("prepare rebuilds it", existsSync(join(cache, matte)) && nCalls() - extraCalls === 2);
-const bad = (() => { try { api.cache.prune(P, { olderThan: "soon" }); } catch (e: any) { return e.code; } })();
+const bad = await (async () => { try { await api.cache.prune(P, { olderThan: "soon" }); } catch (e: any) { return e.code; } })();
 check("bad older_than -> bad_value", bad === "bad_value");
 
 // older_than: only files older than the cutoff go
@@ -424,7 +424,7 @@ writeFileSync(oldF, "x".repeat(1000));
 writeFileSync(newF, "x".repeat(1000));
 const week = Date.now() / 1000 - 8 * 86400;
 utimesSync(oldF, week, week);
-const pr3: any = api.cache.prune(P, { olderThan: "7d" });
+const pr3: any = await api.cache.prune(P, { olderThan: "7d" });
 check("older_than=7d removes only old unreferenced files", !existsSync(oldF) && existsSync(newF) && existsSync(join(cache, matte)) && pr3.removed.files === 1, pr3);
 
 // files another process holds open. Windows refuses their delete while they are held (EBUSY): prune waits, and a file still held when the
@@ -438,15 +438,15 @@ check("older_than=7d removes only old unreferenced files", !existsSync(oldF) && 
       const ready = new Promise<string>((r) => { let out = ""; h.stdout!.on("data", (d) => { out += d; if (out.includes("ready")) r("ready"); }); h.on("error", (e) => r(String(e))); h.on("exit", (c) => r(`exit ${c}`)); });
       return { h, ready };
     };
-    // prune blocks this process while it waits, so the brief holder lets go on its own clock; it starts last so its 500 ms are not spent waiting for the other
+    // the brief holder lets go on its own clock; it starts last so its 500 ms are not spent waiting for the other
     const l = hold(long, "[void][Console]::In.ReadLine()"), lr = await l.ready, b = hold(brief, "Start-Sleep -Milliseconds 500"), br = await b.ready;
-    const r: any = (() => { try { return api.cache.prune(P); } catch (e) { return e; } })();
+    const r: any = await (async () => { try { return await api.cache.prune(P); } catch (e) { return e; } })();
     l.h.stdin!.end(); await new Promise((res) => (l.h.exitCode !== null ? res(0) : l.h.once("exit", res)));
     check("Windows: prune waits for a file held open briefly and deletes it; one still held when the wait is over stays, listed in in_use",
       lr === "ready" && br === "ready" && r.files?.includes("previews/held-brief.bin") && !existsSync(brief) && existsSync(long) && JSON.stringify(r.in_use) === JSON.stringify(["previews/held-long.bin"]),
       { lr, br, code: r.code, message: r.message, files: r.files, in_use: r.in_use });
   } else {
-    const fds = [openSync(brief, "r"), openSync(long, "r")], r: any = api.cache.prune(P);
+    const fds = [openSync(brief, "r"), openSync(long, "r")], r: any = await api.cache.prune(P);
     fds.forEach((fd) => closeSync(fd));
     check("POSIX: prune deletes files held open at once; in_use is empty", !existsSync(brief) && !existsSync(long) && Array.isArray(r.in_use) && r.in_use.length === 0, r);
   }
@@ -1289,7 +1289,7 @@ ${passThrough(realBin("ffmpeg"))}`);
       check("a second signal during a CLI render: one JSON object with code aborted, a hint that names cache prune and says a reserved or partly written output file may remain, the process ends by the second signal",
         held && j?.ok === false && j.error.code === "aborted" && /cache prune/.test(j.error.hint) && /output path/.test(j.error.hint) && !/were removed/.test(j.error.hint) && r.exit?.signal === "SIGINT" && r.exit.code === null, { held, out: r.out.slice(0, 400), exit: r.exit });
       check("  renders/ holds what the hint says may remain: the reserved 0-byte output and part files, and no finished output", outs.some((f) => !f.includes(".part-") && statSync(join(R, f)).size === 0) && outs.every((f) => f.includes(".part-") || statSync(join(R, f)).size === 0), outs);
-      check("  the render's temp dir is left behind, and cache prune removes it", left.length === 1 && (api.cache.prune(P), !renderTmpLeft(P).length), { left, after: renderTmpLeft(P) });
+      check("  the render's temp dir is left behind, and cache prune removes it", left.length === 1 && (await api.cache.prune(P), !renderTmpLeft(P).length), { left, after: renderTmpLeft(P) });
       }
     }
     // a CLI render killed outright (SIGKILL; TerminateProcess on Windows, where every stop is one): nothing in the process runs, and the ffmpeg it was
@@ -1989,7 +1989,7 @@ console.log("sweep of a dead process's leftovers");
   check("cache info counts .agentcut/tmp (its files, apart from total)", info1.tmp.dir === tmpD && info1.tmp.files === info0.tmp.files + 2 && info1.total.files === info0.total.files && info1.total.mb === info0.total.mb, { info0: info0.tmp, info1: info1.tmp });
   plant([...gone, ...kept]);
   symlinkSync(join(outside, "d"), join(tmpD, `render-${dead}-lnk123`)); // a symlink with a dead pid in its name: never followed, never removed
-  const pruned: any = api.cache.prune(P6);
+  const pruned: any = await api.cache.prune(P6);
   check("cache prune reports what the sweep removed (the 2 .part files and the render and upload dirs' files), apart from what it removed itself", pruned.swept?.files === 4 && typeof pruned.swept.mb === "number", pruned.swept);
   check("cache prune sweeps the dead pid's render and upload dirs like render and prepare do, and keeps a live pid's, impossible pids, near-miss names and symlinks",
     !existsSync(gone[2]) && !existsSync(gone[3]) && kept.filter((f) => f.startsWith(tmpD)).every((f) => existsSync(f)) && existsSync(join(tmpD, `render-${dead}-lnk123`)) && existsSync(join(outside, "d", "sentinel")), { gone: existsSync(gone[2]), kept: kept.filter((f) => f.startsWith(tmpD) && !existsSync(f)) });
@@ -2022,7 +2022,7 @@ process.exit(0);
     await api.prepare(P6);
     check("R5: the next sweep removes them", gone.every((f) => !existsSync(f)));
   }
-  api.cache.prune(P6, { maxMb: 0 });
+  await api.cache.prune(P6, { maxMb: 0 });
   check("cache prune (max_mb=0) leaves .agentcut/tmp alone", existsSync(join(tmpD, `render-${me}-abc123`)) && existsSync(join(tmpD, "other")) && existsSync(join(tmpD, `render-${dead}-lnk123`)));
 }
 
@@ -2033,8 +2033,8 @@ console.log("cache containment (symlinks)");
   mkdirSync(outside);
   const plant = () => sentinels.forEach((f, i) => { writeFileSync(f, Buffer.alloc(100_000)); utimesSync(f, week + i, week + i); });
   const intact = () => sentinels.every((f) => existsSync(f));
-  const errCode = (fn: () => unknown) => { try { fn(); } catch (e: any) { return e.code; } };
-  const errHint = (fn: () => unknown) => { try { fn(); } catch (e: any) { return e.hint; } };
+  const errCode = async (fn: () => unknown) => { try { await fn(); } catch (e: any) { return e.code; } };
+  const errHint = async (fn: () => unknown) => { try { await fn(); } catch (e: any) { return e.hint; } };
   plant();
   symlinkSync(outside, join(prev, "linkdir"));
   symlinkSync(sentinels[0], join(prev, "linkfile.bin"));
@@ -2045,8 +2045,8 @@ console.log("cache containment (symlinks)");
   await api.frame(P, 1.5, { scale: 0.5 });
   check("cap evicts previews but not what a symlink points at", intact() && !existsSync(join(prev, "contained-0.bin")), readdirSync(prev));
   delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
-  api.cache.prune(P);
-  api.cache.prune(P, { maxMb: 0 });
+  await api.cache.prune(P);
+  await api.cache.prune(P, { maxMb: 0 });
   await api.prepare(P); // max_mb=0 also dropped the matte
   check("prune (default and max_mb=0) leaves symlink targets alone", intact() && !existsSync(join(prev, "contained-3.bin")), readdirSync(prev));
   for (const n of ["linkdir", "linkfile.bin"]) rmSync(join(prev, n), { force: true });
@@ -2058,7 +2058,7 @@ console.log("cache containment (symlinks)");
   const lf: any = await api.frame(P, 1, { scale: 0.5 }).catch((e) => e);
   delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
   check("preview write succeeds next to symlink loops", !!lf.image && existsSync(lf.image), lf?.code ?? lf);
-  check("cache info/prune do not throw on symlink loops", errCode(() => { api.cache.info(P); api.cache.prune(P); }) === undefined);
+  check("cache info/prune do not throw on symlink loops", (await errCode(async () => { api.cache.info(P); await api.cache.prune(P); })) === undefined);
   for (const n of ["loop", "loopa", "loopb"]) rmSync(join(prev, n), { force: true });
 
   // an area that is itself a symlink to somewhere outside: fail closed.
@@ -2070,8 +2070,8 @@ console.log("cache containment (symlinks)");
     plant();
     renameArea(link, real);
     symlinkSync(outside, link);
-    const codes = [errCode(() => api.cache.prune(P)), errCode(() => api.cache.prune(P, { maxMb: 0 })), errCode(() => api.cache.info(P))];
-    const hints = [errHint(() => api.cache.prune(P)), errHint(() => api.cache.info(P))];
+    const codes = [await errCode(() => api.cache.prune(P)), await errCode(() => api.cache.prune(P, { maxMb: 0 })), await errCode(() => api.cache.info(P))];
+    const hints = [await errHint(() => api.cache.prune(P)), await errHint(() => api.cache.info(P))];
     check(`${name}/ symlinked outside: prune and info fail closed, sentinels survive`, codes.every((c) => c === "unsafe_cache_dir") && intact(), codes);
     check(`  their hint does not offer AGENTCUT_PREVIEWS_MAX_MB (it only governs the automatic cap)`, hints.every((h) => typeof h === "string" && !/AGENTCUT_PREVIEWS_MAX_MB/.test(h)), hints);
     if (name === "previews") {
@@ -2091,7 +2091,7 @@ console.log("cache containment (symlinks)");
   process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.05";
   await api.frame(P, 1.5, { scale: 0.5 });
   delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
-  api.cache.prune(P, { maxMb: 0 });
+  await api.cache.prune(P, { maxMb: 0 });
   check("in-flight draft survives the cap and prune", existsSync(draft));
   check("temp with an impossible pid (process.kill rejects it without ESRCH) survives the cap and prune too", existsSync(impossible));
   rmSync(impossible, { force: true });
@@ -2111,7 +2111,7 @@ console.log("cache containment (symlinks)");
     return kill.call(process, pid, sig);
   }) as typeof process.kill;
   let swapCode: string | undefined;
-  try { api.cache.prune(P); } catch (e: any) { swapCode = e.code; } finally { process.kill = kill; }
+  try { await api.cache.prune(P); } catch (e: any) { swapCode = e.code; } finally { process.kill = kill; }
   check("dir swapped for a symlink after the walk: prune refuses, the outside file survives", swapped && swapCode === "unsafe_cache_dir" && intact() && existsSync(join(outside, name)) && existsSync(join(swapReal, name)), { swapped, swapCode });
   if (swapped) { unlinkSync(swap); rmSync(swapReal, { recursive: true, force: true }); }
   rmSync(join(outside, name), { force: true });
@@ -2145,7 +2145,7 @@ globalThis.rmCalls = () => calls;
 import { prune } from ${JSON.stringify(resolve(import.meta.dir, "../src/cache.ts"))};
 import { referencedFiles } from ${JSON.stringify(resolve(import.meta.dir, "../src/prepare.ts"))};
 let code = "";
-try { const p = new Project(process.env.PROJ); prune(p, () => referencedFiles(p)); } catch (e) { code = e.code ?? e.message; }
+try { const p = new Project(process.env.PROJ); await prune(p, () => referencedFiles(p)); } catch (e) { code = e.code ?? e.message; }
 process.stdout.write(JSON.stringify({ code, calls: globalThis.rmCalls() }));
 `);
     const r = spawnSync(process.execPath, ["--no-install", "--preload", pre, main], {

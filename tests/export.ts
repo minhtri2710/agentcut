@@ -99,7 +99,7 @@ const inherited = exportFcpxml({ ...tl, tracks: tl.tracks.map((t) => (t === musi
 check("a track role that only the prototype chain holds gives no audio role", !inherited.includes("native code") && !/<asset-clip[^>]*name="mus1"[^>]*audioRole/.test(inherited), inherited.match(/audioRole="[^"]*"/g));
 check("clip count", fx.clips === 8, fx.clips);
 const fcpOut = join(tmp, "out", "edit.fcpxml");
-const res = exportTimeline(tl, "fcpxml", fcpOut);
+const res = await exportTimeline(tl, "fcpxml", fcpOut);
 check("exportTimeline writes fcpxml", res.output === fcpOut && readFileSync(fcpOut, "utf8") === xml && res.clips === 8);
 const lint = spawnSync("xmllint", ["--noout", fcpOut], { encoding: "utf8" });
 if (lint.error) console.log("  - xmllint not found, well-formedness check skipped");
@@ -177,9 +177,9 @@ check("a loop clip is listed as well: neither format writes the loop, so its ran
 const otioOut = join(tmp, "out", "edit.otio");
 const viaApi = await api.exportTimeline(dir, { out: join(tmp, "out", "api.otio") });
 check("api.exportTimeline picks otio from the extension", viaApi.format === "otio" && viaApi.clips > 0, viaApi);
-check("exportTimeline writes otio", exportTimeline(tl, "otio", otioOut).format === "otio");
+check("exportTimeline writes otio", (await exportTimeline(tl, "otio", otioOut)).format === "otio");
 let threw = false;
-try { exportTimeline(tl, "edl", join(tmp, "x.edl")); } catch (e: any) { threw = e.code === "bad_format"; }
+try { await exportTimeline(tl, "edl", join(tmp, "x.edl")); } catch (e: any) { threw = e.code === "bad_format"; }
 check("unknown format rejected", threw);
 // unknown / future clip types never crash
 const weird = structuredClone(tl);

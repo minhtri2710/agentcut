@@ -14,7 +14,7 @@ import { catalogName, chatFrameStale, libraryStale, playNamer, playStale, transc
 import type { Project } from "./project.ts";
 import { proxyFiles, proxyInfo } from "./proxy.ts";
 import { alive } from "./reaper.ts";
-import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, removeInArea, scratchPid, scratchRoot, writeFile } from "./safe-write.ts";
+import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, removeInArea, removeInAreaWhenFree, scratchPid, scratchRoot, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 import { cacheDir, helperRuns, runPid } from "./vision.ts";
 
@@ -196,45 +196,74 @@ export function sweepStale(p: Project) {
   return sum(swept);
 }
 
+/** A file a cleanup asks to have removed. wanted: asked again before each later try of one Windows keeps open (removeInAreaWhenFree). */
+interface Ask { root: string; path: string; wanted: () => boolean }
+type Removal = Awaited<ReturnType<typeof removeInAreaWhenFree>>;
+
 /** Delete generated files of the project (area: cache or previews; both by default), or, whole, what every project shares and AgentCut makes again: the source proxies (area proxies), or the HDR LUTs and the analyses made with no project open (area shared). Only files older than
  *  olderThan (if given) are eligible. Without maxMb: every eligible unreferenced file. With maxMb: eligible files until the total is <= maxMb - stale first,
  *  then the other unreferenced ones, oldest first, and referenced ones (the hint says what makes them again) only if that is not enough. A file a live reader holds (holds.ts:
  *  a cached picture's matte or LUT, a running render's mattes and stems, a Play the page shows) is left and listed in held. A file another process holds open (Windows: its delete fails EBUSY) is waited
  *  for, IN_USE_WAIT_MS for the whole prune, then left and listed in in_use. dryRun: the same choice, nothing removed. User data is never in an area. */
-export function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; waitMs?: number; dryRun?: boolean } = {}) {
+export async function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; dryRun?: boolean; signal?: AbortSignal } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
   if (o.area !== undefined && !PRUNE_AREAS.includes(o.area)) throw new EditError(`unknown cache area ${JSON.stringify(o.area)}`, "bad_value", `one of ${PRUNE_AREAS.join(", ")}`);
+  const until = Date.now() + IN_USE_WAIT_MS; // for the whole prune
+  const run = async <T>(chosen: Generator<Ask, T, Removal>) => {
+    let step = chosen.next();
+    while (!step.done) {
+      const { root, path, wanted } = step.value;
+      let done: Removal = removeInArea(root, path, 0); // only a file in use is waited for: the rest go with no await between the choice and the delete
+      if (done === "in_use") done = await removeInAreaWhenFree(root, path, until, wanted, o.signal);
+      step = chosen.next(done);
+    }
+    return step.value;
+  };
   if (o.area === "proxies" || o.area === "shared") {
     const [what, hint] = o.area === "proxies" ? ["proxies are", "AGENTCUT_PROXY_MAX_MB bounds them as they are made"] : ["shared LUTs and analyses are", "leave both out: they are made again when needed"];
     if (o.maxMb !== undefined || o.olderThan !== undefined) throw new EditError(`the ${what} pruned whole: max_mb and older_than are for the project's areas`, "bad_value", hint);
-    return pruneShared(o.area === "proxies" ? proxyFiles() : [...sharedFiles("luts"), ...sharedFiles("analyses")], !!o.dryRun);
+    return run(pruneShared(o.area === "proxies" ? proxyFiles() : [...sharedFiles("luts"), ...sharedFiles("analyses")], !!o.dryRun));
   }
-  return pruneEntries(p, referenced, { ...o, area: o.area }).result;
+  return (await run(pruneEntries(p, referenced, { ...o, area: o.area }))).result;
 }
 
 /** Remove every one of `all` (files of the user cache) that no reader holds and this process is not building; dryRun: name them, remove nothing. */
-function pruneShared(all: SharedFile[], dryRun: boolean) {
-  const hold = heldFiles(), until = Date.now() + IN_USE_WAIT_MS, out: SharedFile[] = [], held: string[] = [], busy: string[] = [];
+function* pruneShared(all: SharedFile[], dryRun: boolean) {
+  const out: SharedFile[] = [], held: string[] = [], busy: string[] = [];
+  let hold = heldFiles(), waited = false; // after a wait, what readers hold is looked at again
   for (const x of all) {
-    if (hold.has(x.real) || x.building) held.push(x.path);
-    else if (!dryRun && removeInArea(x.root, x.path, until) === "in_use") busy.push(x.path);
+    if (waited) hold = heldFiles();
+    if (hold.has(x.real) || x.building) { held.push(x.path); continue; }
+    const done: Removal = dryRun ? "removed" : yield { root: x.root, path: x.path, wanted: () => { waited = true; return !heldFiles().has(x.real); } };
+    if (done === "in_use") busy.push(x.path);
+    else if (done === "kept") held.push(x.path);
     else out.push(x);
   }
   return { ...(dryRun ? { dry_run: true } : {}), removed: sum(out), removed_referenced: 0, removed_stale: 0, files: out.map((x) => x.path), held, in_use: busy, left: sum(all.filter((x) => !out.includes(x))) };
 }
 
-function pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; waitMs?: number; dryRun?: boolean }) {
+function* pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; dryRun?: boolean }) {
   const es = entries(p, referenced, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity, hold = heldFiles();
   const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path))
     .sort((a, b) => Number(a.referenced) - Number(b.referenced) || Number(b.stale) - Number(a.stale) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
-  const removed: Entry[] = [], held: Entry[] = [], kept: Entry[] = [], until = Date.now() + (o.waitMs ?? IN_USE_WAIT_MS);
+  const removed: Entry[] = [], held: Entry[] = [], kept: Entry[] = [];
+  // after a wait the choice is old: a reader may hold the file now, it may have been written again, or the timeline may use it now
+  let waited = false, saved = fileStamp(p.file), refd = new Set(es.filter((e) => e.referenced).map((e) => e.path));
+  const changed = (e: Entry) => {
+    const now = fileStamp(p.file);
+    if (now !== saved) { saved = now; refd = new Set(entries(p, referenced, o.area).filter((x) => x.referenced).map((x) => x.path)); } // a save may use it now
+    const st = lstatSync(e.path, { throwIfNoEntry: false });
+    return !!st && (st.mtimeMs !== e.mtime || (!e.referenced && refd.has(e.path)));
+  };
   for (const e of eligible) {
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
-    if (hold.has(e.real)) { kept.push(e); continue; }
+    if (waited ? heldFiles().has(e.real) : hold.has(e.real)) { kept.push(e); continue; }
+    if (waited && changed(e)) continue;
     if (o.dryRun) { total -= e.bytes; removed.push(e); continue; }
-    const done = removeInArea(e.root, e.path, until); // one still open (Windows) when the wait is over stays, listed in in_use
-    if (done === "in_use") held.push(e);
+    const done: Removal = yield { root: e.root, path: e.path, wanted: () => { waited = true; return !heldFiles().has(e.real) && !changed(e); } };
+    if (done === "in_use") held.push(e); // one still open (Windows) when the wait is over stays, listed in in_use
+    if (done === "kept" && heldFiles().has(e.real)) kept.push(e);
     if (done !== "removed") continue;
     total -= e.bytes;
     removed.push(e);
@@ -300,6 +329,9 @@ export function capPreviews(p: Project, ...written: string[]) {
     c.bytes += mine.reduce((n, w) => n + (lstatSync(w, { throwIfNoEntry: false })?.size ?? 0), 0);
     if (c.bytes <= max * MB) return;
   }
-  const { left } = pruneEntries(p, () => new Set(), { maxMb: max, area: "previews", keep: written, waitMs: 0 });
+  const chosen = pruneEntries(p, () => new Set(), { maxMb: max, area: "previews", keep: written });
+  let step = chosen.next();
+  while (!step.done) step = chosen.next(removeInArea(step.value.root, step.value.path, 0)); // one try: an automatic cap does not wait
+  const { left } = step.value;
   counted.set(key, { bytes: left, at: now });
 }

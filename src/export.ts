@@ -15,7 +15,7 @@ import { INTERCHANGE_FORMATS, type InterchangeFormat, interchangeDoc } from "./f
 import { own } from "./own.ts";
 import { allClips, clipDur, clipStart, type Clip, type Dict, EditError, type Issue, isSpeech, parseColor, parseTime, pastEnd, type Role, sourceLen, type Timeline, type Track, transitionOf } from "./model.ts";
 import { refuseSource } from "./project.ts";
-import { writeFile } from "./safe-write.ts";
+import { writeFileWhenFree } from "./safe-write.ts";
 
 interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
 
@@ -519,14 +519,14 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
 
 // ------------------------------------------------------------------ file output
 /** Write `tl` (resolved + absolutized) as FCPXML or OTIO to `out`; `base` is the project folder when `out` is inside it. */
-export function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string) {
+export async function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string, signal?: AbortSignal) {
   const f = String(format).toLowerCase() as InterchangeFormat;
   if (!own(INTERCHANGE_FORMATS, f)) throw new EditError(`unknown interchange format '${format}'`, "bad_format", `use ${interchangeDoc(" or ")}`);
   let body: string, skipped: Skipped[], approximated: Skipped[], clips: number;
   if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl));
   else ({ json: body, skipped, approximated, clips } = exportOtio(tl));
   if (base) refuseSource(base, tl, out);
-  writeFile(out, body, base);
+  await writeFileWhenFree(out, body, base, signal);
   return {
     output: out, format: f, clips, skipped, approximated,
     next: f === "fcpxml" ? "open in Final Cut Pro (File > Import > XML); media is linked by absolute file:// paths"

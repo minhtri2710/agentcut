@@ -4,8 +4,9 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fakeBin } from "./fake-bin.ts";
 import { check, failures, ff, makeTmp, MCP_TS, removeTmp, sleep } from "./harness.ts";
 
 const tmp = makeTmp("waits");
@@ -218,6 +219,284 @@ out.aborted = ctl.signal.aborted; out.after = fs.existsSync(L);
 console.log(JSON.stringify(out));`);
   check("a release that waits while this process takes the lock again leaves the newer lock to its own release: one retry runs, and it removes the lock", String(j.got) === "a,b" && j.running === 1 && j.held === true && j.left === false, j);
   check("an abort after the guarded call ran does not turn its result into an error, and the lock is removed", j.c === "c" && j.aborted === true && j.after === false, j);
+}
+
+// ---------------------------------------------------------------- waits for a file in use
+// Windows refuses to replace or delete a file another process holds open. The refusals are injected, and the process is presented as win32 only
+// while one is in force, so the rows run on every OS; the rows at the end hold real files on Windows.
+
+/** run `body` in its own process: refuse("rename" | "rm", path => bool) makes those calls fail as for a file in use until .release() */
+function inUse(name: string, body: string) {
+  const script = join(tmp, `${name}.ts`);
+  writeFileSync(script, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), real = { ...fs };
+const { join, dirname, basename } = createRequire(import.meta.url)("node:path");
+const platform = process.platform, as = (value) => Object.defineProperty(process, "platform", { value, configurable: true });
+const rules = [];
+const refuse = (op, match) => { const r = { op, match, on: true, hits: 0, release() { r.on = false; if (!rules.some((x) => x.on && x.hits)) as(platform); } }; rules.push(r); return r; };
+const hit = (op, p) => { const r = rules.find((x) => x.op === op && x.on && x.match(String(p))); if (!r) return; r.hits++; as("win32"); const code = op === "rm" ? "EBUSY" : "EPERM"; throw Object.assign(new Error(code + ": " + p), { code, path: String(p) }); };
+fs.renameSync = (a, b) => { hit("rename", b); return real.renameSync(a, b); };
+fs.rmSync = (p, o) => { hit("rm", p); return real.rmSync(p, o); };
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const until = async (f) => { const end = Date.now() + 20_000; while (!f()) { if (Date.now() > end) throw new Error("waited too long"); await sleep(5); } };
+const run = async (f) => { try { return { ok: await f() }; } catch (e) { return { code: e.code ?? e.message, hint: e.hint }; } };
+const parts = (d) => fs.existsSync(d) ? fs.readdirSync(d, { recursive: true }).filter((f) => String(f).includes(".part-")) : [];
+/** start an operation whose refusal \`r\` is released by a timer 200 ms after the first refused try: only a wait that leaves the loop free sees it */
+const waited = async (r, start, meanwhile) => {
+  let ticks = 0, seen;
+  const timer = setInterval(() => ticks++, 20);
+  const released = (async () => { await until(() => r.hits > 0 || !r.on); await sleep(200); if (meanwhile) seen = await meanwhile(); r.release(); })();
+  const got = await run(start);
+  clearInterval(timer);
+  r.on = false; await released; r.release();
+  return { got, ticks, hits: r.hits, seen };
+};
+const api = await import(${source("api.ts")});
+${body}
+process.exit(0);
+`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8", timeout: 90_000, env: process.env });
+  try { return JSON.parse(r.stdout.trim().split("\n").pop()!); } catch { return { status: r.status, out: r.stdout.slice(-600), err: r.stderr.slice(-1500) }; }
+}
+const lit = (v: unknown) => JSON.stringify(v);
+/** the wait succeeded: the refusal was met, timers ran while it lasted, then the operation ended well */
+const freed = (x: any) => !!x && x.hits > 0 && x.ticks >= 3 && x.got.code === undefined;
+
+const clip = join(tmp, "clip.mp4");
+ff("-f", "lavfi", "-i", "color=c=blue:size=64x64:rate=10", "-f", "lavfi", "-i", "sine=duration=1", "-t", "1", "-pix_fmt", "yuv420p", "-c:a", "aac", clip);
+const media1 = async (name: string) => {
+  const d = await project(name);
+  await api.apply(d, [{ op: "add_clip", track: "main", src: clip, duration: 1 }, { op: "add_clip", track: "text", type: "captions", words: [{ text: "hi", start: 0, end: 0.8 }] }], { revision: 1 });
+  return d;
+};
+
+console.log("a file in use is waited for with the event loop free: every writer");
+{
+  const d = await media1("writers"), out = join(tmp, "writers-out");
+  mkdirSync(out);
+  const j = inUse("writers", `const d = ${lit(d)}, out = ${lit(out)}, SUB = await import(${source("subtitles.ts")});
+fs.copyFileSync(${lit(clip)}, join(out, "mux.mp4"));
+const rows = {
+  frame: ["f.png", (f) => api.frame(d, 0.5, { out: f })],
+  captions: ["c.srt", (f) => api.exportCaptions(d, { out: f })],
+  timeline: ["t.otio", (f) => api.exportTimeline(d, { out: f })],
+  audio: ["a.wav", (f) => api.render(d, { out: f })],
+  video: ["v.mp4", (f) => api.render(d, { out: f, draft: true, sheet: false, workers: 1 })],
+  still: ["s.png", (f) => api.render(d, { out: f, start: 0.5 })],
+  scopes: ["sc.jpg", (f) => api.scopes(d, 0.5, { out: f })],
+  feedback: ["r.md", (f) => api.feedback.report(f)],
+  subtitles: ["mux.mp4", (f) => SUB.embedSubtitles(f, [{ start: 0, end: 0.8, text: "hi", clip: "x" }])],
+  package: ["project.json", () => api.packageProject(d, { out: join(out, "pkg") })],
+  catalog: [".json", async () => { const r = await api.moments.index(d, {}); if (r.failed.length || !r.indexed.length) throw Object.assign(new Error("not indexed"), { code: "not_indexed" }); }],
+};
+const res = {};
+for (const [k, [name, act]] of Object.entries(rows)) {
+  const f = join(out, name), match = k === "package" ? (p) => basename(p) === name && p.includes("pkg") : k === "catalog" ? (p) => basename(p).startsWith("moments-") : (p) => p === f;
+  const x = await waited(refuse("rename", match), () => act(f));
+  res[k] = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code } };
+}
+res.parts = parts(out).concat(parts(d));
+console.log(JSON.stringify(res));`);
+  for (const k of ["frame", "captions", "timeline", "audio", "video", "still", "scopes", "feedback", "subtitles", "package", "catalog"])
+    check(`${k}: timers run while its write waits, then it succeeds`, freed(j[k]), j[k] ?? j);
+  check("  no part file is left", j.parts?.length === 0, j.parts ?? j);
+}
+
+console.log("a wait that runs out, is cancelled, or ends with the server");
+{
+  const d = await media1("ends"), out = join(tmp, "ends-out");
+  mkdirSync(out);
+  const j = inUse("ends", `const d = ${lit(d)}, out = ${lit(out)}, safe = await import(${source("safe-write.ts")});
+const res = {}, keep = (name) => { const f = join(out, name); fs.writeFileSync(f, "old"); return f; };
+{
+  const f = keep("limit.srt"), r = refuse("rename", (p) => p === f), t = performance.now();
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 100), got = await run(() => api.exportCaptions(d, { out: f }));
+  clearInterval(timer); r.release();
+  res.limit = { code: got.code, hint: got.hint, ms: performance.now() - t, ticks, old: fs.readFileSync(f, "utf8") === "old", parts: parts(out) };
+}
+for (const [key, name, act] of [["captions", "cancel.srt", (f, signal) => api.exportCaptions(d, { out: f, signal })], ["timeline", "cancel.otio", (f, signal) => api.exportTimeline(d, { out: f, signal })],
+  ["audio", "cancel.wav", (f, signal) => api.render(d, { out: f, signal })], ["video", "cancel.mp4", (f, signal) => api.render(d, { out: f, signal, draft: true, sheet: false, workers: 1 })]]) {
+  const f = keep(name), r = refuse("rename", (p) => p === f), ctl = new AbortController(), t = performance.now();
+  const stop = (async () => { await until(() => r.hits > 0 || !r.on); await sleep(100); ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" })); })();
+  const got = await run(() => act(f, ctl.signal));
+  r.on = false; await stop; r.release();
+  res[key] = { code: got.code, ms: performance.now() - t, old: fs.readFileSync(f, "utf8") === "old", parts: parts(out) };
+}
+{ // the MCP server's stop: it removes the listed temps and exits, the wait still pending
+  const f = keep("stop.srt"), r = refuse("rename", (p) => p === f);
+  let before, after;
+  const stop = (async () => { await until(() => r.hits > 0); await sleep(100); before = parts(out).length; safe.removeLiveTemps(Date.now()); after = parts(out).length; r.release(); })();
+  await run(() => api.exportCaptions(d, { out: f }));
+  r.on = false; await stop;
+  res.stop = { before, after, parts: parts(out) };
+}
+{ // two writes of one output wait at once
+  const f = join(out, "both.wav"), r = refuse("rename", (p) => p === f);
+  const x = await waited(r, () => Promise.all([api.render(d, { out: f }), api.render(d, { out: f })]), async () => ({ waiting: parts(out).length, there: fs.existsSync(f) }));
+  res.both = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, seen: x.seen, bytes: fs.existsSync(f) ? fs.statSync(f).size : 0, parts: parts(out) };
+}
+console.log(JSON.stringify(res));`);
+  check("a file in use past the limit: not_writable after about 5 s with timers running, the old file kept, no part", j.limit?.code === "not_writable" && !!j.limit.hint && j.limit.ms >= 4500 && j.limit.ms < 20_000 && j.limit.ticks > 20 && j.limit.old && !j.limit.parts.length, j.limit ?? j);
+  for (const k of ["captions", "timeline", "audio", "video"])
+    check(`${k} cancelled while its output waits: ends with the cancel, the old output kept, no part`, j[k]?.code === "aborted" && j[k].old && !j[k].parts.length, j[k] ?? j);
+  check("a server that stops during the wait removes the temp that waits", j.stop?.before === 1 && j.stop.after === 0 && j.stop.parts.length === 0, j.stop ?? j);
+  check("two renders of one output waiting at once: both end well, one whole file, no part", freed(j.both) && j.both.bytes > 1000 && !j.both.parts.length, j.both ?? j);
+}
+
+console.log("cache prune while a file is in use");
+{
+  const d = await media1("prune"), area = await project("prune-link");
+  await api.apply(d, [{ op: "separate_audio", id: "vid1", stem: "voice" }], { revision: 2 });
+  const j = inUse("prune", `const d = ${lit(d)}, holds = await import(${source("holds.ts")}), PREP = await import(${source("prepare.ts")});
+const { startUi } = await import(${source("ui.ts")});
+const res = {}, prev = join(d, "previews"), cache = join(d, ".agentcut", "cache");
+fs.mkdirSync(prev, { recursive: true }); fs.mkdirSync(cache, { recursive: true });
+const plant = (f) => { fs.writeFileSync(f, "x"); return f; };
+const busy = (f) => refuse("rm", (p) => basename(p) === basename(f));
+const row = async (name, meanwhile, o = {}, f = plant(join(prev, name + ".bin"))) => {
+  const x = await waited(busy(f), () => api.cache.prune(d, o), meanwhile && (() => meanwhile(f)));
+  const got = x.got.ok ?? {};
+  res[name] = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, there: fs.existsSync(f), files: got.files, held: got.held, in_use: got.in_use };
+  fs.rmSync(f, { force: true });
+};
+await row("free");
+await row("held", (f) => holds.holdFile(fs.realpathSync(f)));
+await row("rewritten", (f) => { const t = new Date(Date.now() + 60_000); fs.utimesSync(f, t, t); });
+{ // a save during the wait makes the timeline use the file
+  const u = await run(() => api.undo(d, 1, (api.openProject(d).load()).revision, "a"));
+  const before = PREP.referencedFiles(api.openProject(d));
+  await api.redo(d, 1, api.openProject(d).load().revision, "a");
+  const used = [...PREP.referencedFiles(api.openProject(d))].find((f) => !before.has(f) && f.endsWith(".voice.flac"));
+  await api.undo(d, 1, api.openProject(d).load().revision, "a");
+  res.found = !!used;
+  if (used) await row("used", () => api.redo(d, 1, api.openProject(d).load().revision, "a"), {}, plant(used));
+}
+{
+  const f = plant(join(prev, "limit.bin")), r = busy(f), t = performance.now(), got = await run(() => api.cache.prune(d));
+  r.release();
+  res.limit = { ms: performance.now() - t, in_use: got.ok?.in_use, there: fs.existsSync(f) };
+  fs.rmSync(f, { force: true });
+}
+{
+  const f = plant(join(prev, "cancel.bin")), r = busy(f), ctl = new AbortController(), t = performance.now();
+  const stop = (async () => { await until(() => r.hits > 0); await sleep(100); ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" })); })();
+  const got = await run(() => api.cache.prune(d, { signal: ctl.signal }));
+  r.on = false; await stop; r.release();
+  res.cancel = { code: got.code, ms: performance.now() - t, there: fs.existsSync(f) };
+  fs.rmSync(f, { force: true });
+}
+{ // the shared area: a reader takes the LUT during the wait
+  const luts = join(process.env.AGENTCUT_CACHE, "luts"); fs.mkdirSync(luts, { recursive: true });
+  await row("shared", (f) => holds.holdFile(fs.realpathSync(f)), { area: "shared" }, plant(join(luts, "a".repeat(64) + ".cube")));
+}
+{ // the editor's Storage button
+  const ui = await startUi(d, { port: 0 }), call = async (path, body) => (await fetch(ui.url.replace(/[/]$/, "") + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {})).json();
+  await call("/api/state"); // loads the native modules before the process is presented as win32
+  const f = plant(join(prev, "route.bin")), x = await waited(busy(f), () => call("/api/storage/clean", {}), () => call("/api/state"));
+  res.route = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, answered: x.seen?.revision !== undefined, there: fs.existsSync(f) };
+}
+{ // the folder becomes a link during the wait: the next try refuses
+  const p = ${lit(area)}, sub = join(p, "previews", "sub"), outside = join(${lit(tmp)}, "prune-outside");
+  fs.mkdirSync(sub, { recursive: true }); fs.mkdirSync(outside); fs.writeFileSync(join(outside, "old.bin"), "keep");
+  const f = plant(join(sub, "old.bin"));
+  const x = await waited(busy(f), () => api.cache.prune(p), () => { real.renameSync(sub, sub + ".real"); fs.symlinkSync(outside, sub, "junction"); });
+  res.link = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, outside: fs.existsSync(join(outside, "old.bin")) };
+}
+console.log(JSON.stringify(res));
+process.exit(0);`);
+  check("timers run while prune waits for a file in use, then it is deleted", freed(j.free) && !j.free.there && j.free.files?.includes("previews/free.bin"), j.free ?? j);
+  check("  a reader that holds the file during the wait keeps it, listed in held", freed(j.held) && j.held.there && j.held.held?.includes("previews/held.bin"), j.held ?? j);
+  check("  a file written again during the wait stays", freed(j.rewritten) && j.rewritten.there && !j.rewritten.files?.length, j.rewritten ?? j);
+  check("  a file a save makes the timeline use during the wait stays", freed(j.used) && j.used.there && !j.used.files?.length, j.used ?? j);
+  check("  one in use past the limit stays, listed in in_use, after about 5 s", j.limit?.there && String(j.limit.in_use) === "previews/limit.bin" && j.limit.ms >= 4500 && j.limit.ms < 20_000, j.limit ?? j);
+  check("  a cancel ends the wait, the file stays", j.cancel?.code === "aborted" && j.cancel.ms < 4000 && j.cancel.there, j.cancel ?? j);
+  check("  the shared area: a LUT a reader takes during the wait stays, listed in held", freed(j.shared) && j.shared.there && j.shared.held?.length === 1, j.shared ?? j);
+  check("  the UI's Storage clean-up answers other requests while it waits", freed({ ...j.route }) && j.route.answered === true && !j.route.there, j.route ?? j);
+  check("  a folder swapped for a link during the wait is refused (unsafe_cache_dir), nothing outside is removed", j.link?.hits > 0 && j.link.got.code === "unsafe_cache_dir" && j.link.outside, j.link ?? j);
+}
+
+console.log("a stem pair, a proxy build and a project copy that wait");
+{
+  const dash = join(tmp, "dash");
+  mkdirSync(dash);
+  const src = join(dash, "one");
+  api.create(src, { preset: "square" });
+  writeFileSync(join(src, "note.txt"), "beside the timeline");
+  const uv = fakeBin(join(tmp, "uv-bin"), "uv", `import { writeFileSync } from "node:fs";
+const job = JSON.parse(process.argv.at(-1));
+writeFileSync(job.out, "voice"); writeFileSync(job.out_music, "music");
+process.stdout.write(JSON.stringify({ samples: 1 }));`);
+  const j = inUse("others", `const V = await import(${source("vision.ts")}), P = await import(${source("proxy.ts")});
+const res = {};
+process.env.AGENTCUT_UV = ${lit(uv)};
+for (const m of V.STEM_MODELS) { const d = join(process.env.AGENTCUT_CACHE, "models", m.name); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(join(d, m.name + ".onnx"), ""); }
+const root = ${lit(src)}, job = () => V.stemsJob(${lit(clip)}, { duration: 1, root });
+{ // the voice file waits, the music already committed; then the call is cancelled
+  const d = job(), r = refuse("rename", (p) => p === d.file), ctl = new AbortController();
+  let mid;
+  const stop = (async () => { await until(() => r.hits > 0 || !r.on); await sleep(100); mid = { ready: V.isReady(d), music: fs.existsSync(V.stemFile(d, "music")) }; ctl.abort(Object.assign(new Error("cancelled"), { code: "aborted" })); })();
+  const got = await run(() => V.compute(d, undefined, ctl.signal));
+  r.on = false; await stop; r.release();
+  res.cancelled = { code: got.code, mid, ready: V.isReady(d), left: parts(join(root, ".agentcut", "cache")) };
+  const x = await waited(refuse("rename", (p) => p === d.file), () => V.compute(d));
+  res.pair = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, ready: V.isReady(d), left: parts(join(root, ".agentcut", "cache")) };
+}
+{
+  const s = { path: ${lit(clip)}, w: 64, h: 64, seconds: 1, matrix: "bt709", version: "t", hw: async () => false };
+  const isProxy = (p) => p.includes("proxies") && p.endsWith(".mp4") && !p.includes(".part-");
+  const r = refuse("rename", isProxy);
+  P.proxyFor(s);
+  await until(() => r.hits > 0);
+  const t = performance.now();
+  await P.stopProxyBuild();
+  const ms = performance.now() - t, dir = join(process.env.AGENTCUT_CACHE, "proxies");
+  r.release();
+  const left = fs.readdirSync(dir);
+  P.proxyFor(s); // a stopped build is not a failed one: it is built again
+  const again = !!P.proxyBuilding();
+  await P.proxyBuilding();
+  res.proxy = { ms, left, again, built: fs.readdirSync(dir).filter((f) => f.endsWith(".mp4")).length };
+}
+{
+  const { startDashboard } = await import(${source("ui.ts")});
+  const ui = await startDashboard(${lit(dash)}, { port: 0 }), call = async (path, body) => (await fetch(ui.url.replace(/[/]$/, "") + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {})).json();
+  const x = await waited(refuse("rename", (p) => basename(p) === "note.txt"), () => call("/api/duplicate", { name: "one", as: "two" }),
+    async () => ({ listed: (await call("/api/projects")).projects.map((p) => p.name), open: (await call("/api/open", { name: "two" })).error?.code }));
+  res.copy = { hits: x.hits, ticks: x.ticks, got: { code: x.got.code }, seen: x.seen, after: (await call("/api/projects")).projects.map((p) => p.name).sort() };
+}
+console.log(JSON.stringify(res));`);
+  check("a stem pair cancelled while its voice file waits is not ready and leaves no temp", j.cancelled?.code === "aborted" && j.cancelled.mid?.ready === false && j.cancelled.mid.music === true && !j.cancelled.ready && !j.cancelled.left.length, j.cancelled ?? j);
+  check("  the voice file is committed last: waited for, then the pair is ready", freed(j.pair) && j.pair.ready && !j.pair.left.length, j.pair ?? j);
+  check("a proxy build stopped while its file waits ends at once, leaves no file, and is built again later", j.proxy?.ms < 2000 && !j.proxy.left.length && j.proxy.again && j.proxy.built === 1, j.proxy ?? j);
+  check("a project copy that waits is not listed or opened until it is whole", freed(j.copy) && String(j.copy.seen?.listed) === "one" && j.copy.seen.open === "not_found" && String(j.copy.after) === "one,two", j.copy ?? j);
+}
+
+// the same with real handles: what Windows refuses is not injected
+if (process.platform === "win32") {
+  console.log("real files held by another process (Windows)");
+  const d = await media1("real");
+  const hold = async (file: string, share: string) => {
+    const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', $env:AC_SHARE); 'ready'; [void][Console]::In.ReadLine()"], { env: { ...process.env, AC_HOLD: file, AC_SHARE: share }, stdio: ["pipe", "pipe", "inherit"] });
+    await within(30_000, new Promise((ok, no) => { h.stdout.once("data", ok); h.once("exit", () => no(new Error("the holder exited"))); }));
+    return async () => { if (h.exitCode !== null) return; const gone = new Promise((ok) => h.once("exit", ok)); h.stdin.end("\n"); await within(30_000, gone); };
+  };
+  for (const [what, share, name, act] of [
+    ["a write over a file held open", "ReadWrite", join(tmp, "held.srt"), (f: string): Promise<any> => api.exportCaptions(d, { out: f })],
+    ["a prune of a file held open", "None", join(d, "previews", "held.bin"), (): Promise<any> => api.cache.prune(d)],
+  ] as const) {
+    mkdirSync(join(d, "previews"), { recursive: true });
+    writeFileSync(name, "old");
+    const release = await hold(name, share);
+    let ticks = 0, released: Promise<void> | undefined;
+    const timer = setInterval(() => ticks++, 100);
+    setTimeout(() => { released = release(); }, 700); // only a wait that leaves the loop free lets this run
+    const got: any = await within(30_000, Promise.resolve().then((): Promise<any> => act(name)).then((r: any) => ({ r }), (e: any) => ({ code: e.code })));
+    clearInterval(timer);
+    await (released ?? release());
+    const done = what.startsWith("a write") ? readFileSync(name, "utf8") !== "old" : !existsSync(name) && !got.r?.in_use.length;
+    check(`Windows: ${what}: timers run while it waits, then it succeeds`, got.code === undefined && ticks >= 3 && done, { code: got.code, ticks, done });
+  }
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);

@@ -474,7 +474,7 @@ console.log("ui: concurrent play renders share one job, the cache never sees a p
     let part: string[] = [];
     for (let i = 0; i < 3000 && !part.length; i++) { part = parts(); if (!part.length) await sleep(5); }
     const seen = part.length ? join(uiDir, part[0]) : "";
-    if (seen) api.cache.prune(P); // a prune while the render runs must not take its draft
+    if (seen) await api.cache.prune(P); // a prune while the render runs must not take its draft
     check("draft is named .part-<pid>- (protected as in flight) and survives a prune", !!seen && part.every((f) => f.includes(`.part-${process.pid}-`)) && existsSync(seen), { part, now: parts() });
     let done: any = null;
     for (let i = 0; i < 300 && !done; i++) { const s: any = await fetch(`${ui.url}api/jobs/${a.id}`).then((r) => r.json()); if (s.status !== "running") done = s; else await sleep(100); }
@@ -624,7 +624,7 @@ console.log("review: the black-frame scan remembers each source frame and reads 
 
   const names = () => readdirSync(join(reuse.d, ".agentcut", "cache")).filter((f) => /^dark-.*\.json$/.test(f));
   const had = names(), counted = (api.cache.info(reuse.d) as any).cache.files;
-  const pruned: any = api.cache.prune(reuse.d);
+  const pruned: any = await api.cache.prune(reuse.d);
   const rebuilt = await scan(reuse.d);
   check("the memo is a cache file: cache info counts it, prune removes it, the next review rebuilds it",
     had.length === 1 && counted >= 1 && pruned.files.some((f: string) => f.includes(had[0])) && rebuilt.stats.memo === 0 && rebuilt.stats.frames > 0 && names().length === 1, { had, counted, pruned: pruned.files, stats: rebuilt.stats });

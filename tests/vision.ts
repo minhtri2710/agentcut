@@ -467,7 +467,7 @@ console.log("separate_audio");
   await apply(S, [{ op: "separate_audio", id: "aud1", stem: "music" }]);
   const mu = await peak("stem-music.wav");
   check("stem music plays the music stem, from the same cached run", mu.max > 0.1 && nCalls("separate") === 1, mu.max);
-  api.cache.prune(S);
+  await api.cache.prune(S);
   check("cache prune keeps both stems of a clip that uses one", readdirSync(join(S, ".agentcut", "cache")).filter((f) => f.startsWith("stems-")).length === 2);
   await fails(S, [{ op: "separate_audio", id: "aud1", stem: "vocals" }], "bad_value", "separate_audio: an unknown stem -> bad_value");
   await fails(S, [{ op: "separate_audio", id: "vid1", stem: "voice" }], "no_audio", "separate_audio on a video with no sound -> no_audio");
@@ -1770,7 +1770,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   await apply(M, [{ op: "add_clip", track: "main", src: gone, duration: 2 }, { op: "remove_background", id: "vid1" }]);
   rmSync(gone);
   for (const [what, f] of [["cache info", () => api.cache.info(M)], ["cache prune", () => api.cache.prune(M)]] as const) {
-    let e: any; try { f(); } catch (x) { e = x; }
+    let e: any; try { await f(); } catch (x) { e = x; }
     check(`${what} with a matte clip whose media is missing: not_found naming the file, with a hint`, e?.code === "not_found" && e.message.includes(gone) && !!e.hint, { code: e?.code, message: e?.message });
   }
 
@@ -1784,7 +1784,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   check("pending-keep: the analysis exists in the project cache", an.cached === false && subjFiles().length === 1, subjFiles());
   const inf: any = api.cache.info(R);
   check("cache info counts the computed analysis of a pending request as referenced", inf.cache.referenced.files === 1, inf.cache);
-  api.cache.prune(R);
+  await api.cache.prune(R);
   check("prune keeps the computed analysis of a pending request", subjFiles().length === 1, subjFiles());
   const pr: any = await api.prepare(R);
   check("prepare then applies the pending request from that analysis without running the helper", pr.computed.length === 0 && !(await clipOf(R, "vid1")).pending, pr);

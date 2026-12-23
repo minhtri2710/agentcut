@@ -825,7 +825,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       { // a kept take is a file the page can play again until the edit is answered: a cleanup of previews/ leaves it and its facts
         const api = await import("../src/api.ts");
         const takes = readdirSync(join(RP, "previews", "chat")).filter((f) => f.startsWith("audition-")).length;
-        const pr: any = api.cache.prune(RP, { area: "previews" });
+        const pr: any = await api.cache.prune(RP, { area: "previews" });
         const left = readdirSync(join(RP, "previews", "chat")).filter((f) => f.startsWith("audition-")).length;
         check("  a cleanup of previews/ while the edit waits leaves every kept take (its video and its facts) and names them held", takes === 6 && left === takes && pr.held.filter((f: string) => f.includes("/audition-")).length === takes, { takes, left, held: pr.held, removed: pr.files });
       }

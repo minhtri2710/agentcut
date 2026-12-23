@@ -200,9 +200,8 @@ export function removeLiveTemps(until: number) {
   live.clear();
 }
 
-/** How long commit retries a rename Windows refuses because another process holds the file open: diag PR #101 measured retries succeeding
- *  within 1.1 s under four readers in a tight loop. */
-/** How long a file another process holds open is waited for (see whileHeld). */
+/** How long a file another process holds open is waited for (see whileHeld): diag PR #101 measured a rename's retries succeeding within 1.1 s
+ *  under four readers in a tight loop. */
 export const IN_USE_WAIT_MS = 5000;
 /** The errors Windows gives for a file another process holds open without delete sharing. */
 export const IN_USE_CODES: readonly string[] = ["EPERM", "EBUSY", "EACCES"];
@@ -244,13 +243,14 @@ export function whileHeld<T>(fn: () => T, until: number, codes: readonly string[
     }
   }
 }
-/** whileHeld with pauses that leave the event loop free. */
-export async function whenFree<T>(fn: () => T, until: number, codes: readonly string[]): Promise<T> {
+/** whileHeld with pauses that leave the event loop free; a `signal` aborted meanwhile ends the wait with its reason (the first try is made either way). */
+export async function whenFree<T>(fn: () => T, until: number, codes: readonly string[], signal?: AbortSignal): Promise<T> {
   for (let wait = 1; ; wait = longer(wait)) {
     try { return fn(); }
     catch (e: any) {
       if (!retried(e, until, codes)) throw e;
       await new Promise((r) => setTimeout(r, wait));
+      signal?.throwIfAborted();
     }
   }
 }
@@ -258,37 +258,70 @@ export async function whenFree<T>(fn: () => T, until: number, codes: readonly st
 const inUse = new WeakSet<object>();
 /** `e` is commit's refusal of a target Windows kept in use: nothing was replaced, and a later try may work. */
 export const isInUse = (e: unknown) => inUse.has(e as object);
-/** Delete the file `path` of a cache area whose real path is `root` (plainArea): rechecked inside it on every try (a folder swapped for a link during the wait
- *  is refused), waited for until `until` while Windows reports it open. "gone": its folder is no longer there; "in_use": still open when the wait ended. */
+/** One try of removeInArea: `path` is rechecked inside its area each time (a folder swapped for a link during a wait is refused). */
+function removeOnce(root: string, path: string): "removed" | "gone" {
+  if (!insideArea(root, path)) return "gone";
+  rmSync(path, { force: true });
+  return "removed";
+}
+const stillOpen = (e: any) => { if (process.platform === "win32" && e?.code === "EBUSY") return "in_use" as const; throw e; };
+/** Delete the file `path` of a cache area whose real path is `root` (plainArea), waited for until `until` while Windows reports it open.
+ *  "gone": its folder is no longer there; "in_use": still open when the wait ended. */
 export function removeInArea(root: string, path: string, until: number): "removed" | "gone" | "in_use" {
-  try { return whileHeld(() => { if (!insideArea(root, path)) return "gone"; rmSync(path, { force: true }); return "removed"; }, until, ["EBUSY"]); }
-  catch (e: any) { if (process.platform === "win32" && e?.code === "EBUSY") return "in_use"; throw e; }
+  try { return whileHeld(() => removeOnce(root, path), until, ["EBUSY"]); } catch (e) { return stillOpen(e); }
+}
+/** removeInArea with the event loop free during the wait. What let the caller delete the file may have changed by a later try: `wanted` is asked
+ *  before each of those, and false leaves the file ("kept"). */
+export async function removeInAreaWhenFree(root: string, path: string, until: number, wanted: () => boolean, signal?: AbortSignal): Promise<"removed" | "gone" | "in_use" | "kept"> {
+  let again = false;
+  try {
+    return await whenFree(() => {
+      if (again && !insideArea(root, path)) return "gone"; // before `wanted` looks at the path: a folder swapped for a link is refused, not judged
+      if (again && !wanted()) return "kept";
+      again = true;
+      return removeOnce(root, path);
+    }, until, ["EBUSY"], signal);
+  } catch (e) { return stillOpen(e); }
 }
 /** Best effort, for an error already in hand: a path that cannot be inspected either (EPERM on a protected file) is not known to be a directory. */
 function isDirectory(file: string) {
   try { return lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; }
 }
 
+/** One try of commit: the rename, a directory in the way named as such. */
+function land(tmp: string, file: string) {
+  try { renameSync(tmp, file); }
+  catch (e: any) {
+    // Windows reports a directory there as EPERM
+    if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
+    throw e;
+  }
+}
+
+/** The error commit throws for `e`, a try's last one. */
+function notLanded(e: any, file: string) {
+  const refusal = process.platform === "win32" && e.code === "EBUSY"
+    ? new EditError(`cannot write in ${dirname(resolve(file))} (EBUSY)`, "not_writable", `close any program using ${file}, then retry`, file)
+    : notWritable(e) ?? e;
+  if (process.platform === "win32" && IN_USE_CODES.includes(e.code)) inUse.add(refusal);
+  return refusal;
+}
+
 /** Put the finished temp file at `file`; a symlink or file already there is replaced, never written through. A directory there is refused.
  *  Windows refuses to replace a file another process has open (EPERM, EBUSY, EACCES) for as long as it is held: that is retried for
  *  IN_USE_WAIT_MS (until `until`; 0: one try), then refused with not_writable, which isInUse tells apart. */
 export function commit(tmp: string, file: string, until = Date.now() + IN_USE_WAIT_MS) {
-  try {
-    whileHeld(() => {
-      try { renameSync(tmp, file); }
-      catch (e: any) {
-        // Windows reports a directory there as EPERM
-        if (e.code === "EISDIR" || e.code === "ENOTDIR" || isDirectory(file)) throw refuse(file);
-        throw e;
-      }
-    }, until, IN_USE_CODES);
-  } catch (e: any) {
-    const refusal = process.platform === "win32" && e.code === "EBUSY"
-      ? new EditError(`cannot write in ${dirname(resolve(file))} (EBUSY)`, "not_writable", `close any program using ${file}, then retry`, file)
-      : notWritable(e) ?? e;
-    if (process.platform === "win32" && IN_USE_CODES.includes(e.code)) inUse.add(refusal);
-    throw refusal;
-  }
+  try { whileHeld(() => land(tmp, file), until, IN_USE_CODES); } catch (e) { throw notLanded(e, file); }
+}
+
+/** commit with the event loop free during the wait; `signal` ends the wait with its reason, the file not replaced. `tmp` is listed meanwhile, for a
+ *  server that stops during the wait (removeLiveTemps). */
+export async function commitWhenFree(tmp: string, file: string, signal?: AbortSignal) {
+  const listed = live.has(tmp);
+  live.add(tmp);
+  try { await whenFree(() => land(tmp, file), Date.now() + IN_USE_WAIT_MS, IN_USE_CODES, signal); }
+  catch (e) { throw signal?.aborted && e === signal.reason ? e : notLanded(e, file); }
+  finally { if (!listed) live.delete(tmp); }
 }
 
 /** Create `file` (O_EXCL: it never follows a link and never reuses an existing name). For files in a directory we just made. */
@@ -296,11 +329,19 @@ export function createFile(file: string, data: string | Uint8Array, mode?: numbe
   try { writeFileSync(file, data, { flag: "wx", mode }); } catch (e: any) { throw notWritable(e) ?? e; }
 }
 
-/** `make` puts the content at the new name `tmp`, then it replaces `file`. If `make` fails with EEXIST the name was not ours and is left
- *  alone; any other failure, and a failed rename, removes the temp file. */
-function place(tmp: string, file: string, make: () => void, until?: number) {
+/** `make` puts the content at the new name `tmp`. If it fails with EEXIST the name was not ours and is left alone; any other failure removes it. */
+function fill(tmp: string, make: () => void) {
   try { make(); } catch (e: any) { if (e.code !== "EEXIST") rmSync(tmp, { force: true }); throw e; }
+}
+/** `make` fills `tmp`, then it replaces `file`; a failed rename removes the temp file. */
+function place(tmp: string, file: string, make: () => void, until?: number) {
+  fill(tmp, make);
   try { commit(tmp, file, until); } catch (e) { rmSync(tmp, { force: true }); throw e; }
+}
+/** place with the event loop free during the wait (commitWhenFree). */
+async function placeWhenFree(tmp: string, file: string, make: () => void, signal?: AbortSignal) {
+  fill(tmp, make);
+  try { await commitWhenFree(tmp, file, signal); } catch (e) { rmSync(tmp, { force: true }); throw e; }
 }
 
 /** Write `file` atomically: readers see the old or the new content, never a part. `until`: how long a file in use is waited for (commit). */
@@ -308,11 +349,21 @@ export function writeFile(file: string, data: string | Uint8Array, base?: string
   const tmp = tmpSibling(file, base);
   place(tmp, file, () => createFile(tmp, data), until);
 }
+/** writeFile for a caller that can wait with the event loop free (commitWhenFree). */
+export async function writeFileWhenFree(file: string, data: string | Uint8Array, base?: string, signal?: AbortSignal) {
+  const tmp = tmpSibling(file, base);
+  await placeWhenFree(tmp, file, () => createFile(tmp, data), signal);
+}
 
 /** Copy `src` to `file` the same way (the content lands under a new name first, then replaces `file`). */
 export function copyFile(src: string, file: string, base?: string) {
   const tmp = tmpSibling(file, base);
   place(tmp, file, () => copyFileSync(src, tmp, constants.COPYFILE_EXCL));
+}
+/** copyFile for a caller that can wait with the event loop free (commitWhenFree). */
+export async function copyFileWhenFree(src: string, file: string, base?: string) {
+  const tmp = tmpSibling(file, base);
+  await placeWhenFree(tmp, file, () => copyFileSync(src, tmp, constants.COPYFILE_EXCL));
 }
 
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */

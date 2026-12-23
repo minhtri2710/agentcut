@@ -187,7 +187,7 @@ console.log("a timeline name with separators or dots: default outputs stay one f
     const p = await project(`name-${++n}`);
     const f = JSON.parse(readFileSync(join(p, "project.json"), "utf8")); f.name = name; writeFileSync(join(p, "project.json"), JSON.stringify(f)); // a received project.json is not limited to what set_settings accepts
     const out: any = await api.exportTimeline(p, {});
-    const cap: any = api.exportCaptions(p, {});
+    const cap: any = await api.exportCaptions(p, {});
     for (const [what, o] of [["export_timeline", out.output], ["export_captions", cap.output]]) {
       check(`name ${JSON.stringify(name)}: ${what} writes directly in renders/, not hidden`, typeof o === "string" && dirname(o) === join(p, "renders") && !basename(o).startsWith("."), { o });
     }
@@ -203,7 +203,7 @@ console.log("default output names: each call gets its own file, and a failed cal
   const names = Array.from({ length: 6 }, () => proj.defaultOutput(".mp4", "draft"));
   check("calls in a row give different paths, each reserved as an empty file", new Set(names).size === names.length && names.every((f) => lstatSync(f).size === 0), names);
   for (const f of names) rmSync(f, { force: true });
-  const a: any = api.exportCaptions(p, {}), b: any = api.exportCaptions(p, {});
+  const a: any = await api.exportCaptions(p, {}), b: any = await api.exportCaptions(p, {});
   check("two default-named caption exports in a row are two files with content", a.output !== b.output && lstatSync(a.output).size > 0 && lstatSync(b.output).size > 0, [a.output, b.output]);
   for (const f of [a.output, b.output]) rmSync(f, { force: true });
   let seen = -1;
@@ -212,7 +212,7 @@ console.log("default output names: each call gets its own file, and a failed cal
   check("a render that fails after its name was reserved leaves no file behind", err?.message === "stop" && seen === 1 && readdirSync(dir).length === 0, { seen, left: readdirSync(dir), err: err?.message });
   const explicit = join(dir, "mine.srt");
   writeFileSync(explicit, "old");
-  api.exportCaptions(p, { out: explicit });
+  await api.exportCaptions(p, { out: explicit });
   check("an explicit output still replaces the file at that name", readFileSync(explicit, "utf8") !== "old");
 }
 
@@ -245,7 +245,7 @@ console.log("cache prune: only `.part-<pid>-` names count as in flight");
   const p = await project("in-flight"), old = join(p, "previews", `old.${process.pid}.tmp`), live = join(p, "previews", `new.part-${process.pid}-abcdef.jpg`);
   writeFileSync(old, "x");
   writeFileSync(live, "y");
-  api.cache.prune(p, { maxMb: 0 });
+  await api.cache.prune(p, { maxMb: 0 });
   check("a `.<pid>.tmp` file of a live pid is pruned, a `.part-<pid>-` file is kept", !existsSync(old) && existsSync(live), { old: existsSync(old), live: existsSync(live) });
 }
 

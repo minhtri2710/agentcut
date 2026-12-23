@@ -28,7 +28,7 @@ import { COMPOSITIONS } from "./motion.ts";
 import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { cleanWhy } from "./why.ts";
 import { checkAuthor, checkWhy, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
-import { writeFile } from "./safe-write.ts";
+import { writeFileWhenFree } from "./safe-write.ts";
 import { checkScope, diffTimelines, type Scope } from "./changes.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
@@ -94,9 +94,9 @@ function holdPrepared(draw: M.Timeline) {
   return () => files.forEach(releaseFile);
 }
 /** write an output file; files in previews/ keep that folder under its automatic size cap */
-function writeOut(p: Project | null, out: string, data: string | Uint8Array) {
+async function writeOut(p: Project | null, out: string, data: string | Uint8Array, signal?: AbortSignal) {
   if (p) refuseSource(p.root, p.load(), out);
-  writeFile(out, data, p?.root);
+  await writeFileWhenFree(out, data, p?.root, signal);
   if (p) CACHE.capPreviews(p, out);
 }
 
@@ -363,7 +363,7 @@ export async function frameNote(project: string | undefined, revision: number, t
   const { Renderer, encodeStill } = await renderMod(), r = new Renderer(drawable(p, tl), scaleOf(undefined, 0.5));
   try {
     const data = encodeStill(await r.frame(tt), "jpeg"), clips = await r.clipsAt(tt, region);
-    writeOut(p, out, data);
+    await writeOut(p, out, data);
     return { revision: tl.revision, t: tt, region, image: out, clips };
   } finally { await r.close(); }
 }
@@ -375,7 +375,7 @@ export async function frame(project: string | undefined, t: number | string, o: 
   const tt = M.parseTime(t);
   const out = outPath(openProject(project), o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out) });
-  writeOut(openProject(project), out, png);
+  await writeOut(openProject(project), out, png);
   return { image: out, t: tt, bytes: png.length };
 }
 
@@ -439,7 +439,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   const draw = drawable(p, tl), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
   const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
-  writeOut(p, out, png);
+  await writeOut(p, out, png);
   return { image: out, duration: T, ...plan };
 }
 
@@ -459,7 +459,7 @@ export async function audioCheck(project: string | undefined, o: { source?: stri
       source: o.source ? presolve(o.source) : undefined, spectrogram: o.spectrogram, width: o.width, minSilence: o.minSilence, signal: o.signal,
       start: o.start !== undefined ? M.parseTime(o.start) : undefined, end: o.end !== undefined ? M.parseTime(o.end) : undefined });
     const out = o.out ? given(o.out) : p ? join(p.root, `previews/audio-${Date.now()}.png`) : presolve(`${o.source}.audio.png`);
-    writeOut(p, out, res.image);
+    await writeOut(p, out, res.image, o.signal);
     const { image, ...rest } = res;
     return { image: out, ...rest };
   } finally { release(); }
@@ -480,11 +480,12 @@ export async function motion(project: string | undefined, o: { start?: number | 
     : transitionWindows(at, o.pad ?? 0.15);
   const r = await motionStrips(at, windows, { frames: o.frames, tileWidth: o.tileWidth });
   const base = outPath(p, o.out, `previews/motion-${Date.now()}.jpg`);
-  const images = r.images.map((buf, i) => {
+  const images: string[] = [];
+  for (const [i, buf] of r.images.entries()) {
     const f = i ? base.replace(/(\.[^.]+)?$/, `-${i + 1}$1`) : base;
-    writeOut(p, f, buf);
-    return f;
-  });
+    await writeOut(p, f, buf);
+    images.push(f);
+  }
   return { images, strips: r.strips };
 }
 
@@ -522,7 +523,7 @@ export async function suggestLayout(project: string | undefined, o: { ids?: stri
     for (const c of res.clips.filter((x) => x.status === "move")) {
       o.signal?.throwIfAborted();
       const t = +((c.t + c.end) / 2).toFixed(3), out = join(dir, `layout-${c.id}-${t.toFixed(2)}s.jpg`);
-      writeOut(p, out, await beforeAfter(drawable(p, tl), drawable(p, next), t, Math.min(0.5, 540 / tl.settings.width)));
+      await writeOut(p, out, await beforeAfter(drawable(p, tl), drawable(p, next), t, Math.min(0.5, 540 / tl.settings.width)), o.signal);
       previews.push({ id: c.id, t, image: out });
     }
   }
@@ -541,7 +542,7 @@ export async function packageProject(project: string | undefined, o: { out: stri
 }
 
 /** Hand the edit to a human editor: FCPXML (Final Cut Pro) or OpenTimelineIO (DaVinci Resolve, Premiere, Avid...). */
-export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string } = {}) {
+export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string; signal?: AbortSignal } = {}) {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
@@ -552,12 +553,12 @@ export async function exportTimeline(project: string | undefined, o: { format?: 
   const out = o.out ? given(o.out) : p.defaultOutput(FMT.INTERCHANGE_FORMATS[format].ext);
   try {
     const { exportTimeline: ex } = await import("./export.ts");
-    return ex(p.absolutized(M.resolve(tl)), format, out, p.root);
+    return await ex(p.absolutized(M.resolve(tl)), format, out, p.root, o.signal);
   } finally { if (!o.out) p.releaseOutput(out); }
 }
 
 /** Write the captions clips (timeline times, the pages the renderer shows) as .srt or .vtt. ids limits it to some clips. */
-export function exportCaptions(project: string | undefined, o: { out?: string; format?: string; ids?: string[] } = {}) {
+export async function exportCaptions(project: string | undefined, o: { out?: string; format?: string; ids?: string[]; signal?: AbortSignal } = {}) {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
@@ -570,7 +571,7 @@ export function exportCaptions(project: string | undefined, o: { out?: string; f
   const out = o.out ? presolve(o.out) : p.defaultOutput(FMT.SUB_FORMATS[format].ext);
   try {
     refuseSource(p.root, tl, out);
-    writeFile(out, SUB.formatCues(cues, format), p.root);
+    await writeFileWhenFree(out, SUB.formatCues(cues, format), p.root, o.signal);
   } finally { if (!o.out) p.releaseOutput(out); }
   return { output: out, format, cues: cues.length, duration: +cues[cues.length - 1].end.toFixed(3), clips: [...new Set(cues.map((q) => q.clip))] };
 }
@@ -595,7 +596,7 @@ async function renderStill(project: string | undefined, out: string, o: { start?
   const alpha = o.alpha ?? transparent;
   const img = await renderFrame(flattenIfOpaque(at, alpha), t, scale, ext === ".png" ? "png" : quality === "high" ? "webp_lossless" : "webp");
   o.signal?.throwIfAborted();
-  writeOut(p, out, img.data);
+  await writeOut(p, out, img.data, o.signal);
   const warnings = [...(alpha && !transparent ? [ALPHA_ON_OPAQUE] : []), ...M.colourWarnings(tl)];
   return { output: out, t, width: img.width, height: img.height, alpha, bytes: img.data.length, ...(warnings.length ? { warnings } : {}) };
 }
@@ -613,8 +614,8 @@ export async function render(project: string | undefined, o: {
   if (o.quality !== undefined && !own(FMT.QUALITY, o.quality))
     throw new M.EditError(`unknown quality '${o.quality}'`, "bad_value", `quality is one of ${FMT.QUALITIES.join(", ")}`);
   const ext = o.out ? extname(o.out).toLowerCase() : "";
-  if (FMT.formatOfExt(FMT.INTERCHANGE_FORMATS, ext)) return exportTimeline(project, { out: o.out });
-  if (FMT.formatOfExt(FMT.SUB_FORMATS, ext)) return exportCaptions(project, { out: o.out });
+  if (FMT.formatOfExt(FMT.INTERCHANGE_FORMATS, ext)) return exportTimeline(project, { out: o.out, signal: o.signal });
+  if (FMT.formatOfExt(FMT.SUB_FORMATS, ext)) return exportCaptions(project, { out: o.out, signal: o.signal });
   if (o.out && FMT.STILL_FORMATS.includes(ext)) return renderStill(project, given(o.out), o);
   const p = openProject(project);
   CACHE.sweepStale(p);
@@ -678,7 +679,7 @@ export async function render(project: string | undefined, o: {
           : await contactSheet(draw, plan.times, 4, 300);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
-        writeFile(sp, png, p.root); // capped below together with the output, so neither evicts the other
+        await writeFileWhenFree(sp, png, p.root, o.signal); // capped below together with the output, so neither evicts the other
         res.contact_sheet = sp;
         res.tiles = plan.tiles;
         res.uncovered = plan.uncovered;
@@ -761,7 +762,7 @@ export const feedback = {
   summary: (sinceDays?: number, limit?: number, signal?: AbortSignal) => FB.summary({ sinceDays, limit, signal }),
   report: async (out?: string, sinceDays?: number, signal?: AbortSignal) => {
     const md = FB.summaryMarkdown(await FB.summary({ sinceDays, signal }));
-    if (out) { writeFile(presolve(out), md); return { report: presolve(out) }; }
+    if (out) { await writeFileWhenFree(presolve(out), md, undefined, signal); return { report: presolve(out) }; }
     return { markdown: md };
   },
   resolve: (id: string, status?: "resolved" | "wontfix" | "open", note?: string, signal?: AbortSignal) => FB.resolveNote(id, status, note, signal),
@@ -829,11 +830,11 @@ export const cache = {
   info: (project?: string) => { const p = openProject(project); return CACHE.cacheInfo(p, () => PREP.referencedFiles(p)); },
   /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default), or what every project
    *  shares in the user cache: proxies, or shared (the HDR LUTs and the analyses made with no project open: it touches nothing else, so no scratch is swept either). */
-  prune: (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean } = {}) => {
+  prune: async (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean; signal?: AbortSignal } = {}) => {
     const p = openProject(project), area = o.area as (typeof CACHE.PRUNE_AREAS)[number] | undefined;
     const referenced = () => PREP.referencedFiles(p);
-    if (o.dryRun || area === "shared") return CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: o.dryRun });
+    if (o.dryRun || area === "shared") return CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, dryRun: o.dryRun, signal: o.signal });
     const swept = CACHE.sweepStale(p); // what a process that is gone left in .agentcut/tmp and the cache dir
-    return { ...CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area }), swept };
+    return { ...(await CACHE.prune(p, referenced, { maxMb: o.maxMb, olderThan: o.olderThan, area, signal: o.signal })), swept };
   },
 };

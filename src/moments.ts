@@ -23,7 +23,7 @@ import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, typ
 import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
 import type { Project } from "./project.ts";
-import { ensureDir, writeFile } from "./safe-write.ts";
+import { ensureDir, writeFileWhenFree } from "./safe-write.ts";
 import * as V from "./vision.ts";
 
 /** the long side of the analysed picture, px (grey) */
@@ -188,9 +188,9 @@ async function build(abs: string, a: Asset, signal?: AbortSignal, onFrac?: (f: n
     samples: r.samples, audio: r.audio, sound: r.audio ? soundOf(r.audio, dur) : null, cuts: r.cuts, pieces: piecesOf(dur, r.samples, r.cuts, r.audio, a.kind === "image"), faces: null };
 }
 
-function saveCatalog(p: Project, abs: string, cat: Catalog) {
+async function saveCatalog(p: Project, abs: string, cat: Catalog, signal?: AbortSignal) {
   ensureDir(p.root, V.cacheDir(p.root));
-  writeFile(catalogFile(p.root, abs), JSON.stringify(cat), p.root);
+  await writeFileWhenFree(catalogFile(p.root, abs), JSON.stringify(cat), p.root, signal);
 }
 
 /** The words of the whole file: the saved ones (currentWords; kept: true), else transcribed now and saved with the engine and model that made them. */
@@ -201,7 +201,7 @@ export async function wordsFor(p: Project, abs: string, signal?: AbortSignal) {
   const out = { language: r.language, words: r.words, ...identity };
   if (!identity) return { ...out, kept: false };
   ensureDir(p.root, V.cacheDir(p.root));
-  writeFile(file, JSON.stringify(out), p.root);
+  await writeFileWhenFree(file, JSON.stringify(out), p.root, signal);
   return { ...out, kept: false };
 }
 
@@ -254,7 +254,7 @@ export async function indexMoments(p: Project, o: { assets?: string[]; words?: b
     let cat = readCatalog(p.root, abs);
     if (cat) out.already.push(id);
     else {
-      try { cat = await build(abs, a, o.signal, tick); saveCatalog(p, abs, cat); out.indexed.push(id); }
+      try { cat = await build(abs, a, o.signal, tick); await saveCatalog(p, abs, cat, o.signal); out.indexed.push(id); }
       catch (e) { if (o.signal?.aborted || !(e instanceof EditError)) throw e; out.failed.push({ asset: id, error: e.message }); }
     }
     done++; tick();
@@ -263,7 +263,7 @@ export async function indexMoments(p: Project, o: { assets?: string[]; words?: b
         const d = subjectOf(p, abs, a);
         if (V.isReady(d)) out.subjects.kept.push(id);
         else if (!out.subjects.skipped && (await soft(out.subjects.failed, id, () => V.compute(d, undefined, o.signal)))) out.subjects.analysed.push(id);
-        if (V.isReady(d) && !cat.faces) { cat = withFaces(cat, V.readResult(d).samples); saveCatalog(p, abs, cat); }
+        if (V.isReady(d) && !cat.faces) { cat = withFaces(cat, V.readResult(d).samples); await saveCatalog(p, abs, cat, o.signal); }
         const last = out.subjects.failed.at(-1) as Dict | undefined; // the helper cannot run here at all: the other files are not tried
         if (last?.asset === id && ["unsafe_helper_dir", "missing_dependency", "model_not_cached", "reaper_lost"].includes(String(last.code))) out.subjects.skipped = String(last.error);
       }

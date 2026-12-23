@@ -8,7 +8,7 @@ import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
-import { commit, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
+import { commitWhenFree, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
 import type { Project } from "./project.ts";
 import { has, run } from "./proc.ts";
 import { httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
@@ -342,7 +342,7 @@ export async function tts(text: string | undefined, outPath: string, voice?: str
     createFile(list, wavs.map((w) => `file '${w.replace(/'/g, "'\\''")}'\n`).join(""));
     const j = await run("ffmpeg", ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-ar", "48000", "-ac", "2", part], { signal });
     if (j.status !== 0) throw new EditError(`tts join failed: ${j.stderr.slice(0, 300)}`, "tts_failed");
-    commit(part, outPath);
+    await commitWhenFree(part, outPath, signal);
   } finally { await removeTemp(tmp); await removeTemp(part); }
   return { path: outPath, duration: (await probe(outPath)).duration, voice: voice ?? null, provider, sentences };
 }
