@@ -90,7 +90,8 @@ export function Out() {
             {!playable && <div className="mut">{t("hevcPlaybackUnsupported")}</div>}
             <Dialog id="render-player" isOpen={viewing} width={640} onOpenChange={(open) => { if (!open) setViewing(false); }}>
               <DialogHeader title={name} onOpenChange={(open) => { if (!open) setViewing(false); }} />
-              {viewing && <video id="render-video" src={mp4} controls playsInline preload="metadata" aria-label={name} />}
+              {/* the render's own shape, so the dialog is its full size before the metadata arrives and Close does not move from under the pointer */}
+              {viewing && <video id="render-video" src={mp4} controls playsInline preload="metadata" aria-label={name} style={{ aspectRatio: r.width + " / " + r.height }} />}
             </Dialog>
           </> : <a href={o.url} target="_blank" rel="noreferrer">{ico(ExternalLink)} {t("output", name)}</a>}
           <div className="mut">{[r.duration !== undefined && r.duration + " s", r.width && r.width + "x" + r.height, r.loudness && r.loudness.integrated_lufs + " LUFS"].filter(Boolean).join(", ")

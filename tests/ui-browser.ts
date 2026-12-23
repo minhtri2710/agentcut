@@ -792,6 +792,31 @@ try {
   await viewport(1440);
   await press("Escape", "Escape", 27);
   check("  Escape closes the player and unloads the video", await untilPage("draft player closed", `!$("render-player").open && !$("render-video")`), await js(`[$("render-player").open, !!$("render-video")]`));
+  { // the player has its full size before the video's metadata: its bytes are held (the DevTools Fetch domain) while the dialog is measured
+    const held: string[] = [];
+    const listen = (m: MessageEvent) => { const msg = JSON.parse(String(m.data)); if (msg.sessionId === sessionId && msg.method === "Fetch.requestPaused") held.push(msg.params.requestId); };
+    ws!.addEventListener("message", listen);
+    const boxes = () => js(`[].map.call([$("render-video"), document.querySelector('#render-player button[aria-label="Close"]')], function (n) { var r = n.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round); })`);
+    let before: unknown, after: unknown, waiting = false;
+    try {
+      await page("Network.enable");
+      await page("Network.setCacheDisabled", { cacheDisabled: true });
+      await page("Fetch.enable", { patterns: [{ urlPattern: "*/files/renders/*" }] });
+      await click("#view-output");
+      waiting = await until(() => held.length > 0, 8000)
+        && await untilPage("player settled, no metadata", `$("render-player").open && !!$("render-video") && $("render-video").readyState === 0 && !$("render-player").getAnimations().length`);
+      if (waiting) before = await boxes();
+      await page("Fetch.disable");
+      if (await untilPage("held metadata", `$("render-video").readyState >= 1`)) after = await boxes();
+    } finally {
+      await page("Fetch.disable").catch(() => {});
+      await page("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+      ws!.removeEventListener("message", listen);
+    }
+    check("  the video's metadata arriving moves neither the video nor the Close button", waiting && !!after && JSON.stringify(before) === JSON.stringify(after), { waiting, before, after });
+    await press("Escape", "Escape", 27);
+    await untilPage("player closed after the held metadata", `!$("render-player").open && !$("render-video")`);
+  }
   await click("#view-output");
   await untilPage("draft player again", `$("render-player").open && !!$("render-video")`);
   const closeBtn = `#render-player button[aria-label="Close"]`;
