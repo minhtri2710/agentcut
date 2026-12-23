@@ -281,7 +281,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal }));
       if (path === "/api/undo") return json(res, 200, { ok: true, ...(await api.undo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) }); // steps: the history panel undoes back to an entry
       if (path === "/api/redo") return json(res, 200, { ok: true, ...(await api.redo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) });
-      if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame)) });
+      if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame, gone.signal)) });
       if (path === "/api/chat/proposal") return proposal(body, res, gone.signal); // answered later: settle
       if (path === "/api/chat/audition") return json(res, 200, { ok: true, ...audition(body) });
       if (path === "/api/chat/approve") return json(res, 200, { ok: true, ...(await answer(body.id, true, body.alt)) });
@@ -617,8 +617,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   /** one message to the chat agent: its events go to every page as "chat"; the conversation goes on from the session it reports.
    *  review: the mode the sending page shows; a page that missed a change (another tab, a dropped stream) is refused, so no run starts in a mode the person did not see.
    *  scope: what this run's edits may change (changes.ts), enforced by its MCP server and on each proposal. frame: the picture the person points at, sent only with
-   *  consent: true (else bad_request, nothing sent); it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/. */
-  async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown) {
+   *  consent: true (else bad_request, nothing sent); gone: the page or the editor went away, so no picture is kept and no run starts; it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/. */
+  async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown, gone?: AbortSignal) {
     if (typeof message !== "string" || !message.trim() || message.length > 20_000) throw new EditError("a chat message is text of 1 to 20000 characters", "bad_request");
     if (!isChatCli(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
     if (typeof review !== "boolean") throw new EditError("a chat message names the review mode the page shows (review: true|false)", "bad_request");
@@ -631,7 +631,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       try {
         const out = join(root, "previews", "chat", chatFrameName(want.revision, want.t, randomBytes(3).toString("hex")));
         ensureDir(root, join(root, "previews", "chat"));
-        const n = await api.frameNote(root, want.revision, want.t, want.region, out);
+        const n = await api.frameNote(root, want.revision, want.t, want.region, out, gone);
         frame = { ...n, image: out, url: fileUrl(out) };
       } finally { starting = false; }
       if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");

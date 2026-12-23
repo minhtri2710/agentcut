@@ -373,19 +373,21 @@ export async function frameImage(project: string | undefined, t: number | string
   return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
 }
 
-/** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG), and the clips drawn in region
+/** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG; not when `signal` has aborted), and the clips drawn in region
  *  [x, y, w, h] (0..1 of the frame) with their clip time and source time. A revision that is not the project's now is a conflict: the person saw another state. */
-export async function frameNote(project: string | undefined, revision: number, t: number, region: [number, number, number, number], out: string) {
+export async function frameNote(project: string | undefined, revision: number, t: number, region: [number, number, number, number], out: string, signal?: AbortSignal) {
   const p = openProject(project), tl = p.load();
   p.checkRevision(revision, tl.revision);
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
-  const { Renderer, encodeStill } = await renderMod(), r = new Renderer(await ready(p, tl), scaleOf(undefined, 0.5));
-  try {
-    const data = encodeStill(await r.frame(tt), "jpeg"), clips = await r.clipsAt(tt, region);
-    await writeOut(p, out, data);
-    return { revision: tl.revision, t: tt, region, image: out, clips };
-  } finally { await r.close(); }
+  const { Renderer, encodeStill } = await renderMod(), r = new Renderer(await ready(p, tl, signal), scaleOf(undefined, 0.5));
+  let data: Buffer, clips;
+  try { data = encodeStill(await r.frame(tt), "jpeg"); clips = await r.clipsAt(tt, region); }
+  finally { await r.close(); }
+  // written last: nothing is awaited after the write, so a caller that goes away leaves no picture behind
+  await turn(signal);
+  await writeOut(p, out, data, signal);
+  return { revision: tl.revision, t: tt, region, image: out, clips };
 }
 
 /** load what a render needs before the first one is asked for (the UI's quick Play) */
