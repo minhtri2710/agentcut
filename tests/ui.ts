@@ -2009,6 +2009,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
   } finally {
     rmSync(holdAll, { force: true }); rmSync(holdChat, { force: true });
     for (const s of [db.server, plain.server]) { s.closeAllConnections?.(); await new Promise((ok) => s.close(ok)); }
+    process.env.PATH = was;
   }
 }
 
