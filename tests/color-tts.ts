@@ -253,11 +253,11 @@ if (process.env.AGENTCUT_SAPI_OUT) fs.copyFileSync(${at("ok.wav")}, process.env.
     try {
       Object.defineProperty(process, "platform", { value: "win32" });
       process.env.PATH = fakeDir;
-      let listed = AN.ttsVoices();
+      let listed = await AN.ttsVoices();
       check("sapi: without powershell, the system provider and voices are unavailable",
         listed.providers.find((p) => p.name === "system")?.available === false && !listed.voices.some((v) => v.provider === "system"));
       writeFake(join(fakeDir, "powershell.exe"), logic);
-      listed = AN.ttsVoices();
+      listed = await AN.ttsVoices();
       check("sapi: with powershell, the system provider and default voice are available",
         listed.providers.find((p) => p.name === "system")?.available === true && listed.voices.some((v) => v.provider === "system" && v.name === "default"));
     } finally { Object.defineProperty(process, "platform", platform); process.env.PATH = pathWas; }
@@ -323,7 +323,7 @@ try {
   check("POST /v1/audio/speech with bearer key + json", req.method === "POST" && req.url === "/v1/audio/speech" && req.auth === `Bearer ${KEY}` && req.type === "application/json", req);
   check("request body", JSON.stringify(req.body) === JSON.stringify({ model: "tts-test", input: "Xin chào", voice: "shimmer", response_format: "wav", speed: 1 }), req.body);
   check("reply converted to 48 kHz stereo", r.provider === "openai" && Math.abs(r.duration - 0.7) < 0.05 && /48000/.test(probeValue(out, "stream=sample_rate,channels")), r);
-  const lv = api.voices();
+  const lv = await api.voices();
   check("voices lists openai as available with key status only", lv.providers.find((p: any) => p.name === "openai")?.available === true && lv.voices.some((v: any) => v.name === "openai:nova") && !JSON.stringify(lv).includes(KEY));
   await applyLatest(P, [{ op: "add_voiceover", text: "hello", voice: "openai:alloy" }]);
   check("add_voiceover goes through the http provider", (await api.info(P, "json")).timeline.tracks.find((t: any) => t.id === "voice").clips.length === 1);
@@ -384,8 +384,8 @@ if (after("--output_file")) fs.copyFileSync(${at("reply.wav")}, after("--output_
   check("piper via env default: model, length_scale, text on stdin", pr.provider === "piper" && args.includes(`--model ${join(tmp, "vi.onnx")}`) && args.includes("--length_scale 0.500") && readFileSync(join(tmp, "piper.stdin"), "utf8") === "Chào bạn", args);
   const piperCalls = () => readFileSync(join(tmp, "piper.calls"), "utf8").trim().split("\n");
   check("piper is found on PATH without being started: the one tts call is the only invocation", JSON.stringify(piperCalls()) === JSON.stringify(["--model"]), piperCalls());
-  check("voices lists piper with its model language", api.voices("vi").voices.some((v: any) => v.provider === "piper" && v.lang === "vi_VN"));
-  check("provider detection (voices) starts no piper", JSON.stringify(piperCalls()) === JSON.stringify(["--model"]) && api.voices().providers.find((p: any) => p.name === "piper")?.available === true, piperCalls());
+  check("voices lists piper with its model language", (await api.voices("vi")).voices.some((v: any) => v.provider === "piper" && v.lang === "vi_VN"));
+  check("provider detection (voices) starts no piper", JSON.stringify(piperCalls()) === JSON.stringify(["--model"]) && (await api.voices()).providers.find((p: any) => p.name === "piper")?.available === true, piperCalls());
 
   { // per-sentence synthesis: a fake piper that records each call and speaks 0.5 s per word without any pause (a sentence with a comma has a clause pause and a silent tail)
     const binS = join(tmp, "bin-sentences"), T = JSON.stringify(tmp + "/");

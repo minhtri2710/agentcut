@@ -403,7 +403,7 @@ const cache = join(P, ".agentcut", "cache");
 const matte = readdirSync(cache).find((f) => f.startsWith("matte-"))!;
 // an orphan analysis (no clip needs it) and an old preview
 writeFileSync(join(cache, "subject-0123456789abcdef0123.json"), JSON.stringify({ samples: [] }).padEnd(4096));
-const info0: any = api.cache.info(P);
+const info0: any = await api.cache.info(P);
 check("cache info: sizes per area, the matte referenced, the orphan not", info0.cache.files === 2 && info0.cache.referenced.files === 1 && info0.previews.files >= 1, info0);
 const pr1: any = await api.cache.prune(P);
 check("prune (default): removes only unreferenced cache files", pr1.removed.files >= 2 && existsSync(join(cache, matte)) && !existsSync(join(cache, "subject-0123456789abcdef0123.json")) && pr1.removed_referenced === 0, pr1);
@@ -1983,9 +1983,9 @@ console.log("sweep of a dead process's leftovers");
     join(cacheD, "sub", `deep.part-${dead}-1.mov`), // the cache dir is flat: only its direct children are swept
     join(P6, "previews", `p.part-${dead}-1.bin`), join(P6, "renders", `r.part-${dead}-1.mp4`), join(P6, "media", `media.part-${dead}-1.mp4`)];
   const plant = (fs: string[]) => { for (const f of fs) { mkdirSync(join(f, ".."), { recursive: true }); if (/(render|upload)-\d+-abc123$|other$|abc12$/.test(f)) { mkdirSync(f, { recursive: true }); writeFileSync(join(f, "seg000.mkv"), "x".repeat(2000)); } else writeFileSync(f, "x"); } };
-  const info0: any = api.cache.info(P6);
+  const info0: any = await api.cache.info(P6);
   plant([join(tmpD, `render-${me}-abc123`), join(tmpD, "other")]);
-  const info1: any = api.cache.info(P6);
+  const info1: any = await api.cache.info(P6);
   check("cache info counts .agentcut/tmp (its files, apart from total)", info1.tmp.dir === tmpD && info1.tmp.files === info0.tmp.files + 2 && info1.total.files === info0.total.files && info1.total.mb === info0.total.mb, { info0: info0.tmp, info1: info1.tmp });
   plant([...gone, ...kept]);
   symlinkSync(join(outside, "d"), join(tmpD, `render-${dead}-lnk123`)); // a symlink with a dead pid in its name: never followed, never removed
@@ -2038,7 +2038,7 @@ console.log("cache containment (symlinks)");
   plant();
   symlinkSync(outside, join(prev, "linkdir"));
   symlinkSync(sentinels[0], join(prev, "linkfile.bin"));
-  const info: any = api.cache.info(P);
+  const info: any = await api.cache.info(P);
   check("symlinked file and dir are not counted", info.previews.files === readdirSync(prev, { withFileTypes: true }).filter((d) => d.isFile()).length, info.previews);
   process.env.AGENTCUT_PREVIEWS_MAX_MB = "0.3";
   for (let i = 0; i < 4; i++) { const f = join(prev, `contained-${i}.bin`); writeFileSync(f, Buffer.alloc(100_000)); utimesSync(f, week + i, week + i); }
@@ -2058,7 +2058,7 @@ console.log("cache containment (symlinks)");
   const lf: any = await api.frame(P, 1, { scale: 0.5 }).catch((e) => e);
   delete process.env.AGENTCUT_PREVIEWS_MAX_MB;
   check("preview write succeeds next to symlink loops", !!lf.image && existsSync(lf.image), lf?.code ?? lf);
-  check("cache info/prune do not throw on symlink loops", (await errCode(async () => { api.cache.info(P); await api.cache.prune(P); })) === undefined);
+  check("cache info/prune do not throw on symlink loops", (await errCode(async () => { await api.cache.info(P); await api.cache.prune(P); })) === undefined);
   for (const n of ["loop", "loopa", "loopb"]) rmSync(join(prev, n), { force: true });
 
   // an area that is itself a symlink to somewhere outside: fail closed.

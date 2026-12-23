@@ -2,6 +2,7 @@
 // track_to (an overlay/text follows a tracked box or the subject), and separate_audio (cached voice/music stems). The heavy lifting runs in vision.ts (uv + Python), and
 // never inside apply_ops: an op whose analysis is not cached records its request in clip.pending (remove_background and
 // separate_audio just set their field), and `prepare` (prepare.ts) computes the missing assets and re-runs the pending ops.
+import { eachHashed } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, type Timeline, type VideoFacts } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
@@ -299,14 +300,14 @@ export function matteFor(root: string | undefined, tl: Timeline, c: Clip, path: 
 
 /** Matte jobs of every enabled remove_background clip (compounds included) of an absolutized timeline. */
 export function mattesFor(tl: Timeline, root: string) {
-  return [...allClips(tl.tracks)].filter((c) => c.remove_background && c.enabled !== false && (c.type === "video" || c.type === "image"))
-    .map((c) => ({ clip: c, job: matteFor(root, tl, c, tl.assets[c.asset].path) }));
+  return eachHashed([...allClips(tl.tracks)].filter((c) => c.remove_background && c.enabled !== false && (c.type === "video" || c.type === "image")),
+    (c) => ({ clip: c, job: matteFor(root, tl, c, tl.assets[c.asset].path) }));
 }
 
 /** Stem jobs of every enabled clip with a stem whose sound is heard (compounds included) of an absolutized timeline. */
 export function stemsFor(tl: Timeline, root: string) {
-  return [...allClips(tl.tracks)].filter((c) => c.stem && c.enabled !== false && hasSound(c, tl.assets))
-    .map((c) => ({ clip: c, job: V.stemsJob(tl.assets[c.asset].path, { duration: tl.assets[c.asset].duration, root }) }));
+  return eachHashed([...allClips(tl.tracks)].filter((c) => c.stem && c.enabled !== false && hasSound(c, tl.assets)),
+    (c) => ({ clip: c, job: V.stemsJob(tl.assets[c.asset].path, { duration: tl.assets[c.asset].duration, root }) }));
 }
 
 /** Sound prep on an absolutized copy: point every clip with a stem at its stem file (`_stem`, never saved; any other `_stem` is dropped). Returns the ids still missing one

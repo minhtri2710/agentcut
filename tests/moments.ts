@@ -77,7 +77,7 @@ const cache = join(P, ".agentcut", "cache"), catB = catalogName(join(M, "b.mp4")
 check("each catalog sits in the project cache under its file's version", existsSync(join(cache, catB)));
 ff("-f", "lavfi", "-i", `testsrc2=${S}:duration=3`, "-pix_fmt", "yuv420p", join(M, "b.mp4")); // replaced in place
 check("a source replaced in place is not served from the old catalog: it is unindexed until indexed again", api.moments.find(P, {}).unindexed.includes("b") && catalogName(join(M, "b.mp4")) !== catB);
-const info = api.cache.info(P);
+const info = await api.cache.info(P);
 check("  the old catalog is stale (a cleanup takes it first), the current ones are not", info.cache.kinds.moments?.stale === 1, info.cache.kinds);
 const r3 = await api.moments.index(P);
 check("  index measures only the changed file again", JSON.stringify(r3.indexed) === '["b"]' && r3.already.length === 3, r3);

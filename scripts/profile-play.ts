@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as api from "../src/api.ts";
+import { withHashes } from "../src/file-hash.ts";
 import { buildAudio, PREVIEW_MIX } from "../src/audio.ts";
 import { FrameSource } from "../src/media.ts";
 import { resolve as resolveTl, totalDuration } from "../src/model.ts";
@@ -57,7 +58,7 @@ try {
   const t0 = performance.now();
   for (let a = start, len = PREVIEW_MIX.first; a < end - 1e-9; len = Math.min(len * 2, PREVIEW_MIX.longest)) {
     const b = Math.min(end, a + len), t = performance.now();
-    await buildAudio(api.drawable(new Project(dir), structuredClone(tl)), join(scratch, "piece.wav"), a, b, undefined, PREVIEW_MIX.bounds);
+    await buildAudio(await withHashes(() => api.drawable(new Project(dir), structuredClone(tl))), join(scratch, "piece.wav"), a, b, undefined, PREVIEW_MIX.bounds);
     pieces.push(Math.round(performance.now() - t)); a = b;
   }
   const result = { project: dir, range: [start, end], fps, runs: rows, summary: { wallMs: stat(rows.map((r) => r.wallMs)), firstBytesMs: stat(rows.map((r) => r.firstBytesMs)),

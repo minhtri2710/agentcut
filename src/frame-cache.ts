@@ -1,5 +1,6 @@
 // Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale, light or exact),
 // evicts on a timeline change or a changed file (file-stamp.ts), caps active Renderers at 2, and closes idle ones after 30 s.
+import { NeedsHash, withHashes } from "./file-hash.ts";
 import { fileStamps, timelineStamps } from "./file-stamp.ts";
 import { frameStore, stillStore } from "./frame-store.ts";
 import { clearReadCost } from "./media.ts";
@@ -75,7 +76,8 @@ function frameCacheIdleClose(key: string, entry: FrameCacheEntry) {
 export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise<FrameResult> {
   o.signal?.throwIfAborted();
   const { p, tl, scale, light, guides, format, drawable, renderMod } = o;
-  const stamps = timelineStamps(p, tl), validFp = `${JSON.stringify(tl)}\n${stamps}`;
+  let stamps = timelineStamps(p, tl);
+  const validFp = `${JSON.stringify(tl)}\n${stamps}`;
   const key = `${p.root}|${scale}|${light ? "light" : "exact"}`;
   const candidate = frameCache.get(key);
   const known = candidate?.validFp === validFp ? candidate.T : undefined;
@@ -85,7 +87,15 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   const tt = frameTime(tl, o.t, "t", T);
   const { Renderer, encodeStill } = await renderMod();
   o.signal?.throwIfAborted();
-  const dt = drawable(p, tl);
+  // no await when its media is hashed already: the request queues in the order it came
+  let dt: M.Timeline;
+  try { dt = drawable(p, tl); }
+  catch (e) {
+    if (!(e instanceof NeedsHash)) throw e;
+    dt = await withHashes(() => drawable(p, tl), o.signal);
+    o.signal?.throwIfAborted();
+    stamps = timelineStamps(p, tl); // a file written while it was hashed is drawn by a new Renderer
+  }
   // the drawable timeline adds only prepared outputs (mattes, stems) to the files the saved one names: stamped here, the rest is `stamps`
   const fp = `${JSON.stringify(dt)}\n${stamps}\n${fileStamps(preparedFiles(dt))}`;
   let entry = frameCache.get(key);

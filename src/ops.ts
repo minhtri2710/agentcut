@@ -1,8 +1,8 @@
 // Edit operations. Every op is {"op": name, ...args}; batches are atomic (applied to a copy).
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
+import { hashFile, type HashScope, hashScope, NeedsHash } from "./file-hash.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
 import {
   allClips, ANIMATABLE, type Asset, CLIP_PREFIX, CLIP_TYPES, type Clip, DEFAULT_TRACKS, dropLengthRules, lengthRuled, placeRuled, retarget, SETTINGS_FIELDS, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, stretchedSounds, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
@@ -65,17 +65,10 @@ async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asse
     for (let i = 1; lexists(dst) && !copied(dst); i++) dst = join(p.root, "media", `${basename(src, extname(src))}-${i}${extname(src)}`);
     if (!copied(dst)) { copyFile(src, dst, p.root); p.stage(dst); }
     src = dst;
-    if (p.copies) p.copies.set(p.rel(dst), contentHash(dst)); // a batch bound to a review: the bytes it copied, not only what the probe says of them
+    if (p.copies) p.copies.set(p.rel(dst), (await hashFile(dst, p.signal, true)).sha); // a batch bound to a review: the bytes it copied, not only what the probe says of them
   }
   info.path = p.rel(src);
   return info;
-}
-
-/** sha256 of a file's bytes, read in 1 MB pieces */
-export function contentHash(path: string): string {
-  const h = createHash("sha256"), buf = Buffer.alloc(1 << 20), fd = openSync(path, "r");
-  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
-  return h.digest("hex");
 }
 
 /** The same file: one path, or one device and inode (a linked folder, a hard link, a case-insensitive volume). A file that cannot be read is compared by path alone. */
@@ -1090,31 +1083,39 @@ function keepPlaced(prior: Timeline, work: Timeline) {
     throw new EditError(`track '${id}' is locked`, "locked", `update_track id=${id} set={locked: false} first`);
 }
 
-function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promise<Dict>, [Timeline, Dict[]], Dict> {
+/** hashes: an op that needs a file not yet hashed waits for it here and runs again. A vision op, the only kind that asks, changes nothing before it
+ *  asks except to set the field it sets again. Without it (applyPendingOps) the NeedsHash goes to the caller. */
+function* opSteps(p: Project, tl: Timeline, ops: Dict[], hashes?: HashScope): Generator<Dict | Promise<any>, [Timeline, Dict[]], any> {
   const work = structuredClone(tl);
   const results: Dict[] = [];
   // an op whose analysis is not in the memo is skipped and the rest run on, so one round collects the misses of every op. After a skip the timeline is not
   // the batch's, so the first error ends the collection (it may come from the skip); the ops between can still ask for an analysis the batch would not reach
   // (an error the skipped op's result would cause), as an analysis before a validation error is computed too: nothing is saved either way
   const missing = new Map<string, AN.NeedsAnalysis["reqs"][number]>();
-  for (const [i, o] of ops.entries()) {
+  batch: for (const [i, o] of ops.entries()) {
     if (!o || typeof o !== "object" || !o.op) throw new EditError(`ops[${i}] must be an object with an 'op' field`, "bad_op", undefined, `ops[${i}]`);
     const name: string = o.op, def = own(OPS, name);
     if (!def) { const s = suggest(o.op, Object.keys(OPS)); throw new EditError(`ops[${i}]: unknown op '${o.op}'`, "unknown_op", `${s ? `did you mean '${s}'? ` : ""}ops: ${Object.keys(OPS).join(", ")}`, `ops[${i}]`); }
-    try {
-      const { op: _n, ...args } = o;
+    const { op: _n, ...args } = o;
+    // as the tracks were before the op's first try
+    let magnetic: Map<string, boolean> | undefined, prior: Timeline | null = null;
+    for (;;) try {
       refuseProtoKeys(args);
       if (!("..." in def.args)) refuseUnknown(Object.keys(args), argNames(name), name);
-      const magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])), prior = work.tracks.some((tr) => tr.locked === true) ? structuredClone(work) : null;
-      results.push({ op: name, ...yield def.fn(p, work, args) });
+      if (!magnetic) { magnetic = new Map(work.tracks.map((tr) => [tr.id, !!tr.magnetic])); prior = work.tracks.some((tr) => tr.locked === true) ? structuredClone(work) : null; }
+      const run = () => def.fn(p, work, args);
+      results.push({ op: name, ...yield hashes ? hashes.run(run) : run() });
       if (prior) {
         const was = new Set([...stretchedSounds(prior).keys()].map((a) => a.id)), stretch = new Set([...stretchedSounds(work).keys()].map((a) => a.id).filter((id) => was.has(id)));
         keepLocked(lockedClips(prior, false, undefined, stretch), lockedClips(work, true, magnetic, stretch));
         keepPlaced(prior, work);
       }
+      break;
     } catch (e: any) {
-      if (e instanceof AN.NeedsAnalysis) { for (const r of e.reqs) missing.set(AN.keyOf(r), r); continue; }
-      if (missing.size) break;
+      p?.signal?.throwIfAborted(); // a cancel that ended a read is the call's error, not this op's
+      if (e instanceof NeedsHash) { if (!hashes) throw e; yield hashes.add(e); continue; }
+      if (e instanceof AN.NeedsAnalysis) { for (const r of e.reqs) missing.set(AN.keyOf(r), r); break; }
+      if (missing.size) break batch;
       if (e instanceof EditError) { e.path = e.path ? `ops[${i}](${name})${e.path.startsWith(".") ? "" : " "}${e.path}` : `ops[${i}](${name})`; throw e; }
       if (e instanceof TypeError && /undefined|null/.test(e.message)) throw new EditError(`ops[${i}](${name}): missing or invalid argument`, "missing_arg", `${name} takes: ${Object.keys(def.args).join(", ")}`, `ops[${i}]`);
       throw e;
@@ -1126,10 +1127,10 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[]): Generator<Dict | Promi
 }
 
 export async function applyOps(p: Project, tl: Timeline, ops: Dict[]): Promise<[Timeline, Dict[]]> {
-  const steps = opSteps(p, tl, ops);
+  const steps = opSteps(p, tl, ops, hashScope(p?.signal));
   let step = steps.next();
   while (!step.done) {
-    let result: Dict;
+    let result: any;
     try { result = await step.value; }
     catch (e) { step = steps.throw(e); continue; }
     step = steps.next(result);

@@ -15,7 +15,9 @@ import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
 import * as M from "./model.ts";
 import * as SUB from "./subtitles.ts";
-import { applyOps, contentHash, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { applyOps, opsDoc as opsDocs, OPS } from "./ops.ts";
+import { changed, hashFile, withHashes } from "./file-hash.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
@@ -84,8 +86,13 @@ function seenVideo(tl: M.Timeline) {
   return out;
 }
 
-/** timeline ready to draw: absolute paths + prepared background mattes (EditError not_prepared if prepare is needed) */
+/** timeline ready to draw: absolute paths + prepared background mattes (EditError not_prepared if prepare is needed). Synchronous: the media of
+ *  a matte or stem must be hashed already, else NeedsHash (file-hash.ts), so call it through ready or withHashes. */
 export const drawable = (p: Project, tl: M.Timeline) => attachPrepared(p.absolutized(tl), p.root);
+/** drawable, its media hashed first */
+const ready = (p: Project, tl: M.Timeline, signal?: AbortSignal) => withHashes(() => drawable(p, tl), signal);
+/** ready, and its mattes and stems held until release is called */
+const readyHeld = (p: Project, tl: M.Timeline, signal?: AbortSignal) => withHashes(() => { const draw = drawable(p, tl); return { draw, release: holdPrepared(draw) }; }, signal);
 /** Hold the mattes and stems of a timeline ready to draw, so that no cache cleanup removes one a long job has yet to read; the function returned lets go of them (call it once).
  *  Called with no await after drawable or attachStems, which found the files there. */
 function holdPrepared(draw: M.Timeline) {
@@ -197,7 +204,7 @@ export async function stateFrame(project: string | undefined, tl: M.Timeline, t:
     if (!(T > 0)) return { error: "the timeline is empty" };
     const { renderFrame } = await renderMod();
     if (!(t >= 0 && t < T)) return { error: `no frame at ${t} s: this version runs 0-${+T.toFixed(3)} s` };
-    return { data: (await renderFrame(drawable(p, tl), t, scale, "jpeg")).data };
+    return { data: (await renderFrame(await ready(p, tl, signal), t, scale, "jpeg")).data };
   } catch (e: any) {
     if (signal?.aborted) throw e;
     return { error: e?.message ?? String(e) };
@@ -213,7 +220,7 @@ export async function stateRender(project: string | undefined, tl: M.Timeline, o
   p.requireValid(tl);
   await renderMod();
   const { renderVideo } = await import("./encode.ts");
-  const draw = drawable(p, tl), release = holdPrepared(draw);
+  const { draw, release } = await readyHeld(p, tl, o.signal);
   try {
     const res: M.Dict = await renderVideo(draw, p.root, o.out, { start: o.start, end: o.end, scale: 0.25, quality: "draft", workers: 1, preview: true, fontDirs: [join(p.root, "fonts")], progress: o.progress, signal: o.signal });
     const want = { duration: res.duration as number, width: res.width as number, height: res.height as number, fps: res.fps as number, has_audio: !!res.has_audio };
@@ -228,15 +235,26 @@ export async function stateRender(project: string | undefined, tl: M.Timeline, o
 /** A reviewed batch's media, bound by their bytes (into `into`, path -> sha256): the files of the assets it adds or points elsewhere, and of those its added or
  *  changed clips use. The person judged those pictures and sounds; a file changed in place keeps its probe (size, codec, length), so only its bytes tell.
  *  Only proposals and their approval hash (ui.ts review mode), never a plain apply. */
-function bindMedia(p: Project, before: M.Timeline, next: M.Timeline, into: Map<string, string>) {
+async function bindMedia(p: Project, before: M.Timeline, next: M.Timeline, into: Map<string, string>, signal?: AbortSignal) {
   const was = new Map([...M.allClips(before.tracks)].map((c) => [c.id, JSON.stringify(c)])), ids = new Set<string>();
   for (const c of M.allClips(next.tracks)) if (typeof c.asset === "string" && was.get(c.id) !== JSON.stringify(c)) ids.add(c.asset);
   for (const [k, a] of Object.entries(next.assets ?? {})) if (JSON.stringify(before.assets?.[k]) !== JSON.stringify(a)) ids.add(k);
+  const read: { path: string; stamp: string | null }[] = [];
   for (const k of ids) {
     const a = next.assets?.[k], key = a?.path && p.rel(p.abs(a.path));
     if (!key || into.has(key) || p.isStaged(p.abs(a.path!))) continue; // copies are hashed as they are made; speech the batch makes is bound by expect.speech
-    try { into.set(key, contentHash(p.abs(a.path!))); } catch (e: any) { into.set(key, `unreadable: ${e?.code ?? e?.message ?? e}`); }
+    const path = p.abs(a.path!);
+    try { // the bytes, not the memo: a stamp may not tell a rewrite, and this check is what the person's review rests on
+      const got = await hashFile(path, signal, true);
+      into.set(key, got.sha); read.push({ path, stamp: got.stamp });
+    } catch (e: any) {
+      signal?.throwIfAborted();
+      if (e instanceof M.EditError) throw e;
+      into.set(key, `unreadable: ${e?.code ?? e?.message ?? e}`);
+    }
   }
+  const late = read.find((x) => fileStamp(x.path) !== x.stamp); // rewritten while a later one was read
+  if (late) throw changed(late.path);
 }
 
 /** bind: a proposal, whose copies into media/ and media it uses are hashed for the expect (bindMedia) */
@@ -247,6 +265,7 @@ async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts,
   if (o.expect) p.stamp = o.expect.stamp;
   p.deferSpeech = !!o.dryRun;
   p.author = o.author;
+  p.signal = o.signal;
   if (o.expect || bind) p.copies = new Map();
   try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
 }
@@ -283,7 +302,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       if (added.length && !o.allowInvalid)
         throw new M.EditError(`batch rejected: it would add ${added.length} validation error(s); nothing was changed`, "validation_failed",
           added[0].hint ?? "fix the listed fields and resend the whole batch", undefined, { issues: added.slice(0, 15) });
-      if (p.copies) bindMedia(p, tl, next, p.copies);
+      if (p.copies) await bindMedia(p, tl, next, p.copies, o.signal);
       const copies = Object.fromEntries([...(p.copies ?? [])].sort(([a], [b]) => (a < b ? -1 : 1)));
       if (o.expect && ((digest(next) !== o.expect.digest && (o.dryRun || !o.expect.speech)) || JSON.stringify(copies) !== JSON.stringify(o.expect.copies)))
         throw new M.EditError("the batch no longer gives the result that was reviewed (a file it reads changed); nothing was changed", "conflict", "propose the batch again so the person reviews what it does now");
@@ -350,7 +369,7 @@ export async function frameImage(project: string | undefined, t: number | string
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
-  return { t: tt, revision: tl.revision, data: (await renderFrame(drawable(p, tl), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
+  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
 }
 
 /** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG), and the clips drawn in region
@@ -360,7 +379,7 @@ export async function frameNote(project: string | undefined, revision: number, t
   p.checkRevision(revision, tl.revision);
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
-  const { Renderer, encodeStill } = await renderMod(), r = new Renderer(drawable(p, tl), scaleOf(undefined, 0.5));
+  const { Renderer, encodeStill } = await renderMod(), r = new Renderer(await ready(p, tl), scaleOf(undefined, 0.5));
   try {
     const data = encodeStill(await r.frame(tt), "jpeg"), clips = await r.clipsAt(tt, region);
     await writeOut(p, out, data);
@@ -371,10 +390,10 @@ export async function frameNote(project: string | undefined, revision: number, t
 /** load what a render needs before the first one is asked for (the UI's quick Play) */
 export async function warmPlay() { await import("./encode.ts"); }
 
-export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean } = {}) {
+export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean; signal?: AbortSignal } = {}) {
   const tt = M.parseTime(t);
   const out = outPath(openProject(project), o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
-  const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out) });
+  const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out), signal: o.signal });
   await writeOut(openProject(project), out, png);
   return { image: out, t: tt, bytes: png.length };
 }
@@ -400,19 +419,20 @@ export async function scopes(project: string | undefined, t: number | string, o:
   const { renderFrame } = await renderMod();
   const out = outPath(p, o.out, `previews/scopes-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   refuseSource(p.root, tl, out);
-  const { data: png } = await renderFrame(drawable(p, tl), tt, scaleOf(o.scale, 0.5), "png");
+  const { data: png } = await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), "png");
   const res = { t: tt, ...(await frameScopes(png, out, p.root, o.signal)) };
   CACHE.capPreviews(p, out);
   return res;
 }
 
-export async function sheet(project: string | undefined, o: { times?: (number | string)[] | string; every?: number; count?: number; cols?: number; out?: string; tileWidth?: number; guides?: boolean } = {}) {
+export async function sheet(project: string | undefined, o: { times?: (number | string)[] | string; every?: number; count?: number; cols?: number; out?: string; tileWidth?: number; guides?: boolean; signal?: AbortSignal } = {}) {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
   const T = M.totalDuration(M.resolve(tl));
   if (!(T > 0)) throw M.emptyTimeline("a sheet has no frames to show");
-  M.refuseUnknown(Object.keys(o), ["times", "every", "count", "cols", "tileWidth", "guides", "out"], "sheet");
+  const { signal, ...args } = o;
+  M.refuseUnknown(Object.keys(args), ["times", "every", "count", "cols", "tileWidth", "guides", "out"], "sheet");
   if (o.guides !== undefined && typeof o.guides !== "boolean") throw new M.EditError("guides must be boolean", "bad_value");
   let ts: number[] | undefined;
   const millis = (t: number) => { const rounded = +t.toFixed(3); return rounded < T ? rounded : t; };
@@ -436,7 +456,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
     ts = Array.from({ length: n }, (_, i) => millis(T * (i + 0.5) / n));
   }
   const { contactSheet, planSheet } = await renderMod();
-  const draw = drawable(p, tl), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
+  const draw = await ready(p, tl, signal), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
   const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
   await writeOut(p, out, png);
@@ -453,7 +473,7 @@ export async function audioCheck(project: string | undefined, o: { source?: stri
   if (p && tl) p.requireValid(tl);
   await loadCanvas();
   const { inspectAudio } = await import("./inspect-audio.ts");
-  const sound = p && tl ? attachStems(p.absolutized(tl), p.root) : null, release = sound ? holdPrepared(sound) : () => {};
+  const { sound, release } = p && tl ? await withHashes(() => { const sound = attachStems(p.absolutized(tl), p.root); return { sound, release: holdPrepared(sound) }; }, o.signal) : { sound: null, release: () => {} };
   try {
     const res = await inspectAudio(sound, {
       source: o.source ? presolve(o.source) : undefined, spectrogram: o.spectrogram, width: o.width, minSilence: o.minSilence, signal: o.signal,
@@ -466,7 +486,7 @@ export async function audioCheck(project: string | undefined, o: { source?: stri
 }
 
 /** Dense frame strips: one row per transition (default) or per given window, so motion can be judged from stills. */
-export async function motion(project: string | undefined, o: { start?: number | string; end?: number | string; frames?: number; pad?: number; out?: string; tileWidth?: number } = {}) {
+export async function motion(project: string | undefined, o: { start?: number | string; end?: number | string; frames?: number; pad?: number; out?: string; tileWidth?: number; signal?: AbortSignal } = {}) {
   inRange("frames", o.frames, ...MOTION_FRAMES, { whole: true });
   inRange("pad", o.pad, 0);
   inRange("tile_width", o.tileWidth, ...TILE_WIDTH, { whole: true });
@@ -474,7 +494,7 @@ export async function motion(project: string | undefined, o: { start?: number | 
   const tl = p.load();
   p.requireValid(tl);
   const { motionStrips, transitionWindows } = await inspectMod();
-  const at = drawable(p, M.resolve(tl));
+  const at = await ready(p, M.resolve(tl), o.signal);
   const windows = o.start !== undefined || o.end !== undefined
     ? [{ label: "range", start: M.parseTime(o.start ?? 0), end: o.end !== undefined ? M.parseTime(o.end) : M.totalDuration(at) }]
     : transitionWindows(at, o.pad ?? 0.15);
@@ -501,7 +521,7 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   p.requireValid(tl);
   const { review: rv } = await inspectMod();
   const beats = typeof o.beats === "string" && o.beats !== "music" ? o.beats.split(",").map((x) => M.parseTime(x)) : o.beats as number[] | "music" | undefined;
-  return { revision: tl.revision, ...(await rv(drawable(p, M.resolve(tl)), p.root, { ...o, beats, issues })) }; // the revision of the timeline the findings were computed from
+  return { revision: tl.revision, ...(await rv(await ready(p, M.resolve(tl), o.signal), p.root, { ...o, beats, issues })) }; // the revision of the timeline the findings were computed from
 }
 
 /** Where each text and captions clip can sit (compose.ts): clear of the subject (cached subject analyses only; nothing runs), of the protected regions and
@@ -515,7 +535,7 @@ export async function suggestLayout(project: string | undefined, o: { ids?: stri
   await loadForText(tl);
   p.requireValid(tl);
   const { suggestLayout: plan, beforeAfter } = await composeMod();
-  const res = await plan(drawable(p, M.resolve(M.clone(tl))), p.root, { ids: o.ids, protect: o.protect, signal: o.signal });
+  const res = await plan(await ready(p, M.resolve(M.clone(tl)), o.signal), p.root, { ids: o.ids, protect: o.protect, signal: o.signal });
   const previews: { id: string; t: number; image: string }[] = [];
   if (o.preview && res.ops.length) {
     const next = (await rounds(p.root, res.ops, { dryRun: true, revision: tl.revision, signal: o.signal })).next;
@@ -523,7 +543,7 @@ export async function suggestLayout(project: string | undefined, o: { ids?: stri
     for (const c of res.clips.filter((x) => x.status === "move")) {
       o.signal?.throwIfAborted();
       const t = +((c.t + c.end) / 2).toFixed(3), out = join(dir, `layout-${c.id}-${t.toFixed(2)}s.jpg`);
-      await writeOut(p, out, await beforeAfter(drawable(p, tl), drawable(p, next), t, Math.min(0.5, 540 / tl.settings.width)), o.signal);
+      await writeOut(p, out, await beforeAfter(await ready(p, tl, o.signal), await ready(p, next, o.signal), t, Math.min(0.5, 540 / tl.settings.width)), o.signal);
       previews.push({ id: c.id, t, image: out });
     }
   }
@@ -589,7 +609,7 @@ async function renderStill(project: string | undefined, out: string, o: { start?
   const t = M.frameTime(tl, o.start ?? 0, "start");
   let scale = scaleOf(o.scale, 1), quality = o.quality ?? "standard";
   if (o.draft) { scale = Math.min(scale, 0.5); quality = "draft"; }
-  const at = drawable(p, tl);
+  const at = await ready(p, tl, o.signal);
   const { renderFrame } = await renderMod();
   const { ALPHA_ON_OPAQUE, isTransparent, flattenIfOpaque } = await import("./encode.ts");
   const transparent = isTransparent(tl);
@@ -636,8 +656,10 @@ export async function render(project: string | undefined, o: {
     const { contactSheet, draftSheet, planSheet } = await renderMod();
     const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
-    const draw = FMT.AUDIO_FORMATS[extname(out).toLowerCase()] ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl);
-    release = holdPrepared(draw); // until the contact sheet is drawn
+    const audio = !!FMT.AUDIO_FORMATS[extname(out).toLowerCase()];
+    const held = await withHashes(() => { const draw = audio ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl); return { draw, release: holdPrepared(draw) }; }, o.signal);
+    const draw = held.draw;
+    release = held.release; // until the contact sheet is drawn
     const res: M.Dict = await renderVideo(draw, p.root, out, {
       start, end: o.end !== undefined ? M.parseTime(o.end) : undefined, scale, quality, workers: o.workers,
       hwEncode: o.fast ?? !!o.draft, fontDirs: [join(p.root, "fonts")], progress: o.progress, codec: o.codec as any, alpha: o.alpha, signal: o.signal,
@@ -708,7 +730,7 @@ export const change = async (project: string | undefined, stack: "undo" | "redo"
 };
 export const probe = (path: string) => probeMedia(presolve(path));
 export const fonts = async (q = "", limit = 60) => { await loadCanvas(); return { fonts: listFonts(q, limit) }; };
-export const voices = (lang?: string) => { const r = AN.ttsVoices(); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
+export const voices = async (lang?: string, signal?: AbortSignal) => { const r = await AN.ttsVoices(signal); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
 
 export function capabilities() {
   const pick = (t: Record<string, { doc: string }>) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, v.doc]));
@@ -754,7 +776,7 @@ export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & 
   return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.cachedBeats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
-  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
+  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string, signal?: AbortSignal) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload, signal); } };
 
 export const feedback = {
   add: (a: M.Dict, signal?: AbortSignal) => FB.addNote(a as any, signal),
@@ -777,11 +799,12 @@ export const prepare = (project?: string, o: { progress?: (done: number, total: 
   CACHE.sweepStale(p);
   return PREP.prepare(p, o).then(({ dropped, ...r }) => ({ ...r, ...historyDropped(dropped) }));
 };
-export const prepareStatus = (project?: string) => PREP.prepareStatus(openProject(project));
+export const prepareStatus = async (project?: string, signal?: AbortSignal) => PREP.prepareStatus(openProject(project), signal);
 /** What an import of many files would do: every file under `paths` (files and folders). Writes nothing. */
-export async function importPlan(project: string | undefined, o: { paths: string[] }) {
+export async function importPlan(project: string | undefined, o: { paths: string[]; signal?: AbortSignal }) {
   const p = openProject(project);
-  return { project: p.root, revision: p.load().revision, ...ING.planLocal(p, o.paths) };
+  // the revision is read before the plan reads the project: one saved while files are hashed makes an import on it a conflict
+  return { project: p.root, revision: p.load().revision, ...(await ING.planLocal(p, o.paths, o.signal)) };
 }
 
 /** The planned import: the files chosen (`select`, names from the plan; default every new one) are probed a few at a time, then imported in one batch at
@@ -792,7 +815,7 @@ export async function importFiles(project: string | undefined, o: { paths: strin
   checkAuthor(o.author); requireRevision(o.revision);
   const p = openProject(project);
   p.checkRevision(o.revision, p.load().revision); // before any probe: an import on a stale view does nothing
-  const items = ING.planLocal(p, o.paths).items, offered = items.filter((i) => i.status === "new");
+  const items = (await ING.planLocal(p, o.paths, o.signal)).items, offered = items.filter((i) => i.status === "new");
   if (o.select !== undefined) {
     if (!Array.isArray(o.select) || o.select.some((s) => typeof s !== "string")) throw new M.EditError("select must be a list of names from the plan", "bad_value");
     const bad = o.select.filter((s) => !offered.some((i) => i.name === s || i.source === s));
@@ -827,7 +850,7 @@ export const moments = {
 };
 
 export const cache = {
-  info: (project?: string) => { const p = openProject(project); return CACHE.cacheInfo(p, () => PREP.referencedFiles(p)); },
+  info: async (project?: string, signal?: AbortSignal) => { const p = openProject(project); return withHashes(() => CACHE.cacheInfo(p, () => PREP.referencedFiles(p)), signal); },
   /** dryRun: what would be removed, nothing is (not even a gone process's scratch). area: cache, previews (both by default), or what every project
    *  shares in the user cache: proxies, or shared (the HDR LUTs and the analyses made with no project open: it touches nothing else, so no scratch is swept either). */
   prune: async (project?: string, o: { maxMb?: number; olderThan?: string | number; area?: string; dryRun?: boolean; signal?: AbortSignal } = {}) => {

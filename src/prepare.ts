@@ -2,6 +2,7 @@
 // outside apply_ops, then re-apply the pending vision requests so their keyframes land. Preview/render fail fast with
 // not_prepared until this ran (ops-vision attachPrepared). Results are cached per file hash + params (vision.ts).
 import { type Clip, allClips, type Dict, EditError, type Timeline } from "./model.ts";
+import { withHashes } from "./file-hash.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
 import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
 import type { Project } from "./project.ts";
@@ -65,12 +66,13 @@ function requireModels(jobs: V.Derived[], allowed: boolean | readonly string[] =
 
 /** author: who the pending requests are applied for; the history entry records it (api.prepare checks it before anything runs, Project.save again). */
 export async function prepare(p: Project, o: { progress?: (done: number, total: number, download?: DownloadProgress) => void; signal?: AbortSignal; allowDownload?: boolean | readonly string[]; author?: string } = {}) {
+  p.signal = o.signal;
   const computed: Dict[] = [];
   let applied: Dict[] = [], revision = p.load().revision, dropped = 0;
   // a round computes what is missing now; a pending track_to on a pending reframe only shows its job in the next round
   for (let round = 0; ; round++) {
     o.signal?.throwIfAborted();
-    const tl = p.load(), { ops, jobs } = missingFor(p, tl);
+    const { tl, ops, jobs } = await withHashes(() => { const tl = p.load(); return { tl, ...missingFor(p, tl) }; }, o.signal);
     if (!jobs.length) {
       if (ops.length) {
         const [next, results] = (await applyOps(p, tl, ops));
@@ -103,7 +105,7 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
 }
 
 /** What prepare would do, without computing anything. */
-export function prepareStatus(p: Project) {
-  const tl = p.load(), { ops, jobs } = missingFor(p, tl);
+export async function prepareStatus(p: Project, signal?: AbortSignal) {
+  const { ops, jobs } = await withHashes(() => missingFor(p, p.load()), signal);
   return { ready: !jobs.length && !ops.length, models_to_download: V.modelsToDownload(jobs), missing: jobs.map((d) => ({ kind: d.kind, source: d.job.path, frames: d.frames })), pending: ops.map((o) => `${o.op} ${o.id}`) };
 }

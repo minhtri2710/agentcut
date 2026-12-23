@@ -1,5 +1,4 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
-import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { splitSentences } from "./captions.ts";
@@ -254,10 +253,10 @@ function systemEngine(): { engine: "say" | "sapi" | "espeak"; exe: string | null
   const bins = mac ? ["say"] : win ? ["powershell"] : ["espeak-ng", "espeak"];
   return { engine: mac ? "say" : win ? "sapi" : "espeak", exe: bins.find(has) ?? null };
 }
-function systemVoices(): Voice[] {
+async function systemVoices(signal?: AbortSignal): Promise<Voice[]> {
   const { engine, exe } = systemEngine();
   if (engine === "say") {
-    const r = spawnSync("say", ["-v", "?"], { encoding: "utf8" });
+    const r = await run("say", ["-v", "?"], { signal });
     const out: Voice[] = [], seen = new Set<string>();
     for (const line of (r.stdout || "").split("\n")) {
       const m = /^(.+?)\s+([a-z]{2,3}_[A-Za-z0-9]+)\s+#\s*(.*)$/.exec(line);
@@ -282,9 +281,9 @@ export function ttsProviders(extra = providerInfo()) {
 }
 
 /** The providers and the voices usable now (lists the system voices, which may run `say`). */
-export function ttsVoices() {
+export async function ttsVoices(signal?: AbortSignal) {
   const extra = providerInfo();
-  return { ...ttsProviders(extra), voices: [...systemVoices(), ...extra.voices] };
+  return { ...ttsProviders(extra), voices: [...(await systemVoices(signal)), ...extra.voices] };
 }
 
 /** Runs f(0..count-1) with at most n at once; results by index. After a failure no new task starts, the running ones settle, and the lowest-index error is thrown. */
@@ -317,6 +316,8 @@ export async function tts(text: string | undefined, outPath: string, voice?: str
   const sentences: { text: string; start: number; end: number }[] = [];
   try {
     const parts = splitSentences(text);
+    // the installed voices are listed once per call (not once per server: a voice installed since is found)
+    if (provider === "system" && v && process.platform === "darwin") await requireVoice(v, signal);
     const wavs = await pool(provider === "system" ? 1 : 4, parts.length, async (i) => {
       const s = parts[i];
       const dir = join(tmp, `s${i}`);
@@ -364,6 +365,14 @@ async function espeakVoices(exe: string, signal?: AbortSignal): Promise<Set<stri
   return names.size ? names : null;
 }
 
+/** macOS only: refuse a voice `say` does not list */
+async function requireVoice(voice: string, signal?: AbortSignal) {
+  const vs = await systemVoices(signal);
+  if (vs.some((v) => v.name === voice || v.full_name === voice)) return;
+  const s = suggest(voice, vs.map((v) => v.name));
+  throw new EditError(`voice '${voice}' not installed`, "bad_voice", `${s ? `did you mean '${s}'? ` : ""}list them with list_voices (CLI: agentcut voices); for Vietnamese try 'Linh'`);
+}
+
 /** OS voice: macOS `say`, Windows SAPI, Linux espeak. Returns the raw audio path in tmp. */
 async function systemSpeech(text: string, tmp: string, voice?: string, rate?: number, signal?: AbortSignal): Promise<string> {
   let raw = join(tmp, "tts.aiff");
@@ -373,14 +382,7 @@ async function systemSpeech(text: string, tmp: string, voice?: string, rate?: nu
   let r;
   if (process.platform === "darwin") {
     const args = ["-o", raw];
-    if (voice) {
-      const vs = systemVoices();
-      if (!vs.some((v) => v.name === voice || v.full_name === voice)) {
-        const s = suggest(voice, vs.map((v) => v.name));
-        throw new EditError(`voice '${voice}' not installed`, "bad_voice", `${s ? `did you mean '${s}'? ` : ""}list them with list_voices (CLI: agentcut voices); for Vietnamese try 'Linh'`);
-      }
-      args.push("-v", voice);
-    }
+    if (voice) args.push("-v", voice);
     if (rate) args.push("-r", String(rate));
     r = await run("say", [...args, "-f", txt], { signal });
   } else if (process.platform === "win32") {

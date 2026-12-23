@@ -11,7 +11,8 @@ import { basename, dirname, extname, join, relative, resolve as presolve, sep } 
 import { safeName } from "./ingest.ts";
 import { allClips, clipFileRefs, clone, EditError } from "./model.ts";
 import { FONT_FILE } from "./schema.ts";
-import { contentHash } from "./ops.ts";
+import { changed, type Hashed, hashFile, withHashes } from "./file-hash.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { mattesFor, stemsFor } from "./ops-vision.ts";
 import { makeLimiter } from "./proc.ts";
 import { Project } from "./project.ts";
@@ -35,14 +36,16 @@ function fileOf(p: Project, stored: string): Src | null {
 class Layout {
   private taken = new Set<string>();
   private byKey = new Map<string, string>();
-  private hashes = new Map<string, string>();
-  constructor(private root: string, private sizes: Map<number, number>) {}
-  private key(f: Src) {
+  private hashes = new Map<string, Hashed>();
+  constructor(private root: string, private sizes: Map<number, number>, private signal?: AbortSignal) {}
+  private async key(f: Src) {
     if ((this.sizes.get(f.size) ?? 0) < 2) return `id:${f.id}`; // a size no other file has: its bytes are its own
     let h = this.hashes.get(f.abs);
-    if (!h) { h = contentHash(f.abs); this.hashes.set(f.abs, h); }
-    return `sha:${f.size}:${h}`;
+    if (!h) { h = await hashFile(f.abs, this.signal); this.hashes.set(f.abs, h); }
+    return `sha:${f.size}:${h.sha}`;
   }
+  /** a file whose bytes placed it that has been written since: one copy may no longer stand for both files */
+  rewritten() { return [...this.hashes].find(([path, h]) => fileStamp(path) !== h.stamp)?.[0]; }
   /** a name for a file the copy cannot hold (missing): nothing placed has it, and nothing placed later can take it. The same stored path is one name. */
   reserve(key: string, name: string, dir: string): string {
     const had = this.byKey.get("missing:" + key);
@@ -53,8 +56,8 @@ class Layout {
     this.taken.add(to.toLowerCase()); this.byKey.set("missing:" + key, to);
     return to;
   }
-  place(f: Src, dir: string): { to: string; fresh: boolean } {
-    const k = this.key(f), had = this.byKey.get(k);
+  async place(f: Src, dir: string): Promise<{ to: string; fresh: boolean }> {
+    const k = await this.key(f), had = this.byKey.get(k);
     if (had) return { to: had, fresh: false };
     const rel = relative(this.root, f.abs), top = rel.split(sep)[0];
     let to = !outside(rel) && ![".agentcut", "renders", "previews"].includes(top) ? rel.split(sep).join("/") : "";
@@ -129,10 +132,10 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
   }
   const sizes = new Map<number, number>();
   for (const f of [...refs.flatMap((x) => (x.f ? [x.f] : [])), ...houseFonts]) sizes.set(f.size, (sizes.get(f.size) ?? 0) + 1);
-  const layout = new Layout(p.root, sizes), inside = (x: (typeof refs)[number]) => !!x.f && !outside(relative(p.root, x.f.abs));
+  const layout = new Layout(p.root, sizes, o.signal), inside = (x: (typeof refs)[number]) => !!x.f && !outside(relative(p.root, x.f.abs));
   let shared = 0;
   // placed before any clip's font, so a font from elsewhere with the same file name takes another name instead of this family's file
-  for (const f of houseFonts) { const { to, fresh } = layout.place(f, "fonts"); if (fresh) copies.push({ from: f.abs, to, bytes: f.size, role: "fonts_dir" }); }
+  for (const f of houseFonts) { const { to, fresh } = await layout.place(f, "fonts"); if (fresh) copies.push({ from: f.abs, to, bytes: f.size, role: "fonts_dir" }); }
   // the project's own files first (they keep their names), then the other present ones, then the missing: a file that is not there is given a name no present file has
   for (const x of [...refs.filter(inside), ...refs.filter((x) => !!x.f && !inside(x)), ...refs.filter((x) => !x.f)]) {
     if (!x.f) {
@@ -141,15 +144,15 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
       omitted.push({ kind: x.role, ...(x.id ? { id: x.id } : {}), ...(x.clip ? { clip: x.clip } : {}), name, reason: `the file is missing or unreadable: the copy names it ${to}; put the file there, or relink it` });
       continue;
     }
-    const { to, fresh } = layout.place(x.f, x.dir);
+    const { to, fresh } = await layout.place(x.f, x.dir);
     x.set(to);
     if (fresh) copies.push({ from: x.f.abs, to, bytes: x.f.size, role: x.role }); else shared++;
     if (x.role === "asset" && tl.assets[x.id!].kind === "lottie") for (const img of lottieOutside(x.f.abs)) warnings.push(`lottie asset '${x.id}' loads an image from outside its file (${basename(img)}), which is not copied`);
   }
   // the cached mattes and stems the clips use: keyed by the bytes of their source, not its path, so they hold in the copy
   let derived: string[] = [];
-  try { const at = p.absolutized(tl0); derived = [...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => outputFiles(m.job)); }
-  catch (e) { if (!(e instanceof EditError)) throw e; warnings.push(`cached mattes and stems were not copied: ${e.message}`); }
+  try { derived = await withHashes(() => { const at = p.absolutized(tl0); return [...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => outputFiles(m.job)); }, o.signal); }
+  catch (e) { o.signal?.throwIfAborted(); if (!(e instanceof EditError)) throw e; warnings.push(`cached mattes and stems were not copied: ${e.message}`); }
   for (const f of new Set(derived)) {
     const st = lstatSync(f, { throwIfNoEntry: false });
     if (st?.isFile()) copies.push({ from: f, to: `.agentcut/cache/${basename(f)}`, bytes: st.size, role: "cache" });
@@ -176,6 +179,8 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
     o.signal?.throwIfAborted();
     const now = p.load().revision; // the files were read for revision tl0.revision: a project saved meanwhile may have replaced them
     if (now !== tl0.revision) p.checkRevision(tl0.revision, now);
+    const rewritten = layout.rewritten();
+    if (rewritten) throw changed(rewritten);
     await writeFileWhenFree(join(q.root, "project.json"), body, q.root, o.signal);
     if (lexists(out)) throw new EditError(`${out} appeared while the copy was made`, "exists", "name a new folder");
     renameSync(tmp, out);

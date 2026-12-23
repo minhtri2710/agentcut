@@ -8,7 +8,7 @@ const of = Layer.prototype.frame;
 Layer.prototype.frame = async function (tl, m) { const a = performance.now(); const r = await of.call(this, tl, m); add(`source:${this.c.id}`, performance.now() - a); return r; };
 const ra = FrameSource.prototype.readAt;
 FrameSource.prototype.readAt = async function (u) { const a = performance.now(); const r = await ra.call(this, u); add("  (decode wait)", performance.now() - a); return r; };
-const r = profileRenderer(process.argv[2], process.argv[3] ?? ".mp4");
+const r = await profileRenderer(process.argv[2], process.argv[3] ?? ".mp4");
 const od = (r as any).draw.bind(r);
 (r as any).draw = (img: any, c: any, ...rest: any[]) => { const a = performance.now(); od(img, c, ...rest); add(`draw:${c.id}`, performance.now() - a); };
 const n = Math.round(r.duration * r.fps);

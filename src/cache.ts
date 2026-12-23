@@ -17,6 +17,7 @@ import { alive } from "./reaper.ts";
 import { IN_USE_WAIT_MS, insideArea, partPid, plainArea, removeInArea, removeInAreaWhenFree, scratchPid, scratchRoot, writeFile } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 import { cacheDir, helperRuns, runPid } from "./vision.ts";
+import { hashScope, NeedsHash } from "./file-hash.ts";
 
 const MB = 1 << 20;
 const PREVIEWS_MAX_MB = () => Number(process.env.AGENTCUT_PREVIEWS_MAX_MB ?? 200);
@@ -208,14 +209,19 @@ type Removal = Awaited<ReturnType<typeof removeInAreaWhenFree>>;
 export async function prune(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: (typeof PRUNE_AREAS)[number]; keep?: string[]; dryRun?: boolean; signal?: AbortSignal } = {}) {
   if (o.maxMb !== undefined && !(o.maxMb >= 0)) throw new EditError("max_mb must be a number >= 0", "bad_value");
   if (o.area !== undefined && !PRUNE_AREAS.includes(o.area)) throw new EditError(`unknown cache area ${JSON.stringify(o.area)}`, "bad_value", `one of ${PRUNE_AREAS.join(", ")}`);
-  const until = Date.now() + IN_USE_WAIT_MS; // for the whole prune
-  const run = async <T>(chosen: Generator<Ask, T, Removal>) => {
-    let step = chosen.next();
+  let until = 0; // one deadline for the whole prune, from its first wait: hashing before it does not use it up
+  const hashes = hashScope(o.signal); // which files are referenced depends on their media's hashes
+  const run = async <T>(chosen: Generator<Ask | NeedsHash, T, Removal>) => {
+    let step = hashes.run(() => chosen.next());
     while (!step.done) {
-      const { root, path, wanted } = step.value;
-      let done: Removal = removeInArea(root, path, 0); // only a file in use is waited for: the rest go with no await between the choice and the delete
-      if (done === "in_use") done = await removeInAreaWhenFree(root, path, until, wanted, o.signal);
-      step = chosen.next(done);
+      const ask = step.value;
+      let done: Removal = "kept";
+      if (ask instanceof NeedsHash) await hashes.add(ask);
+      else {
+        done = removeInArea(ask.root, ask.path, 0); // only a file in use is waited for: the rest go with no await between the choice and the delete
+        if (done === "in_use") done = await removeInAreaWhenFree(ask.root, ask.path, (until ||= Date.now() + IN_USE_WAIT_MS), () => hashes.run(ask.wanted), o.signal);
+      }
+      step = hashes.run(() => chosen.next(done));
     }
     return step.value;
   };
@@ -243,25 +249,40 @@ function* pruneShared(all: SharedFile[], dryRun: boolean) {
 }
 
 function* pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; dryRun?: boolean }) {
-  const es = entries(p, referenced, o.area), cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity, hold = heldFiles();
+  let es: Entry[];
+  for (;;) {
+    try { es = entries(p, referenced, o.area); break; }
+    catch (x) { if (!(x instanceof NeedsHash)) throw x; yield x; }
+  }
+  const cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity, hold = heldFiles();
   const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path))
     .sort((a, b) => Number(a.referenced) - Number(b.referenced) || Number(b.stale) - Number(a.stale) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
   const removed: Entry[] = [], held: Entry[] = [], kept: Entry[] = [];
   // after a wait the choice is old: a reader may hold the file now, it may have been written again, or the timeline may use it now
   let waited = false, saved = fileStamp(p.file), refd = new Set(es.filter((e) => e.referenced).map((e) => e.path));
+  let unread: NeedsHash | undefined; // a save brought in a file not yet hashed: hash it, then judge the entry again
   const changed = (e: Entry) => {
     const now = fileStamp(p.file);
-    if (now !== saved) { saved = now; refd = new Set(entries(p, referenced, o.area).filter((x) => x.referenced).map((x) => x.path)); } // a save may use it now
+    if (now !== saved) { // a save may use it now
+      try { refd = new Set(entries(p, referenced, o.area).filter((x) => x.referenced).map((x) => x.path)); }
+      catch (x) { if (!(x instanceof NeedsHash)) throw x; unread = x; return true; }
+      saved = now;
+    }
     const st = lstatSync(e.path, { throwIfNoEntry: false });
     return !!st && (st.mtimeMs !== e.mtime || (!e.referenced && refd.has(e.path)));
   };
-  for (const e of eligible) {
+  for (let i = 0; i < eligible.length; i++) {
+    const e = eligible[i];
     if (o.maxMb !== undefined ? total <= o.maxMb * MB : e.referenced) break;
     if (waited ? heldFiles().has(e.real) : hold.has(e.real)) { kept.push(e); continue; }
-    if (waited && changed(e)) continue;
+    if (waited && changed(e)) {
+      if (unread) { yield unread; unread = undefined; i--; }
+      continue;
+    }
     if (o.dryRun) { total -= e.bytes; removed.push(e); continue; }
     const done: Removal = yield { root: e.root, path: e.path, wanted: () => { waited = true; return !heldFiles().has(e.real) && !changed(e); } };
+    if (unread) { yield unread; unread = undefined; i--; continue; }
     if (done === "in_use") held.push(e); // one still open (Windows) when the wait is over stays, listed in in_use
     if (done === "kept" && heldFiles().has(e.real)) kept.push(e);
     if (done !== "removed") continue;
@@ -331,7 +352,7 @@ export function capPreviews(p: Project, ...written: string[]) {
   }
   const chosen = pruneEntries(p, () => new Set(), { maxMb: max, area: "previews", keep: written });
   let step = chosen.next();
-  while (!step.done) step = chosen.next(removeInArea(step.value.root, step.value.path, 0)); // one try: an automatic cap does not wait
+  while (!step.done) { const ask = step.value as Ask; step = chosen.next(removeInArea(ask.root, ask.path, 0)); } // one try: an automatic cap does not wait. Previews ask for no hash
   const { left } = step.value;
   counted.set(key, { bytes: left, at: now });
 }

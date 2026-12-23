@@ -18,6 +18,7 @@ const api = await import("./author-api.ts");
 // this suite's rows are about vision requests and prepare, not concurrency: a write reads the project's revision (info) and applies at it
 const V = await import("../src/vision.ts");
 const M = await import("../src/model.ts");
+const { hashFile } = await import("../src/file-hash.ts"); // the job builders are synchronous: a file they key is hashed first
 const A = await import("../src/anim.ts");
 
 const t0 = performance.now();
@@ -136,7 +137,7 @@ check("apply only records the request (no helper run, pending + hint)", a1.resul
 check("apply stays fast", performance.now() - t1 < 1000, performance.now() - t1);
 const nf: any = await api.frame(P, 0.05, { scale: 0.25 }).catch((e) => e);
 check("preview before prepare -> not_prepared with prepare hint", nf.code === "not_prepared" && /prepare/.test(nf.hint) && nf.details?.pending?.[0] === "auto_reframe vid1", nf);
-check("prepare status lists the missing analysis", (api.prepareStatus(P) as any).missing[0]?.kind === "subject", api.prepareStatus(P));
+check("prepare status lists the missing analysis", (await api.prepareStatus(P) as any).missing[0]?.kind === "subject", await api.prepareStatus(P));
 const prog: number[] = [], pr1: any = await api.prepare(P, { progress: (d, n) => prog.push(d / n) });
 const r1 = pr1.applied[0];
 check("prepare computes, applies and clears pending (progress reaches 1)", pr1.computed.length === 1 && pr1.computed[0].cached === false && !(await clipOf(P, "vid1")).pending && prog.at(-1) === 1, { pr1, prog });
@@ -172,7 +173,7 @@ check("other params -> new analysis", nCalls("subject") === 2);
   const rf = await apply(S, [{ op: "auto_reframe", id: "img1" }, { op: "auto_reframe", id: "vid1" }]);
   check("project: auto_reframe on the still and on the whole video at in 0 applies at once, reusing the analyses",
     rf.every((r: any) => !r.pending) && rf[0].samples === 1 && rf[1].samples === sv.samples.length && nCalls("subject") === c0 + 2, { rf, calls: nCalls("subject") - c0 });
-  const st: any = api.prepareStatus(S), pp: any = await api.prepare(S);
+  const st: any = await api.prepareStatus(S), pp: any = await api.prepare(S);
   check("project: nothing is missing and prepare computes nothing", st.missing.length === 0 && pp.computed.length === 0 && nCalls("subject") === c0 + 2, { st, pp });
   const none: any = await api.analyze.subject(rbPath, 6);
   check("no project: analyze_subject computes into the user cache and creates no project cache",
@@ -450,12 +451,12 @@ console.log("separate_audio");
   await apply(S, [{ op: "update_track", id: "music", set: { muted: false } }]);
   const ac: any = await api.audioCheck(S).catch((e) => e);
   check("audio_check before prepare -> not_prepared", ac.code === "not_prepared" && ac.details?.stems?.[0] === "aud1", ac);
-  const ps: any = api.prepareStatus(S);
+  const ps: any = await api.prepareStatus(S);
   check("prepare status lists the stems job", ps.ready === false && ps.missing[0]?.kind === "stems" && ps.models_to_download.length === 0, ps);
   const keep = process.env.AGENTCUT_CACHE;
   process.env.AGENTCUT_CACHE = join(tmp, "no-models");
   try {
-    const nm: any = api.prepareStatus(S), gate: any = await api.prepare(S).catch((e) => e);
+    const nm: any = await api.prepareStatus(S), gate: any = await api.prepare(S).catch((e) => e);
     check("with no models cached: status lists both stem models (39 MB each) and prepare refuses with model_not_cached, running nothing",
       nm.models_to_download.map((x: any) => `${x.model}:${x.approx_mb}`).join() === "spleeter_2stems_vocals:39.32,spleeter_2stems_accompaniment:39.32" && gate.code === "model_not_cached" && nCalls("separate") === 0, { nm, gate: gate.code });
   } finally { process.env.AGENTCUT_CACHE = keep; }
@@ -756,7 +757,7 @@ console.log("asset record");
   check("validate reports a non-numeric asset fps in project.json", (await api.validate(W)).valid === false);
   const pe: any = await api.prepare(W).catch((e) => e);
   check("prepare refuses an invalid asset record before any job is built", pe.code === "invalid_timeline" && nCalls() === calls0, { code: pe.code, calls: nCalls() - calls0 });
-  const ps: any = (() => { try { return api.prepareStatus(W); } catch (e) { return e; } })();
+  const ps: any = await (async () => { try { return await api.prepareStatus(W); } catch (e) { return e; } })();
   check("prepare status refuses the same record", ps.code === "invalid_timeline", ps);
   const rf: any = await api.frame(W, 0.5, { scale: 0.25 }).catch((e) => e);
   check("preview refuses the same record", rf.code === "invalid_timeline", rf);
@@ -774,6 +775,7 @@ console.log("asset record");
   check("subjectJob refuses a non-numeric start", code(() => V.subjectJob(join(m, "green.mp4"), { start: "1,more" as any, duration: 2, fps: 6, ...base })) === "bad_media");
   check("subjectJob refuses a video read at a frame rate with no container_start", code(() => V.subjectJob(join(m, "green.mp4"), { start: 0, duration: 2, fps: 6, pre: 0.25, video_start: 0, srcW: 640, srcH: 360 })) === "bad_media");
   check("subjectJob refuses a video range read at a frame rate with no pre-roll", code(() => V.subjectJob(join(m, "green.mp4"), { start: 0, duration: 2, fps: 6, container_start: 0, video_start: 0, srcW: 640, srcH: 360 })) === "bad_media");
+  for (const f of ["still.png", "green.mp4"]) await hashFile(join(m, f));
   check("matteJob keeps null fps for an image and a finite fps for video", V.matteJob(join(m, "still.png"), { kind: "image", fps: null, ...base }).job.fps === null && V.matteJob(join(m, "green.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: null, duration: 2, ...base }).job.fps === 30);
 }
 
@@ -801,7 +803,7 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
     check("capabilities lists the 6 matte models with their size in whole MB and cached flags, and RVM's licence", caps()?.map((x) => `${x.name}:${x.approx_mb}`).join() === "u2netp:5,u2net:176,u2net_human_seg:176,isnet-general-use:179,silueta:44,rvm_mobilenetv3:15"
       && caps().find((x) => x.name === "u2netp")?.cached === true && caps().find((x) => x.name === MODEL)?.cached === false
       && caps().filter((x: any) => x.licence).map((x: any) => `${x.name}:${x.licence}`).join() === "rvm_mobilenetv3:GPL-3.0 (weights; downloaded on request, never bundled)", caps());
-    const st: any = api.prepareStatus(G);
+    const st: any = await api.prepareStatus(G);
     check("prepare status lists the model that would be downloaded", st.models_to_download?.length === 1 && st.models_to_download[0].model === MODEL && st.models_to_download[0].approx_mb === 176
       && st.models_to_download[0].path === modelFile(MODEL), st);
     const nf: any = await api.prepare(G).catch((e) => e);
@@ -812,12 +814,12 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
       const U = join(tmp, "gate-size");
       api.create(U, { preset: "720p" });
       await apply(U, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2 }, { op: "remove_background", id: "vid1", model: "isnet-general-use" }]);
-      const un: any = await api.prepare(U).catch((e) => e), us: any = api.prepareStatus(U);
+      const un: any = await api.prepare(U).catch((e) => e), us: any = await api.prepareStatus(U);
       check("uncached isnet-general-use: model_not_cached says '~179 MB', the status size is 179", un.code === "model_not_cached" && un.message.includes("isnet-general-use (~179 MB)") && un.hint.includes("~179 MB")
         && !/null|undefined|NaN/.test(un.message + un.hint) && us.models_to_download[0]?.approx_mb === 179 && gateRuns().length === 0, { code: un.code, message: un.message, hint: un.hint, us: us.models_to_download });
     }
     seedModel(MODEL);
-    check("cached model: capabilities say so and prepare status lists nothing to download", caps().find((x) => x.name === MODEL)?.cached === true && (api.prepareStatus(G) as any).models_to_download.length === 0);
+    check("cached model: capabilities say so and prepare status lists nothing to download", caps().find((x) => x.name === MODEL)?.cached === true && (await api.prepareStatus(G) as any).models_to_download.length === 0);
     process.env.ORT_DISABLE_TELEMETRY = "0"; // an inherited value must not win over the helper's own
     let ok: any;
     try { ok = await api.prepare(G); } finally { delete process.env.ORT_DISABLE_TELEMETRY; }
@@ -840,6 +842,7 @@ process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.s
     check("prepare reports no download once the model is stored, before the helper runs: the call after the full-size one has no download, done 0, and the helper has not run yet",
       full >= 0 && !!nextCall && nextCall.download === undefined && nextCall.done === 0 && nextCall.ran === calls[full].ran, { calls });
     { // the matrix a picture is read with reaches the helper's job as `matrix` for a video (the asset's own name, else bt2020nc for converted BT.2020 primaries, else bt709 for HD, else none) and is part of the cache key
+      await hashFile(join(m, "rb.mp4"));
       const mj = (w: number, h: number, colorSpace?: string, kind = "video", tags: [string?, string?] = ["unknown", "unknown"]) => V.matteJob(join(m, "rb.mp4"), { kind, fps: 30, duration: 2, container_start: 0, srcW: w, srcH: h, model: MODEL, root: G, ...(colorSpace ? { colorSpace } : {}),
         ...(tags[0] ? { colorPrimaries: tags[0] } : {}), ...(tags[1] ? { colorTransfer: tags[1] } : {}) });
       const refuses = (f: () => unknown) => { try { f(); return "none"; } catch (e: any) { return e.code; } };
@@ -1023,6 +1026,7 @@ sys.stdout.buffer.write(next(g["frames"](a["path"], None, None, None, 64, 36, "r
         // (the helper's cwd), where vision.ts writes it before a run: written here the same way
         const pqFile = join(m, "pq-flat.mp4");
         ff("-f", "lavfi", "-i", "color=c=0x7a9ec8:s=1280x720:r=24:d=1,format=rgba", "-vf", "scale=out_color_matrix=bt2020:out_range=tv,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv,format=yuv420p", "-c:v", "libx264", pqFile);
+        await hashFile(join(m, "rb.mp4"));
         const keyFor = (primaries: string, transfer: string) => V.matteJob(join(m, "rb.mp4"), { kind: "video", fps: 30, duration: 2, container_start: 0, srcW: 1280, srcH: 720, colorSpace: "bt2020nc", colorPrimaries: primaries, colorTransfer: transfer }).job.convert as string;
         const pqKey = keyFor("bt2020", "smpte2084"), pqInfo = (await api.probe(pqFile)), pqSrc = new FrameSource({ path: pqFile, kind: "video", srcW: pqInfo.width, srcH: pqInfo.height, rate: 24, fit: "fill", box: [64, 36], facts: pqInfo as any });
         const pqFs = await pqSrc.readAt(0); pqSrc.close();
@@ -1195,6 +1199,7 @@ console.log("the face model: descriptor, job, gate, download");
     const job = jobs()[before];
     check("the helper job carries face_model = the cached model's path and face_min = FACE_MIN", sub.cached === false && jobs().length === before + 1 && job?.cmd === "subject" && job.face_model === faceFile(mainCache) && typeof job.face_min === "number" && job.face_min === V.FACE_MIN, { job, want: faceFile(mainCache) });
     const A = fresh("key-a"), B = fresh("key-b"), R = join(tmp, "key-root");
+    await hashFile(rb);
     const jobIn = (cache: string) => inCache(cache, () => V.subjectJob(rb, { fps: 6, duration: 4, container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: R }));
     const ja = await jobIn(A), jb = await jobIn(B);
     check("the cache key is the same under two cache roots, while face_model follows the root", basename(ja.file) === basename(jb.file) && ja.job.face_model === faceFile(A) && jb.job.face_model === faceFile(B), { a: ja.file, b: jb.file, fa: ja.job.face_model, fb: jb.job.face_model });
@@ -1487,6 +1492,7 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
   const rb = join(m, "rb.mp4"), keep = process.env.AGENTCUT_CACHE!, sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
   let n = 0;
   const root = () => { const d = join(tmp, `py-root-${n++}`); mkdirSync(d); return d; }; // a fresh project dir: nothing is cached
+  await hashFile(rb);
   const jobs = {
     subject: () => V.subjectJob(rb, { fps: 10, duration: 1, container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
     track: () => V.trackJob(rb, { start: 0, duration: 1, at: 0, box: [0.4, 0.4, 0.2, 0.2], container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
@@ -1619,6 +1625,7 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
     let fetches = 0;
     globalThis.fetch = (async () => { fetches++; throw new Error("no network in this row"); }) as unknown as typeof fetch;
     let code: string | undefined;
+    for (const f of ["mover.mp4", "still.png"]) await hashFile(join(m, f));
     try { await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, model: "silueta", root: real.Q }), undefined, undefined, realDownload); }
     catch (e: any) { code = e.code; } finally { globalThis.fetch = was; }
     const given = !!process.env.AGENTCUT_TEST_VISION_MODELS;
@@ -1626,10 +1633,12 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
   }],
   ["real: video matte produced under the models dir layout and cached", async () => {
     await apply(real.Q, [{ op: "remove_background", id: "vid1" }]);
+    await hashFile(join(m, "mover.mp4"));
     const mt: any = await api.prepare(real.Q, { allowDownload: realDownload }), again = await V.compute(V.matteJob(join(m, "mover.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 30, duration: 3, container_start: 0, srcW: 640, srcH: 360, root: real.Q }));
     return [existsSync(mt.computed[0].file) && again.cached === true && existsSync(V.modelFile("u2netp")), mt];
   }],
   ["real: image matte is a PNG with an alpha channel and is cached", async () => {
+    await hashFile(join(m, "still.png"));
     await apply(real.I, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "remove_background", id: "img1" }]);
     const mt: any = await api.prepare(real.I, { allowDownload: realDownload }), file: string = mt.computed[0].file;
     const pix = probeValue(file, "stream=pix_fmt", { stream: "v:0" });
@@ -1656,6 +1665,7 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
 /** an RVM or rembg matte job for a probed video, in project `root` */
 const matteOf = async (f: string, model: string, root: string) => {
   const a: any = await api.probe(f);
+  await hashFile(f);
   return V.matteJob(f, { kind: "video", fps: a.fps, duration: a.duration, container_start: a.container_start, srcW: a.width, srcH: a.height, pixFmt: a.pix_fmt, colorSpace: a.color_space, colorPrimaries: a.color_primaries, colorTransfer: a.color_transfer, model, root });
 };
 /** mean absolute change of the alpha (0..1) between consecutive frames of a matte .mov */
@@ -1782,7 +1792,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   const an = await api.analyze.subject(join(m, "rb.mp4"), 6, false, R);
   const cdir = join(R, ".agentcut", "cache"), subjFiles = () => readdirSync(cdir).filter((f) => f.startsWith("subject-"));
   check("pending-keep: the analysis exists in the project cache", an.cached === false && subjFiles().length === 1, subjFiles());
-  const inf: any = api.cache.info(R);
+  const inf: any = await api.cache.info(R);
   check("cache info counts the computed analysis of a pending request as referenced", inf.cache.referenced.files === 1, inf.cache);
   await api.cache.prune(R);
   check("prune keeps the computed analysis of a pending request", subjFiles().length === 1, subjFiles());

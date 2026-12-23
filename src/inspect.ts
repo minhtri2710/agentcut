@@ -12,6 +12,7 @@ import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, tileS
 import { playsFrom, transitionSpan } from "./pair.ts";
 import { editorial } from "./editorial.ts";
 import { cachedSubject } from "./ops-vision.ts";
+import { withHashes } from "./file-hash.ts";
 import { overFace, reviewScale, safeCentredWidth, safeZones, TITLE_INSET } from "./safe-area.ts";
 import { VERSION } from "./version.ts";
 import { conversionStamp } from "./hdr-lut.ts";
@@ -183,7 +184,7 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
         const a = Math.max(L.start, clipStart(u)), b = Math.min(L.end, clipEnd(u));
         if (b - a <= 0) continue;
         if (!faces.has(u.id)) {
-          const f = cachedSubject(root, tl, u);
+          const f = await withHashes(() => cachedSubject(root, tl, u), signal);
           faces.set(u.id, f);
           if ("unchecked" in f) unchecked.push({ id: u.id, reason: f.unchecked });
         }
