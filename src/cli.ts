@@ -257,9 +257,9 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
       }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
-      case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
+      case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides, signal }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
-      case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides }); break;
+      case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides, signal }); break;
       case "captions": case "export-captions": res = await api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined, signal }); break;
       case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
         progress }); break;
@@ -270,7 +270,7 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.suggestLayout(P, { ids: f.ids === undefined ? undefined : String(f.ids).split(",").map((x) => x.trim()).filter(Boolean), protect: protect as any, preview: !!f.preview, out: f.output, signal });
         break;
       }
-      case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width") }); break;
+      case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), signal }); break;
       case "package": res = await api.packageProject(P, { out: need(pos[0], "DIR", "package DIR [--revision N] [--include-unused]", { file: true }), revision: num(f.revision, "--revision"), includeUnused: f["include-unused"], signal, progress }); break;
       case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output, signal }); break;
       case "render": {
@@ -299,7 +299,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "import": {
         const paths = [need(pos[0], "PATH", "import PATH... (files or folders)", { file: true }), ...pos.slice(1)];
         const select = f.select === undefined ? undefined : String(f.select).split(",").map((s) => s.trim()).filter(Boolean);
-        if (f.plan) { res = await api.importPlan(P, { paths }); break; }
+        if (f.plan) { res = await api.importPlan(P, { paths, signal }); break; }
         res = await api.importFiles(P, { paths, select, copy: f.copy, revision: based(), author: who(), signal, progress });
         break;
       }
@@ -322,7 +322,7 @@ export async function main(argv = process.argv.slice(2)) {
         const file = need(pos[0], "FILE", "subject FILE", { file: true });
         let root: string | undefined;
         try { root = api.openProject(P).root; } catch (e: any) { if (e.code !== "no_project" || P || process.env.AGENTCUT_PROJECT) throw e; }
-        res = await api.analyze.subject(file, num(f.fps, "--fps"), f["allow-download"], root); break;
+        res = await api.analyze.subject(file, num(f.fps, "--fps"), f["allow-download"], root, signal); break;
       }
       case "moments": {
         const sub = pos.shift() ?? "find", list = (v: unknown) => (v === undefined ? undefined : String(v).split(",").map((s) => s.trim()).filter(Boolean));
@@ -332,19 +332,19 @@ export async function main(argv = process.argv.slice(2)) {
         break;
       }
       case "prepare": {
-        if (f.status) { res = await api.prepareStatus(P); break; }
+        if (f.status) { res = await api.prepareStatus(P, signal); break; }
         res = await api.prepare(P, { allowDownload: f["allow-download"], author: who(), signal, progress });
         break;
       }
       case "cache": {
         const sub = pos.shift() ?? "info";
-        if (sub === "info") res = await api.cache.info(P);
+        if (sub === "info") res = await api.cache.info(P, signal);
         else if (sub === "prune") res = await api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"], signal });
         else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]" } }, 2);
         break;
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;
-      case "voices": res = await api.voices(f.lang); break;
+      case "voices": res = await api.voices(f.lang, signal); break;
       case "fonts": res = await api.fonts(pos[0] ?? ""); break;
       case "schema": res = api.schema(); break;
       case "ops": res = api.opsDoc(); break;

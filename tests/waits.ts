@@ -628,6 +628,20 @@ process.stdout.write(JSON.stringify({ samples: 88200 }));`);
     check("  a cancel with no other caller ends the read: the file is closed by the time the call ends", ended.error?.code === "aborted" && existsSync(flag(a, "closed")), { ended, closed: existsSync(flag(a, "closed")) });
     drop(a);
   }
+  for (const [what, start] of [
+    ["contact sheet", (signal: AbortSignal) => api.sheet(vis, { count: 2, signal })],
+    ["analyze_subject", (signal: AbortSignal) => api.analyze.subject(song, undefined, false, vis, signal)],
+  ] as const) {
+    touch(song);
+    hold(song);
+    const stop = new AbortController(), op = tracked(start(stop.signal) as Promise<any>);
+    await until(() => existsSync(flag(song, "reached")) || op.done);
+    stop.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
+    letGo(song);
+    const got: any = await within(20_000, op.p);
+    check(`  a cancelled ${what} ends the read of its media: aborted, the file closed`, got.error?.code === "aborted" && existsSync(flag(song, "closed")), { got: got.error, closed: existsSync(flag(song, "closed")) });
+    drop(song);
+  }
 
   ui.server.closeAllConnections?.();
   await new Promise((ok) => ui.server.close(ok));

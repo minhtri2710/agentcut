@@ -431,7 +431,8 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   p.requireValid(tl);
   const T = M.totalDuration(M.resolve(tl));
   if (!(T > 0)) throw M.emptyTimeline("a sheet has no frames to show");
-  M.refuseUnknown(Object.keys(o), ["times", "every", "count", "cols", "tileWidth", "guides", "out"], "sheet");
+  const { signal, ...args } = o;
+  M.refuseUnknown(Object.keys(args), ["times", "every", "count", "cols", "tileWidth", "guides", "out"], "sheet");
   if (o.guides !== undefined && typeof o.guides !== "boolean") throw new M.EditError("guides must be boolean", "bad_value");
   let ts: number[] | undefined;
   const millis = (t: number) => { const rounded = +t.toFixed(3); return rounded < T ? rounded : t; };
@@ -455,7 +456,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
     ts = Array.from({ length: n }, (_, i) => millis(T * (i + 0.5) / n));
   }
   const { contactSheet, planSheet } = await renderMod();
-  const draw = await ready(p, tl, o.signal), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
+  const draw = await ready(p, tl, signal), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
   const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
   await writeOut(p, out, png);
@@ -775,7 +776,7 @@ export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & 
   return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.cachedBeats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
-  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload); } };
+  subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string, signal?: AbortSignal) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload, signal); } };
 
 export const feedback = {
   add: (a: M.Dict, signal?: AbortSignal) => FB.addNote(a as any, signal),
