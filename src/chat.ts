@@ -3,7 +3,7 @@
 // claude, pi and omp print JSON lines; devin speaks ACP (Agent Client Protocol) on stdio, and this side answers its permission requests.
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Scope, scopeText } from "./changes.ts";
 import { EditError } from "./model.ts";
@@ -188,7 +188,7 @@ export function runChat(cli: ChatCli, root: string, scratch: string, message: st
   const L = chatLaunch(cli, root, scratch, session, review, scope);
   // the folder itself stays for the editor's life: a process a run left can still hold it as its working folder, which Windows will not remove
   mkdirSync(L.cwd, { recursive: true, mode: 0o700 });
-  const left = () => readdirSync(L.cwd).map((n) => join(L.cwd, n));
+  const left = () => existsSync(L.cwd) ? readdirSync(L.cwd).map((n) => join(L.cwd, n)) : []; // a temp cleaner, or an interrupt, may have taken the folder
   const clear = () => { for (const f of left()) rmSync(f, { recursive: true, force: true }); };
   clear(); // what an earlier run left or wrote there is never loaded
   let ch: ChildProcessWithoutNullStreams;

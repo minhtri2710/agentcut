@@ -198,6 +198,21 @@ for (const [kind, options] of [["deadline", { chatSetupMs: 5_000 }], ["stop", {}
   } finally { rmSync(mode, { force: true }); await e.close(); }
 }
 
+console.log("the folder taken away mid-run");
+{ // a temp cleaner: the run still ends, and the next message gets a new folder
+  const e = await editor("proj-swept");
+  try {
+    writeFileSync(hold, "");
+    const up = await e.start("claude"), folder = up ? dirname(recorded().cwd) : "";
+    const n = e.events.length;
+    if (up && !WIN) rmSync(folder, { recursive: true, force: true }); // Windows refuses to remove a running process's folder
+    rmSync(hold, { force: true });
+    await until(() => e.events.slice(n).some((x) => x.kind === "done"), 10_000);
+    const next = await e.run("claude");
+    check("a run whose folder was removed still ends, and the next message runs", up && await e.idle() && !!next && !next.error, { next });
+  } finally { rmSync(hold, { force: true }); await e.close(); }
+}
+
 console.log("the editor interrupted");
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) { // Ctrl-C, a kill or a closed terminal ends `agentcut ui` with no close event. Emitted in the editor's own process, so Windows runs the rows too.
   const dir = join(tmp, `proj-${signal}`), script = join(tmp, `${signal}.ts`);
