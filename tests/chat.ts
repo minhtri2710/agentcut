@@ -205,7 +205,7 @@ console.log("the folder taken away mid-run");
     writeFileSync(hold, "");
     const up = await e.start("claude"), folder = up ? dirname(recorded().cwd) : "";
     const n = e.events.length;
-    if (up && !WIN) rmSync(folder, { recursive: true, force: true }); // Windows refuses to remove a running process's folder
+    if (up) try { rmSync(folder, { recursive: true, force: true }); } catch { /* Windows keeps a running process's folder: only what is in it goes */ }
     rmSync(hold, { force: true });
     await until(() => e.events.slice(n).some((x) => x.kind === "done"), 10_000);
     const next = await e.run("claude");
