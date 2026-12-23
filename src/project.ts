@@ -321,6 +321,8 @@ export class Project {
   speechEstimated = false;
   /** who makes this batch (api.apply's author; a dry run may have none): an op that records who said something (annotate_moment) reads it */
   author: string | undefined;
+  /** the call's abort signal (api.apply), for an op that reads a file */
+  signal: AbortSignal | undefined;
   /** Set while a batch is bound to a review (api.propose, an approved apply): the sha256 of each media file an op copied into media/, by project-relative path. */
   copies: Map<string, string> | undefined;
 

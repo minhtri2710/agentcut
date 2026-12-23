@@ -332,13 +332,13 @@ export async function main(argv = process.argv.slice(2)) {
         break;
       }
       case "prepare": {
-        if (f.status) { res = api.prepareStatus(P); break; }
+        if (f.status) { res = await api.prepareStatus(P); break; }
         res = await api.prepare(P, { allowDownload: f["allow-download"], author: who(), signal, progress });
         break;
       }
       case "cache": {
         const sub = pos.shift() ?? "info";
-        if (sub === "info") res = api.cache.info(P);
+        if (sub === "info") res = await api.cache.info(P);
         else if (sub === "prune") res = await api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"], signal });
         else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]" } }, 2);
         break;

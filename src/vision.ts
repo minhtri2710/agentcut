@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { hashOf, withHashes } from "./file-hash.ts";
 import { inputSeek } from "./media.ts";
 import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
 import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
@@ -131,21 +132,10 @@ async function fetchOnce(m: ModelPin, signal: AbortSignal | undefined, idleMs: n
 }
 export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cache") : join(userCache(), "vision"));
 
-const hashes = new Map<string, string>();
-const HASH_CACHE_MAX = 512;
-/** sha256 of the file content (memoized per path + size + mtime, LRU-bounded). */
+/** sha256 of the file content, from the memo (file-hash.ts): the job builders are synchronous, so a file not yet hashed throws NeedsHash */
 function fileHash(path: string): string {
-  const st = statSync(path, { throwIfNoEntry: false });
-  if (!st) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
-  const memo = `${path}|${st.size}|${st.mtimeMs}`;
-  let h = hashes.get(memo);
-  if (h) { hashes.delete(memo); hashes.set(memo, h); return h; }
-  const hs = createHash("sha256"), buf = Buffer.alloc(1 << 20), fd = openSync(path, "r");
-  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) hs.update(buf.subarray(0, n)); } finally { closeSync(fd); }
-  h = hs.digest("hex");
-  if (hashes.size >= HASH_CACHE_MAX) hashes.delete(hashes.keys().next().value!);
-  hashes.set(memo, h);
-  return h;
+  if (!statSync(path, { throwIfNoEntry: false })) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
+  return hashOf(path);
 }
 
 const helperSha = createHash("sha256").update(VISION_PY).digest("hex");
@@ -408,7 +398,7 @@ export function subjectSummary(samples: Sample[]): { subject: "face" | "saliency
 }
 /** Standalone analysis (analyze_subject): computes on a cache miss; a missing face model needs `allowDownload`. */
 export async function analyzeSubject(path: string, o: Parameters<typeof subjectJob>[1], allowDownload = false) {
-  const d = subjectJob(path, o), { cached } = await compute(d, undefined, undefined, allowDownload), samples = subjectSamples(d);
+  const d = await withHashes(() => subjectJob(path, o)), { cached } = await compute(d, undefined, undefined, allowDownload), samples = subjectSamples(d);
   return { source: path, fps: d.job.fps, samples, cached, ...subjectSummary(samples) };
 }
 

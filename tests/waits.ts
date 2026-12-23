@@ -1,11 +1,13 @@
 // Waiting for the project lock, the feedback lock or a project.json in use leaves the event loop free: the UI and MCP servers answer other
 // requests meanwhile, a cancelled wait writes nothing, and the lock still gives one writer at a time inside one process too.
 // Run: bun tests/waits.ts            (needs ffmpeg on PATH)
+import "./read-gate.ts"; // first: in place before src/ loads node:fs/promises. A server started with --preload on it also records synchronous reads
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, delimiter, join, resolve } from "node:path";
 import { fakeBin } from "./fake-bin.ts";
 import { check, failures, ff, makeTmp, MCP_TS, removeTmp, sleep } from "./harness.ts";
 
@@ -349,6 +351,7 @@ console.log("cache prune while a file is in use");
   const d = await media1("prune"), area = await project("prune-link");
   await api.apply(d, [{ op: "separate_audio", id: "vid1", stem: "voice" }], { revision: 2 });
   const j = inUse("prune", `const d = ${lit(d)}, holds = await import(${source("holds.ts")}), PREP = await import(${source("prepare.ts")});
+const { withHashes } = await import(${source("file-hash.ts")});
 const { startUi } = await import(${source("ui.ts")});
 const res = {}, prev = join(d, "previews"), cache = join(d, ".agentcut", "cache");
 fs.mkdirSync(prev, { recursive: true }); fs.mkdirSync(cache, { recursive: true });
@@ -365,9 +368,9 @@ await row("held", (f) => holds.holdFile(fs.realpathSync(f)));
 await row("rewritten", (f) => { const t = new Date(Date.now() + 60_000); fs.utimesSync(f, t, t); });
 { // a save during the wait makes the timeline use the file
   const u = await run(() => api.undo(d, 1, (api.openProject(d).load()).revision, "a"));
-  const before = PREP.referencedFiles(api.openProject(d));
+  const before = await withHashes(() => PREP.referencedFiles(api.openProject(d)));
   await api.redo(d, 1, api.openProject(d).load().revision, "a");
-  const used = [...PREP.referencedFiles(api.openProject(d))].find((f) => !before.has(f) && f.endsWith(".voice.flac"));
+  const used = [...(await withHashes(() => PREP.referencedFiles(api.openProject(d))))].find((f) => !before.has(f) && f.endsWith(".voice.flac"));
   await api.undo(d, 1, api.openProject(d).load().revision, "a");
   res.found = !!used;
   if (used) await row("used", () => api.redo(d, 1, api.openProject(d).load().revision, "a"), {}, plant(used));
@@ -431,6 +434,8 @@ process.stdout.write(JSON.stringify({ samples: 1 }));`);
 const res = {};
 process.env.AGENTCUT_UV = ${lit(uv)};
 for (const m of V.STEM_MODELS) { const d = join(process.env.AGENTCUT_CACHE, "models", m.name); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(join(d, m.name + ".onnx"), ""); }
+const { hashFile } = await import(${source("file-hash.ts")});
+await hashFile(${lit(clip)});
 const root = ${lit(src)}, job = () => V.stemsJob(${lit(clip)}, { duration: 1, root });
 { // the voice file waits, the music already committed; then the call is cancelled
   const d = job(), r = refuse("rename", (p) => p === d.file), ctl = new AbortController();
@@ -470,6 +475,180 @@ console.log(JSON.stringify(res));`);
   check("  the voice file is committed last: waited for, then the pair is ready", freed(j.pair) && j.pair.ready && !j.pair.left.length, j.pair ?? j);
   check("a proxy build stopped while its file waits ends at once, leaves no file, and is built again later", j.proxy?.ms < 2000 && !j.proxy.left.length && j.proxy.again && j.proxy.built === 1, j.proxy ?? j);
   check("a project copy that waits is not listed or opened until it is whole", freed(j.copy) && String(j.copy.seen?.listed) === "one" && j.copy.seen.open === "not_found" && String(j.copy.after) === "one,two", j.copy ?? j);
+}
+
+// ---------------------------------------------------------------- hashing a media file
+// A file of any size is hashed with the event loop free. The reads of a held file wait until the row lets them go (tests/read-gate.ts), so a row
+// does not depend on speed; a synchronous read of one is recorded, which is what stops the loop.
+console.log("hashing a media file");
+{
+  const gates = join(tmp, "gates");
+  mkdirSync(gates);
+  process.env.AC_GATE_DIR = gates;
+  const GATE = resolve(import.meta.dir, "read-gate.ts");
+  const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+  const flag = (f: string, what: string) => join(gates, `${basename(f)}.${what}`);
+  const opens = (f: string) => (existsSync(flag(f, "opens")) ? readFileSync(flag(f, "opens"), "utf8").split("\n").length - 1 : 0);
+  const hold = (...files: string[]) => { for (const f of files) { for (const w of ["go", "reached", "sync", "opens", "closed"]) rmSync(flag(f, w), { force: true }); writeFileSync(flag(f, "hold"), ""); } };
+  const letGo = (...files: string[]) => { for (const f of files) writeFileSync(flag(f, "go"), ""); };
+  const drop = (...files: string[]) => { for (const f of files) rmSync(flag(f, "hold"), { force: true }); };
+  const until = async (f: () => boolean) => { for (const end = Date.now() + 20_000; !f();) { if (Date.now() > end) throw new Error("waited too long"); await sleep(10); } };
+  /** start an operation that must hash `file`; while its read is held, timers must run and `meanwhile` be answered; then let it go */
+  const gated = async (file: string, start: () => Promise<any>, meanwhile?: () => Promise<any>) => {
+    hold(file);
+    let ticks = 0, seen: any;
+    const op = tracked(start());
+    await until(() => existsSync(flag(file, "reached")) || op.done);
+    const reached = existsSync(flag(file, "reached"));
+    const timer = setInterval(() => ticks++, 10);
+    if (reached) { await sleep(100); seen = meanwhile && (await within(20_000, meanwhile())); }
+    const pending = !op.done;
+    clearInterval(timer);
+    letGo(file);
+    const got: any = await within(60_000, op.p);
+    const r = { reached, sync: existsSync(flag(file, "sync")), pending, ticks, opens: opens(file), seen, got };
+    drop(file);
+    return r;
+  };
+  const free = (r: { reached: boolean; sync: boolean; pending: boolean; ticks: number }) => r.reached && !r.sync && r.pending && r.ticks >= 3;
+  const shown = (r: any) => ({ reached: r.reached, sync: r.sync, pending: r.pending, ticks: r.ticks, error: r.got?.error });
+
+  // a project with a vision clip: separated stems, made by a stand-in for uv
+  const flac = join(tmp, "stem.flac"), song = join(tmp, "song.mp4");
+  ff("-f", "lavfi", "-i", "sine=duration=2", "-ac", "2", "-ar", "44100", flac);
+  ff("-f", "lavfi", "-i", "color=c=green:size=64x64:rate=10", "-f", "lavfi", "-i", "sine=duration=2", "-t", "2", "-pix_fmt", "yuv420p", "-c:a", "aac", song);
+  const uv = fakeBin(join(tmp, "stems-uv"), "uv", `import { copyFileSync } from "node:fs";
+const job = JSON.parse(process.argv.at(-1));
+copyFileSync(${JSON.stringify(flac)}, job.out); copyFileSync(${JSON.stringify(flac)}, job.out_music);
+process.stdout.write(JSON.stringify({ samples: 88200 }));`);
+  const uvWas = process.env.AGENTCUT_UV;
+  process.env.AGENTCUT_UV = uv;
+  const V = await import("../src/vision.ts"), { VISION_PY } = await import("../src/vision-py.ts");
+  for (const m of V.STEM_MODELS) { const d = join(process.env.AGENTCUT_CACHE!, "models", m.name); mkdirSync(d, { recursive: true }); writeFileSync(join(d, `${m.name}.onnx`), ""); }
+  const vis = join(tmp, "vis");
+  api.create(vis, { preset: "square" });
+  await api.apply(vis, [{ op: "add_clip", track: "main", src: song, duration: 2, id: "a" }, { op: "add_clip", track: "music", src: song, at: 0, duration: 2, id: "b" }, { op: "separate_audio", id: "a", stem: "voice" }], { revision: 0 });
+  await api.prepare(vis);
+  // the key as it was made before the hash moved: the file's sha256, the helper's, the job's parameters
+  const key = sha(`${sha(readFileSync(song))}|${sha(VISION_PY).slice(0, 12)}|${JSON.stringify({ cmd: "separate", models: V.STEM_MODELS.map((m) => m.sha256.slice(0, 12)) })}`).slice(0, 20);
+  check("the cache key of a file is its sha256, the helper's and the job's parameters, as before: existing caches stay valid",
+    existsSync(join(vis, ".agentcut", "cache", `stems-${key}.voice.flac`)), readdirSync(join(vis, ".agentcut", "cache")));
+  /** a new change time: the file's hash is not known any more, its bytes and so its cache files are the same */
+  const touch = (f: string) => { const t = new Date(); utimesSync(f, t, t); };
+
+  const ui = await startUi(vis, { port: 0 }), url = ui.url.replace(/\/$/, "");
+  const state = async () => (await (await fetch(url + "/api/state")).json() as any).revision;
+  const get = async (path: string) => { const r = await fetch(url + path); return { status: r.status, bytes: (await r.arrayBuffer()).byteLength }; };
+  const post = async (path: string, body: unknown) => (await fetch(url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json() as Promise<any>;
+  const rows: [string, () => Promise<any>, (r: any) => boolean][] = [
+    ["the UI's first frame", () => get("/api/frame?t=0.5&scale=0.25"), (r) => r.status === 200 && r.bytes > 100],
+    ["a contact sheet", () => api.sheet(vis, { count: 2 }), (r) => !!r.image],
+    ["a render", () => api.render(vis, { out: join(tmp, "vis.mp4"), draft: true, sheet: false, workers: 1 }), (r) => r.has_audio === true],
+    ["prepare", () => api.prepare(vis), (r) => r.ready === true],
+    ["the UI's Storage panel (cache info)", async () => (await fetch(url + "/api/storage")).json(), (r) => r.cache?.referenced?.files === 2],
+    ["the UI's Storage clean-up (prune)", () => post("/api/storage/clean", {}), (r) => r.ok === true && r.removed_referenced === 0],
+    ["a vision op", async () => api.apply(vis, [{ op: "separate_audio", id: "b", stem: "music" }], { revision: await state() }), (r) => r.ok === true && !r.results[0].pending],
+  ];
+  for (const [what, start, ok] of rows) {
+    touch(song);
+    const r = await gated(song, start, state);
+    check(`${what} of a project with a vision clip: timers and other requests go on while its media is hashed`, free(r) && r.seen !== undefined && ok(r.got), shown(r));
+  }
+
+  // files of one size are compared by their bytes: an import plan, a portable copy
+  const pics = join(tmp, "pics"), one = join(pics, "one.png"), two = join(pics, "two.png");
+  mkdirSync(pics);
+  writeFileSync(one, readFileSync(media)); writeFileSync(two, readFileSync(media));
+  {
+    const r = await gated(one, () => post("/api/import/plan", { paths: [pics] }), state);
+    check("the UI's import plan: requests go on while files are hashed, and the same bytes are still a duplicate", free(r) && r.got.counts?.new === 1 && r.got.counts?.duplicate === 1, { ...shown(r), counts: r.got.counts });
+  }
+  {
+    const d = await project("pack");
+    await api.apply(d, [{ op: "add_clip", track: "main", src: one, duration: 1 }, { op: "add_clip", track: "main", src: two, duration: 1 }], { revision: 1 });
+    touch(one);
+    const r = await gated(one, () => api.packageProject(d, { out: join(tmp, "packed") }), state);
+    check("packaging: requests go on while files are hashed, and the same bytes are copied once", free(r) && r.got.files === 1 && r.got.shared === 1, { ...shown(r), files: r.got.files, shared: r.got.shared });
+    touch(one); touch(two); // `one` is placed first: while the read of `two` is held, its hash is already taken
+    const late = await gated(two, () => api.packageProject(d, { out: join(tmp, "packed-late") }), async () => { writeFileSync(one, readFileSync(media)); return true; });
+    check("  a file written after its hash placed it: conflict, no copy is left", free(late) && late.got.error?.code === "conflict" && !existsSync(join(tmp, "packed-late")), { ...shown(late), got: late.got.error ?? late.got.files });
+  }
+
+  // a proposal hashes what it copies and what the batch uses; its approval compares the bytes
+  const big = join(tmp, "proposed.png");
+  writeFileSync(big, readFileSync(media));
+  {
+    const d = await project("propose-copy");
+    const r = await gated(big, () => api.propose(d, [{ op: "import_media", path: big, copy: true }], { revision: 1, author: "a" }), state);
+    check("a proposal that copies an import: requests go on while the copy is hashed", free(r) && r.got.expect?.copies?.["media/proposed.png"] === sha(readFileSync(big)), shown(r));
+  }
+  {
+    const d = await project("propose-media");
+    await api.apply(d, [{ op: "add_clip", track: "main", src: big, duration: 1, id: "p" }], { revision: 1 });
+    const ops = [{ op: "update_clip", id: "p", set: { opacity: 0.5 } }];
+    const changedBytes = Buffer.concat([readFileSync(media), Buffer.from("changed")]);
+    const r = await gated(big, () => api.propose(d, ops, { revision: 2, author: "a" }), async () => { writeFileSync(big, changedBytes); return true; });
+    const bound = Object.values(r.got.expect?.copies ?? {});
+    check("a file changed while a proposal hashes it: the hash bound is the new bytes', never a mix or the old", free(r) && bound.length === 1 && bound[0] === sha(changedBytes), { ...shown(r), bound });
+    const approve = await gated(big, () => api.apply(d, ops, { revision: 2, author: "a", expect: r.got.expect }), async () => { writeFileSync(big, readFileSync(media)); return true; });
+    check("  a file changed while its approval hashes it: conflict, nothing is saved", free(approve) && approve.got.error?.code === "conflict" && (await revision(d)) === 2, shown(approve));
+  }
+
+  // one read however many callers, and a cancel ends only its own wait
+  {
+    const d = await project("callers"), dir = join(tmp, "shared"), a = join(dir, "a.png"), b = join(dir, "b.png");
+    mkdirSync(dir);
+    writeFileSync(a, readFileSync(media)); writeFileSync(b, readFileSync(media));
+    let other: Promise<any> | undefined;
+    const r = await gated(a, () => api.importPlan(d, { paths: [dir] }), async () => { other = api.importPlan(d, { paths: [dir] }); await sleep(100); return true; });
+    check("two callers of one file at once read it once, and both get the result", free(r) && r.opens === 1 && r.got.counts?.duplicate === 1 && (await within(20_000, other!)).counts.duplicate === 1, { ...shown(r), opens: r.opens });
+
+    touch(a);
+    hold(a);
+    const stop = new AbortController(), cancelled = tracked(api.importPlan(d, { paths: [dir], signal: stop.signal } as any));
+    await until(() => existsSync(flag(a, "reached")) || cancelled.done);
+    const stays = tracked(api.importPlan(d, { paths: [dir] }) as Promise<any>);
+    await sleep(100);
+    stop.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
+    await sleep(100);
+    const early = { cancelled: cancelled.done, stays: stays.done };
+    letGo(a);
+    const gone: any = await within(20_000, cancelled.p), kept: any = await within(20_000, stays.p);
+    check("  a cancelled caller ends with its cancel while the read goes on for the other, which gets its hash from that one read",
+      early.cancelled && !early.stays && gone.error?.code === "aborted" && kept.counts?.duplicate === 1 && opens(a) === 1, { early, gone: gone.error, kept: kept.counts, opens: opens(a) });
+    drop(a);
+
+    touch(a);
+    hold(a);
+    const only = new AbortController(), alone = tracked(api.importPlan(d, { paths: [dir], signal: only.signal } as any));
+    await until(() => existsSync(flag(a, "reached")) || alone.done);
+    only.abort(Object.assign(new Error("cancelled"), { code: "aborted" }));
+    letGo(a);
+    const ended: any = await within(20_000, alone.p);
+    check("  a cancel with no other caller ends the read: the file is closed by the time the call ends", ended.error?.code === "aborted" && existsSync(flag(a, "closed")), { ended, closed: existsSync(flag(a, "closed")) });
+    drop(a);
+  }
+
+  ui.server.closeAllConnections?.();
+  await new Promise((ok) => ui.server.close(ok));
+
+  { // the same over MCP, in the server's own process
+    const client = new Client({ name: "waits-test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", "--preload", GATE, MCP_TS], env: process.env as Record<string, string> }));
+    const call = async (name: string, args: Record<string, unknown>) => JSON.parse(((await client.callTool({ name, arguments: args })).content as any[]).find((c) => c.type === "text").text);
+    for (const [what, file, name, args, ok] of [
+      ["an import plan", one, "import_files", { project: vis, paths: [pics], plan_only: true }, (r: any) => r.counts?.duplicate === 1],
+      ["cache info", song, "cache", { project: vis }, (r: any) => r.cache?.referenced?.files === 2],
+      ["a preview frame", song, "preview_frame", { project: vis, t: 0.5 }, (r: any) => r.ok !== false],
+    ] as const) {
+      touch(file);
+      const r = await gated(file, () => call(name, args), () => call("project_info", { project: vis }));
+      check(`MCP, ${what}: another call is answered while media is hashed`, free(r) && r.seen !== undefined && ok(r.got), shown(r));
+    }
+    await client.close();
+  }
+  if (uvWas === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = uvWas;
+  delete process.env.AC_GATE_DIR;
 }
 
 // the same with real handles: what Windows refuses is not injected

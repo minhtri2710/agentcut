@@ -623,7 +623,7 @@ console.log("review: the black-frame scan remembers each source frame and reads 
     !s1.black.length && same(s2.black, [[0, 3]], await renderOnly(sw.d)) && s2.stats.memo === 0 && s2.stats.frames > 0, { before: s1.black, after: s2.black, stats: s2.stats });
 
   const names = () => readdirSync(join(reuse.d, ".agentcut", "cache")).filter((f) => /^dark-.*\.json$/.test(f));
-  const had = names(), counted = (api.cache.info(reuse.d) as any).cache.files;
+  const had = names(), counted = (await api.cache.info(reuse.d) as any).cache.files;
   const pruned: any = await api.cache.prune(reuse.d);
   const rebuilt = await scan(reuse.d);
   check("the memo is a cache file: cache info counts it, prune removes it, the next review rebuilds it",

@@ -265,7 +265,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (req.method === "GET" && path.startsWith("/media/")) return sendFile(req, res, asset(path.slice("/media/".length)).abs);
     if (req.method === "GET" && path.startsWith("/files/")) return sendFile(req, res, servedFile(path.slice("/files/".length)));
     if (req.method === "GET" && path.startsWith("/api/play/")) return plays.stream(req, res, path.slice("/api/play/".length));
-    if (req.method === "GET" && path === "/api/storage") return json(res, 200, { ok: true, ...api.cache.info(root) }); // what the project and the user cache hold; reads only
+    if (req.method === "GET" && path === "/api/storage") return json(res, 200, { ok: true, ...(await api.cache.info(root)) }); // what the project and the user cache hold; reads only
     if (req.method === "GET" && path === "/api/jobs") return json(res, 200, { ok: true, jobs: runner.list() }); // a page that reconnects catches up on what it missed
     if (req.method === "GET" && path.startsWith("/api/jobs/")) {
       const m = runner.get(path.slice("/api/jobs/".length));
@@ -303,7 +303,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       }
       if (path === "/api/sheet") {
         refuseUnknown(Object.keys(body), ["count", "times", "every", "cols", "guides"], "sheet");
-        const r = await compute(() => api.sheet(root, { ...body, out: join(cacheDir, `sheet-${Date.now()}.jpg`) }));
+        const r = await compute(() => api.sheet(root, { ...body, out: join(cacheDir, `sheet-${Date.now()}.jpg`), signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, url: fileUrl(r.image) });
       }
       const cancel = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
@@ -321,7 +321,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/render") return json(res, 200, { ok: true, ...(body.play ? plays.start(body) : render(body)) });
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(consentOf(body.allow_download)) });
       // the Media tab's folder import: the plan (writes nothing), then the import of the files the person kept, as a job
-      if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { paths: importPaths(body, []) })) });
+      if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { paths: importPaths(body, []), signal: gone.signal })) });
       if (path === "/api/import") return json(res, 200, { ok: true, ...importJob(body) });
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });

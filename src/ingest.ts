@@ -3,9 +3,10 @@
 // time, imported in one batch (one revision, one undo step). A file already in the project, or the same bytes twice, is not imported again.
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve as presolve, sep } from "node:path";
+import { hashFile } from "./file-hash.ts";
 import { MEDIA_EXT } from "./media.ts";
 import { EditError } from "./model.ts";
-import { contentHash, sameFile } from "./ops.ts";
+import { sameFile } from "./ops.ts";
 import type { Project } from "./project.ts";
 
 export type PlanStatus = "new" | "in_project" | "duplicate" | "unsupported" | "failed" | "imported" | "skipped";
@@ -41,16 +42,17 @@ function projectMedia(p: Project) {
 }
 
 /** Duplicates by bytes: files of equal size are hashed, and a later one with the same hash as an asset or an earlier file of the plan is marked. */
-function markDuplicates(items: PlanItem[], assets: { id: string; abs: string; bytes: number }[]) {
+async function markDuplicates(items: PlanItem[], assets: { id: string; abs: string; bytes: number }[], signal?: AbortSignal) {
   const sizes = new Map<number, number>();
   for (const x of [...assets.map((a) => a.bytes), ...items.filter((i) => i.status === "new" && i.bytes !== null).map((i) => i.bytes!)]) sizes.set(x, (sizes.get(x) ?? 0) + 1);
-  const seen = new Map<string, string>(), hash = new Map<string, string>();
-  const h = (f: string) => { let v = hash.get(f); if (!v) { v = contentHash(f); hash.set(f, v); } return v; };
-  for (const a of assets) if ((sizes.get(a.bytes) ?? 0) > 1) try { seen.set(`${a.bytes}:${h(a.abs)}`, `asset ${a.id}`); } catch { /* unreadable: compared by path only */ }
+  const seen = new Map<string, string>();
+  const h = async (f: string) => (await hashFile(f, signal)).sha;
+  for (const a of assets) if ((sizes.get(a.bytes) ?? 0) > 1) try { seen.set(`${a.bytes}:${await h(a.abs)}`, `asset ${a.id}`); } catch { signal?.throwIfAborted(); /* unreadable: compared by path only */ }
   for (const i of items) {
     if (i.status !== "new" || (sizes.get(i.bytes!) ?? 0) < 2) continue;
     let k: string;
-    try { k = `${i.bytes}:${h(i.source)}`; } catch (e: any) { i.status = "failed"; i.reason = `cannot read it: ${e?.code ?? e?.message ?? e}`; continue; }
+    try { k = `${i.bytes}:${await h(i.source)}`; }
+    catch (e: any) { signal?.throwIfAborted(); i.status = "failed"; i.reason = `cannot read it: ${e instanceof EditError ? e.message : e?.code ?? e?.message ?? e}`; continue; }
     const first = seen.get(k);
     if (first) { i.status = "duplicate"; i.duplicate_of = first; i.reason = `the same bytes as ${first}`; }
     else seen.set(k, i.name);
@@ -58,7 +60,7 @@ function markDuplicates(items: PlanItem[], assets: { id: string; abs: string; by
 }
 
 /** The plan for local paths: each file named, each folder walked (symlinked folders are not followed; hidden files and other files are listed as unsupported). */
-export function planLocal(p: Project, paths: string[]): Plan {
+export async function planLocal(p: Project, paths: string[], signal?: AbortSignal): Promise<Plan> {
   if (!Array.isArray(paths) || !paths.length || paths.some((x) => typeof x !== "string" || !x.trim())) throw new EditError("paths must be a non-empty list of file or folder paths", "bad_value");
   const items: PlanItem[] = [], assets = projectMedia(p), seenSrc = new Set<string>();
   /** named: a path given on its own, which the probe judges; a file found by walking a folder is taken by its extension */
@@ -104,6 +106,6 @@ export function planLocal(p: Project, paths: string[]): Plan {
     if (st.isDirectory()) walk(abs, abs, 0);
     else add(abs, basename(abs), st.size, true);
   }
-  markDuplicates(items, assets);
+  await markDuplicates(items, assets, signal);
   return { items, counts: counts(items) };
 }

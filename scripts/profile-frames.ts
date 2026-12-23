@@ -1,6 +1,6 @@
 // usage: profile-frames.ts <project> [scale] [ext]; times frame() and pixels() over what a render to ext (default .mp4) draws (profile-renderer.ts)
 import { profileRenderer } from "./profile-renderer.ts";
-const r = profileRenderer(process.argv[2], process.argv[4] ?? ".mp4", Number(process.argv[3] ?? 1));
+const r = await profileRenderer(process.argv[2], process.argv[4] ?? ".mp4", Number(process.argv[3] ?? 1));
 let tf = 0, tp = 0;
 const n = Math.round(r.duration * r.fps);
 const t0 = performance.now();

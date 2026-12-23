@@ -25,6 +25,7 @@ import { spawnChild, stopOnAbort } from "./proc.ts";
 import type { Project } from "./project.ts";
 import { ensureDir, writeFileWhenFree } from "./safe-write.ts";
 import * as V from "./vision.ts";
+import { withHashes } from "./file-hash.ts";
 
 /** the long side of the analysed picture, px (grey) */
 const LONG = 192;
@@ -260,7 +261,7 @@ export async function indexMoments(p: Project, o: { assets?: string[]; words?: b
     done++; tick();
     if (o.subjects) {
       if (cat && (a.kind === "video" || a.kind === "image")) {
-        const d = subjectOf(p, abs, a);
+        const d = await withHashes(() => subjectOf(p, abs, a), o.signal);
         if (V.isReady(d)) out.subjects.kept.push(id);
         else if (!out.subjects.skipped && (await soft(out.subjects.failed, id, () => V.compute(d, undefined, o.signal)))) out.subjects.analysed.push(id);
         if (V.isReady(d) && !cat.faces) { cat = withFaces(cat, V.readResult(d).samples); await saveCatalog(p, abs, cat, o.signal); }

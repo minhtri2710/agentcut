@@ -264,7 +264,7 @@ export function buildServer() {
   s.registerTool("preview_frame", {
     description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16).",
     inputSchema: { t: z.number(), project: P, scale: SCALE.default(0.4), guides: z.boolean().default(false) },
-  }, async (a) => { try { const r = await api.frame(proj(a.project), a.t, { scale: a.scale, guides: a.guides }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+  }, async (a, { signal }) => { try { const r = await api.frame(proj(a.project), a.t, { scale: a.scale, guides: a.guides, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("scopes", {
     description: "Colour scopes of the frame at t: image (frame | luma waveform / vectorscope | RGB histogram) + stats (luma 0..1 min/p10/avg/p90/max, saturation_avg, cast u/v: 0 = neutral, +u blue, +v red). Use to judge exposure and colour objectively before/after a color grade.",
     inputSchema: { t: z.number(), project: P },
@@ -272,7 +272,7 @@ export function buildServer() {
   s.registerTool("contact_sheet", {
     description: "Timestamped frames (no full render). Default: hook, main shots, stable text/captions and transitions sampled near their midpoint, up to 64. Check tiles (t, clips, reason) and uncovered (id, reason). Or times=[...], every=1 or count=12 for evenly spaced midpoints.",
     inputSchema: z.strictObject({ project: P, times: z.array(TIME).min(1).max(64).optional(), every: z.number().gt(0).optional(), count: z.number().int().min(1).max(64).optional(), cols: z.number().int().optional(), guides: z.boolean().default(false) }),
-  }, async (a) => { try { const r = await api.sheet(proj(a.project), { times: a.times, every: a.every, count: a.count, cols: a.cols, guides: a.guides, tileWidth: 300 }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+  }, async (a, { signal }) => { try { const r = await api.sheet(proj(a.project), { times: a.times, every: a.every, count: a.count, cols: a.cols, guides: a.guides, tileWidth: 300, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("audio_check", {
     description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice. source=<file> inspects a media file instead.",
     inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().optional() },
@@ -280,7 +280,7 @@ export function buildServer() {
   s.registerTool("motion_strip", {
     description: "Judge transitions/animations: rows of `frames` consecutive timestamped frames. Default one row per transition (with pad s either side); start/end inspect any range instead (e.g. a text's enter animation).",
     inputSchema: { project: P, start: z.number().optional(), end: z.number().optional(), frames: z.number().int().optional(), pad: z.number().optional() },
-  }, async (a) => { try { const r = await api.motion(proj(a.project), { start: a.start, end: a.end, frames: a.frames, pad: a.pad }); return { content: [...r.images.map(image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+  }, async (a, { signal }) => { try { const r = await api.motion(proj(a.project), { start: a.start, end: a.end, frames: a.frames, pad: a.pad, signal }); return { content: [...r.images.map(image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("review", {
     description: "Editorial lint before rendering: findings with times for text outside the safe area / under 9:16 app UI, text too short to read (chars/s), shots too short/long, cuts off the beat (beats='music' analyses music tracks, or a list of seconds; default: markers named 'beat*'), black frames, text or captions covering a face (text_over_face; read from a cached subject analysis: analyze_subject or auto_reframe; checked.faces lists the clips it could not check), plus validation warnings (e.g. clips past their media). Editorial findings (repetitive_shot, pacing_monotone, continuity_light, text_unreadable, original_sound_muted) are read from the cached moment catalog (index_moments first; nothing is decoded) and carry confidence, basis (measure and threshold), limits (what the measure cannot tell) and fix.ops to apply with apply_ops at the revision reviewed: measurements to look at, not a verdict of taste. Fix, then run again.",
     inputSchema: { project: P, beats: z.union([z.literal("music"), z.array(z.number())]).optional(), min_shot: z.number().optional(), max_shot: z.number().optional(), cps: z.number().optional(), black_frames: z.boolean().optional() },
@@ -331,7 +331,7 @@ export function buildServer() {
     inputSchema: { project: P, status_only: z.boolean().default(false), allow_download: z.boolean().default(false), wait_seconds: z.number().default(30) },
   }, async (a, { signal }) => {
     let project: string;
-    try { project = proj(a.project); if (a.status_only) return ok(api.prepareStatus(project)); } catch (e) { return fail(e); }
+    try { project = proj(a.project); if (a.status_only) return ok(await api.prepareStatus(project, signal)); } catch (e) { return fail(e); }
     const author = who();
     return waitJob(startJob("prepare", project, (progress, signal) => api.prepare(project, { progress, signal, allowDownload: a.allow_download, author })), a.wait_seconds, signal);
   });
@@ -343,7 +343,7 @@ export function buildServer() {
     let project: string;
     try {
       project = proj(a.project);
-      if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths }));
+      if (a.plan_only) return ok(await api.importPlan(project, { paths: a.paths, signal }));
       requireRevision(a.revision); // before the job starts: a call with no revision does nothing
     } catch (e) { return fail(e); }
     const author = who();
@@ -368,7 +368,7 @@ export function buildServer() {
   s.registerTool("cache", {
     description: "Storage: action=info lists what the project and the user cache hold by owner and kind - user (media, renders, fonts, history: never removed), cache (.agentcut/cache: analyses, mattes, stems, transcripts, moment catalogs, scan memos), previews (frames, sheets, Play drafts, library stills, chat frames), tmp (render scratch), shared (the user cache, for every project: proxies, luts (HDR conversion) and analyses (made with no project open), removable, refused if linked; helper_runs, removable; models, never removed) - with referenced (the timeline needs it now; transcripts and moment catalogs of its media, and all of them while a media file is missing), stale (nothing asks for it again), ages, and reclaimable (what a plain prune frees); warnings when the project's generated files pass 5 GB (nothing is removed for it). action=prune deletes generated files: stale first, then unreferenced, oldest first (max_mb: until the total fits, then referenced ones too - prepare rebuilds analyses, mattes and stems; transcripts need the transcription engine again, catalogs index_moments; older_than: e.g. '7d'; area: cache, previews, proxies, or shared = the user cache's LUTs and analyses, made again when needed; proxies and shared go only when named, whole: no max_mb or older_than; dry_run: list, remove nothing). A file an open reader holds (a cached picture's matte or LUT, a running render's mattes and stems, a Play being shown, a proxy) is left and listed in held; files open in another process (Windows) in in_use. Except with area=shared it also removes render scratch a gone process left in .agentcut/tmp and vision helper run dirs in the user cache. previews/ is capped automatically (AGENTCUT_PREVIEWS_MAX_MB, default 200).",
     inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional(), area: z.enum(PRUNE_AREAS).optional(), dry_run: z.boolean().default(false) },
-  }, wrap((a, signal) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run, signal }) : api.cache.info(proj(a.project)))));
+  }, wrap((a, signal) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run, signal }) : api.cache.info(proj(a.project), signal))));
   s.registerTool("export_timeline", {
     description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
     inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional() },

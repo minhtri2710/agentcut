@@ -5,6 +5,7 @@
 import { type Canvas, createCanvas } from "@napi-rs/canvas";
 import { type Clip, clipEnd, clipStart, EditError, parseColor, TEXTY, type Timeline } from "./model.ts";
 import { cachedSubject, type SubjectAt } from "./ops-vision.ts";
+import { withHashes } from "./file-hash.ts";
 import { type Layer, Renderer } from "./render.ts";
 import { overFace, overlap as inter, reviewScale, safeZones } from "./safe-area.ts";
 import { FACE_SURE } from "./vision.ts";
@@ -155,7 +156,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
       const ti = trackOf.get(id)!, below = tl.tracks.slice(0, ti).filter((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio").flatMap((tr) => tr.clips)
         .filter((u) => (u.type === "video" || u.type === "image") && u.enabled !== false && clipStart(u) < L.end && clipEnd(u) > L.start);
       const unchecked: { id: string; reason: string }[] = [], kinds = new Set<string>(), scores: number[] = [];
-      for (const u of below) if (!pics.has(u.id)) pics.set(u.id, cachedSubject(root, tl, u));
+      for (const u of below) if (!pics.has(u.id)) pics.set(u.id, await withHashes(() => cachedSubject(root, tl, u), o.signal));
       for (const u of below) { const f = pics.get(u.id)!; if ("unchecked" in f) unchecked.push({ id: u.id, reason: f.unchecked }); }
       // the times review's text_over_face reads (each clip's own analysis step over the overlap), so a place clear here is clear there
       const samples: Sample[] = [];
