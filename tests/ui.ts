@@ -2384,6 +2384,36 @@ ${passThrough(realBin("ffmpeg"))}`);
   } finally { rmSync(hold, { force: true }); process.env.PATH = was; }
 }
 
+// ---------------------------------------------------------------- a drag reads the proxy once it is built
+console.log("proxy built during a session");
+{
+  const { proxyBuilding } = await import("../src/proxy.ts");
+  const { FrameSource } = await import("../src/media.ts");
+  const { heldFiles } = await import("../src/holds.ts");
+  const big = join(media, "late-proxy.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=2,hue=h=270", "-pix_fmt", "yuv420p", "-c:v", "libx264", big);
+  const d = join(tmp, "late-proxy");
+  api.create(d, { preset: "square" });
+  await applyLatest(d, [{ op: "add_clip", track: "main", src: big, duration: 2 }]);
+  const read = FrameSource.prototype.readAt, seen: { light: boolean; proxy: string | null; source: unknown }[] = [];
+  FrameSource.prototype.readAt = function (this: any, u: number) { seen.push({ light: !!this.o.interactive, proxy: this.proxy, source: this }); return read.call(this, u); };
+  try {
+    const get = (t: number, light: boolean) => api.frameImage(d, t, { scale: 0.25, reuse: true, light });
+    await get(0.5, false);
+    const exact = seen.at(-1)!.source;
+    await get(0.5, true);
+    const before = seen.at(-1)!.proxy;
+    await proxyBuilding();
+    await get(1.2, true);
+    const after = seen.at(-1)!.proxy;
+    await get(1.4, false);
+    check("the drag's next picture after the proxy is built reads it, and the exact Renderer stays", before === null && !!after && seen.at(-1)!.source === exact && seen.at(-1)!.proxy === null,
+      { before, after, sameExact: seen.at(-1)!.source === exact });
+    await api.closeFrameCache(d);
+    check("  and closing releases the proxy's hold", !after || !heldFiles().has(realpathSync(after)), [...heldFiles()]);
+  } finally { FrameSource.prototype.readAt = read; }
+}
+
 // ---------------------------------------------------------------- dashboard thumbnails
 console.log("dashboard thumbnails");
 {

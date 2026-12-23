@@ -8,7 +8,7 @@ import { run, spawnChild, unlessAborted } from "./proc.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { frameStore, stillStore } from "./frame-store.ts";
 import { holdFile, releaseFile } from "./holds.ts";
-import { proxyFor, proxySize, releaseProxy } from "./proxy.ts";
+import { proxyFor, proxySize, releaseProxy, type ProxySource } from "./proxy.ts";
 import { holdLut, lutFile } from "./hdr-lut.ts";
 import { usesLut } from "./color.ts";
 import { COLOR_SPACES, conversionChain, EditError, FILTER_SPECS, filterParam, missingFacts, NO_LENGTH_HINT, NO_MATRIX, pictureColour, seeksBefore, type VideoFacts } from "./model.ts";
@@ -560,6 +560,7 @@ export class FrameSource {
   private hold: Buffer | null = null;
   private storeKey: string | null = null; // the frame store's name for this source's slots (null: not retained): the picture, the file's version, the grid
   private proxy: string | null; // the ready proxy this interactive read decodes in place of the source (proxy.ts), or null
+  private awaited: ProxySource | null = null; // the proxy this read is to use and that was not ready when it was opened
   private held: string | null = null; // the background-removal matte this source reads, or the LUT its conversion names (a matte is SDR: never both); every seek opens it again, so it is held from cache cleanup until close (holds.ts)
   constructor(private o: SourceOpts) {
     if (!Number.isFinite(o.rate) || o.rate <= 0) throw new EditError(`frame rate must be a number > 0, got ${JSON.stringify(o.rate)}`, "bad_media", "check the asset's fps in project.json");
@@ -588,10 +589,12 @@ export class FrameSource {
     // only the crop is taken in the proxy's pixels. Not for a picture a size-dependent filter or an alpha shapes, which the exact source keeps. An HDR source's proxy holds
     // its conversion to BT.709 (made after the resize, as an interactive read of the source converts).
     const [pw, ph] = proxySize(o.srcW, o.srcH);
-    this.proxy = o.interactive && o.kind === "video" && matrix && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS
+    const wanted: ProxySource | null = o.interactive && o.kind === "video" && matrix && !(o.filters?.length) && !o.alpha && o.facts !== MATTE_FACTS
       && proxySizeEligible(o.codec, o.srcW, o.srcH, convert)
       && fb.w <= (cw * pw) / o.srcW + 1 && fb.h <= (ch * ph) / o.srcH + 1
-      ? proxyFor({ path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}), ...(lut ? { lut } : {}) }) : null;
+      ? { path: o.path, w: o.srcW, h: o.srcH, seconds: o.srcDuration, matrix, version: ffmpegVersion(), hw: () => (HWACCEL ? videoToolbox("decode") : Promise.resolve(false)), ...(convert ? { conversion } : {}), ...(lut ? { lut } : {}) } : null;
+    this.proxy = wanted ? proxyFor(wanted) : null;
+    if (!this.proxy) this.awaited = wanted;
     if (this.proxy && convert) { vf[0] = "setparams=colorspace=bt709"; convert = undefined; conversion = []; lut = undefined; } // the proxy is BT.709: read as an SDR source
     const [iw, ih] = this.proxy ? [pw, ph] : [o.srcW, o.srcH], [icw, ich] = this.proxy ? [Math.max(2, Math.round(pw * (1 - cl - cr))), Math.max(2, Math.round(ph * (1 - ct - cb)))] : [cw, ch];
     const late = colourAfterResize(o, convert, grade, icw * ich, fb.w * fb.h);
@@ -627,6 +630,13 @@ export class FrameSource {
     // last: a source refused above (a bad filter, a missing decoder) is never closed, so it must hold nothing. No await above, so no cleanup by this process came in between; holdLut sees to one by another
     if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
     else if (lut) this.held = holdLut(lut);
+  }
+
+  /** Whether the proxy this source was opened without is ready now: a source opened again reads it. Asking also starts its build when none is running. */
+  proxyArrived(): boolean {
+    const file = !this.closed && this.awaited ? proxyFor(this.awaited) : null;
+    if (file) releaseProxy(file); // the source opened next takes its own hold
+    return !!file;
   }
 
   /** The filters after the input: a picture composed from a stream group (stillPicture in probe) is read through a filter graph that names it, the only way FFmpeg decodes a group. */

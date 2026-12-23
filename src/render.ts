@@ -384,8 +384,15 @@ export class Layer {
   }
 
   private closing = new Set<Promise<void>>(); // closes started and not yet done: a later close() waits for them too (the render loop closes a finished layer without waiting)
+  private closeLater(c: Promise<void>) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+  /** A drag's cached Renderer: a source opened before its proxy was built is closed once that is ready, so the next read opens one that reads the proxy. */
+  useProxy() {
+    if (!this.r.interactive || !this.r.retain || !this.src?.proxyArrived()) return;
+    this.closeLater(this.src.close());
+    this.src = undefined;
+  }
   close(): Promise<void> {
-    for (const c of [this.src?.close(), this.child?.close()]) if (c) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+    for (const c of [this.src?.close(), this.child?.close()]) if (c) this.closeLater(c);
     this.src = undefined; this.staticFr = undefined; this.child = undefined;
     return Promise.all(this.closing).then(() => {});
   }
@@ -513,7 +520,7 @@ export class Renderer {
   live(t: number) { return this.query(t); }
   /** start decoding every visible media layer at t in parallel (FFmpeg processes); compounds warm their children. An aborted call settles once no read it started is running. */
   async warm(t: number, active = this.live(t), signal?: AbortSignal) {
-    for (const L of active) this.recent.add(L);
+    for (const L of active) { this.recent.add(L); L.useProxy(); } // before any read, so the first one after a proxy is built is already from it
     const live = active.filter((L) => L.type === "video" || L.type === "image" || L.type === "compound");
     if (!(live.length > 1 || live.some((L) => L.type === "compound"))) return;
     const reads = live.map((L) => L.warm(t - L.start, signal));
