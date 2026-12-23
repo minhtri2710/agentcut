@@ -627,6 +627,21 @@ process.stdout.write(JSON.stringify({ samples: 88200 }));`);
     const ended: any = await within(20_000, alone.p);
     check("  a cancel with no other caller ends the read: the file is closed by the time the call ends", ended.error?.code === "aborted" && existsSync(flag(a, "closed")), { ended, closed: existsSync(flag(a, "closed")) });
     drop(a);
+
+    // a review check does not rest on a read that began before it
+    const bound = await project("bound");
+    await api.apply(bound, [{ op: "add_clip", track: "main", src: a, duration: 1, id: "p" }], { revision: 1 });
+    touch(a);
+    hold(a);
+    const first = tracked(api.importPlan(bound, { paths: [dir] }) as Promise<any>);
+    await until(() => existsSync(flag(a, "reached")) || first.done);
+    const second = tracked(api.propose(bound, [{ op: "update_clip", id: "p", set: { opacity: 0.5 } }], { revision: 2, author: "a" }) as Promise<any>);
+    await until(() => opens(a) === 2 || second.done).catch(() => {});
+    const reads = opens(a);
+    letGo(a);
+    const planned: any = await within(20_000, first.p), proposed: any = await within(20_000, second.p);
+    check("  a proposal reads a file for itself though a read of it is running", reads === 2 && !planned.error && !proposed.error, { reads, planned: planned.error, proposed: proposed.error });
+    drop(a);
   }
   for (const [what, start] of [
     ["contact sheet", (signal: AbortSignal) => api.sheet(vis, { count: 2, signal })],

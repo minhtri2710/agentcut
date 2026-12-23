@@ -715,6 +715,7 @@ console.log("review: the black-frame scan remembers each source frame and reads 
     const mc = await build("matte_file", [vid({ duration: 2 }, src)]);
     await applyLatest(mc.d, [{ op: "update_clip", id: mc.ids[0], set: { remove_background: true } }]);
     const pj = new Project(mc.d), t = pj.absolutized(resolve(pj.load())), c = [...allClips(t.tracks)].find((x: any) => x.id === mc.ids[0])!;
+    await (await import("../src/file-hash.ts")).hashFile(src); // the job is keyed by the bytes of its source
     const job = matteFor(pj.root, t, c, t.assets[c.asset].path);
     mkdirSync(join(mc.d, ".agentcut", "cache"), { recursive: true });
     const matte = (colour: string) => ff("-f", "lavfi", "-i", `color=c=${colour}:s=${job.w}x${job.h}:r=24:d=4`, "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", job.file);
