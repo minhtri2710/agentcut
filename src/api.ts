@@ -22,7 +22,7 @@ import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
 import * as ING from "./ingest.ts";
-import { makeLimiter } from "./proc.ts";
+import { makeLimiter, turn } from "./proc.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
 import { DIRECTIONS } from "./directions.ts";
@@ -102,6 +102,7 @@ function holdPrepared(draw: M.Timeline) {
 }
 /** write an output file; files in previews/ keep that folder under its automatic size cap */
 async function writeOut(p: Project | null, out: string, data: string | Uint8Array, signal?: AbortSignal) {
+  signal?.throwIfAborted(); // a caller that went away gets no file
   if (p) refuseSource(p.root, p.load(), out);
   await writeFileWhenFree(out, data, p?.root, signal);
   if (p) CACHE.capPreviews(p, out);
@@ -394,7 +395,7 @@ export async function frame(project: string | undefined, t: number | string, o: 
   const tt = M.parseTime(t);
   const out = outPath(openProject(project), o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out), signal: o.signal });
-  await writeOut(openProject(project), out, png);
+  await writeOut(openProject(project), out, png, o.signal);
   return { image: out, t: tt, bytes: png.length };
 }
 
@@ -456,10 +457,10 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
     ts = Array.from({ length: n }, (_, i) => millis(T * (i + 0.5) / n));
   }
   const { contactSheet, planSheet } = await renderMod();
-  const draw = await ready(p, tl, signal), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts);
+  const draw = await ready(p, tl, signal), tileW = o.tileWidth ?? 320, plan = await planSheet(draw, tileW, MAX_SHEET_TILES, ts, undefined, signal);
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
-  const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out));
-  await writeOut(p, out, png);
+  const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out), signal);
+  await writeOut(p, out, png, signal);
   return { image: out, duration: T, ...plan };
 }
 
@@ -498,12 +499,12 @@ export async function motion(project: string | undefined, o: { start?: number | 
   const windows = o.start !== undefined || o.end !== undefined
     ? [{ label: "range", start: M.parseTime(o.start ?? 0), end: o.end !== undefined ? M.parseTime(o.end) : M.totalDuration(at) }]
     : transitionWindows(at, o.pad ?? 0.15);
-  const r = await motionStrips(at, windows, { frames: o.frames, tileWidth: o.tileWidth });
+  const r = await motionStrips(at, windows, { frames: o.frames, tileWidth: o.tileWidth, signal: o.signal });
   const base = outPath(p, o.out, `previews/motion-${Date.now()}.jpg`);
   const images: string[] = [];
   for (const [i, buf] of r.images.entries()) {
     const f = i ? base.replace(/(\.[^.]+)?$/, `-${i + 1}$1`) : base;
-    await writeOut(p, f, buf);
+    await writeOut(p, f, buf, o.signal);
     images.push(f);
   }
   return { images, strips: r.strips };
@@ -541,7 +542,7 @@ export async function suggestLayout(project: string | undefined, o: { ids?: stri
     const next = (await rounds(p.root, res.ops, { dryRun: true, revision: tl.revision, signal: o.signal })).next;
     const dir = o.out ? given(o.out) : join(p.root, "previews");
     for (const c of res.clips.filter((x) => x.status === "move")) {
-      o.signal?.throwIfAborted();
+      await turn(o.signal); // two frames are drawn and encoded without a pause of their own
       const t = +((c.t + c.end) / 2).toFixed(3), out = join(dir, `layout-${c.id}-${t.toFixed(2)}s.jpg`);
       await writeOut(p, out, await beforeAfter(await ready(p, tl, o.signal), await ready(p, next, o.signal), t, Math.min(0.5, 540 / tl.settings.width)), o.signal);
       previews.push({ id: c.id, t, image: out });
@@ -695,10 +696,10 @@ export async function render(project: string | undefined, o: {
         const ts = Array.from({ length: 8 }, (_, i) => +(start + (res.duration * (i + 0.5)) / 8).toFixed(3));
         const draft = !!o.draft && !res.alpha;
         // Draft decoding and the tile map both snap these requests to encoded frame starts.
-        const plan = await planSheet(draw, 300, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames, scale: draft ? scale : undefined });
+        const plan = await planSheet(draw, 300, MAX_SHEET_TILES, ts, { start, end: res.range[1], frames: res.frames, scale: draft ? scale : undefined }, o.signal);
         const png = draft
           ? await draftSheet(tl, out, ts, start, res.frames, res.fps, o.signal)
-          : await contactSheet(draw, plan.times, 4, 300);
+          : await contactSheet(draw, plan.times, 4, 300, false, "jpeg", o.signal);
         o.signal?.throwIfAborted();
         const sp = join(p.root, "previews", `render-${basename(out, extname(out))}-${Date.now()}.sheet.jpg`);
         await writeFileWhenFree(sp, png, p.root, o.signal); // capped below together with the output, so neither evicts the other

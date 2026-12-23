@@ -9,7 +9,7 @@ import { applyEffects, applyMask, glitchRng, scratch, shapePath } from "./effect
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
 import { transitionSpan } from "./pair.ts";
-import { run } from "./proc.ts";
+import { run, turn } from "./proc.ts";
 import { edgesOf, ringPx, safeCentredWidth, safeZones, SHADOW } from "./safe-area.ts";
 import {
   type Blend, type Clip, css, type Dict, type Mask, type Shape, EditError, isOn, isOpaqueClip, parseColor, parseLen, parseTime, resolve, sourceLen, type Timeline, totalDuration,
@@ -852,14 +852,14 @@ function labelTile(ctx: SKRSContext2D, t: number) {
 }
 
 /** Plan at the scale that draws the frames, before any sheet assembly or draft downsampling. */
-export async function planSheet(tl: Timeline, tileW: number, limit: number, samples?: number[], range?: { start: number; end: number; frames: number; scale?: number }) {
+export async function planSheet(tl: Timeline, tileW: number, limit: number, samples?: number[], range?: { start: number; end: number; frames: number; scale?: number }, signal?: AbortSignal) {
   const r = new Renderer(tl, range?.scale ?? tileScale(tl, tileW));
-  try { return sheetCoverage(r, limit, samples, range); }
+  try { return await sheetCoverage(r, limit, samples, range, signal); }
   finally { await r.close(); }
 }
 
-/** One time-labelled tile per time (same order as `times`). */
-export async function renderTiles(tl: Timeline, times: number[], tileW = 360, guides = false): Promise<Canvas[]> {
+/** One time-labelled tile per time (same order as `times`). An abort of `signal` ends it at the next tile. */
+export async function renderTiles(tl: Timeline, times: number[], tileW = 360, guides = false, signal?: AbortSignal): Promise<Canvas[]> {
   // tiles are far apart (every one is a seek), so a few renderers work on interleaved tiles concurrently:
   // FFmpeg decodes overlap while Skia composites
   const order = times.map((_, i) => i).sort((a, b) => times[a] - times[b]);
@@ -871,6 +871,7 @@ export async function renderTiles(tl: Timeline, times: number[], tileW = 360, gu
     const done = await Promise.allSettled(rs.map(async (rr, j) => {
       try {
         for (let i = j; i < order.length && !failed; i += R) {
+          await turn(signal); // tiles that decode nothing never give the loop a turn by themselves
           const t = times[order[i]];
           const cv = await rr.frame(t, guides);
           const tile = createCanvas(rr.W, rr.H);
@@ -888,12 +889,13 @@ export async function renderTiles(tl: Timeline, times: number[], tileW = 360, gu
   return tiles;
 }
 
-export async function contactSheet(tl: Timeline, times: number[], cols = 4, tileW = 360, guides = false, fmt = "jpeg"): Promise<Buffer> {
+export async function contactSheet(tl: Timeline, times: number[], cols = 4, tileW = 360, guides = false, fmt = "jpeg", signal?: AbortSignal): Promise<Buffer> {
   const gap = 4, n = times.length;
   cols = Math.max(1, Math.min(cols, n));
   const rows = Math.ceil(n / cols);
   if (fmt === "jpeg") refuseJpegSize("the sheet", tileW, (w) => { const t = tileSize(tl, w); return [cols * t.W + (cols - 1) * gap, rows * t.H + (rows - 1) * gap]; }, { width: ["fewer cols", "fewer frames", "a .png output"], height: ["more cols", "fewer frames", "a .png output"] });
-  const tiles = await renderTiles(tl, times, tileW, guides);
+  const tiles = await renderTiles(tl, times, tileW, guides, signal);
+  await turn(signal);
   return assembleSheet(tiles, cols, fmt);
 }
 
@@ -921,5 +923,5 @@ function assembleSheet(tiles: Canvas[], cols: number, fmt: string) {
   const sc = sheet.getContext("2d");
   sc.fillStyle = "#1e1e1e"; sc.fillRect(0, 0, sheet.width, sheet.height);
   tiles.forEach((tile, i) => sc.drawImage(tile, (i % cols) * (tw + gap), Math.floor(i / cols) * (th + gap)));
-  return encodeStill(sheet, fmt);
+  return fmt === "png" ? sheet.encode("png") : sheet.encode("jpeg", 88); // off the loop: a large .png takes hundreds of ms
 }

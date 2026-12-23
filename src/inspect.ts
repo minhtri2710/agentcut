@@ -36,7 +36,7 @@ export function transitionWindows(tl: Timeline, pad = 0.15): Window[] {
 }
 
 /** One strip (row of `frames` time-labelled frames) per window; rows are paged `perImage` to an image. tl absolutized. */
-export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?: number; tileWidth?: number; perImage?: number } = {}) {
+export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?: number; tileWidth?: number; perImage?: number; signal?: AbortSignal } = {}) {
   resolve(tl);
   const T = totalDuration(tl), fps = Number(tl.settings.fps) || 30;
   const n = o.frames ?? 10; // api.motion refuses a count outside 2..24
@@ -45,7 +45,7 @@ export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?
   const times = ws.map((w) => Array.from({ length: n }, (_, i) => +Math.min(w.start + ((w.end - w.start) * i) / (n - 1), T - 1 / fps).toFixed(3)));
   const tileW = o.tileWidth ?? Math.max(80, Math.min(320, Math.floor(1800 / n))), gap = 3, head = 20, per = Math.max(1, o.perImage ?? 6), rowsMax = Math.min(per, ws.length);
   refuseJpegSize("a motion image", tileW, (w) => { const t = tileSize(tl, w); return [n * t.W + (n - 1) * gap, rowsMax * (head + t.H + gap)]; }, { width: ["fewer frames"], height: [] });
-  const tiles = await renderTiles(tl, times.flat(), tileW);
+  const tiles = await renderTiles(tl, times.flat(), tileW, false, o.signal);
   const tw = tiles[0].width, th = tiles[0].height;
   const images: Buffer[] = [];
   for (let p = 0; p < ws.length; p += per) {
@@ -58,7 +58,7 @@ export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?
       ctx.fillStyle = "#ffd600"; ctx.fillText(`${w.label}  ${w.start.toFixed(2)}-${w.end.toFixed(2)}s  (${((w.end - w.start) / (n - 1)).toFixed(3)}s/frame)`, 4, y + 15);
       for (let i = 0; i < n; i++) ctx.drawImage(tiles[(p + r) * n + i], i * (tw + gap), y + head);
     });
-    images.push(cv.encodeSync("jpeg", 85));
+    images.push(await cv.encode("jpeg", 85));
   }
   return { images, strips: ws.map((w, i) => ({ label: w.label, start: r3(w.start), end: r3(w.end), times: times[i] })) };
 }

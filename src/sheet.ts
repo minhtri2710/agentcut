@@ -2,16 +2,18 @@
 import { animationDuration, REVEAL_DEFAULTS, transitionProgress } from "./anim.ts";
 import { PAGE_POP, WORD_POP } from "./captions.ts";
 import { type Clip, TEXTY, type Track, transitionOf } from "./model.ts";
+import { turn } from "./proc.ts";
 import type { Layer, Renderer } from "./render.ts";
 import { transitionSpan } from "./pair.ts";
 import { revealCount } from "./text.ts";
 
 type Span = [number, number]; // half open, seconds relative to origin
 interface Window { id: string; origin: number; spans: Span[] }
-interface Item extends Window { reason: "shot" | "text" | "transition"; shows?: (t: number) => number | null } // null hidden, else the overlay alpha (0 without one)
+interface Item extends Window { reason: "shot" | "text" | "transition"; shows?: (t: number) => Promise<number | null> } // null hidden, else the overlay alpha (0 without one)
 const EPS = 1e-9; // render.ts layerQuery
 const contains = ({ origin, spans }: Window, t: number) => spans.some(([a, b]) => a <= t - origin && t - origin < b);
-const covers = (item: Item, t: number) => contains(item, t) && (!item.shows || item.shows(t) !== null);
+const covers = async (item: Item, t: number) => contains(item, t) && (!item.shows || await item.shows(t) !== null);
+const SLICE_MS = 10; // the probes run this long before the loop gets a turn
 
 export const sheetFrameIndex = (t: number, start: number, frames: number, fps: number) =>
   Math.min(frames - 1, Math.max(0, Math.floor((t - start) * fps + 1e-8)));
@@ -37,8 +39,22 @@ function outside(spans: Span[], blends: Span[]): Span[] {
   return spans;
 }
 
-/** Explicit samples keep their spacing and repeats. Group in draw order for stable tile reasons. */
-export function sheetCoverage(r: Renderer, limit: number, samples?: number[], range?: { start: number; end: number; frames: number }) {
+/** Explicit samples keep their spacing and repeats. Group in draw order for stable tile reasons. A probe is synchronous (tens of ms at most):
+ *  the loop gets a turn between probes, where an abort of `signal` ends the plan. */
+export async function sheetCoverage(r: Renderer, limit: number, samples?: number[], range?: { start: number; end: number; frames: number }, signal?: AbortSignal) {
+  let since = performance.now();
+  /** `probe`, asked once per frame */
+  const once = (probe: (t: number) => number | null) => {
+    const seen = new Map<number, number | null>();
+    return async (t: number) => {
+      let a = seen.get(t);
+      if (a === undefined) {
+        if (performance.now() - since >= SLICE_MS) { await turn(signal); since = performance.now(); }
+        seen.set(t, a = probe(t));
+      }
+      return a;
+    };
+  };
   const { duration: T, fps } = r, start = range?.start ?? 0, end = range?.end ?? T;
   const frames = range?.frames ?? Math.max(1, Math.round(T * fps));
   const time = (i: number) => start + i / fps;
@@ -70,7 +86,7 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
         if (!from || !to || !contains(from, t) || !contains(to, t)) return null;
         return r.onCanvas(layer, t, prev);
       };
-      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], shows });
+      items.push({ id: clip.id, origin: 0, reason: "transition", spans: [[Math.max(start, a), Math.min(end, b)]], shows: once(shows) });
     }
     for (const layer of layers) {
       const { c, start: s, dur: d } = layer;
@@ -91,12 +107,12 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
         }
       }
       const spans: Span[] = captions ? captions.stable.map(([l, h]) => [Math.max(a, l), Math.min(b, h)]) : [[a, b]];
-      items.push({ id, origin: s, reason: text ? "text" : "shot", spans: outside(spans, (blends.get(c) ?? []).map(([l, h]) => [l - s, h - s])), ...(text ? { shows: (t: number) => r.onCanvas(layer, t) } : {}) });
+      items.push({ id, origin: s, reason: text ? "text" : "shot", spans: outside(spans, (blends.get(c) ?? []).map(([l, h]) => [l - s, h - s])), ...(text ? { shows: once((t) => r.onCanvas(layer, t)) } : {}) });
     }
   }
 
   // Find a real frame, not a rounded millisecond on the wrong side of a cut. Prefer the widest interval with a frame that shows the item.
-  function middle({ origin, spans, shows }: Item) {
+  async function middle({ origin, spans, shows }: Item) {
     let best = -1, width = -1;
     for (const [a, b] of spans) {
       let first = Math.max(0, Math.floor((origin + a - start) * fps)), last = Math.min(frames - 1, Math.ceil((origin + b - start) * fps));
@@ -109,7 +125,7 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
           let right = Math.ceil(mid), left = right - 1, pick = -1, thin = Infinity;
           while (left >= first || right <= last) {
             const i = left < first || (right <= last && right - mid <= mid - left) ? right++ : left--;
-            const a = shows(time(i));
+            const a = await shows(time(i));
             if (a !== null && a < thin - 1e-9) { pick = i; thin = a; if (!a) break; }
           }
           if (pick >= 0) { best = pick; width = last - first; }
@@ -123,31 +139,34 @@ export function sheetCoverage(r: Renderer, limit: number, samples?: number[], ra
     // Aim for the midpoint, but audit the actual blend span, including off-grid explicit samples.
     const picks = new Set([0]);
     for (const item of items) if (item.reason !== "text") {
-      const i = middle(item);
+      const i = await middle(item);
       if (i >= 0) picks.add(i);
     }
     const base = [...picks].sort((a, b) => a - b).map(time);
-    const shared = (item: Item) => item.spans.some(([a, b]) => {
-      let l = 0, h = base.length;
-      while (l < h) { const m = (l + h) >>> 1; if (base[m] - item.origin < a) l = m + 1; else h = m; }
-      for (; l < base.length && base[l] - item.origin < b; l++) if (covers(item, base[l])) return true;
+    const shared = async (item: Item) => {
+      for (const [a, b] of item.spans) {
+        let l = 0, h = base.length;
+        while (l < h) { const m = (l + h) >>> 1; if (base[m] - item.origin < a) l = m + 1; else h = m; }
+        for (; l < base.length && base[l] - item.origin < b; l++) if (await covers(item, base[l])) return true;
+      }
       return false;
-    });
-    for (const item of items) if (item.reason === "text" && !shared(item)) {
-      const i = middle(item);
+    };
+    for (const item of items) if (item.reason === "text" && !await shared(item)) {
+      const i = await middle(item);
       if (i >= 0) picks.add(i);
     }
     const grid = [...picks].sort((a, b) => a - b);
     times = (grid.length <= limit ? grid : Array.from({ length: limit }, (_, i) => grid[Math.round(i * (grid.length - 1) / (limit - 1))])).map(time);
   }
   const windows = [...visible.values()], covered = new Set<Item>();
-  const tiles = times.map((t) => {
+  const tiles: { t: number; clips: string[]; reason: string }[] = [];
+  for (const t of times) {
     const clips = windows.filter((c) => contains(c, t)).map((c) => c.id);
     const reasons = new Set<string>();
     if (t === start) reasons.add("hook");
-    for (const item of items) if (covers(item, t)) { covered.add(item); reasons.add(item.reason); }
-    return { t, clips, reason: [...reasons].join("+") || "sample" };
-  });
+    for (const item of items) if (await covers(item, t)) { covered.add(item); reasons.add(item.reason); }
+    tiles.push({ t, clips, reason: [...reasons].join("+") || "sample" });
+  }
   const uncovered = items.filter((x) => !covered.has(x)).map(({ id, reason }) => ({ id, reason }));
   return { times, tiles, uncovered };
 }
