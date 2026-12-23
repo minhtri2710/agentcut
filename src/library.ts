@@ -10,7 +10,7 @@ import { CAPTION_PRESETS, TEXT_PRESETS } from "./presets.ts";
 import { COMPOSITIONS, sampleParams } from "./motion.ts";
 import { makeLimiter, run } from "./proc.ts";
 import type { Project } from "./project.ts";
-import { ensureDir, osTemp, removeTemp, scratchDir, writeFile } from "./safe-write.ts";
+import { ensureDir, osTemp, removeTemp, scratchDir, writeFileWhenFree } from "./safe-write.ts";
 import { libraryName } from "./preview-names.ts";
 
 export const LIBRARY: Record<LibraryKind, string[]> = {
@@ -79,9 +79,9 @@ export function libraryStill(p: Project, kind: string, name: string): Promise<st
   if (!isLibraryKind(kind) || !LIBRARY[kind].includes(name)) throw new EditError(`no library item ${kind}/${name}`, "not_found", "kinds: " + Object.keys(LIBRARY).join(", "));
   const file = join(p.root, "previews", "ui", "library", libraryName(kind, name));
   if (existsSync(file)) return Promise.resolve(file);
-  if (!making.has(file)) making.set(file, libraryPreview(p.root, kind, name).then((jpg) => {
+  if (!making.has(file)) making.set(file, libraryPreview(p.root, kind, name).then(async (jpg) => {
     ensureDir(p.root, join(p.root, "previews", "ui", "library"));
-    writeFile(file, jpg, p.root);
+    await writeFileWhenFree(file, jpg, p.root);
     capPreviews(p, file);
     return file;
   }).finally(() => making.delete(file)));

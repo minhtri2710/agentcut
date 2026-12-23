@@ -766,17 +766,17 @@ check("rejects track eq typo", await rejects(() => apply([{ op: "update_track", 
 
 console.log("subtitles");
 await apply([{ op: "add_captions", words: [{ text: "Hello", start: 0.1, end: 0.5 }, { text: "world.", start: 0.5, end: 1 }, { text: "Second", start: 1.5, end: 2 }, { text: "page", start: 2, end: 2.6 }], preset: "clean", uppercase: true, at: 0.5 }]); // upper case is burned in only: the cues keep the source case
-const srt = api.exportCaptions(P, { out: join(tmp, "s.srt") });
+const srt = await api.exportCaptions(P, { out: join(tmp, "s.srt") });
 const srtTxt = readFileSync(srt.output, "utf8");
 check("srt: 2 cues in timeline time (captions start at 0.5)", srt.cues === 2 && srtTxt.startsWith("1\n00:00:00,600 --> 00:00:02,000\nHello world.\n\n2\n00:00:02,000 --> 00:00:03,400\nSecond page"), srtTxt);
-const vtt = readFileSync(api.exportCaptions(P, { out: join(tmp, "s.vtt") }).output, "utf8");
+const vtt = readFileSync((await api.exportCaptions(P, { out: join(tmp, "s.vtt") })).output, "utf8");
 check("vtt header + dot millis", vtt.startsWith("WEBVTT\n\n00:00:00.600 --> 00:00:02.000\n"), vtt);
 check("no captions in ids -> empty", await rejects(() => api.exportCaptions(P, { out: join(tmp, "x.srt"), ids: ["nope"] }), "empty"));
 {
   const Q = join(tmp, "pages"), said = ["Hello", "my", "good", "friends,", "welcome", "back.", "Yes."];
   api.create(Q, { width: 320, height: 240, fps: 24 });
   await applyLatest(Q, [{ op: "add_captions", words: said.map((text, i) => ({ text, start: i * 0.3, end: (i + 1) * 0.3 })), preset: "clean", max_words: 3 }]);
-  const cues = readFileSync(api.exportCaptions(Q, { out: join(tmp, "pages.srt") }).output, "utf8").trim().split(/\n\n/).map((b) => b.split("\n").slice(2).join(" "));
+  const cues = readFileSync((await api.exportCaptions(Q, { out: join(tmp, "pages.srt") })).output, "utf8").trim().split(/\n\n/).map((b) => b.split("\n").slice(2).join(" "));
   check("max_words 3 closes a page one word early rather than leave the word that ends the clause alone; a one-word sentence stays alone",
     JSON.stringify(cues) === JSON.stringify(["Hello my", "good friends,", "welcome back.", "Yes."]), cues);
 }

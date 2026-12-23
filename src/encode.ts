@@ -15,7 +15,7 @@ import { endPipe, run, selfCommand, spawnChild, stopOnAbort, terminate } from ".
 import { colourWarnings, EditError, parseColor, resolve, type Timeline, totalDuration } from "./model.ts";
 import { hwDecodeWorks, Renderer } from "./render.ts";
 import { refuseSource } from "./project.ts";
-import { commit, createFile, liveTemp, partSibling, removeTemp, scratchDir, sweepDeadParts } from "./safe-write.ts";
+import { commitWhenFree, createFile, liveTemp, partSibling, removeTemp, scratchDir, sweepDeadParts } from "./safe-write.ts";
 
 
 /** A VideoToolbox encoder is used when this FFmpeg has it and it did not fail its try (renderVideo awaits videoToolbox before it plans the output). */
@@ -212,7 +212,7 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
     const wav = await buildAudio(structuredClone(tl), join(tmp, "mix.wav"), start, end, o.signal);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), "-map", "0:a", ...fmt.args, "-t", (end - start).toFixed(6), part], { signal: o.signal });
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-600)}`, "encode_failed");
-    commit(part, output);
+    await commitWhenFree(part, output, o.signal);
   } finally {
     await removeTemp(tmp);
     await removeTemp(part);
@@ -358,7 +358,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
         `fps=${Math.min(fps, 15)},scale=${Math.min(W, 540)}:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse`, part], { signal: o.signal });
       if (g.status !== 0) throw new EditError(`gif conversion failed: ${g.stderr.slice(-400)}`, "encode_failed");
     }
-    commit(part, output);
+    await commitWhenFree(part, output, o.signal);
   } finally {
     await removeTemp(tmp);
     await removeTemp(part);

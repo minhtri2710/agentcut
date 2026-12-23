@@ -260,7 +260,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
       case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides }); break;
-      case "captions": case "export-captions": res = api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined }); break;
+      case "captions": case "export-captions": res = await api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined, signal }); break;
       case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
         progress }); break;
       case "audio": res = await api.audioCheck(P, { source: f.source ?? pos[0], spectrogram: f.spectrogram, start: f.start, end: f.end, width: num(f.width, "--width"), minSilence: num(f["min-silence"], "--min-silence"), out: f.output, signal }); break;
@@ -272,10 +272,10 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width") }); break;
       case "package": res = await api.packageProject(P, { out: need(pos[0], "DIR", "package DIR [--revision N] [--include-unused]", { file: true }), revision: num(f.revision, "--revision"), includeUnused: f["include-unused"], signal, progress }); break;
-      case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output }); break;
+      case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output, signal }); break;
       case "render": {
-        if ((INTERCHANGE_NAMES as string[]).includes(f.format) || formatOfExt(INTERCHANGE_FORMATS, extname(f.output ?? ""))) { res = await api.exportTimeline(P, { format: f.format, out: f.output }); break; }
-        if ((SUB_NAMES as string[]).includes(f.format)) { res = api.exportCaptions(P, { format: f.format, out: f.output }); break; }
+        if ((INTERCHANGE_NAMES as string[]).includes(f.format) || formatOfExt(INTERCHANGE_FORMATS, extname(f.output ?? ""))) { res = await api.exportTimeline(P, { format: f.format, out: f.output, signal }); break; }
+        if ((SUB_NAMES as string[]).includes(f.format)) { res = await api.exportCaptions(P, { format: f.format, out: f.output, signal }); break; }
         res = await api.render(P, {
           out: f.output, start: f.start, end: f.end, scale: num(f.scale, "--scale"), quality: f.quality, draft: f.draft, sheet: !f["no-sheet"],
           workers: num(f.workers, "--workers"), fast: f.fast, codec: f.codec, alpha: f.alpha, subtitles: f.subtitles, signal,
@@ -339,7 +339,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "cache": {
         const sub = pos.shift() ?? "info";
         if (sub === "info") res = api.cache.info(P);
-        else if (sub === "prune") res = api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"] });
+        else if (sub === "prune") res = await api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"], signal });
         else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]" } }, 2);
         break;
       }

@@ -16,7 +16,7 @@ import { mattesFor, stemsFor } from "./ops-vision.ts";
 import { makeLimiter } from "./proc.ts";
 import { Project } from "./project.ts";
 import { alive } from "./reaper.ts";
-import { ensureDir, lexists, outside, removeTemp, writeFile } from "./safe-write.ts";
+import { ensureDir, lexists, outside, removeTemp, writeFileWhenFree } from "./safe-write.ts";
 import { outputFiles } from "./vision.ts";
 
 export type Omitted = { kind: "asset" | "font" | "srt" | "lut" | "cache" | "fonts_dir"; id?: string; clip?: string; name: string; reason: string };
@@ -176,7 +176,7 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
     o.signal?.throwIfAborted();
     const now = p.load().revision; // the files were read for revision tl0.revision: a project saved meanwhile may have replaced them
     if (now !== tl0.revision) p.checkRevision(tl0.revision, now);
-    writeFile(join(q.root, "project.json"), body, q.root);
+    await writeFileWhenFree(join(q.root, "project.json"), body, q.root, o.signal);
     if (lexists(out)) throw new EditError(`${out} appeared while the copy was made`, "exists", "name a new folder");
     renameSync(tmp, out);
     ok = true;

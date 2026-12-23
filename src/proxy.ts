@@ -16,7 +16,7 @@ import { setPriority } from "node:os";
 import { join } from "node:path";
 import { spawnChild, terminate } from "./proc.ts";
 import { alive } from "./reaper.ts";
-import { commit, createExclusive, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
+import { commitWhenFree, createExclusive, partPid, plainArea, removeInArea, tmpSibling } from "./safe-write.ts";
 import { userCache } from "./user-cache.ts";
 
 export const PROXY_LONG_SIDE = 960;
@@ -89,7 +89,8 @@ const unlockBuild = (file: string) => { if (lockPid(lockOf(file)) === process.pi
 
 function build(s: ProxySource, file: string) {
   let stopped = false, kill = () => {}, locked = false;
-  const stop = () => { stopped = true; kill(); };
+  const ending = new AbortController(); // ends the wait for a proxy in use
+  const stop = () => { stopped = true; ending.abort(); kill(); };
   const lut = s.lut && holdLut(s.lut); // here, not in the task below: a cleanup may run before that starts
   const done = Promise.resolve().then(async () => { // from the next tick: one that ends before its first await clears `building` after it is set below, not before
     try {
@@ -106,9 +107,9 @@ function build(s: ProxySource, file: string) {
       kill = () => terminate(ch);
       try { setPriority(ch.pid!, 10); } catch { /* not allowed here: it runs at the normal priority */ }
       const code = await new Promise<number | null>((ok) => { ch.once("error", () => ok(null)); ch.once("close", (c) => ok(c)); });
-      if (code === 0 && !stopped) commit(part, file);
+      if (code === 0 && !stopped) await commitWhenFree(part, file, ending.signal).catch((e) => { rmSync(part, { force: true }); throw e; });
       else { rmSync(part, { force: true }); if (!stopped) failed.add(file); return; }
-    } catch { failed.add(file); return; }
+    } catch { if (!stopped) failed.add(file); return; }
     finally { if (lut) releaseFile(lut); if (locked) unlockBuild(file); building = null; }
     try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
   });

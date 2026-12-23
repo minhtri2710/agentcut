@@ -9,7 +9,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { inputSeek } from "./media.ts";
 import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
-import { commit, createFile, ensureDir, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFile } from "./safe-write.ts";
+import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
 import { lutSha, lutText } from "./hdr-lut.ts";
@@ -117,7 +117,7 @@ async function fetchOnce(m: ModelPin, signal: AbortSignal | undefined, idleMs: n
     if (fd !== undefined) { closeSync(fd); fd = undefined; }
     if (n !== m.bytes) throw fail(`got ${n} bytes, expected ${m.bytes}`);
     if (hash.digest("hex") !== m.sha256) throw fail("the sha256 does not match");
-    commit(tmp!, file);
+    await commitWhenFree(tmp!, file, signal);
   } catch (e: any) {
     if (signal?.aborted) throw signal.reason;
     if (fromCallback) throw fromCallback.error;
@@ -165,9 +165,9 @@ export const stemFile = (d: Derived, stem: string) => d.file.replace(/\.voice\.f
  *  (`setup`), and how its result is checked and committed from the temp `tmp` (a JSON analysis is written from the result itself). */
 interface KindSpec {
   cmd: HelperCmd; label: string; pkgs: string[]; firstRun: string; ext: (job: Dict) => string; models: (d: Derived) => string[]; env?: Record<string, string>;
-  files: (d: Derived) => string[]; out?: (tmp: string) => Dict; setup?: () => void; commit: (d: Derived, tmp: string, r: any) => void;
+  files: (d: Derived) => string[]; out?: (tmp: string) => Dict; setup?: () => void; commit: (d: Derived, tmp: string, r: any, signal?: AbortSignal) => Promise<void>;
 }
-const json: KindSpec["commit"] = (d, _tmp, r) => writeFile(d.file, JSON.stringify(r), baseOf(d));
+const json: KindSpec["commit"] = (d, _tmp, r, signal) => writeFileWhenFree(d.file, JSON.stringify(r), baseOf(d), signal);
 const KINDS = {
   subject: { cmd: "subject", label: "subject analysis", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [FACE_MODEL.name], files: (d) => [d.file], commit: json },
   track: { cmd: "track", label: "track_to", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [], files: (d) => [d.file], commit: json },
@@ -175,19 +175,19 @@ const KINDS = {
     cmd: "matte", label: "remove_background", pkgs: REMBG, firstRun: "rembg + onnxruntime", ext: (job) => (job.kind === "image" ? ".png" : ".mov"),
     models: (d) => [String(d.job.model)], get env() { return { U2NET_HOME: userCache() }; }, files: (d) => [d.file], out: (tmp) => ({ out: tmp }),
     setup: () => ensureDir(userCache(), join(userCache(), "models")), // rembg looks for the model under <U2NET_HOME>/models
-    commit: (d, tmp, r) => {
+    commit: async (d, tmp, r, signal) => {
       // never cache a matte that holds no frames (the cache is trusted by existence alone)
       if (!(r?.frames >= 1)) throw new EditError(`vision helper wrote a matte with no frames (${d.job.path})`, "vision_failed", "check the media file decodes (probe_media); nothing was cached");
-      commit(tmp, d.file);
+      await commitWhenFree(tmp, d.file, signal);
     },
   },
   stems: {
     cmd: "separate", label: "separate_audio", pkgs: ORT, firstRun: "onnxruntime", ext: () => ".voice.flac", models: () => STEM_MODELS.map((m) => m.name),
     files: (d) => [stemFile(d, "music"), d.file], out: (tmp) => ({ out: tmp, out_music: `${tmp}.music` }),
-    commit: (d, tmp, r) => {
+    commit: async (d, tmp, r, signal) => {
       if (!(r?.samples >= 1)) throw new EditError(`separate_audio decoded no sound from ${d.job.path}`, "vision_failed", "check the media file has an audio stream (probe_media); nothing was cached");
-      commit(`${tmp}.music`, stemFile(d, "music"));
-      commit(tmp, d.file); // last: the voice file is what marks the pair ready
+      await commitWhenFree(`${tmp}.music`, stemFile(d, "music"), signal);
+      await commitWhenFree(tmp, d.file, signal); // last: the voice file is what marks the pair ready
     },
   },
 } satisfies Record<string, KindSpec>;
@@ -338,10 +338,10 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
   if (need.length && !allowDownload) throw modelNotCached(need);
   for (const n of need) { const pin = PINNED_MODELS[n.model]; await downloadModel(pin, signal, undefined, (bytes) => onBytes?.(pin.name, bytes, pin.bytes)); }
   if (need.length) onFrames?.(0); // the download is over: a progress report with no download field, before the helper's first frame (a first uv install can take minutes)
-  const tmp = tmpSibling(d.file, baseOf(d));
+  const tmp = liveTemp(tmpSibling(d.file, baseOf(d))); // listed until removed: a stems voice temp is still there while the music waits to be committed
   specOf(d.kind).setup?.();
   try {
-    KINDS[d.kind].commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal));
+    await specOf(d.kind).commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal), signal);
   } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }

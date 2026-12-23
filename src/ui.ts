@@ -29,7 +29,7 @@ import { own } from "./own.ts";
 import { makeLimiter, run } from "./proc.ts";
 import { Project, requireRevision, UI_AUTHOR } from "./project.ts";
 import { PROXY_LONG_SIDE, stopProxyBuild } from "./proxy.ts";
-import { copyFile, ensureDir, IN_USE_CODES, lexists, linkRefusal, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFile } from "./safe-write.ts";
+import { copyFileWhenFree, ensureDir, IN_USE_CODES, lexists, linkRefusal, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFileWhenFree } from "./safe-write.ts";
 import { safeName } from "./ingest.ts";
 import { ASSETS, PAGE } from "./ui/page.gen.ts";
 
@@ -326,7 +326,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });
       if (path === "/api/moments/find") return json(res, 200, { ok: true, ...api.moments.find(root, { query: str(body.query), tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined, asset: str(body.asset), includeExcluded: body.include_excluded === true, limit: typeof body.limit === "number" ? body.limit : 60 }) });
-      if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...api.cache.prune(root, { area: body.area === undefined ? undefined : String(body.area), dryRun: body.dry_run === true }) }); // generated files nothing uses now (area shared: the user cache's LUTs and analyses); never user data or a held file
+      if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...(await api.cache.prune(root, { area: body.area === undefined ? undefined : String(body.area), dryRun: body.dry_run === true })) }); // generated files nothing uses now (area shared: the user cache's LUTs and analyses); never user data or a held file
     }
     json(res, 404, { ok: false, error: { code: "not_found", message: `${req.method} ${path}` } });
   }
@@ -542,9 +542,22 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       kind: "audition", extra: { proposal: w.id, alt: k },
       run: async (progress, signal) => {
         const r = await api.stateRender(root, tl, { out, start: first / fps, end: last / fps, signal, progress });
-        if (pending !== w || timelineStamps(p, tl) !== stamp) { rmSync(out, { force: true }); throw new EditError(pending !== w ? "the edit was answered while this version was drawn" : "a file this version plays changed while it was drawn; the take was dropped", pending !== w ? "aborted" : "conflict"); }
-        writeFile(out + ".json", JSON.stringify({ range: r.range, duration: r.duration, has_audio: r.has_audio, loudness: r.loudness, qa: r.qa }), root);
-        if (!a.takes.has(key)) { holdFile(out); holdFile(out + ".json"); } // a kept take is played again until its edit ends: cache cleanup leaves it (dropTakes lets go)
+        const files = [out, out + ".json"], fresh = !a.takes.has(key); // a kept take is played again until its edit ends: cache cleanup leaves it (dropTakes lets go)
+        const stillWanted = () => {
+          if (pending !== w) throw new EditError("the edit was answered while this version was drawn", "aborted");
+          if (timelineStamps(p, tl) !== stamp) throw new EditError("a file this version plays changed while it was drawn; the take was dropped", "conflict");
+        };
+        // held before the take's numbers are written beside it: a cleanup may run while a file in use is waited for
+        if (fresh) files.forEach(holdFile);
+        try {
+          stillWanted();
+          await writeFileWhenFree(files[1], JSON.stringify({ range: r.range, duration: r.duration, has_audio: r.has_audio, loudness: r.loudness, qa: r.qa }), root, signal);
+          stillWanted();
+        } catch (e) {
+          if (fresh) files.forEach(releaseFile);
+          for (const f of files) try { rmSync(f, { force: true }); } catch { /* still in use: cache cleanup takes it, and the error in hand is the one to report */ }
+          throw e;
+        }
         a.takes.set(key, out);
         return r;
       },
@@ -762,11 +775,12 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
     if (typeof name !== "string" || !/^[^/\\\0]+$/.test(name) || name.startsWith(".")) throw new EditError(`'${String(name)}' is not a project folder name`, "bad_value", "one folder name, not starting with a dot");
     const d = join(root, name), st = lstatSync(d, { throwIfNoEntry: false });
     if (st?.isSymbolicLink()) throw new EditError(`${name} is a symlink`, "unsafe_path", "AgentCut never opens or duplicates symlinked project folders");
-    const has = !!st?.isDirectory() && existsSync(join(d, "project.json"));
+    const has = !!st?.isDirectory() && existsSync(join(d, "project.json")) && !copying.has(d);
     if (fresh ? !!st : !has) throw new EditError(fresh ? `${name} already exists` : `no project ${name}`, fresh ? "exists" : "not_found");
     return d;
   };
-  const projects = () => readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".") && existsSync(join(root, e.name, "project.json"))).map((e) => {
+  const copying = new Set<string>(); // duplicates still being made: not yet a project to list or open
+  const projects = () => readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".") && !copying.has(join(root, e.name)) && existsSync(join(root, e.name, "project.json"))).map((e) => {
     const file = join(root, e.name, "project.json"), modified = statSync(file).mtimeMs;
     try {
       const tl = new Project(join(root, e.name)).load(); // the editor's read: a damaged project.json is its error here, not 'rev undefined'
@@ -794,13 +808,16 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
       const srcTl = new Project(from).load(); // validate source project.json BEFORE creating the destination folder
       const ownNames = new Set(["project.json", ".agentcut", "previews", "renders"]);
       api.create(to, { empty: true }); // the folders and history of a project; then its timeline and every plain file beside it
+      copying.add(to);
+      // a stop during a wait must not leave a half-copied folder that lists as a project
+      const keep = untilExit(() => rmSync(to, { recursive: true, force: true }));
       try {
-        copyProjectTree(from, to, to, ownNames);
-        writeFile(join(to, "project.json"), JSON.stringify({ ...srcTl, name: body.as }, null, 2), to);
+        await copyProjectTree(from, to, to, ownNames);
+        await writeFileWhenFree(join(to, "project.json"), JSON.stringify({ ...srcTl, name: body.as }, null, 2), to);
       } catch (e) {
         rmSync(to, { recursive: true, force: true });
         throw e;
-      }
+      } finally { keep(); copying.delete(to); }
       return json(res, 200, { ok: true, name: body.as });
     }
     if (path === "/api/open") {
@@ -858,13 +875,13 @@ function json(res: ServerResponse, status: number, body: unknown) {
 }
 
 /** Copy real directories and regular files from `src` to `dst`, refusing symlinks (never follows links outside the source project). */
-function copyProjectTree(src: string, dst: string, base: string, skipRoot?: Set<string>) {
+async function copyProjectTree(src: string, dst: string, base: string, skipRoot?: Set<string>) {
   for (const e of readdirSync(src, { withFileTypes: true })) {
     if (skipRoot?.has(e.name)) continue;
     const from = join(src, e.name), to = join(dst, e.name);
     if (e.isSymbolicLink()) throw new EditError(`cannot duplicate symlink '${e.name}'`, "unsafe_path", "replace symlinks inside the project with regular files or directories before duplicating");
-    if (e.isDirectory()) { ensureDir(base, to); copyProjectTree(from, to, base); }
-    else if (e.isFile()) copyFile(from, to, base);
+    if (e.isDirectory()) { ensureDir(base, to); await copyProjectTree(from, to, base); }
+    else if (e.isFile()) await copyFileWhenFree(from, to, base);
   }
 }
 

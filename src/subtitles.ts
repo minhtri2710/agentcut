@@ -6,7 +6,7 @@ import { extsOf, FORMATS, SUB_FORMATS, type SubFormat, SUBTITLED } from "./forma
 import { captionPages, captionWords, pageSpans } from "./captions.ts";
 import { run } from "./proc.ts";
 import { EditError, isRetimed, parseTime, type Timeline, type Track, visibleSpan } from "./model.ts";
-import { commit, createFile, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
+import { commitWhenFree, createFile, liveTemp, partSibling, removeTemp } from "./safe-write.ts";
 
 export interface Cue { start: number; end: number; text: string; clip: string }
 
@@ -81,7 +81,7 @@ export async function embedSubtitles(video: string, cues: Cue[], base?: string, 
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(video), "-f", vtt ? "webvtt" : "srt", ...inp(sub), "-map", "0", "-map", "1", "-c", "copy", ...(vtt ? [] : ["-c:s", codec]),
       ...(FORMATS[ext]?.flags ?? []), tmp], { signal }); // the container's own flags (faststart for the MP4 family), as the encode wrote it
     if (r.status !== 0) throw new EditError(`subtitle mux failed: ${r.stderr.slice(-600)}`, "encode_failed");
-    commit(tmp, video);
+    await commitWhenFree(tmp, video, signal);
   } finally {
     await removeTemp(sub);
     await removeTemp(tmp);

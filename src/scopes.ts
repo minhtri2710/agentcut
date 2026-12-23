@@ -3,7 +3,7 @@ import { inp } from "./ffinput.ts";
 import { needFfmpeg } from "./media.ts";
 import { EditError } from "./model.ts";
 import { run } from "./proc.ts";
-import { commit, removeTemp, tmpSibling } from "./safe-write.ts";
+import { commitWhenFree, removeTemp, tmpSibling } from "./safe-write.ts";
 
 const [PW, PH] = [480, 270];
 const GRAPH = [
@@ -31,7 +31,7 @@ export async function scopes(still: Buffer, outPath: string, base?: string, sign
   try {
     r = await run("ffmpeg", ["-v", "error", "-nostdin", "-y", "-f", "image2pipe", ...inp("pipe:0"), "-filter_complex", GRAPH,
       "-map", "[out]", "-frames:v", "1", tmp, "-map", "[s]", "-f", "null", "-"], { input: still, maxBuffer: 1 << 24, signal });
-    if (r.status === 0) commit(tmp, outPath);
+    if (r.status === 0) await commitWhenFree(tmp, outPath, signal);
   } finally { await removeTemp(tmp); }
   if (r.status !== 0) throw new EditError(`scopes failed: ${r.stderr.slice(0, 300)}`, "scopes_failed");
   const m: Record<string, number> = {};
