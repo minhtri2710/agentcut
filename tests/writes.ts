@@ -573,9 +573,9 @@ console.log("the feedback store and the font cache");
     rmSync(file, { force: true });
     check("missing notes.json lists no notes", FB.listNotes().length === 0);
     check("resolving a missing store reports not_found", await code(() => FB.resolveNote("fb001")) === "not_found" && !existsSync(file));
-    const added = FB.addNote({ kind: "idea", title: "keep this note" });
+    const added = await FB.addNote({ kind: "idea", title: "keep this note" });
     check("a missing store can be created and read", FB.listNotes()[0]?.id === added.id);
-    FB.resolveNote(added.id);
+    await FB.resolveNote(added.id);
     check("a valid store can be resolved", FB.listNotes()[0]?.status === "resolved");
     for (const contents of ["", '[{"id":"fb001"}']) {
       writeFileSync(file, contents);
@@ -585,7 +585,7 @@ console.log("the feedback store and the font cache");
         ["list", () => FB.listNotes()],
       ] as const) {
         let err: any;
-        try { act(); } catch (e) { err = e; }
+        try { await act(); } catch (e) { err = e; }
         check(`${name} rejects invalid notes JSON without changing it (${JSON.stringify(contents)})`,
           err instanceof EditError && err.code === "bad_json" && err.message.includes(file)
           && err.hint?.includes("fix or move") && readFileSync(file, "utf8") === contents, err);
@@ -849,7 +849,7 @@ catch (e) { process.stdout.write(JSON.stringify({ code: e.code, isEdit: e instan
   await applyLatest(p, [{ op: "add_marker", t: 1, label: "m1" }]);
   const proj = api.openProject(p);
   const rev = proj.load().revision!;
-  proj.undo(1, rev, "zed");
+  await proj.undo(1, rev, "zed");
   check("redo-readonly setup: one redo entry before save", proj.history().redo.length === 1);
   const pre = join(tmp, "redo-ro-preload.ts"), main = join(tmp, "redo-ro-main.ts");
   writeFileSync(pre, `import { createRequire } from "node:module";
@@ -876,7 +876,7 @@ globalThis.onProjectWrite = () => {
 let errCode = "";
 try {
   const tl = proj.load();
-  proj.save(tl, "blocked", "zed");
+  await proj.save(tl, "blocked", "zed");
 } catch (e) { errCode = e.code ?? e.message; }
 const after = proj.history();
 process.stdout.write(JSON.stringify({ errCode, redoDirDuringWrite, redoAfter: after.redo.length }));

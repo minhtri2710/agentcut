@@ -201,12 +201,13 @@ console.log("a render holds its mattes and stems until it ends");
   await applyLatest(R, [{ op: "remove_background", id: "cut" }, { op: "separate_audio", id: "song", stem: "music" }]);
   await api.prepare(R);
   const full = api.openProject(R).load();
-  /** saves the timeline, with or without the clips that need the prepared files; no await, so a render's callback runs it while the render stands still */
+  /** saves the timeline, with or without the clips that need the prepared files. With the lock free, save has written before it first yields, so a
+   *  render's callback that does not await it still changes the project while the render stands still */
   const put = (withClips: boolean) => {
     const q = api.openProject(R), next = structuredClone(full);
     next.revision = q.load().revision;
     if (!withClips) for (const t of next.tracks) t.clips = t.clips.filter((c) => c.id !== "cut" && c.id !== "song");
-    q.save(next, "edit", "test");
+    return q.save(next, "edit", "test");
   };
   const digest = (f: string) => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-map", "0", "-f", "md5", "-"], { encoding: "utf8" }).stdout.trim();
   /** what a run made, without its paths and times: the decoded output and the contact sheet's picture, or audio_check's numbers */

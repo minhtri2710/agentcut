@@ -854,7 +854,7 @@ ${passThrough(realBin("ffmpeg"))}`);
       // another writer saves between the batch's last load and its save: the batch fails with a conflict that names the writer, the analysis is not kept
       // (the resend runs the engine again), and the resend at the new revision applies
       let saved = false;
-      OPS._other_writer = { doc: "test", args: {}, fn: (p: any) => { if (!saved) { saved = true; p.save(p.load(), "other edit", "other-agent"); } return {}; } };
+      OPS._other_writer = { doc: "test", args: {}, fn: async (p: any) => { if (!saved) { saved = true; await p.save(p.load(), "other edit", "other-agent"); } return {}; } };
       const D2 = join(tmp, "conflict-names"), w2 = started("whisper.calls"), batch = [{ op: "add_captions", transcribe: src, language: "vi" }, { op: "_other_writer" }];
       const made2 = api.create(D2, { preset: "720p" });
       const c: any = await api.apply(D2, batch, { revision: made2.revision }).catch((x) => x);

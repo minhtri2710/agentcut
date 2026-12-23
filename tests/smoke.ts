@@ -472,7 +472,7 @@ check("feedback note merged", n2.merged && n2.id === n1.id && n2.count === 2, n2
 for (const op of ["j_cut", "split_clip"]) cliLatest(["op", op, "id=x", "wobble=1"], { cwd: q, ok: false });
 cliLatest(["op", "add_effect", "type=grain", "intesity=1"], { cwd: q, ok: false });
 const fs = cli(["feedback", "summary"]);
-const allMisses = (await import("../src/feedback.ts")).summary({ limit: 50 }).naming_misses; // the CLI summary keeps the top 10; these rows are about the logging
+const allMisses = (await (await import("../src/feedback.ts")).summary({ limit: 50 })).naming_misses; // the CLI summary keeps the top 10; these rows are about the logging
 check("auto-logged guessed names", ["fade_inn", "updat_clip"].every((g) => allMisses.some((m: any) => m.guess === g)), allMisses);
 check("an unknown argument is logged as a naming miss under its op", [["j_cut argument", "wobble"], ["split_clip argument", "wobble"], ["add_effect grain parameter", "intesity"]].every(([k, g]) => allMisses.some((m: any) => m.kind === k && m.guess === g)), allMisses);
 check("render speed logged", fs.render?.renders >= 1, fs.render);
@@ -485,11 +485,11 @@ check("a failed validate is not an error event: no error row for validate and no
   try {
     const plant = (speed_x: number, frames: number, seconds: number) => FB.recordEvent({ type: "render", speed_x, frames, width: 1080, height: 1080, seconds });
     plant(0.05, 1, 0.1);
-    const one = FB.summary().render!;
+    const one = (await FB.summary()).render!;
     plant(0.3, 150, 5);
-    const slow = FB.summary().render!;
+    const slow = (await FB.summary()).render!;
     plant(0.05, 1, 0.1); plant(0.05, 1, 0.1); plant(2, 300, 10);
-    const all = FB.summary();
+    const all = await FB.summary();
     check("a one-frame render at 0.05x is not slow; a longer render at 0.3x is, and the evidence line shows it",
       one.slow_renders === 0 && one.speed_x_min === null && one.slowest.length === 0 &&
       slow.slow_renders === 1 && slow.slowest.length === 1 && slow.slowest[0].speed_x === 0.3 && slow.speed_x_min === 0.3, { one, slow });
@@ -503,7 +503,7 @@ check("a failed validate is not an error event: no error row for validate and no
   process.env.AGENTCUT_HOME = join(tmp, "home-formats");
   try {
     for (let i = 0; i < 2; i++) { cli(["export", "-o", "x.mp4"], { ok: false, cwd: P }); cliLatest(["op", "updat_clip", "id=vid1"], { ok: false, cwd: P }); }
-    const rec = FB.summary().recommendations.map((r) => r.text);
+    const rec = (await FB.summary()).recommendations.map((r) => r.text);
     check("feedback: a repeated format miss is not told to rename; a repeated name miss is",
       rec.some((t) => /interchange format '\.mp4'/.test(t) && /supported/.test(t) && !/rename/.test(t)) && rec.some((t) => /'updat_clip'/.test(t) && /rename/.test(t)), rec);
   } finally { process.env.AGENTCUT_HOME = real; }
@@ -521,7 +521,7 @@ const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedbac
 writeFileSync(dir + "/ready-" + tag, "");
 while (!existsSync(dir + "/go")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 for (let i = 0; i < Number(n); i++) {
-  if (mode === "notes") F.addNote({ kind: "idea", title: randomBytes(10).toString("hex") });
+  if (mode === "notes") await F.addNote({ kind: "idea", title: randomBytes(10).toString("hex") });
   else F.recordEvent({ type: "race", id: tag + "-" + i });
 }
 `);
@@ -578,7 +578,7 @@ for (let i = 0; i < Number(n); i++) {
     full.err.includes("events_full") && statSync(evDrop).size === atCap && !existsSync(evDropOlder), { full, atCap, now: statSync(evDrop).size });
   // the summary reads both files under the lock, so a rotation cannot move the newer file into the older one between its two reads
   const summer = join(tmp, "summary-one.ts"), sumReady = join(tmp, "summary-ready");
-  writeFileSync(summer, `import { writeFileSync } from "node:fs"; const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); writeFileSync(process.argv[2], ""); console.log(F.summary().events);`);
+  writeFileSync(summer, `import { writeFileSync } from "node:fs"; const F = await import(${JSON.stringify(resolve(import.meta.dir, "../src/feedback.ts"))}); writeFileSync(process.argv[2], ""); console.log((await F.summary()).events);`);
   rmSync(sumReady, { force: true });
   const sum = spawn(process.execPath, ["--no-install", summer, sumReady], { env: { ...process.env, AGENTCUT_HOME: dropHome }, stdio: ["ignore", "pipe", "pipe"] });
   let sumOut = "", sumErr = "";

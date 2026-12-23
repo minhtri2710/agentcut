@@ -8,5 +8,5 @@ export * from "../src/api.ts";
 export const TEST_AUTHOR = "test";
 export const apply = (project: string | undefined, ops: Parameters<typeof real.apply>[1], o: Parameters<typeof real.apply>[2]) => real.apply(project, ops, { author: TEST_AUTHOR, ...o });
 export const prepare = (project?: string, o: Parameters<typeof real.prepare>[1] = {}) => real.prepare(project, { author: TEST_AUTHOR, ...o });
-export const undo = (project: string | undefined, steps: number, revision: number | undefined, author = TEST_AUTHOR) => real.undo(project, steps, revision, author);
-export const redo = (project: string | undefined, steps: number, revision: number | undefined, author = TEST_AUTHOR) => real.redo(project, steps, revision, author);
+export const undo = (project: string | undefined, steps: number, revision: number | undefined, author = TEST_AUTHOR, signal?: AbortSignal) => real.undo(project, steps, revision, author, signal);
+export const redo = (project: string | undefined, steps: number, revision: number | undefined, author = TEST_AUTHOR, signal?: AbortSignal) => real.redo(project, steps, revision, author, signal);
