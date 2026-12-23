@@ -1,5 +1,7 @@
-// Cached Renderer pool for interactive frame scrubbing (UI /api/frame reuse=true): serializes requests per (project, scale, light or exact),
-// evicts on a timeline change or a changed file (file-stamp.ts), caps active Renderers at 2, and closes idle ones after 30 s.
+// Cached Renderers for interactive frame scrubbing (UI /api/frame reuse=true). Each project owns its own: one exact (a new viewer scale replaces it) and one per
+// light scale, LIGHT_KEPT of them (a drag switches between two: src/ui/frame.ts). Nothing another project or a thumbnail asks for closes them. Requests are serialized
+// per Renderer; an aborted one stops its decoder reads and leaves the Renderer in place. A Renderer is replaced on a timeline change or a changed file (file-stamp.ts)
+// and closed after 30 s idle.
 import { NeedsHash, withHashes } from "./file-hash.ts";
 import { fileStamps, timelineStamps } from "./file-stamp.ts";
 import { frameStore, stillStore } from "./frame-store.ts";
@@ -38,12 +40,13 @@ interface FrameCacheEntry {
   queue: Promise<unknown>;
   timer?: ReturnType<typeof setTimeout>;
   root: string;
+  light: boolean;
   failed: boolean;
 }
 
 const frameCache = new Map<string, FrameCacheEntry>();
 const closingFrames = new Map<FrameCacheEntry, Promise<void>>();
-const FRAME_CACHE_IDLE_MS = 30_000;
+const FRAME_CACHE_IDLE_MS = 30_000, LIGHT_KEPT = 2;
 
 function closeFrameEntry(entry: FrameCacheEntry): Promise<void> {
   let closing = closingFrames.get(entry);
@@ -78,7 +81,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   const { p, tl, scale, light, guides, format, drawable, renderMod } = o;
   let stamps = timelineStamps(p, tl);
   const validFp = `${JSON.stringify(tl)}\n${stamps}`;
-  const key = `${p.root}|${scale}|${light ? "light" : "exact"}`;
+  const key = light ? `${p.root}|light|${scale}` : `${p.root}|exact`;
   const candidate = frameCache.get(key);
   const known = candidate?.validFp === validFp ? candidate.T : undefined;
   if (known === undefined) p.requireValid(tl);
@@ -97,7 +100,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     stamps = timelineStamps(p, tl); // a file written while it was hashed is drawn by a new Renderer
   }
   // the drawable timeline adds only prepared outputs (mattes, stems) to the files the saved one names: stamped here, the rest is `stamps`
-  const fp = `${JSON.stringify(dt)}\n${stamps}\n${fileStamps(preparedFiles(dt))}`;
+  const fp = `${scale}\n${JSON.stringify(dt)}\n${stamps}\n${fileStamps(preparedFiles(dt))}`;
   let entry = frameCache.get(key);
   if (entry && entry.fp !== fp) {
     retireFrameEntry(key, entry);
@@ -105,10 +108,10 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
   }
   if (!entry) {
     const r = new Renderer(dt, scale, false, light, true);
-    entry = { fp, validFp, T, r, queue: Promise.resolve(), root: p.root, failed: false };
-    if (frameCache.size >= 2) {
-      const oldest = frameCache.keys().next().value!;
-      retireFrameEntry(oldest, frameCache.get(oldest)!);
+    entry = { fp, validFp, T, r, queue: Promise.resolve(), root: p.root, light, failed: false };
+    if (light) { // the map is in order of use
+      const own = [...frameCache].filter(([, e]) => e.light && e.root === p.root);
+      for (const [k, e] of own.slice(0, Math.max(0, own.length - LIGHT_KEPT + 1))) retireFrameEntry(k, e);
     }
     frameCache.set(key, entry);
   } else {

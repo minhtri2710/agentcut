@@ -3,9 +3,9 @@
 // A drag keeps one light request in flight and asks the next one, for the newest time, when that one answers: a move never cancels it, so a
 // drag shows pictures however fast the moves come, at the pace the server draws them. Its scale adapts between two, half the viewer's and the
 // viewer's own: a quick answer moves it up, a slow one down. Every drag request says it is light: the server draws it with an interactive renderer
-// (graded after the resize where that is safe, a large source read from its proxy once that is built: media.ts), apart from the exact one. Two renderers,
-// so the server's cache (two per project, frame-cache.ts) holds both, a drag never makes it rebuild one, and the release's exact picture never waits
-// behind a drag's. When the playhead rests during the drag, the exact picture follows (STILL_MS).
+// (graded after the resize where that is safe, a large source read from its proxy once that is built: media.ts), apart from the exact one. The server keeps
+// the project's exact renderer and one for each of the drag's two scales (frame-cache.ts), so a drag never makes it rebuild one, and the release's exact
+// picture never waits behind a drag's. When the playhead rests during the drag, the exact picture follows (STILL_MS).
 // Every request takes a number: a reply older than the picture shown is dropped, so a slow light reply never replaces the exact picture after it.
 import { t } from "./i18n.ts";
 import { $, changed, framed, st, total } from "./state.ts";

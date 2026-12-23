@@ -2306,6 +2306,38 @@ check("closing the UI server drops its frame Renderer cache", api.frameCacheSize
   await api.render(dirR, { ...opts, out: o("undo") });
   check("  after an undo the saved revision draws what the snapshot drew (the name of that content is the old file's)", vmd5(o("undo")) === vmd5(o("old")));
 }
+// ---------------------------------------------------------------- each project owns its interactive Renderers
+console.log("frame Renderer ownership");
+{
+  const { renderCachedFrame, closeFrameCache, frameCacheSize } = await import("../src/frame-cache.ts");
+  const tl: any = { revision: 1, settings: { fps: 30, duration: 4 }, tracks: [], assets: {} };
+  const log: string[] = [];
+  const project = (name: string) => {
+    const p: any = { root: join(tmp, "own-" + name), load: () => tl, requireValid: () => {}, absolutized: (x: any) => x };
+    const renderMod: any = async () => ({ encodeStill: (b: Buffer) => b,
+      Renderer: class { layers = []; what: string; constructor(_: unknown, scale: number, _s: boolean, light: boolean) { this.what = `${name} ${light ? "light" : "exact"} ${scale}`; log.push("made " + this.what); }
+        async close() { log.push("closed " + this.what); } async frame() { return Buffer.from("x"); } } });
+    const ask = (scale: number, light = false) => renderCachedFrame({ p, tl, scale, light, t: 0.5, guides: false, format: "jpeg", drawable: (_: any, x: any) => x, renderMod });
+    return { ask, root: p.root as string };
+  };
+  const a = project("a"), others = ["b", "c", "d"].map(project);
+  const changes = async (act: () => Promise<unknown>) => { log.length = 0; await act(); await sleep(0); return [...log]; };
+  await a.ask(0.5);
+  await changes(async () => { for (const o of others) { await o.ask(0.5); await o.ask(0.25, true); } });
+  const kept = await changes(() => a.ask(0.5));
+  check("an open editor's exact Renderer stays while other projects draw", kept.length === 0, kept);
+  const drag = await changes(async () => { for (let i = 0; i < 6; i++) await a.ask(i % 2 ? 0.5 : 0.25, true); await a.ask(0.5); });
+  check("a drag switching between two light scales closes nothing and builds each once", drag.join() === "made a light 0.25,made a light 0.5", drag);
+  const third = await changes(async () => { await a.ask(0.4, true); await a.ask(0.5); });
+  check("  live Renderers are bounded per project: a third light scale replaces the least used light one, never the exact one",
+    third.join() === "made a light 0.4,closed a light 0.25" && frameCacheSize(a.root) === 3, { third, size: frameCacheSize(a.root) });
+  const resized = await changes(() => a.ask(0.75));
+  check("  one exact Renderer: a new viewer scale replaces it", resized.join() === "made a exact 0.75,closed a exact 0.5", resized);
+  const closed = await changes(() => closeFrameCache(a.root));
+  check("  closing a project closes only its own", closed.length === 3 && closed.every((x) => x.startsWith("closed a ")) && others.every((o) => frameCacheSize(o.root) === 2), closed);
+  await closeFrameCache();
+}
+
 // ---------------------------------------------------------------- a cancelled frame stops its decoder read
 console.log("cancelled decoder reads");
 {
@@ -2350,6 +2382,40 @@ ${passThrough(realBin("ffmpeg"))}`);
       await api.closeFrameCache(d);
     }
   } finally { rmSync(hold, { force: true }); process.env.PATH = was; }
+}
+
+// ---------------------------------------------------------------- dashboard thumbnails
+console.log("dashboard thumbnails");
+{
+  const { startDashboard } = await import("../src/ui.ts");
+  const { Renderer } = await import("../src/render.ts");
+  const home = join(tmp, "thumb-projects"), names = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+  mkdirSync(home);
+  for (const n of names) {
+    api.create(join(home, n), { preset: "square" });
+    await applyLatest(join(home, n), [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), duration: 2 }]);
+  }
+  const db = await startDashboard(home, { port: 0 });
+  const thumb = (n: string) => raw(`/api/projects/${n}/thumb`, { port: db.port });
+  const one = await thumb("p1");
+  check("a dashboard thumbnail takes no editor Renderer", one.status === 200 && api.frameCacheSize(realpathSync(join(home, "p1"))) === 0, { status: one.status, size: api.frameCacheSize(realpathSync(join(home, "p1"))) });
+  const draw = Renderer.prototype.frame;
+  let started = 0, open = () => {};
+  const held = new Promise<void>((ok) => (open = ok)), signals: (AbortSignal | undefined)[] = [];
+  Renderer.prototype.frame = async function (this: any, ...a: any[]) { started++; signals.push(a[2]); await held; return (draw as any).apply(this, a); } as any;
+  try {
+    const gone = names.map((n) => { const rq = request({ agent: false, host: "127.0.0.1", port: db.port, path: `/api/projects/${n}/thumb` }); rq.on("error", () => {}); rq.end(); return rq; });
+    await until(() => started >= 4, 10_000);
+    await sleep(500);
+    const atOnce = started;
+    gone.forEach((rq) => rq.destroy());
+    const aborted = await until(() => signals.every((s) => s?.aborted), 5000);
+    open();
+    Renderer.prototype.frame = async function (this: any, ...a: any[]) { started++; return (draw as any).apply(this, a); } as any;
+    const last = await thumb("p1");
+    check("  at most four are drawn at once, and a page that went away aborts them: those drawing stop, those waiting never start",
+      atOnce === 4 && aborted && last.status === 200 && started === 5, { atOnce, aborted, started, last: last.status });
+  } finally { open(); Renderer.prototype.frame = draw; db.server.closeAllConnections?.(); await new Promise((ok) => db.server.close(ok)); }
 }
 
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
