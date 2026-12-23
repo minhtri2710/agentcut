@@ -4,7 +4,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createReadStream, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { check, failures, ff, makeTmp, MCP_TS, removeTmp, sleep } from "./harness.ts";
 
@@ -218,6 +219,47 @@ out.aborted = ctl.signal.aborted; out.after = fs.existsSync(L);
 console.log(JSON.stringify(out));`);
   check("a release that waits while this process takes the lock again leaves the newer lock to its own release: one retry runs, and it removes the lock", String(j.got) === "a,b" && j.running === 1 && j.held === true && j.left === false, j);
   check("an abort after the guarded call ran does not turn its result into an error, and the lock is removed", j.c === "c" && j.aborted === true && j.after === false, j);
+}
+
+// What Windows refuses while a file is open, with real handles: logged for the run.
+if (process.platform === "win32") {
+  console.log("measurements: real handles (Windows)");
+  const dir = join(tmp, "measure");
+  mkdirSync(dir);
+  const attempt = (f: () => void) => { try { f(); return "ok"; } catch (e: any) { return e.code ?? e.message; } };
+  const powershell = async (file: string, share: string) => {
+    const h = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$h = [IO.File]::Open($env:AC_HOLD, 'Open', 'Read', $env:AC_SHARE); 'ready'; [void][Console]::In.ReadLine()"], { env: { ...process.env, AC_HOLD: file, AC_SHARE: share }, stdio: ["pipe", "pipe", "inherit"] });
+    await within(30_000, new Promise((ok, no) => { h.stdout.once("data", ok); h.once("exit", () => no(new Error("the holder exited"))); }));
+    return async () => { const gone = new Promise((ok) => h.once("exit", ok)); h.stdin.end("\n"); await within(30_000, gone); };
+  };
+  const ffmpegReads = async (file: string) => {
+    const h = spawn("ffmpeg", ["-v", "error", "-nostdin", "-re", "-stream_loop", "-1", "-i", file, "-f", "null", "-"], { stdio: ["ignore", "ignore", "inherit"] });
+    await sleep(1500);
+    return async () => { const gone = new Promise((ok) => h.once("exit", ok)); h.kill("SIGKILL"); await within(30_000, gone); };
+  };
+  const holders: [string, (file: string) => Promise<() => Promise<unknown>>][] = [
+    ["this process, fs/promises open (play-session)", async (f) => { const h = await open(f, "r"); await h.read(Buffer.alloc(16), 0, 16, 0); return () => h.close(); }],
+    ["this process, a paused createReadStream (ui sendFile)", async (f) => { const rs = createReadStream(f, { highWaterMark: 1024 }); await new Promise((ok) => rs.once("readable", ok)); return () => new Promise<void>((ok) => rs.close(() => ok())); }],
+    ["another process, powershell sharing Read|Write|Delete", (f) => powershell(f, "ReadWrite, Delete")],
+    ["another process, powershell sharing Read|Write", (f) => powershell(f, "ReadWrite")],
+    ["another process, powershell sharing nothing", (f) => powershell(f, "None")],
+    ["another process, ffmpeg -re reading it", ffmpegReads],
+  ];
+  let n = 0;
+  for (const [who, hold] of holders) {
+    const file = () => { const f = join(dir, `f${n++}.mp4`); ff("-f", "lavfi", "-i", "color=c=red:size=64x64:rate=10", "-t", "1", f); return f; };
+    const part = file(), dest = file(), other = file(), gone = file();
+    let release = await hold(part);
+    const a = attempt(() => renameSync(part, join(dir, `renamed${n}.mp4`)));
+    await release();
+    release = await hold(dest);
+    const b = attempt(() => renameSync(other, dest));
+    await release();
+    release = await hold(gone);
+    const c = attempt(() => rmSync(gone, { force: true }));
+    await release();
+    console.log(`measure: held by ${who}: rename the held file ${a}; replace the held file ${b}; delete the held file ${c}`);
+  }
 }
 
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
