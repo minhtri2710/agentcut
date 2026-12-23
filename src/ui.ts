@@ -64,6 +64,12 @@ const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail reques
 /** the page's heavy reads (waveforms, sheets, review, transcripts, layout): a burst, or another tab of the same editor, queues instead of decoding all at once */
 const COMPUTE_CONCURRENCY = 2;
 const limitCompute = makeLimiter(COMPUTE_CONCURRENCY);
+/** the projects of the editors open in this process: a proxy build (one per process) goes on while one of them uses its source */
+const openProjects = new Set<Project>();
+const usesFile = (p: Project, abs: string) => {
+  try { return Object.values(p.load().assets).some((a) => !!a.path && p.abs(a.path) === abs); }
+  catch { return false; } // a project that cannot be read holds no build back
+};
 
 
 /** The chat folders of the open editors: they hold a run's review token, so an exit or an interrupt removes them, which no close event does. */
@@ -656,7 +662,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let lastRev = -1;
   // one push at a time, in the order the changes were seen: state() waits for Skia on the first text project, and two quick saves must not end with the older state sent last
   let pushing: Promise<void> = Promise.resolve();
-  watchFile(p.file, { interval: 150 }, () => {
+  const sync = () => {
     pushing = pushing.then(async () => {
       try {
         const s = await state();
@@ -665,18 +671,22 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       }
       catch (e: any) { broadcast("error", errJson(e)); }
     });
-  });
+  };
+  watchFile(p.file, { interval: 150 }, sync);
+  openProjects.add(p);
   server.on("close", () => {
     closed = true;
-    unwatchFile(p.file);
+    unwatchFile(p.file, sync); // only its own: a newer editor of this project may already watch the file
+    openProjects.delete(p);
     chat.ctl?.abort();
     void Promise.resolve(running).finally(async () => { if (scratch) { await removeTemp(scratch.dir); scratch.release(); } }); // once the agent is gone
     expire("the editor closed", "aborted");
     runner.abortAll();
     for (const c of clients) c.end();
     clients.clear();
-    void api.closeFrameCache(root);
-    void stopProxyBuild();
+    void api.closeFrameCache(root, openProjects.size > 0); // the decoded frames are the process's: kept while another editor is open
+    // the build stops with the last editor, or with the one whose project alone uses its source
+    void stopProxyBuild((file) => !openProjects.size || (usesFile(p, file) && ![...openProjects].some((other) => usesFile(other, file))));
   });
   const port = (server.address() as any).port;
   return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server };

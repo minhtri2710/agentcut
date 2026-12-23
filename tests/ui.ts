@@ -1811,6 +1811,79 @@ console.log("dashboard");
   check("a folder that does not exist is not_found", await startDashboard(join(tmp, "nowhere")).then(() => "started", (e) => e.code) === "not_found");
 }
 
+// ---------------------------------------------------------------- one editor closed while others are open: only what is its own stops
+console.log("closing one of several editors");
+{
+  const { proxyBuilding } = await import("../src/proxy.ts");
+  const { frameStore } = await import("../src/frame-store.ts");
+  const bin = join(tmp, "close-bin"), holdBuild = join(tmp, "close-hold-build");
+  fakeBin(bin, "ffmpeg", `${ARGS}if (args.includes("-enc_time_base")) for (let i = 0; i < 2400 && fs.existsSync(${JSON.stringify(holdBuild)}); i++) await new Promise((r) => setTimeout(r, 25));
+${passThrough(realBin("ffmpeg"))}`);
+  const proxies = join(tmp, "cache", "proxies"), built = () => (existsSync(proxies) ? readdirSync(proxies).filter((f) => f.endsWith(".mp4")).length : 0);
+  const large = (name: string, hue: number) => { const f = join(media, name); ff("-f", "lavfi", "-i", `testsrc2=size=1920x1080:rate=30:duration=1,hue=h=${hue}`, "-pix_fmt", "yuv420p", "-c:v", "libx264", f); return f; };
+  const editorOn = async (name: string, src: string) => {
+    const d = join(tmp, "proxy-" + name);
+    api.create(d, { preset: "square" });
+    await applyLatest(d, [{ op: "add_clip", track: "main", src, duration: 1 }]);
+    return await startUi(d, { port: 0 });
+  };
+  const close = async (u: Awaited<ReturnType<typeof startUi>>) => { u.server.closeAllConnections?.(); await new Promise((ok) => u.server.close(ok)); };
+  /** the build goes on while held; `act` closes an editor; true: it went on and made its file */
+  const builds = async (owner: Awaited<ReturnType<typeof startUi>>, act: () => Promise<void>, expectStop = false) => {
+    const before = built();
+    writeFileSync(holdBuild, "");
+    try {
+      await raw("/api/frame?t=0.1&scale=0.25&light=1", { port: owner.port });
+      let over = false;
+      const done = proxyBuilding();
+      done?.then(() => { over = true; });
+      await act();
+      await until(() => over, expectStop ? 15_000 : 1000);
+      const stoppedEarly = over;
+      rmSync(holdBuild, { force: true });
+      await done;
+      return { started: !!done, stoppedEarly, files: built() - before };
+    } finally { rmSync(holdBuild, { force: true }); }
+  };
+  const was = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${was}`;
+  const editors: Awaited<ReturnType<typeof startUi>>[] = [];
+  const on = async (name: string, src: string) => { const u = await editorOn(name, src); editors.push(u); return u; };
+  try {
+    const one = large("one.mp4", 30), two = large("two.mp4", 90), shared = large("shared.mp4", 150);
+    const a = await on("a", one), b = await on("b", two);
+    const other = await builds(b, () => close(a));
+    check("closing one editor leaves another project's proxy build running to its end", other.started && !other.stoppedEarly && other.files === 1, other);
+    const c = await on("c", shared), d = await on("d", shared);
+    const both = await builds(c, () => close(c));
+    check("  and the build of a source another open project also uses", both.started && !both.stoppedEarly && both.files === 1, both);
+    await close(d);
+    const e = await on("e", large("own.mp4", 210));
+    const own = await builds(e, () => close(e), true);
+    check("  closing the editor that owns a build still stops it", own.started && own.stoppedEarly && own.files === 0, own);
+
+    await api.closeFrameCache(); // no editor holds a cached frame: the close below is the one that would empty the store
+    const f = await on("f", one);
+    await on("g", one);
+    frameStore.put("another editor's picture", 0, Buffer.alloc(16));
+    await close(f);
+    check("closing one editor leaves the process's decoded frames to the others", !!frameStore.get("another editor's picture", 0));
+    const h = await on("h", one), twin = await startUi(h.project, { port: 0 });
+    editors.push(twin);
+    let pushed = "";
+    const stop = new AbortController(), stream = await fetch(twin.url + "api/events", { signal: stop.signal });
+    (async () => { const rd = stream.body!.getReader(); for (;;) { const { value, done } = await rd.read(); if (done) return; pushed += new TextDecoder().decode(value); } })().catch(() => {});
+    await close(h);
+    const marked = await applyLatest(twin.project, [{ op: "add_marker", t: 0.5, label: "after-the-other-closed" }]);
+    check("  and another editor of the same project still pushes the edits made outside it", marked.ok && await until(() => pushed.includes("after-the-other-closed"), 10_000), pushed.slice(-200));
+    stop.abort();
+  } finally {
+    rmSync(holdBuild, { force: true });
+    for (const u of editors) if (u.server.listening) await close(u);
+    process.env.PATH = was;
+  }
+}
+
 // ---------------------------------------------------------------- page modules (src/ui): the ones with no DOM, checked under bun
 console.log("page modules");
 {

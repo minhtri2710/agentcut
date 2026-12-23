@@ -42,7 +42,7 @@ export function proxySize(w: number, h: number): [number, number] {
   return [even(w * k), even(h * k)];
 }
 
-let building: { file: string; stop: () => void; done: Promise<void> } | null = null, refusedSaid = false;
+let building: { file: string; source: string; stop: () => void; done: Promise<void> } | null = null, refusedSaid = false;
 const failed = new Set<string>(); // a build that failed is not tried again by this process (the source may not decode: the read of the source says why)
 
 /** The ready proxy of the source (its file, used again now), else null: then one is built in the background when none is building.
@@ -112,14 +112,14 @@ function build(s: ProxySource, file: string) {
     finally { if (lut) releaseFile(lut); if (locked) unlockBuild(file); building = null; }
     try { cap(file); } catch { /* the proxy is built: a cap that cannot run now (a linked folder, a file held open) runs after the next build */ }
   });
-  building = { file, stop, done };
+  building = { file, source: s.path, stop, done };
 }
 
 /** The read that proxyFor handed `file` to is closed: once no read holds it, the cap may remove it. */
 export const releaseProxy = (file: string) => releaseFile(file);
 
-/** Stop the build that runs (its part file is removed), and wait for it. */
-export async function stopProxyBuild() { const b = building; if (b) { b.stop(); await b.done; } }
+/** Stop the build that runs (its part file is removed), and wait for it. of: only if it says so for the build's source file. */
+export async function stopProxyBuild(of: (source: string) => boolean = () => true) { const b = building; if (b && of(b.source)) { b.stop(); await b.done; } }
 /** The build that runs, to wait for (tests, profiles). */
 export const proxyBuilding = () => building?.done;
 
