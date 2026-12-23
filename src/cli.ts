@@ -344,7 +344,7 @@ export async function main(argv = process.argv.slice(2)) {
         break;
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;
-      case "voices": res = api.voices(f.lang); break;
+      case "voices": res = await api.voices(f.lang); break;
       case "fonts": res = await api.fonts(pos[0] ?? ""); break;
       case "schema": res = api.schema(); break;
       case "ops": res = api.opsDoc(); break;

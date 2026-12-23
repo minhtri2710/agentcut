@@ -402,7 +402,7 @@ export function buildServer() {
   s.registerTool("tts", { description: "Text-to-speech into an audio file (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>'; see list_voices). rate: words/min. The output may not replace the project's own files. Returns path, duration and each sentence's [start, end]. To put speech on the timeline use op add_voiceover.",
     inputSchema: { text: z.string(), output: z.string().describe("audio file to write, e.g. voice.wav"), voice: z.string().optional(), rate: z.number().optional(), project: P } }, wrap((a, signal) => api.analyze.tts(a.text, a.output, a.voice, a.rate, lockedRoot ? proj(a.project) : (a.project ?? state.project), signal)));
   s.registerTool("list_fonts", { description: "Search installed fonts (use the name in a text clip's font).", inputSchema: { query: z.string().optional() } }, wrap((a) => api.fonts(a.query)));
-  s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a) => api.voices(a.lang)));
+  s.registerTool("list_voices", { description: "Installed text-to-speech voices (lang filter e.g. 'vi').", inputSchema: { lang: z.string().optional() } }, wrap((a, signal) => api.voices(a.lang, signal)));
   s.registerTool("report_feedback", {
     description: `Tell the AgentCut maintainers what to improve. ${FEEDBACK_GUIDE} Returns the note id (merged=true if someone reported it before).`,
     inputSchema: {

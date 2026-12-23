@@ -729,7 +729,7 @@ export const change = async (project: string | undefined, stack: "undo" | "redo"
 };
 export const probe = (path: string) => probeMedia(presolve(path));
 export const fonts = async (q = "", limit = 60) => { await loadCanvas(); return { fonts: listFonts(q, limit) }; };
-export const voices = (lang?: string) => { const r = AN.ttsVoices(); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
+export const voices = async (lang?: string, signal?: AbortSignal) => { const r = await AN.ttsVoices(signal); return { ...r, voices: r.voices.filter((v) => !lang || v.lang.toLowerCase().startsWith(lang.toLowerCase())) }; };
 
 export function capabilities() {
   const pick = (t: Record<string, { doc: string }>) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, v.doc]));

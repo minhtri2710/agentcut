@@ -477,7 +477,7 @@ console.log(JSON.stringify(res));`);
   check("a project copy that waits is not listed or opened until it is whole", freed(j.copy) && String(j.copy.seen?.listed) === "one" && j.copy.seen.open === "not_found" && String(j.copy.after) === "one,two", j.copy ?? j);
 }
 
-// ---------------------------------------------------------------- hashing a media file
+// ---------------------------------------------------------------- hashing a media file, and listing the system voices
 // A file of any size is hashed with the event loop free. The reads of a held file wait until the row lets them go (tests/read-gate.ts), so a row
 // does not depend on speed; a synchronous read of one is recorded, which is what stops the loop.
 console.log("hashing a media file");
@@ -649,6 +649,41 @@ process.stdout.write(JSON.stringify({ samples: 88200 }));`);
   }
   if (uvWas === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = uvWas;
   delete process.env.AC_GATE_DIR;
+}
+
+console.log("listing the system voices");
+{
+  // `say` is run on macOS only: presented as macOS, with a stand-in, the rows run on every OS
+  const bin = join(tmp, "say-bin"), log = join(tmp, "say.log"), go = join(tmp, "say.go"), wav = join(tmp, "say.wav");
+  ff("-f", "lavfi", "-i", "sine=duration=0.2", wav);
+  fakeBin(bin, "say", `import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.join(" ") === "-v ?") {
+  fs.appendFileSync(${JSON.stringify(log)}, "list\\n");
+  for (let i = 0; i < 300 && !fs.existsSync(${JSON.stringify(go)}); i++) await new Promise((ok) => setTimeout(ok, 10));
+  process.stdout.write("Linh                vi_VN    # Xin chao\\n");
+} else { fs.appendFileSync(${JSON.stringify(log)}, "speak\\n"); fs.copyFileSync(${JSON.stringify(wav)}, args[args.indexOf("-o") + 1]); }`);
+  if (process.platform === "win32") writeFileSync(join(bin, "say"), ""); // presented as macOS, the lookup asks for the name with no .exe
+  const AN = await import("../src/analyze.ts"), platform = Object.getOwnPropertyDescriptor(process, "platform")!, path = process.env.PATH;
+  const listings = () => readFileSync(log, "utf8").split("\n").filter((l) => l === "list").length;
+  process.env.PATH = `${bin}${delimiter}${path}`;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  try {
+    for (const [what, start, ok] of [["listing voices", () => Promise.resolve(api.voices()), (r: any) => r.voices?.some((v: any) => v.name === "Linh")],
+      ["speech of three sentences", () => AN.tts("Một. Hai. Ba.", join(tmp, "speech.wav"), "Linh"), (r: any) => r.sentences?.length === 3]] as const) {
+      rmSync(log, { force: true }); rmSync(go, { force: true });
+      let ticks = 0, early = false;
+      const timer = setInterval(() => ticks++, 10), op = tracked(start() as Promise<any>);
+      // only a wait that leaves the loop free lets this run before the stand-in gives up (3 s)
+      const release = sleep(200).then(() => { early = !op.done; writeFileSync(go, ""); });
+      const got: any = await within(30_000, op.p);
+      clearInterval(timer);
+      await release;
+      check(`${what}: timers run while \`say\` lists the voices, which it does once`, early && ticks >= 3 && listings() === 1 && ok(got), { early, ticks, listings: listings(), error: got.error });
+    }
+    const bad: any = await within(30_000, tracked(AN.tts("Một. Hai.", join(tmp, "bad.wav"), "Lin")).p);
+    check("  a voice that is not installed is refused as before, naming the near one", bad.error?.code === "bad_voice", bad);
+  } finally { Object.defineProperty(process, "platform", platform); process.env.PATH = path; }
 }
 
 // the same with real handles: what Windows refuses is not injected
