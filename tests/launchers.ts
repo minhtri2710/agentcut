@@ -3,7 +3,7 @@
 // The launcher rows run for every way AgentCut is started: the source tree's launchers, the Node bundles of a build (what `npm install -g .` installs)
 // and the compiled binary; the build and the binary are made once here, from a copy of the tree.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -58,6 +58,8 @@ const built = join(tmp, "built");
 mkdirSync(built);
 for (const f of ["src", "scripts", "package.json", "bun.lock", "tsconfig.json"]) cpSync(join(root, f), join(built, f), { recursive: true });
 symlinkSync(join(root, "node_modules"), join(built, "node_modules"), "junction");
+// the build below must write the page itself, whatever the tree holds
+writeFileSync(join(built, "src", "ui", "page.gen.ts"), 'export const PAGE = "STALE", ASSETS = {}, SOURCES = { files: [], hash: "" };\n');
 const build = spawnSync(process.execPath, ["--no-install", "scripts/build.ts", "--compile"], { cwd: built, encoding: "utf8", timeout: 300_000 });
 if (build.status !== 0) throw new Error(`bun run build -- --compile failed: ${build.stderr.slice(-800)}`);
 const binary = join(built, "bin", process.platform === "win32" ? "agentcut.exe" : "agentcut");
@@ -218,13 +220,67 @@ const bareBun = Object.entries(scripts).flatMap(([n, line]) => line.split("&&").
 const scriptsOk = bareBun.length === 0;
 check(`package.json scripts: every bun command passes --no-install${bareBun.length ? ` (missing in: ${[...new Set(bareBun.map((b) => b.split(":")[0]))].join(", ")})` : ""}`, scriptsOk, bareBun);
 
-// the page the server serves is src/ui/page.gen.ts, built from src/ui by `bun run ui`. A stale file (a source or a model enum changed, or the file edited by hand) fails here.
-// Bundler output can differ between Bun versions, so the file is the build of one reference version; it is run from another working dir to show the text does not depend on it.
+// The page the server serves is src/ui/page.gen.ts, generated and not in git. The build writes it, so dist/ and the binary carry the page of the sources
+// they were built from; run from source, a missing page or one built from other sources is refused by name.
 {
-  console.log("page bundle");
-  const { PINNED_BUN } = await import("../scripts/build-ui.ts");
-  const r = spawnSync("bun", ["--no-install", "--no-env-file", `--config=${join(root, "scripts/bunfig.empty.toml")}`, join(root, "scripts/build-ui.ts"), "--check"], { cwd: tmp, env: { ...env(), PATH: process.env.PATH }, encoding: "utf8", timeout: 120000 });
-  check(`src/ui/page.gen.ts is what a fresh bun run ui builds (reference build: Bun ${PINNED_BUN}; this run: Bun ${Bun.version})`, r.status === 0, [r.status, r.stderr.slice(-400)]);
+  console.log("page");
+  const gen = join(built, "src", "ui", "page.gen.ts"), source = [process.execPath, "--no-install", join(built, "src", "cli.ts")];
+  // `ui` on the project in `work`: its page and the assets the page names, or the error it printed instead
+  const served = async (cmd: string[]) => {
+    const ch = spawn(cmd[0], [...cmd.slice(1), "ui", work, "--port", "0"], { cwd: tmp, env: env(), stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    ch.stdout.on("data", (d) => (out += d)); ch.stderr.on("data", (d) => (err += d));
+    const closed = new Promise((ok) => ch.once("close", ok));
+    await until(() => out.includes("\n") || ch.exitCode !== null, 60_000);
+    let res: any = null; try { res = JSON.parse(out.split("\n")[0]); } catch { /* shown below */ }
+    let html = "", assets: number[] = [];
+    if (res?.ok) {
+      html = await (await fetch(res.url)).text();
+      for (const [, name] of html.matchAll(/(\/assets\/app\.[0-9a-f]+\.(?:js|css))/g)) { const a = await fetch(new URL(name, res.url)); await a.arrayBuffer(); assets.push(a.status); }
+    }
+    ch.kill("SIGKILL"); await closed;
+    return { ok: res?.ok === true && html.includes('<div id="app">') && assets.join() === "200,200", error: res?.error, out: out.slice(0, 300), err: err.slice(-400) };
+  };
+  const refused = (r: Awaited<ReturnType<typeof served>>, why: string) => r.error?.code === "ui_not_built" && r.error.message.includes(why) && r.error.hint.includes("bun run ui");
+
+  for (const [name, cmd] of [["node dist", ["node", join(built, "dist", "cli.js")]], ["binary", [binary]], ["source", source]] as [string, string[]][]) {
+    const r = await served(cmd);
+    check(`[${name}] ui serves the page and its two assets (the tree's page was stale before the build)`, r.ok, r);
+  }
+
+  // another working dir writes the same text the build wrote from the tree's root
+  const byBuild = readFileSync(gen, "utf8");
+  rmSync(gen);
+  const gone = await served(source);
+  check("[source] a missing page is refused by name, with the command that builds it", refused(gone, "missing"), gone);
+  const buildPage = (args: string[] = []) => spawnSync(process.execPath, ["--no-install", "--no-env-file", `--config=${join(root, "scripts/bunfig.empty.toml")}`, ...args, join(built, "scripts", "build-ui.ts")], { cwd: tmp, env: env(), encoding: "utf8", timeout: 120_000 });
+  const again = buildPage();
+  check("build-ui run from another working dir writes the text the build wrote", again.status === 0 && readFileSync(gen, "utf8") === byBuild, [again.status, again.stderr.slice(-400)]);
+
+  // a write cut short (the process ends halfway through it) leaves the module that was there
+  const cut = join(tmp, "cut-write.ts");
+  writeFileSync(cut, `import { mock } from "bun:test";
+import * as fs from "node:fs";
+const write = fs.writeFileSync;
+mock.module("node:fs", () => ({ ...fs, writeFileSync: (f: string, data: string, o?: any) => { if (!String(f).includes("page.gen.ts")) return write(f, data, o); write(f, data.slice(0, 100)); process.exit(9); } }));
+`);
+  const half = buildPage(["--preload", cut]);
+  check("a build cut short in its write leaves the page as it was", half.status === 9 && readFileSync(gen, "utf8") === byBuild, [half.status, readFileSync(gen, "utf8").length, byBuild.length]);
+
+  // a page source, and a value of a table the build substitutes (from a server module the page does not import)
+  for (const [file, from, to] of [["src/ui/style.css", /$/, "\n/* edited */\n"], ["src/presets.ts", "crossfades, optional title", "crossfades, an optional title"]] as const) {
+    const at = join(built, file), was = readFileSync(at, "utf8");
+    writeFileSync(at, was.replace(from, to));
+    const r = await served(source);
+    check(`[source] after an edit of ${file} the page is refused as older than the sources`, refused(r, "older sources"), r);
+    writeFileSync(at, was);
+  }
+  renameSync(join(built, "src"), join(built, "src-away"));
+  for (const [name, cmd] of [["node dist", ["node", join(built, "dist", "cli.js")]], ["binary", [binary]]] as [string, string[]][]) {
+    const r = await served(cmd);
+    check(`[${name}] with no sources beside it, ui serves the page it was built with`, r.ok, r);
+  }
+  renameSync(join(built, "src-away"), join(built, "src"));
 }
 
 // a source tree without node_modules, and a registry on 127.0.0.1 that records every request: no launch may ask it for a package

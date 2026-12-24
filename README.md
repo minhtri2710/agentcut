@@ -52,9 +52,10 @@ Trên Windows, build tạo `bin/agentcut.exe` cùng `bin/icudtl.dat` (dữ liệ
 
 **Cách 3: Bun, chạy thẳng từ source (để phát triển)**
 ```bash
-bun install
+bun install                       # cũng build trang của `agentcut ui` (src/ui/page.gen.ts, không nằm trong git)
 scripts/ac guide
 ```
+Sau khi pull hoặc sửa mã nguồn của trang, chạy `bun run ui` (hoặc `bun install`); `agentcut ui` chạy từ source sẽ từ chối trang thiếu hoặc cũ (lỗi `ui_not_built`).
 Trên Windows (không chạy được script sh `scripts/ac`): `bun --no-install --no-env-file --config=scripts/bunfig.empty.toml src/cli.ts guide`.
 `scripts/ac` (và lệnh trong [.mcp.json](.mcp.json)) chạy Bun với `--no-install --no-env-file --config=scripts/bunfig.empty.toml`, nên không đọc `bunfig.toml` / `.env` ở thư mục hiện tại và không tự cài package.
 
@@ -278,7 +279,7 @@ src/
   export.ts      FCPXML / OTIO
   fonts.ts       phân giải font + kiểm tra glyph · canvas.ts: nạp Skia lazy
   api.ts         lớp dùng chung · cli.ts: `agentcut` · mcp.ts: `agentcut-mcp` (38 tool) · jobs.ts: job nền
-  ui.ts          `agentcut ui` (server local) · ui/: trang web (build thành ui/page.gen.ts bằng `bun run ui`)
+  ui.ts          `agentcut ui` (server local) · ui/: trang web (build thành ui/page.gen.ts bằng `bun run ui`; file sinh ra, không nằm trong git) · ui-defines.ts: các bảng của server mà trang dùng
   feedback.ts    ghi chú của agent + tự động ghi nhận + backlog xếp hạng
   docs.ts        nội dung `agentcut guide`; AGENTS.md sinh từ đây bằng `bun run docs`
 ```

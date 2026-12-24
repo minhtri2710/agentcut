@@ -5,3 +5,6 @@ bin/
 __pycache__/
 /demo/
 .agentcut-cache/
+/src/ui/page.gen.ts*
+# temporary files `bun build --compile` leaves in the working dir
+*.bun-build

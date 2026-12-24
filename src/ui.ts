@@ -5,7 +5,7 @@ import { notice } from "./notice.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unwatchFile, watchFile } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
 import { peaks } from "./analyze.ts";
@@ -30,7 +30,9 @@ import { Project, requireRevision, UI_AUTHOR } from "./project.ts";
 import { PROXY_LONG_SIDE, stopProxyBuild } from "./proxy.ts";
 import { copyFileWhenFree, ensureDir, IN_USE_CODES, lexists, linkRefusal, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFileWhenFree } from "./safe-write.ts";
 import { safeName } from "./ingest.ts";
-import { ASSETS, PAGE } from "./ui/page.gen.ts";
+import { fileURLToPath } from "node:url";
+import { DEFINES } from "./ui-defines.ts";
+import { fingerprint } from "./ui-fingerprint.ts";
 
 /** what /media/ and /files/ serve a file as: every render format's own type (src/formats.ts), and the other files the page opens */
 const MIME: Record<string, string> = {
@@ -97,6 +99,7 @@ function untilExit(remove: () => void) {
 export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number; idle?: { ms: number; stopped: () => void } } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
+  const { PAGE, ASSETS } = await loadPage();
   const root = p.root;
   const clients = new Set<ServerResponse>();
   const runner = new JobRunner(() => rest());
@@ -168,7 +171,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     const { url, path } = g;
     if (req.method === "POST" && path === "/api/upload") return json(res, 200, { ok: true, path: await upload(req, url.searchParams.get("name")) });
 
-    if (req.method === "GET" && (path === "/" || path.startsWith("/assets/"))) return page(req, res, path, PAGE);
+    if (req.method === "GET" && (path === "/" || path.startsWith("/assets/"))) return page(req, res, path, PAGE, ASSETS);
     if (req.method === "GET" && path === "/api/state") return json(res, 200, { ok: true, ...(await state()) });
     if (req.method === "GET" && path === "/api/events") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
@@ -775,6 +778,7 @@ function serve(route: (req: IncomingMessage, res: ServerResponse) => Promise<unk
 export async function startDashboard(dir: string, o: { port?: number; editorIdleMs?: number } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new EditError(`${dir} is not a folder`, "not_found", "pass a project folder, or a folder of projects");
+  const { PAGE, ASSETS } = await loadPage(), dashPage = PAGE.replace('<div id="app">', '<div id="app" data-dashboard>');
   const root = realpathSync(dir);
   const editors = new Map<string, Promise<Awaited<ReturnType<typeof startUi>>>>();
   /** a project folder of this dashboard by its name: one path segment, an existing real project directory unless `fresh` (then free) */
@@ -798,7 +802,7 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
     const g = guard(req, res, server);
     if (!g) return;
     const { path } = g;
-    if (req.method === "GET" && (path === "/" || path.startsWith("/assets/"))) return page(req, res, path, DASH_PAGE);
+    if (req.method === "GET" && (path === "/" || path.startsWith("/assets/"))) return page(req, res, path, dashPage, ASSETS);
     if (req.method === "GET" && path === "/api/projects") return json(res, 200, { ok: true, dir: root, presets: Object.keys(PRESETS), projects: projects() });
     const thumb = /^\/api\/projects\/([^/]+)\/thumb$/.exec(path);
     if (req.method === "GET" && thumb) {
@@ -856,14 +860,25 @@ function listen(server: ReturnType<typeof createServer>, port = 4810) {
   });
 }
 
-const DASH_PAGE = PAGE.replace('<div id="app">', '<div id="app" data-dashboard>');
+/** The built page (scripts/build-ui.ts). Run from source it is a generated file of the checkout, not in git: a missing one, or one built from other
+ *  sources than the tree now holds, is refused. dist/ and the binary carry the page their build made, and have no sources to compare. */
+let loaded: typeof import("./ui/page.gen.ts") | undefined; // checked once: the module stays in memory, so a later look at the tree says nothing about it
+async function loadPage() {
+  if (loaded) return loaded;
+  const self = fileURLToPath(import.meta.url), src = dirname(self), source = self.endsWith(".ts");
+  const refuse = (why: string) => new EditError(`the editor page ${why}`, "ui_not_built", "run `bun run ui` in the AgentCut folder, then start it again");
+  if (source && !existsSync(join(src, "ui", "page.gen.ts"))) throw refuse("is not built (src/ui/page.gen.ts is missing)");
+  const built = await import("./ui/page.gen.ts");
+  if (source && fingerprint(join(src, ".."), built.SOURCES.files, DEFINES) !== built.SOURCES.hash) throw refuse("was built from older sources");
+  return (loaded = built);
+}
 const ASSET_TYPE: Record<string, string> = { ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
 /** gzip of each text, made once: the page and its assets do not change while the process runs */
 const gzipped = new Map<string, Buffer>();
 /** The page ("/", never cached: it names the assets of this build) or one of its assets (/assets/<name>: the name is a hash of the text, so the browser
  *  keeps it for good), gzipped when the browser accepts it. An unknown asset is 404. */
-function page(req: IncomingMessage, res: ServerResponse, path: string, html: string) {
-  const name = path.slice("/assets/".length), text = path === "/" ? html : Object.hasOwn(ASSETS, name) ? ASSETS[name] : undefined;
+function page(req: IncomingMessage, res: ServerResponse, path: string, html: string, assets: Record<string, string>) {
+  const name = path.slice("/assets/".length), text = path === "/" ? html : Object.hasOwn(assets, name) ? assets[name] : undefined;
   if (text === undefined) return json(res, 404, { ok: false, error: { code: "not_found", message: `no asset ${name}` } });
   const head: Record<string, string> = path === "/" ? { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP }
     : { "content-type": ASSET_TYPE[extname(name)] ?? "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" };
