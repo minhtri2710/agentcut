@@ -8,7 +8,7 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code; change it only in a c
   checks run when `AGENTCUT_OTIO_PY` (python with opentimelineio and otio-fcpx-xml-adapter, e.g. a uv venv) / `AGENTCUT_FCPXML_DTD` (FCPXMLv1_10.dtd,
   shipped inside Final Cut Pro) are set; the realmedia transcription round-trip when a whisper engine is found (whisper-cli, whisper-cpp or main with `AGENTCUT_WHISPER_MODEL`:
   ggml-base.bin is what its 80% threshold was measured on; or the `whisper` command of openai-whisper, with its own default model); the real vision rows with `AGENTCUT_TEST_VISION=1` (downloads packages and models), plus `AGENTCUT_TEST_VISION_FACE=<image
-  or video with one face>` and `AGENTCUT_TEST_VISION_PERSON=<short clip of a person standing still>`. Set them for the test run only; each one unset prints a skipped line.
+  or video with one face>` and `AGENTCUT_TEST_VISION_PERSON=<short clip of a person standing still>`. Set them for the test run only; each one unset prints a skipped line. realmedia needs macOS `say` with the Vietnamese voice Linh and fails without it (System Settings > Accessibility > Spoken Content, or Read & Speak > System Voice > Manage Voices).
   A full check also sets `AGENTCUT_TEST_VISION_MODELS=<root>/models`, so the real vision rows download no model: fill that dir once, and again after a model pin
   changes, with `bun scripts/test-models.ts <root>` (it fetches each model missing there or differing from its sha256 pin); the suite fails those rows, without
   running them, when a model there is missing or differs, and runs them with downloads off, a Python download by uv included: the host then needs a Python 3.12 or 3.13

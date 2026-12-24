@@ -94,6 +94,9 @@ const SECRET_PATTERNS: [string, RegExp][] = [
   ["aws-key", /\bAKIA[0-9A-Z]{16}\b/],
   ["private-key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
 ];
+// the names scripts/build-ui.ts substitutes, as src/ui declares them (a define it did not declare would not typecheck)
+const defines = [...readFileSync(join(root, "src/ui/globals.d.ts"), "utf8").matchAll(/^declare const (__[A-Z]+__)\b/gm)].map((m) => m[1]);
+const DEFINE_READ = new RegExp(`\\b(?:${defines.join("|")})\\b`);
 for (const f of srcFiles) {
   const text = readFileSync(join(root, f), "utf8");
   const lines = text.split("\n");
@@ -105,7 +108,7 @@ for (const f of srcFiles) {
       fail("safe-write-only", `${loc} uses raw writeFileSync/cpSync instead of safe-write.ts`);
     if (f !== "src/proc.ts" && /\bspawn\s*\(/.test(line)) fail("spawn-child-only", `${loc} starts a child process with spawn(): use spawnChild (proc.ts), which keeps it from outliving AgentCut`);
     // build-ui.ts pastes a table's whole text wherever its define name appears: only src/ui/tables.ts reads one, so each is in the bundle once
-    if (f !== "src/ui/tables.ts" && f !== "src/ui/globals.d.ts" && /\b__(?:FORM|OUT|LIB|TPL)__\b/.test(line.replace(/\/\/.*$/, ""))) fail("define-once", `${loc} reads a build-ui.ts define: import it from src/ui/tables.ts`);
+    if (f !== "src/ui/tables.ts" && f !== "src/ui/globals.d.ts" && DEFINE_READ.test(line.replace(/\/\/.*$/, ""))) fail("define-once", `${loc} reads a build-ui.ts define: import it from src/ui/tables.ts`);
     for (const [kind, re] of SECRET_PATTERNS) if (re.test(line)) fail("no-secret", `${loc} matches ${kind}`);
   });
 }
