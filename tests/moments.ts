@@ -64,6 +64,12 @@ const dog = api.moments.find(P, { query: "cho nhay" });
 check("a label is found by its words (without accents too), with confidence 1 and who said it", dog.total >= 1 && dog.results[0].kind === "label" && dog.results[0].confidence === 1 && dog.results[0].provenance.labels[0] === "annotate_moment by Linh"
   && dog.results[0].start === 0.5 && dog.results[0].matched.every((x: any) => x.field === "label"), dog.results[0]);
 check("  it is on the timeline (v1 plays a from 0): the jump goes to 0.5 s on v1", dog.results[0].on_timeline.length === 1 && dog.results[0].on_timeline[0].id === "v1" && dog.results[0].on_timeline[0].t === 0.5, dog.results[0].on_timeline);
+await applyLatest(P, [{ op: "update_clip", id: "v1", set: { in: "250ms", duration: "0:03" } }]);
+const timed = api.moments.find(P, { query: "cho nhay" }).results[0].on_timeline;
+check("  and by the same rule when the clip's in and duration are time strings", timed.length === 1 && timed[0].t === 0.25, timed);
+const summary = (await api.info(P)).summary;
+check("  the text summary shows a time-string in-point in seconds", summary.includes("a@0.25"), summary);
+await applyLatest(P, [{ op: "update_clip", id: "v1", set: { in: 0, duration: 4 } }]);
 const ins = await applyLatest(P, [dog.results[0].insert]);
 const added = api.openProject(P).load().tracks.find((t: any) => t.id === "main")!.clips.at(-1)!;
 check("insert is one add_clip of that range of the source", ins.ok && added.asset === "a" && added.in === 0.5 && added.duration === 1, added);
