@@ -61,7 +61,7 @@ export class Layer {
   words: CWord[] = []; pages: number[][] = []; spans: [number, number][] = [];
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
   private pan = false; private panBuf?: Buffer;
-  private ramp?: any[]; private rampT = 0; private rampU = 0; private staticFr?: Frame; private child?: Renderer;
+  private ramp?: any[]; private sampler?: (t: number) => number; private staticFr?: Frame; private child?: Renderer;
   constructor(public r: Renderer, public track: Track, public c: Clip, start: number, duration: number) {
     this.type = c.type; this.start = start; this.dur = duration; this.end = this.start + this.dur;
     const k = r.k;
@@ -93,21 +93,16 @@ export class Layer {
     const c = this.c, cin = parseTime(c.in ?? 0);
     if (c.freeze) return cin;
     // reversed: read back from the segment's end by what the clip has used (a ramp's integral), held at the in-point once the segment is used up (audio.ts likewise)
-    const speed = Number(c.speed ?? 1) || 1, used = this.ramp ? A.speedIntegral(this.ramp, tl, 1 / 240) : tl * speed, u = c.reverse ? Math.max(0, this.dur * speed - used) : used;
+    const speed = Number(c.speed ?? 1) || 1, used = this.ramp ? this.ramped(tl) : tl * speed, u = c.reverse ? Math.max(0, this.dur * speed - used) : used;
     const D = this.asset ? sourceLen(this.asset as never, c.type) : 0, s = cin + u;
     return isOn(c, "loop") && D > 0 && s >= D ? s % D : s;
   }
 
+  /** source seconds a speed ramp has used by clip-local time tl */
+  private ramped(tl: number) { return (this.sampler ??= A.speedSampler(this.ramp!))(tl); }
+
   /** source seconds since the in-point at clip-local time tl */
-  private srcOffset(tl: number) {
-    if (this.ramp) {
-      if (tl < this.rampT) { this.rampT = 0; this.rampU = 0; }
-      this.rampU += A.speedIntegral(this.ramp, tl, 1 / 240) - A.speedIntegral(this.ramp, this.rampT, 1 / 240);
-      this.rampT = tl;
-      return this.rampU;
-    }
-    return tl * Number(this.c.speed ?? 1);
-  }
+  private srcOffset(tl: number) { return this.ramp ? this.ramped(tl) : tl * Number(this.c.speed ?? 1); }
 
   media(): FrameSource {
     if (!this.src) {

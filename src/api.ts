@@ -679,7 +679,7 @@ export async function render(project: string | undefined, o: {
       res.subtitles = { cues: inRange.length, codec: SUB.embedCodec(out) };
     }
     const qa = (async () => {
-      if (res.codec === "gif" || o.preview) return; // a gif is resampled to 15 fps and 540 px on purpose: nothing to compare; a preview is watched, not delivered
+      if (res.codec === "gif" || o.preview) return; // a gif is made at 15 fps and 540 px at most on purpose: nothing to compare; a preview is watched, not delivered
       try {
         o.signal?.throwIfAborted();
         res.qa = await AN.outputQa(out, { duration: res.duration, width: res.width, height: res.height, fps: res.fps, has_audio: res.has_audio }, seenVideo(M.resolve(M.clone(tl))), start, o.signal);

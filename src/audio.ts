@@ -232,7 +232,7 @@ function audible(pts: [number, number, ...unknown[]][], d: number): [number, num
  *  of the curve render.ts follows, in output time (the source-time gap divided by the slowest local speed in the run), so sound and picture drift apart by at most that.
  *  Source seconds are clip-local (from `in`); `n` is the run's length in output samples. */
 function rampRuns(kfs: any[], dur: number, fps: number, sr: number) {
-  const nf = Math.max(1, Math.ceil(dur * fps - 1e-9)), xs = Array.from({ length: nf + 1 }, (_, j) => Math.min(dur, j / fps)), U = speedSampler(kfs, dur), us = xs.map((x) => U(x)), tol = 0.25 / fps;
+  const nf = Math.max(1, Math.ceil(dur * fps - 1e-9)), xs = Array.from({ length: nf + 1 }, (_, j) => Math.min(dur, j / fps)), U = speedSampler(kfs), us = xs.map((x) => U(x)), tol = 0.25 / fps;
   const runs: { u0: number; u1: number; len: number; n: number }[] = [];
   for (let a = 0; a < nf;) {
     let b = a + 1;

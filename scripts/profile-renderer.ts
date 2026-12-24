@@ -5,10 +5,10 @@ import { outputDraw } from "../src/encode.ts";
 import { Project } from "../src/project.ts";
 import { Renderer } from "../src/render.ts";
 
-export async function profileRenderer(dir: string, ext = ".mp4", scale?: number): Promise<Renderer> {
+export async function profileRenderer(dir: string, ext = ".mp4", scale?: number): Promise<{ r: Renderer; fps: number }> {
   const p = new Project(dir);
   const tl = p.load();
   p.requireValid(tl);
   const out = outputDraw(await withHashes(() => drawable(p, tl)), ext, scale === undefined ? {} : { scale });
-  return new Renderer(out.tl, out.scale);
+  return { r: new Renderer(out.tl, out.scale), fps: out.fps };
 }
