@@ -370,7 +370,7 @@ export async function frameImage(project: string | undefined, t: number | string
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
-  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides)).data };
+  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides, o.signal)).data };
 }
 
 /** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG; not when `signal` has aborted), and the clips drawn in region
@@ -382,7 +382,7 @@ export async function frameNote(project: string | undefined, revision: number, t
   const tt = M.frameTime(tl, t, "t");
   const { Renderer, encodeStill } = await renderMod(), r = new Renderer(await ready(p, tl, signal), scaleOf(undefined, 0.5));
   let data: Buffer, clips;
-  try { data = encodeStill(await r.frame(tt), "jpeg"); clips = await r.clipsAt(tt, region); }
+  try { data = encodeStill(await r.frame(tt, false, signal), "jpeg"); clips = await r.clipsAt(tt, region); }
   finally { await r.close(); }
   // written last: nothing is awaited after the write, so a caller that goes away leaves no picture behind
   await turn(signal);
@@ -627,7 +627,7 @@ async function renderStill(project: string | undefined, out: string, o: { start?
 export async function render(project: string | undefined, o: {
   out?: string; start?: number | string; end?: number | string; scale?: number; quality?: string; draft?: boolean;
   sheet?: boolean; workers?: number; fast?: boolean; codec?: string; alpha?: boolean; subtitles?: boolean; progress?: (d: number, n: number) => void;
-  /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed in range-bounded pieces with no loudness master, and no QA (encode.ts RenderOpts.preview) */
+  /** the UI's quick Play: a draft .mp4 that plays while it is written, its sound mixed bounded to the range with no loudness master, and no QA (encode.ts RenderOpts.preview) */
   preview?: boolean; onPart?: (part: string) => void;
   /** the saved timeline to draw, when the caller named its output from one it already read (the UI's Play: its file name holds that snapshot): not read again, so a commit between the two reads cannot put another revision's picture under that name */
   timeline?: M.Timeline;

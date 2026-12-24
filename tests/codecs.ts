@@ -1040,6 +1040,22 @@ writeFileSync(process.argv[3], r.data);\n`);
   }
 }
 
+console.log("an encoder killed by a signal ends the frame loop");
+{
+  const { encodeFrames } = await import("../src/encode.ts"), { ChildProcess } = await import("node:child_process");
+  const proto = ChildProcess.prototype as any, spawned = proto.spawn, px = Buffer.alloc(64 * 64 * 4);
+  let enc: any, drawn = 0;
+  proto.spawn = function (o: any) { if (o.args?.includes("rawvideo")) enc = this; return spawned.call(this, o); };
+  const r: any = { fps: 24, W: 64, H: 64, close: async () => {}, pixels: () => px, frame: async () => {
+    if (++drawn === 5) { const gone = new Promise((ok) => enc.once("exit", ok)); enc.kill("SIGKILL"); await gone; }
+  } };
+  let code = "done";
+  try { await encodeFrames(r, 0, 0, 200, ["-c:v", "libx264"], join(tmp, "killed.mp4")); }
+  catch (e: any) { code = e.code ?? e.message; }
+  finally { proto.spawn = spawned; }
+  check("an encoder killed by a signal: encode_failed, and no frame is drawn after it is gone", code === "encode_failed" && drawn === 5, { code, drawn });
+}
+
 console.log("CJK text: an installed CJK font fills in, and glyphs no font has are reported");
 {
   const { loadCanvas, C } = await import("../src/canvas.ts");
@@ -1049,14 +1065,20 @@ console.log("CJK text: an installed CJK font fills in, and glyphs no font has ar
   const families = (C().GlobalFonts.families as { family: string }[]).map((f) => f.family);
   const cjkFont = families.find((f) => CJK_RE.test(f));
   {
-    // a long session draws many distinct characters: what the coverage probe remembers stays bounded (unbounded it was ~0.2 KB per character)
+    // a long session draws many distinct characters: what the coverage probe remembers stays bounded (unbounded it was ~0.2 KB per character). The heap is the
+    // process's, so one before/after reading cannot tell a leak from what is not collected yet: a leak grows it round after round of new characters, so the
+    // median round is judged: one odd reading does not fail it, and one round between two steps of a growing map does not pass it
     const { resolveFont, missingChars } = await import("../src/fonts.ts"), fam = resolveFont(undefined).family;
     const heap = () => { Bun.gc(true); return process.memoryUsage().heapUsed; };
-    for (let c = 0x4e00; c < 0x4e00 + 2000; c += 500) missingChars(fam, String.fromCodePoint(...Array.from({ length: 500 }, (_, i) => c + i)));
-    const h0 = heap();
-    for (let c = 0x20000; c < 0x20000 + 100000; c += 500) missingChars(fam, String.fromCodePoint(...Array.from({ length: 500 }, (_, i) => c + i)));
-    const grew = (heap() - h0) / 2 ** 20;
-    check(`the glyph coverage memo stays bounded: 100000 distinct characters grow the heap ${grew.toFixed(1)} MB (under 2)`, grew < 2, grew);
+    const probe = (from: number, n: number) => { for (let c = from; c < from + n; c += 500) missingChars(fam, String.fromCodePoint(...Array.from({ length: 500 }, (_, i) => c + i))); };
+    probe(0x4e00, 2000);
+    const grew: number[] = [];
+    for (let r = 0, h = heap(); r < 3; r++) {
+      probe(0x20000 + r * 40000, 40000);
+      const now = heap();
+      grew.push((now - h) / 2 ** 20); h = now;
+    }
+    check(`the glyph coverage memo stays bounded: 3 rounds of 40000 new characters grow the heap ${grew.map((g) => g.toFixed(1)).join(", ")} MB (the median under 2)`, [...grew].sort((a, b) => a - b)[1] < 2, grew);
   }
   {
     // symbols that an emoji font and a CJK font both have, and no other font of the stack: they keep the colour emoji glyph, drawn as the emoji font alone draws them

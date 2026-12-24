@@ -1,6 +1,7 @@
 // Audio mix: one FFmpeg filter graph (trim, tempo, reverse, processing, fades, automation, ducking) + 2-pass loudness.
 import { unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import type { Writable } from "node:stream";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { inp } from "./ffinput.ts";
@@ -250,10 +251,12 @@ function rampRuns(kfs: any[], dur: number, fps: number, sr: number) {
 /** What a bounded mix (the UI's quick Play) leaves out. preroll: seconds of the timeline mixed before t0 and dropped, so a track bus (its compressor
  *  above all) enters t0 with the state the whole mix has; a compressor that remembers longer (audiofx.ts compressorMemory) lengthens it to its memory; a clip that starts before that is cut at the origin only when the cut plays the same samples (fromOrigin).
  *  master false: the loudness pass measures the whole programme, so it is left out; in its place a fixed limiter at its true-peak ceiling keeps the
- *  headroom (the same at every time, so pieces join with no step). The preview says its level is not the export's. */
+ *  headroom (the same at every time, so ranges join with no step). The preview says its level is not the export's. */
 export interface MixBounds { preroll: number; master: false }
-/** The quick Play's pieces (encode.ts feedMix): seconds of the first and the longest, and the least preroll (a slower compressor's memory lengthens it). */
-export const PREVIEW_MIX = { first: 2, longest: 16, bounds: { preroll: 10, master: false } satisfies MixBounds };
+/** The quick Play's mixes (encode.ts): the seconds of the first ones, then the rest of the range in one more, and the bounds of each, preroll being the least one (a
+ *  slower compressor's memory lengthens it). An ffmpeg opens every file of its range before its first sample, so a short mix lets the sound start, and the next one
+ *  puts enough sound ahead of the playhead to cover the wait for the last. */
+export const PREVIEW_MIX = { lead: [2, 16], bounds: { preroll: 10, master: false } satisfies MixBounds };
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 /** The step (project samples) a bounded mix cuts a clip's head by: whole gain frames that are also a whole number of source samples, so the source is resampled from
@@ -282,8 +285,9 @@ function fromOrigin(c: Clip, tr: Track, O: number, sr: number, srcRate: number |
   return m;
 }
 
-/** `signal` stops the running ffmpeg and rejects with signal.reason. bounded: mix only the clips heard in [t0 - preroll, t1] (see MixBounds); the output is [t0, t1). */
-export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: number, signal?: AbortSignal, bounded?: MixBounds): Promise<string> {
+/** `signal` stops the running ffmpeg and rejects with signal.reason. bounded: mix only the clips heard in [t0 - preroll, t1] (see MixBounds); the output is [t0, t1), a bounded one's made by one ffmpeg.
+ *  out: the WAV file to write, which is returned; or, bounded only, a sink that takes the samples as 16-bit stereo PCM while they are mixed (scratch names the temporary files). */
+export async function buildAudio(tl: Timeline, out: string | { sink: Writable; scratch: string }, t0 = 0, t1?: number, signal?: AbortSignal, bounded?: MixBounds): Promise<string> {
   (await needFfmpeg());
   resolve(tl);
   const T = Math.max(0.04, totalDuration(tl));
@@ -424,17 +428,24 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
   const all = Math.round(T * sr), fit = `apad=whole_len=${bounded ? len : all},atrim=end_sample=${bounded ? len : all}`;
   if (labels.length) graph.push(`${labels.join("")}amix=inputs=${labels.length}:duration=longest:normalize=0,${fit}[out]`);
   else { args.push("-f", "lavfi", "-i", `anullsrc=r=${sr}:cl=stereo`); graph.push(`[0:a]${bounded ? `atrim=end_sample=${len}` : `atrim=0:${T}`}[out]`); }
+  const lufs = tl.settings.loudness === undefined ? -14 : tl.settings.loudness;
+  const cut = `atrim=start_sample=${Math.round(t0 * sr) - O}:end_sample=${bounded ? len : Math.round(t1 * sr)},asetpts=PTS-STARTPTS`;
+  // a bounded mix measures nothing first, so its limiter and trim end the same graph and its samples leave as they are made. The mix stays float: without the
+  // aformat the 16-bit output would reach back up the graph and the sum itself would be made in 16 bits
+  if (bounded) graph.push(`[out]${["aformat=sample_fmts=flt", ...(lufs !== null && labels.length ? [`alimiter=limit=${(10 ** (MASTER_TP / 20)).toFixed(4)}:level=false:latency=true`] : []), cut].join(",")}[end]`);
   // the graph is read from a file, not the command line, so its size is not capped by the OS's argument limits (linux 128 KiB per argument, win32 32767 chars in all)
-  const raw = outWav + ".raw.wav", graphFile = outWav + ".graph.txt";
+  const outWav = typeof out === "string" ? out : out.scratch, sink = typeof out === "string" ? undefined : out.sink;
+  const raw = outWav + ".raw.wav", graphFile = outWav + ".graph.txt", pcm = ["-ac", "2", "-ar", String(sr), "-c:a"];
   try {
     await writeFileWhenFree(graphFile, graph.join(";\n"), undefined, signal);
-    let r = await run("ffmpeg", [...args, ...filterGraphFileArgs(ffmpegVersion(), graphFile), "-map", "[out]", "-ac", "2", "-ar", String(sr), "-c:a", "pcm_f32le", raw], { signal });
+    const target = !bounded ? [...pcm, "pcm_f32le", raw] : sink ? [...pcm, "pcm_s16le", "-f", "s16le", "pipe:1"] : [...pcm, "pcm_s16le", outWav];
+    let r = await run("ffmpeg", [...args, ...filterGraphFileArgs(ffmpegVersion(), graphFile), "-map", bounded ? "[end]" : "[out]", ...target], { signal, sink });
     try { unlinkSync(graphFile); } catch { /* ignore */ }
+    if (sink?.destroyed) return outWav; // the reader is gone (stopped, or failed: its own status says why)
     if (r.status !== 0) throw new EditError(`audio mix failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
+    if (bounded) return outWav;
     const post: string[] = [];
-    const lufs = tl.settings.loudness === undefined ? -14 : tl.settings.loudness;
-    if (lufs !== null && labels.length && bounded) post.push(`alimiter=limit=${(10 ** (MASTER_TP / 20)).toFixed(4)}:level=false:latency=true`);
-    else if (lufs !== null && labels.length) {
+    if (lufs !== null && labels.length) {
       const target = `I=${Number(lufs)}:TP=${MASTER_TP}:LRA=11`;
       const m = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(raw), "-af", `loudnorm=${target}:print_format=json`, "-f", "null", "-"], { signal });
       const js = m.stderr.match(/\{[^{}]*\}/g);
@@ -443,8 +454,8 @@ export async function buildAudio(tl: Timeline, outWav: string, t0 = 0, t1?: numb
         // loudnorm (linear) holds back about 60 ms at the end of its input, which would cut the last sound of the mix: it is given silence to flush, and the trim below ends the mix where the timeline does
         post.push("apad=pad_dur=0.5", `loudnorm=${target}:measured_I=${meas.input_i}:measured_TP=${meas.input_tp}:measured_LRA=${meas.input_lra}:measured_thresh=${meas.input_thresh}:offset=${meas.target_offset}:linear=true,aresample=${sr}`);
     }
-    post.push(bounded ? `atrim=start_sample=${Math.round(t0 * sr) - O}:end_sample=${len},asetpts=PTS-STARTPTS` : `atrim=start_sample=${Math.round(t0 * sr)}:end_sample=${Math.round(t1 * sr)},asetpts=PTS-STARTPTS`);
-    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), "-ac", "2", "-ar", String(sr), "-c:a", "pcm_s16le", outWav], { signal });
+    post.push(cut);
+    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), ...pcm, "pcm_s16le", outWav], { signal });
     if (r.status !== 0) throw new EditError(`audio loudness pass failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
   } finally {
     for (const f of [graphFile, raw]) try { unlinkSync(f); } catch { /* ignore */ }

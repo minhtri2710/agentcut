@@ -129,7 +129,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   sink?.on("error", () => { /* the encoder exited before reading it all: its status, or the feed's own failure, says why */ });
   const feeding = fed?.feed(sink!, signal ? AbortSignal.any([signal, unfed.signal]) : unfed.signal).catch((e) => { feedFailure = e; stopEncoder(); });
   try {
-    for (let i = i0; i < i1 && !broken && !feedFailure && enc.exitCode === null; i++) {
+    for (let i = i0; i < i1 && !broken && !feedFailure && enc.exitCode === null && enc.signalCode === null; i++) {
       signal?.throwIfAborted();
       // a frame still being drawn when the abort comes is not waited for (a 4K frame can outlast the MCP server's stop): the loop leaves at once,
       // close() below stops its decoders (a closed renderer starts none), and the abandoned frame's own failure is dropped
@@ -180,8 +180,8 @@ export function defaultWorkers(frames: number, fps: number) {
 
 interface RenderOpts {
   start?: number; end?: number; scale?: number; quality?: string; workers?: number; hwEncode?: boolean;
-  /** The UI's quick Play (an .mp4 only): one process, a fragmented MP4 that plays while it is still written, and the sound mixed in short
-   *  range-bounded pieces as the frames go (audio.ts MixBounds: no loudness master, so its level is not the export's). Its pictures are interactive ones (Renderer). */
+  /** The UI's quick Play (an .mp4 only): one process, a fragmented MP4 that plays while it is still written, and the sound mixed, bounded
+   *  to the range in a few mixes, as the frames go (audio.ts MixBounds: no loudness master, so its level is not the export's). Its pictures are interactive ones (Renderer). */
   preview?: boolean;
   /** the file the encoder writes before it is committed as the output: a preview can be read while it grows */
   onPart?: (part: string) => void;
@@ -224,25 +224,6 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   };
   if (warnings.length) res.warnings = warnings;
   return res;
-}
-
-/** The mix of [start, end) in pieces, each mixed bounded (audio.ts MixBounds) and written to sink as 16-bit PCM: a short first piece, so the
- *  picture is not held back for long, then longer ones. Pieces tile the range sample for sample (each is [round(a*sr), round(b*sr))). */
-async function feedMix(tl: Timeline, start: number, end: number, sr: number, tmp: string, sink: Writable, signal?: AbortSignal) {
-  for (let a = start, len = PREVIEW_MIX.first; a < end - 1e-9; len = Math.min(len * 2, PREVIEW_MIX.longest)) {
-    const b = Math.min(end, a + len), wav = await buildAudio(structuredClone(tl), join(tmp, "piece.wav"), a, b, signal, PREVIEW_MIX.bounds);
-    if (sink.destroyed) return; // the encoder is gone (stopped, or failed: its status says why)
-    if (!sink.write(wavData(readFileSync(wav)))) await new Promise<void>((ok) => { const go = () => { sink.off("drain", go).off("close", go).off("error", go); ok(); }; sink.on("drain", go).on("close", go).on("error", go); });
-    a = b;
-  }
-  await endPipe(sink);
-}
-
-/** The samples of a RIFF/WAVE file: its "data" chunk */
-function wavData(b: Buffer): Buffer {
-  for (let i = 12; i + 8 <= b.length; i += 8 + b.readUInt32LE(i + 4) + (b.readUInt32LE(i + 4) & 1))
-    if (b.toString("latin1", i, i + 4) === "data") return b.subarray(i + 8, i + 8 + b.readUInt32LE(i + 4));
-  throw new EditError("the audio mix wrote no samples", "audio_failed");
 }
 
 /** What a video output draws: its plan, the timeline and the scale. Frame profiles use it too, so they draw what a render draws. */
@@ -298,7 +279,17 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       // delay_moov: the header waits for the first packets, so its edit list skips the AAC encoder's priming samples (without it the sound plays 1024 samples late)
       const sr = Number(tl.settings.sample_rate ?? 48000), frag = ["-g", String(Math.round(fps)), "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov", "-frag_duration", String(PREVIEW_ENCODE.fragUs), "-flush_packets", "1"];
       await encodeFrames(new Renderer(structuredClone(rtl), scale, false, true), start, 0, n, [...PREVIEW_VIDEO, ...frag], target,
-        audible ? { a, sr, feed: (sink, signal) => feedMix(tl, start, end, sr, tmp, sink, signal) } : undefined, (d) => o.progress?.(d, n), o.signal);
+        audible ? { a, sr, feed: async (sink, signal) => {
+          // the mixes tile the range sample for sample (each is [round(a*sr), round(b*sr)))
+          let a = start;
+          for (const seconds of [...PREVIEW_MIX.lead, Infinity]) {
+            const b = Math.min(end, a + seconds);
+            if (b <= a + 1e-9 || sink.destroyed) break;
+            await buildAudio(structuredClone(tl), { sink, scratch: join(tmp, "mix") }, a, b, signal, PREVIEW_MIX.bounds);
+            a = b;
+          }
+          await endPipe(sink);
+        } } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else if (workers <= 1) {
       await mix(o.signal);
       await encodeFrames(new Renderer(structuredClone(rtl), scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);

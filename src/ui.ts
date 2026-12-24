@@ -11,7 +11,6 @@ import { gzipSync } from "node:zlib";
 import { peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
-import { PREVIEW_MIX } from "./audio.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
 import { parseScope, type Scope } from "./changes.ts";
@@ -60,7 +59,7 @@ const THUMB_TIMEOUT_MS = 30_000;
 const THUMB_PLACEHOLDER = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#23252a"/><path d="M48 62l22-23 12 12 12-8 18 19z" fill="#535963"/></svg>';
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail requests do not spawn unbounded ffmpeg processes
+const limitThumb = makeLimiter(THUMB_CONCURRENCY); // bursts of thumbnail requests (assets, dashboard projects) do not spawn unbounded ffmpeg processes
 /** the page's heavy reads (waveforms, sheets, review, transcripts, layout): a burst, or another tab of the same editor, queues instead of decoding all at once */
 const COMPUTE_CONCURRENCY = 2;
 const limitCompute = makeLimiter(COMPUTE_CONCURRENCY);
@@ -796,8 +795,14 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
     if (req.method === "GET" && path === "/api/projects") return json(res, 200, { ok: true, dir: root, presets: Object.keys(PRESETS), projects: projects() });
     const thumb = /^\/api\/projects\/([^/]+)\/thumb$/.exec(path);
     if (req.method === "GET" && thumb) {
-      const d = folder(thumb[1]), tl = new Project(d).load();
-      const r = await api.frameImage(d, +(totalDuration(resolveTimeline(tl)) * 0.25).toFixed(3), { scale: 240 / Math.max(tl.settings.width, tl.settings.height), reuse: true });
+      const d = folder(thumb[1]), gone = new AbortController();
+      res.once("close", () => gone.abort());
+      // drawn by its own Renderer, closed with it: an editor's cached ones are not the dashboard's to take
+      const r = await limitThumb(async () => {
+        gone.signal.throwIfAborted();
+        const tl = new Project(d).load();
+        return api.frameImage(d, +(totalDuration(resolveTimeline(tl)) * 0.25).toFixed(3), { scale: 240 / Math.max(tl.settings.width, tl.settings.height), signal: gone.signal });
+      });
       res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store" });
       return res.end(r.data);
     }

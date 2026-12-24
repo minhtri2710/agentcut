@@ -143,11 +143,11 @@ export class Layer {
   private subT(tl: number) { return parseTime(this.c.in ?? 0) + tl * (Number(this.c.speed ?? 1) || 1); }
 
   /** Start decoding the frame for clip-local time tl (lets several layers decode concurrently). */
-  async warm(tl: number) {
-    if (this.type === "compound") return this.sub().warm(this.subT(tl));
+  async warm(tl: number, signal?: AbortSignal): Promise<void> {
+    if (this.type === "compound") { const t = this.subT(tl), ch = this.sub(); return ch.warm(t, ch.live(t), signal); }
     if (this.type !== "video" && this.type !== "image") return;
-    if ((this.type === "image" || this.c.freeze) && !this.pan) { if (!this.staticFr) await this.frame(tl, new A.Mods()); return; }
-    await this.media().readAt(this.srcOffset(tl));
+    if ((this.type === "image" || this.c.freeze) && !this.pan) { if (!this.staticFr) await this.frame(tl, new A.Mods(), signal); return; }
+    await this.media().readAt(this.srcOffset(tl), signal);
   }
 
   /** Project px a text box adds around its wrapped text (outline, padding, shadow or glow, pill) as review measures it, at reviewScale. */
@@ -236,22 +236,22 @@ export class Layer {
 
   private scaledBox() { return { w: Math.round(this.box[0] * this.q), h: Math.round(this.box[1] * this.q) }; }
 
-  async frame(tl: number, m: A.Mods): Promise<Frame | null> {
+  async frame(tl: number, m: A.Mods, signal?: AbortSignal): Promise<Frame | null> {
     const c = this.c, r = this.r;
     switch (this.type) {
       case "video": case "image": {
         const s = this.media();
-        if (this.pan) return this.panFrame(await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl)), s, tl);
+        if (this.pan) return this.panFrame(await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl), signal), s, tl);
         if (this.type === "image" || c.freeze) { // still: decode + upload once, then reuse the canvas every frame
           if (!this.staticFr) {
-            const buf = await s.readAt(0);
+            const buf = await s.readAt(0, signal);
             this.staticFr = c.fit === "blur" ? this.blurFill(buf, s.w, s.h, true) : { canvas: toCanvas(buf, s.w, s.h), w: s.w, h: s.h };
             this.staticFr.static = true;
             s.close();
           }
           return this.staticFr;
         }
-        const buf = await s.readAt(this.srcOffset(tl));
+        const buf = await s.readAt(this.srcOffset(tl), signal);
         if (c.fit !== "blur") return { buf, w: s.w, h: s.h };
         return this.blurFill(buf, s.w, s.h);
       }
@@ -272,7 +272,7 @@ export class Layer {
       case "compound": { // the child's canvas is reused every frame: never static/mutable, so effects copy it
         const ch = this.sub(), t = this.subT(tl);
         if (!ch.live(t).length) return null;
-        return { canvas: await ch.frame(t), w: ch.W, h: ch.H };
+        return { canvas: await ch.frame(t, false, signal), w: ch.W, h: ch.H };
       }
     }
     return null;
@@ -384,8 +384,15 @@ export class Layer {
   }
 
   private closing = new Set<Promise<void>>(); // closes started and not yet done: a later close() waits for them too (the render loop closes a finished layer without waiting)
+  private closeLater(c: Promise<void>) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+  /** A drag's cached Renderer: a source opened before its proxy was built is closed once that is ready, so the next read opens one that reads the proxy. */
+  useProxy() {
+    if (!this.r.interactive || !this.r.retain || !this.src?.proxyArrived()) return;
+    this.closeLater(this.src.close());
+    this.src = undefined;
+  }
   close(): Promise<void> {
-    for (const c of [this.src?.close(), this.child?.close()]) if (c) { this.closing.add(c); void c.finally(() => this.closing.delete(c)); }
+    for (const c of [this.src?.close(), this.child?.close()]) if (c) this.closeLater(c);
     this.src = undefined; this.staticFr = undefined; this.child = undefined;
     return Promise.all(this.closing).then(() => {});
   }
@@ -511,11 +518,17 @@ export class Renderer {
 
   /** layers visible at time t */
   live(t: number) { return this.query(t); }
-  /** start decoding every visible media layer at t in parallel (FFmpeg processes); compounds warm their children */
-  async warm(t: number, active = this.live(t)) {
-    for (const L of active) this.recent.add(L);
+  /** start decoding every visible media layer at t in parallel (FFmpeg processes); compounds warm their children. An aborted call settles once no read it started is running. */
+  async warm(t: number, active = this.live(t), signal?: AbortSignal) {
+    for (const L of active) { this.recent.add(L); L.useProxy(); } // before any read, so the first one after a proxy is built is already from it
     const live = active.filter((L) => L.type === "video" || L.type === "image" || L.type === "compound");
-    if (live.length > 1 || live.some((L) => L.type === "compound")) await Promise.all(live.map((L) => L.warm(t - L.start)));
+    if (!(live.length > 1 || live.some((L) => L.type === "compound"))) return;
+    const reads = live.map((L) => L.warm(t - L.start, signal));
+    try { await Promise.all(reads); }
+    catch (e) {
+      if (signal?.aborted) await Promise.allSettled(reads);
+      throw e;
+    }
   }
 
   /** Closes every layer's decoders; resolves once they have exited. A call that ends with its renderer awaits this, so it leaves no decoder holding a file. */
@@ -551,7 +564,8 @@ export class Renderer {
     return d > 0 ? [spec.type as Transition, d, spec.ease] : null;
   }
 
-  async frame(t: number, guides = false): Promise<Canvas> {
+  /** The picture at t. An abort rejects with the signal's reason, leaving the renderer usable: the canvas is drawn anew by the next call. */
+  async frame(t: number, guides = false, signal?: AbortSignal): Promise<Canvas> {
     const { ctx, W, H } = this;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; ctx.filter = "none";
@@ -562,11 +576,12 @@ export class Renderer {
       if (t < L.start - 1e-9 || t >= L.end - 1e-9) this.layerCanvases.delete(L);
       if (t > L.end + 1 || t < L.start - 1) { L.close(); this.recent.delete(L); }
     }
-    await this.warm(t, active);
+    await this.warm(t, active, signal);
     for (const L of active) {
+      signal?.throwIfAborted();
       const state = this.mods(L, t);
       if (state.opacity > A.OPACITY_EPS) {
-        const fr = await L.frame(t - L.start, state.m);
+        const fr = await L.frame(t - L.start, state.m, signal);
         if (fr) this.paint(L, t - L.start, fr, state);
       }
       if (state.overlay) this.overlay(state.overlay);
@@ -839,9 +854,9 @@ export const encodeStill = (cv: Canvas, fmt: string) =>
   fmt === "png" ? cv.encodeSync("png") : fmt === "webp" ? cv.encodeSync("webp", 90) : fmt === "webp_lossless" ? cv.encodeSync("webp", 100) : cv.encodeSync("jpeg", 88);
 
 /** One encoded frame at t (with 9:16 safe-area guides if asked) and the size it was drawn at. */
-export async function renderFrame(tl: Timeline, t: number, scale: number, fmt: string, guides = false) {
+export async function renderFrame(tl: Timeline, t: number, scale: number, fmt: string, guides = false, signal?: AbortSignal) {
   const r = new Renderer(tl, scale);
-  try { return { data: encodeStill(await r.frame(t, guides), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
+  try { return { data: encodeStill(await r.frame(t, guides, signal), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
 }
 
 function labelTile(ctx: SKRSContext2D, t: number) {

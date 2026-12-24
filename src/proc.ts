@@ -262,6 +262,16 @@ export function makeLimiter(max: number) {
   };
 }
 
+/** `work`, or `signal`'s reason as soon as it aborts (the work goes on: what it holds is the caller's to stop). No listener stays on the signal. */
+export function unlessAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((ok, fail) => {
+    const stop = () => { signal.removeEventListener("abort", stop); fail(signal.reason); };
+    if (signal.aborted) stop(); else signal.addEventListener("abort", stop);
+    void work.finally(() => signal.removeEventListener("abort", stop)).then(ok, fail);
+  });
+}
+
 /** Stop `ch` with `terminate` when `signal` aborts. */
 export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal) {
   if (!signal) return;
@@ -272,15 +282,16 @@ export function stopOnAbort(ch: ChildProcess, signal?: AbortSignal) {
 }
 
 /** priority: the child's nice value (a background analysis gives way to playback); where it may not be set the child runs at the normal priority */
-interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv; priority?: number }
+interface RunOpts { signal?: AbortSignal; maxBuffer?: number; input?: Buffer; env?: NodeJS.ProcessEnv; priority?: number; sink?: Writable }
 interface RunResult<O = string> { status: number | null; stdout: O; stderr: string }
 /** spawnSync without blocking the event loop; `input` is written to stdin, and `env` (default: the process's) is the child's environment. Output past `maxBuffer` bytes on either stream (spawnSync's default, 1 MiB) stops the child (SIGKILL after the grace period, as an abort does) and gives
  *  status null with the output kept so far, as does a spawn that fails to start (the message goes to stderr); a child spawnChild refuses to start
- *  (reaper_lost, unsafe_runtime_dir) rejects with that EditError. An abort stops the child and rejects with signal.reason.
+ *  (reaper_lost, unsafe_runtime_dir) rejects with that EditError. An abort stops the child and rejects with signal.reason. sink: stdout goes into it instead,
+ *  at its pace, and is neither kept nor ended.
  *  `binary`: stdout is the raw Buffer, not text. */
 export function run(cmd: string, args: string[], o: RunOpts & { binary: true }): Promise<RunResult<Buffer>>;
 export function run(cmd: string, args: string[], o?: RunOpts): Promise<RunResult>;
-export async function run(cmd: string, args: string[], { signal, maxBuffer = 1 << 20, input, env, binary, priority }: RunOpts & { binary?: boolean } = {}): Promise<RunResult<string | Buffer>> {
+export async function run(cmd: string, args: string[], { signal, maxBuffer = 1 << 20, input, env, binary, priority, sink }: RunOpts & { binary?: boolean } = {}): Promise<RunResult<string | Buffer>> {
   signal?.throwIfAborted();
   const ch = spawnChild(cmd, args, { stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], env });
   if (priority && ch.pid !== undefined) try { setPriority(ch.pid, priority); } catch { /* not allowed here */ }
@@ -293,13 +304,19 @@ export async function run(cmd: string, args: string[], { signal, maxBuffer = 1 <
     size[k] += d.length;
     out[k].push(d);
   };
-  ch.stdout!.on("data", keep(0));
+  // a sink that closes first leaves the child nobody to write to, so it is stopped
+  const gone = () => { terminate(ch); ch.stdout!.destroy(); };
+  if (!sink) ch.stdout!.on("data", keep(0));
+  else if (sink.destroyed) gone();
+  else { sink.once("close", gone); signal?.addEventListener("abort", gone, { once: true }); ch.stdout!.pipe(sink, { end: false }); } // a paused stdout would never close
   ch.stderr!.on("data", keep(1));
   stopOnAbort(ch, signal);
   const status = await new Promise<number | null>((done) => {
     ch.once("error", (e) => { out[1].push(Buffer.from(e.message)); done(null); });
     ch.once("close", (code) => done(over ? null : code));
   });
+  sink?.off("close", gone);
+  signal?.removeEventListener("abort", gone);
   signal?.throwIfAborted();
   const stdout = Buffer.concat(out[0]);
   return { status, stdout: binary ? stdout : stdout.toString(), stderr: Buffer.concat(out[1]).toString() };

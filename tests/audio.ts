@@ -1141,6 +1141,20 @@ ${passThrough(real)}`);
   check(`  a frame fails while the sound is mixed: the same, and the mix's ffmpeg is gone too (${JSON.stringify(mixing.reached)})`, mixing.reached?.mixing && failed(mixing, "no frame", 2) && !isAlive(mixer), { ...mixing, mixer });
 }
 
+console.log("a quick Play's sound is its two lead mixes and one for the rest");
+{
+  const Q = join(tmp, "one-mix"), src = join(tmp, "one-mix.wav");
+  ff("-f", "lavfi", "-i", "sine=f=330:duration=40", "-ac", "2", "-ar", "48000", src);
+  api.create(Q, { width: 160, height: 120, fps: 12 });
+  await applyLatest(Q, [{ op: "add_clip", track: "music", src, duration: 40 }, { op: "add_clip", track: "main", type: "color", color: "#202020", duration: 40 }]);
+  const runs: string[][] = [], proto = ChildProcess.prototype as any, start = proto.spawn;
+  proto.spawn = function (o: any) { runs.push(o.args ?? []); return start.call(this, o); };
+  try { await api.render(Q, { out: join(tmp, "one-mix.mp4"), draft: true, sheet: false, workers: 1, scale: 0.25, preview: true }); }
+  finally { proto.spawn = start; }
+  const mixes = runs.filter((a) => a.some((x) => x.endsWith(".graph.txt"))), wavs = runs.map((a) => a.at(-1)!).filter((x) => x.endsWith(".wav"));
+  check("a 40 s quick Play runs its two lead mixes and one for the rest, and writes no mixed audio to disk", mixes.length === 3 && wavs.length === 0, { mixes: mixes.length, wavs: wavs.length });
+}
+
 const el = ((performance.now() - t0) / 1000).toFixed(1);
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 if (failures()) { console.log(`\n${failures()} check(s) FAILED in ${el}s`); process.exit(1); }

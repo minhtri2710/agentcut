@@ -569,7 +569,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
         else { ui.server.closeAllConnections(); ui.server.close(); }
         await within(20_000, Promise.all(sockets));
         open();
-        await within(20_000, drawn);
+        const ended = await within(20_000, drawn.then(() => "drawn", (e) => e.name)); // the request that is gone stops its own draw
         await sleep(500); // long enough for a stand-in agent that had been started to have written
         proto.frame = spy;
         const sent = existsSync(ran), left = files(notes);
@@ -580,7 +580,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
           ui.server.closeAllConnections();
           await new Promise((ok) => ui.server.close(ok));
         }
-        check(`a chat message with a frame, when ${how} while it is drawn: no agent is started, no picture is left, the chat is not left busy`, !sent && !left.length && again.ok === true && closed(), { sent, left, again });
+        check(`a chat message with a frame, when ${how} while it is drawn: the draw is stopped, no agent is started, no picture is left, the chat is not left busy`, ended === "AbortError" && !sent && !left.length && again.ok === true && closed(), { ended, sent, left, again });
         rmSync(notes, { recursive: true, force: true });
       }
     } finally { process.env.PATH = path; }
