@@ -1,4 +1,4 @@
-/** the inspector form's tables from src/model.ts (scripts/build-ui.ts FORM): section -> field -> [json types, doc]; clip type -> [section, keys][]; field -> values; grade [key, doc][] */
+/** the inspector form's tables from src/model.ts (src/ui-defines.ts FORM): section -> field -> [json types, doc]; clip type -> [section, keys][]; field -> values; grade [key, doc][] */
 declare const __FORM__: {
   fields: Record<import("../field-sections.ts").FieldSection, Record<string, [string[], string]>>;
   types: Record<string, [import("../field-sections.ts").FieldSection, string[]][]>;
@@ -14,7 +14,7 @@ declare const __FORM__: {
   gradeRanges: Record<string, [number, number, number]>;
   grade: [string, string][];
 };
-/** the export dialog's lists from src/formats.ts (scripts/build-ui.ts OUT): render extensions, the ones with a subtitle track, .mp4 codecs, qualities,
+/** the export dialog's lists from src/formats.ts (src/ui-defines.ts OUT): render extensions, the ones with a subtitle track, .mp4 codecs, qualities,
  *  and the MP4 family the page plays and offers to download */
 declare const __OUT__: { formats: string[]; subtitled: string[]; mp4Codecs: string[]; qualities: string[]; playable: string[] };
 /** the library's items (src/library.ts LIBRARY): kind -> names, each previewed at /api/library/<kind>/<name> */

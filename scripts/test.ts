@@ -1,4 +1,5 @@
 // `bun run test`: every suite of this OS (SUITES) one at a time, in order; a failing suite does not hide the later ones. Exit 1 if any failed, and name them at the end.
+// It builds the page first (scripts/build-ui.ts): it is not in git.
 // Suite files may be given as arguments (paths) instead; a suite given by path runs on any OS. Each suite's own output is passed through unchanged.
 // `--timeout S` or `--timeout=S`: a suite's deadline in seconds.
 import { type ChildProcess, spawn } from "node:child_process";
@@ -87,6 +88,9 @@ const runSuite = (s: string) => new Promise<string | undefined>((done) => {
     else end(status !== 0 ? `${s} (${status === null ? `signal ${signal ?? "?"}` : `exit ${status}`})` : undefined);
   });
 });
+
+// the page is not in git: the suites that serve it refuse a stale one (src/ui.ts), also when one is run by its path
+await (await import("./build-ui.ts")).writePage();
 
 const failed: string[] = [];
 let slowest = { s: "", secs: 0 };

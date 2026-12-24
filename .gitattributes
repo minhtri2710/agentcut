@@ -1,2 +1,2 @@
-# Windows checkouts default to CRLF; the generated page and AGENTS.md are compared byte for byte with a fresh LF build
+# Windows checkouts default to CRLF; AGENTS.md is compared byte for byte with what `bun run docs` writes
 * text=auto eol=lf

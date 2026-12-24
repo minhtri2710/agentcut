@@ -3,7 +3,9 @@ import { $ } from "bun";
 import { chmodSync, copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writePage } from "./build-ui.ts";
 
+await writePage(); // dist/ and the binary carry the page of these sources
 rmSync("dist", { recursive: true, force: true });
 const res = await Bun.build({
   entrypoints: ["src/cli.ts", "src/mcp.ts", "src/segment-worker.ts", "src/reaper.ts"],

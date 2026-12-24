@@ -12,13 +12,13 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const errors: string[] = [];
 const fail = (rule: string, detail: string) => errors.push(`[${rule}] ${detail}`);
 
-// 1. Typecheck (backend + UI)
+// 1. The page: it builds, and reaches no node: built-in (build-ui.ts refuses that). Written first: src/ui.ts imports the file, so typecheck needs it
+const ui = spawnSync(process.execPath, ["--no-install", "scripts/build-ui.ts"], { cwd: root, encoding: "utf8" });
+if (ui.status !== 0) fail("ui-bundle", (ui.stdout + ui.stderr).trim());
+
+// 2. Typecheck (backend + UI)
 const tc = spawnSync(process.execPath, ["--no-install", "run", "typecheck"], { cwd: root, encoding: "utf8" });
 if (tc.status !== 0) fail("typecheck", (tc.stdout + tc.stderr).trim());
-
-// 2. UI bundle freshness
-const ui = spawnSync(process.execPath, ["--no-install", "scripts/build-ui.ts", "--check"], { cwd: root, encoding: "utf8" });
-if (ui.status !== 0) fail("ui-bundle", (ui.stdout + ui.stderr).trim());
 
 // 3. AGENTS.md sync and context-budget ceiling (16 KiB truncation limit)
 const agents = readFileSync(join(root, "AGENTS.md"), "utf8");

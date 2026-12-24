@@ -2172,9 +2172,10 @@ console.log("page assembly");
   check("assemble names each asset once, by its URL", assemble(shell, "app.a.css", "app.b.js") === '<link rel="stylesheet" href="/assets/app.a.css"><script defer src="/assets/app.b.js"></script>');
   const text = "a`b${c}</script><!--\n\\n   end\n";
   const gen = join(tmp, "page-gen-probe.ts");
-  writeFileSync(gen, pageModule({ html: text, assets: { "app.x.js": text } }));
+  const sources = { files: ["src/ui/main.tsx"], hash: "h" };
+  writeFileSync(gen, pageModule({ html: text, assets: { "app.x.js": text }, sources }));
   const mod = await import(gen);
-  check("pageModule: the generated module exports the page and its assets exactly, backticks, ${, </script> and line breaks included", mod.PAGE === text && mod.ASSETS["app.x.js"] === text);
+  check("pageModule: the generated module exports the page, its assets and its sources exactly, backticks, ${, </script> and line breaks included", mod.PAGE === text && mod.ASSETS["app.x.js"] === text && JSON.stringify(mod.SOURCES) === JSON.stringify(sources));
 }
 
 // ---------------------------------------------------------------- the browser suite has no skip
