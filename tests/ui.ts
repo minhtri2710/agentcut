@@ -1420,6 +1420,22 @@ console.log("chat scope");
     refused(ripple, /'c3'/), ripple);
   const crossfade = await tryApply([{ op: "update_clip", id: "c2", set: { color: "#999999" } }], { range: [4, 6] });
   check("  a clip whose transition plays before the range start reaches outside it: refused", refused(crossfade, /'c2'/), crossfade);
+  const own = await tryApply([{ op: "update_clip", id: "c2", set: { color: "#999999" } }], { range: [3.5, 6] }, true);
+  check("  a magnetic clip's transition plays from its own start: a range from there covers it", own.ok, own);
+  {
+    // a free track: p 0-2, c above it from 1.8 with a 0.5 s crossfade (1.8-2.3, past the end of p)
+    const free = disk(), ov = free.tracks.find((t: any) => t.id === "overlay");
+    ov.clips = [{ id: "p", type: "color", color: "#111111", start: 0, duration: 2 }, { id: "c", type: "color", color: "#222222", start: 1.8, duration: 3, transition: { type: "crossfade", duration: 0.5 } }];
+    const without = structuredClone(free), recolored = structuredClone(free);
+    without.tracks.find((t: any) => t.id === "overlay").clips.shift();
+    recolored.tracks.find((t: any) => t.id === "overlay").clips[1].color = "#999999";
+    const v = (after: any, scope: any) => scopeViolations(free, after, scope);
+    const at = [v(recolored, { range: [1.8, 5] }), v(recolored, { range: [1.9, 5] })];
+    check("  a free-track clip's transition plays from its own start too: a range from there covers it, a later one does not", at[0].length === 0 && at[1].length === 1, at);
+    const past = v(without, { range: [0, 2.1] }), covered = v(without, { range: [0, 2.3] }), kept = v(without, { clips: ["c"] });
+    check("  removing the clip a transition plays from changes the incoming clip until the transition ends: refused when that is outside the range or the clip is protected",
+      past.length === 1 && /'c'.*1\.8-2\.3/.test(past[0]) && covered.length === 0 && kept.some((m) => /protected clip 'c'/.test(m)), { past, covered, kept });
+  }
   const tail = await tryApply([{ op: "update_clip", id: "c3", set: { color: "#999999" } }], { range: [5.5, 9] });
   check("  ...and the same edit with the range covering the clip applies", tail.ok, tail);
   const prot = await tryApply([{ op: "update_clip", id: "o1", set: { opacity: 0.4 } }], { clips: ["o1"] });
