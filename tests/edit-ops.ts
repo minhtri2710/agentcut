@@ -2482,8 +2482,8 @@ console.log("object-valued clip fields and effect params are checked by sub-key"
     const bed = [{ op: "add_clip", track: "main", src: still, duration: 3 }, { op: "add_clip", track: "main", src: still, duration: 3 }, { op: "add_clip", track: "text", text: "Hi", at: 0, duration: 2 }];
     const perTemplate: Record<string, Record<string, unknown>> = { listicle: { items: [{ text: "One", media: still }, { text: "Two", media: still }] } };
     const args: Record<string, unknown> = { media: [still, still], music: tone, title: "Hi", text: "Hi", author: "Me", hook: "Hook", cta: "Go", points: ["One", "Two"], };
-    const example = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, "..", "examples", name), "utf8")).ops
-      .map((op: any) => JSON.parse(JSON.stringify(op).replace(/\/ABS\/[\w/.-]+?\.(mp4|jpg|png|mp3)/g, (_, ext) => (ext === "mp3" ? tone : ext === "mp4" ? join(m, "a.mp4") : still))))
+    const example = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, "..", "examples", name), "utf8"), (_, v) =>
+      typeof v === "string" ? v.replace(/\/ABS\/[\w/.-]+?\.(mp4|jpg|png|mp3)/g, (_m, ext) => (ext === "mp3" ? tone : ext === "mp4" ? join(m, "a.mp4") : still)) : v).ops
       .filter((op: any) => op.op !== "add_voiceover" && op.op !== "snap_to_beats");
     const cases: [string, any[]][] = [
       ...Object.entries(TEMPLATES).map(([name, t]): [string, any[]] => [`template ${name}`, [{ op: "apply_template", name, ...Object.fromEntries(Object.keys(t.args).map((k) => [k, perTemplate[name]?.[k] ?? args[k]]).filter(([, v]) => v !== undefined)) }]]),
