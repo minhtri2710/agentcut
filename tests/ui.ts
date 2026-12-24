@@ -1664,22 +1664,26 @@ process.exit(0);
     try {
       const idle = async () => { for (let i = 0; i < 100; i++) { if (!(await jget("/api/chat")).j.busy) return true; await sleep(50); } return false; };
       const since = (n: number) => events.slice(n).filter((e) => e.event === "chat").map((e) => e.data);
+      // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too, so no later wait takes it for its own
+      const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
       const eng = await jget("/api/chat"), bad = await jget("/api/chat", { method: "POST", body: { review: false, message: "hi", cli: "bash" } });
       check("the panel lists the agent CLIs found on PATH; an unknown CLI is bad_request", eng.j.clis.includes("pi") && eng.j.clis.includes("claude") && bad.status === 400 && bad.j.error.code === "bad_request", [eng.j, bad.j]);
       const n = events.length;
       await jget("/api/chat", { method: "POST", body: { review: false, message: "hi", cli: "pi" } });
       check("POST /api/chat with cli pi: run in its scratch folder, whose .pi/mcp.json names this project's server; its text, tool call, result and end reach the page",
-        await idle() && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Pi here"
+        await settled(n) && JSON.stringify(since(n).map((e) => e.kind)) === '["user","session","text","tool","tool_result","done"]' && since(n)[2].text === "Pi here"
         && outsideProject(readFileSync(piArgs + ".cwd", "utf8").trim()) && basename(readFileSync(piArgs + ".cwd", "utf8").trim()) === "pi" && JSON.parse(readFileSync(piArgs + ".mcp", "utf8")).mcpServers.agentcut.env.AGENTCUT_PROJECT === dir, since(n));
+      const na1 = events.length;
       await jget("/api/chat", { method: "POST", body: { review: false, message: "again", cli: "pi" } });
-      check("  the next pi message resumes its session", await idle() && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
+      check("  the next pi message resumes its session", await settled(na1) && readFileSync(piArgs, "utf8").includes("--session\np1\n"), readFileSync(piArgs, "utf8"));
+      const nw = events.length;
       await jget("/api/chat", { method: "POST", body: { review: false, message: "now claude", cli: "claude" } });
-      check("  switching to claude starts a new conversation: pi's session is not resumed", await idle() && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
+      check("  switching to claude starts a new conversation: pi's session is not resumed", await settled(nw) && !readFileSync(argsFile, "utf8").includes("--resume"), readFileSync(argsFile, "utf8"));
       // ACP child (devin) that exits immediately settles cleanly with done+error instead of hanging
       fakeBin(bin, "devin", "process.exit(1);");
       const nc = events.length;
       const crash = await jget("/api/chat", { method: "POST", body: { review: false, message: "crash", cli: "devin" } });
-      check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await idle() && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
+      check("  an ACP agent that exits immediately settles with done+error instead of hanging", crash.j.ok && await settled(nc) && since(nc).some((e) => e.kind === "done" && !!e.error), since(nc));
       { // a stand-in ACP agent (devin): it logs what the client sends and asks for what a real one may (permissions, a file read), so the whole JSON-RPC exchange of acpRun is pinned
         const acpLog = join(tmp, "acp.log"), noMode = join(tmp, "acp-no-mode");
         fakeBin(bin, "devin", `import { appendFileSync, existsSync } from "node:fs";
@@ -1714,8 +1718,6 @@ createInterface({ input: process.stdin }).on("line", async (l) => {
 });
 `);
         const logged = () => readFileSync(acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-        // the server is idle before the page's event stream has delivered the run's end: wait for that run's done event too
-        const settled = async (n: number) => await idle() && await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
         const na = events.length;
         await jget("/api/chat/reset", { method: "POST", body: {} });
         await jget("/api/chat", { method: "POST", body: { review: false, message: "hi devin", cli: "devin" } });
