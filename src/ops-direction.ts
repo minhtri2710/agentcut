@@ -10,6 +10,7 @@ import type { OpHelpers } from "./ops.ts";
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 /** the fields a text or captions preset sets, and where it sits: a direction clears them before it applies its preset, so no field of the old style outlives it (a kept y would beat the new safe position, a kept box would sit under new light text) */
 const STYLE = ["font", "font_size", "color", "stroke", "background", "shadow", "glow", "gradient", "uppercase", "enter", "exit", "rotation", "italic", "letter_spacing", "align", "line_height",
+  "weight", "reveal",
   "highlight_color", "highlight_bg", "style", "max_words", "position", "margin", "max_width", "x", "y"];
 /** characters per second a title is read at: review's text_too_short rule */
 const CPS = 15;

@@ -94,33 +94,143 @@ export type Shape = (typeof SHAPES)[number];
 /** Mask shapes: the bands (linear, mirror) and shapes cut with the shape's own path. */
 export const MASKS = ["rect", "circle", "ellipse", "linear", "mirror", "heart", "star"] as const;
 export type Mask = (typeof MASKS)[number];
+/** One sub-field of an object-valued clip field or effect: what it may hold. `min`/`max` are inclusive, `above`/`below` exclusive. */
+export type Sub =
+  | { is: "number" | "time"; min?: number; max?: number; above?: number; below?: number }
+  | { is: "enum"; of: readonly string[] }
+  | { is: "boolean" | "string" | "color" | "colors" };
+export type SubTable = Record<string, Sub>;
+const ANY: Sub = { is: "number" }, NONNEG: Sub = { is: "number", min: 0 }, UNIT: Sub = { is: "number", min: 0, max: 1 }, COLOUR: Sub = { is: "color" }, WHEN: Sub = { is: "time" };
 /** One source of truth per effect: its doc and the parameters it reads besides type, start and duration, so add_effect and validate refuse a misspelled one. */
 const EFFECT_TABLE = {
-  glitch: { doc: "digital glitch slices + colour split; intensity 0..1", params: ["intensity"] },
-  rgb_split: { doc: "chromatic aberration; amount px (default 12)", params: ["amount"] },
-  flash: { doc: "white flash; at (s, default 0), duration (0.25)", params: ["at"] },
-  grain: { doc: "film grain; intensity 0..1 (0.25)", params: ["intensity"] },
-  zoom_blur: { doc: "radial zoom blur; intensity 0..1", params: ["intensity"] },
-  vignette: { doc: "dark edges; intensity 0..1 (0.5)", params: ["intensity"] },
-  vhs: { doc: "scanlines + colour bleed + wobble; intensity 0..1", params: ["intensity"] },
-  letterbox: { doc: "cinematic bars; ratio (2.39)", params: ["ratio"] },
-  strobe: { doc: "on/off blink; freq Hz (8)", params: ["freq"] },
-  blur: { doc: "gaussian blur; radius px", params: ["radius"] },
-  bw: { doc: "black & white", params: [] },
-  invert: { doc: "invert colours", params: [] },
-  hue: { doc: "hue rotate; degrees", params: ["degrees"] },
-  brightness: { doc: "multiplier (1.2)", params: ["amount"] },
-  contrast: { doc: "multiplier (1.2)", params: ["amount"] },
-  saturate: { doc: "multiplier (1.4)", params: ["amount"] },
-} satisfies Record<string, { doc: string; params: string[] }>;
+  glitch: { doc: "digital glitch slices + colour split; intensity 0..1", params: { intensity: UNIT } },
+  rgb_split: { doc: "chromatic aberration; amount px (default 12)", params: { amount: ANY } },
+  flash: { doc: "white flash; at (s, default 0), duration (0.25)", params: { at: WHEN } }, // at may be negative: a head trim leaves a flash that is under way
+  grain: { doc: "film grain; intensity 0..1 (0.25)", params: { intensity: UNIT } },
+  zoom_blur: { doc: "radial zoom blur; intensity 0..1", params: { intensity: UNIT } },
+  vignette: { doc: "dark edges; intensity 0..1 (0.5)", params: { intensity: UNIT } },
+  vhs: { doc: "scanlines + colour bleed + wobble; intensity 0..1", params: { intensity: UNIT } },
+  letterbox: { doc: "cinematic bars; ratio (2.39)", params: { ratio: { is: "number", above: 0 } } },
+  strobe: { doc: "on/off blink; freq Hz (8)", params: { freq: { is: "number", above: 0 } } },
+  blur: { doc: "gaussian blur; radius px", params: { radius: NONNEG } },
+  bw: { doc: "black & white", params: {} },
+  invert: { doc: "invert colours", params: {} },
+  hue: { doc: "hue rotate; degrees", params: { degrees: ANY } },
+  brightness: { doc: "multiplier (1.2)", params: { amount: NONNEG } },
+  contrast: { doc: "multiplier (1.2)", params: { amount: NONNEG } },
+  saturate: { doc: "multiplier (1.4)", params: { amount: NONNEG } },
+} satisfies Record<string, { doc: string; params: SubTable }>;
 export type Effect = keyof typeof EFFECT_TABLE;
-export const EFFECT_SPECS: Record<string, { doc: string; params: string[] }> = EFFECT_TABLE;
+export const EFFECT_SPECS: Record<string, { doc: string; params: SubTable }> = EFFECT_TABLE;
 export const EFFECTS: Record<string, string> = Object.fromEntries(Object.entries(EFFECT_SPECS).map(([k, s]) => [k, s.doc]));
+const effectTable = (type: string): SubTable => ({ type: { is: "string" }, start: { is: "time", min: 0 }, duration: { is: "time", above: 0 }, ...EFFECT_SPECS[type].params });
 /** The keys an effect entry may hold (add_effect and the `effects` lists of a clip and of the settings). */
-export const effectKeys = (type: string) => ["type", "start", "duration", ...EFFECT_SPECS[type].params];
+export const effectKeys = (type: string) => Object.keys(effectTable(type));
+
+/** The keys of a keyframe written as an object; kfPoint reads them. */
+export const KEYFRAME_KEYS = ["t", "v", "value", "ease"];
+
+const OUTLINE: SubTable = { color: COLOUR, width: NONNEG };
+const ANIM: SubTable = { type: { is: "string" }, duration: { is: "time", above: 0 }, ease: { is: "enum", of: EASINGS } };
+/** The sub-fields of each object-valued clip field, as the renderer reads them. */
+export const OBJECT_FIELDS: Record<string, SubTable> = {
+  crop: Object.fromEntries(["left", "right", "top", "bottom"].map((k) => [k, { is: "number", min: 0, below: 1 }])),
+  mask: { shape: { is: "enum", of: MASKS }, x: ANY, y: ANY, width: NONNEG, height: NONNEG, feather: NONNEG, radius: NONNEG, invert: { is: "boolean" }, angle: ANY },
+  shadow: { color: COLOUR, x: ANY, y: ANY, blur: NONNEG },
+  border: OUTLINE, stroke: OUTLINE,
+  gradient: { colors: { is: "colors" }, angle: ANY },
+  glow: { color: COLOUR, blur: NONNEG },
+  background: { color: COLOUR, padding: NONNEG, radius: NONNEG },
+  enter: ANIM, exit: ANIM, transition: ANIM,
+  motion: { type: { is: "string" }, amount: NONNEG, freq: NONNEG },
+};
+/** The motions that read `freq`. */
+const FREQ_MOTIONS = ["pulse", "float", "sway"];
+/** The sub-fields a mask of some shape does not read (maskAlpha): the bands are turned lines, only a rect has corners. */
+const maskUnread = (shape: unknown) => shape === "linear" ? ["width", "height", "radius"] : shape === "mirror" ? ["width", "radius"] : shape === "rect" ? ["angle"] : ["angle", "radius"];
+/** A caption word: its text and times, each under the names captionWords reads. */
+const WORD_FIELDS: SubTable = { text: { is: "string" }, word: { is: "string" }, w: { is: "string" }, start: WHEN, s: WHEN, end: WHEN, e: WHEN };
+
+type SubIssue = { path: string; message: string; hint?: string };
+const bounds = (s: { min?: number; max?: number; above?: number; below?: number }) =>
+  [s.min !== undefined && `>= ${s.min}`, s.above !== undefined && `> ${s.above}`, s.max !== undefined && `<= ${s.max}`, s.below !== undefined && `< ${s.below}`].filter(Boolean).join(" and ");
+const inBounds = (n: number, s: { min?: number; max?: number; above?: number; below?: number }) =>
+  Number.isFinite(n) && n >= (s.min ?? -Infinity) && n <= (s.max ?? Infinity) && n > (s.above ?? -Infinity) && n < (s.below ?? Infinity);
+
+function subIssue(v: unknown, s: Sub, path: string, what: string, key: string): SubIssue[] {
+  const bad = (message: string, hint?: string) => [{ path, message, ...(hint ? { hint } : {}) }];
+  const colour = (c: unknown, at: string): SubIssue[] => {
+    try { parseColor(c); return []; }
+    catch (e) { if (!(e instanceof EditError)) throw e; return [{ path: at, message: e.message, hint: e.hint }]; }
+  };
+  switch (s.is) {
+    case "number": return typeof v === "number" && inBounds(v, s) ? [] : bad(`${what} ${key} must be a number${bounds(s) && " " + bounds(s)}, got ${JSON.stringify(v)}`);
+    case "time": {
+      let n: number;
+      try { n = parseTime(v, `${what} ${key}`); } catch (e) { if (!(e instanceof EditError)) throw e; return bad(e.message, e.hint); }
+      return inBounds(n, s) ? [] : bad(`${what} ${key} must be ${bounds(s)} seconds, got ${JSON.stringify(v)}`);
+    }
+    case "enum": {
+      if (s.of.includes(v as string)) return [];
+      const near = suggest(v, s.of);
+      return bad(`unknown ${what} ${key} ${JSON.stringify(v)}`, near ? `did you mean '${near}'?` : `options: ${s.of.join(", ")}`);
+    }
+    case "boolean": case "string": return typeof v === s.is ? [] : bad(`${what} ${key} must be a ${s.is}, got ${JSON.stringify(v)}`);
+    case "color": return colour(v, path);
+    case "colors": return Array.isArray(v) && v.length ? v.flatMap((c, i) => colour(c, `${path}[${i}]`)) : bad(`${what} ${key} must be a non-empty list of colours`);
+  }
+}
+
+/** Unknown sub-fields and bad values of an object, with paths relative to it (".key"). */
+function tableIssues(obj: Dict, table: SubTable, what: string): SubIssue[] {
+  return Object.entries(obj).flatMap(([k, v]) => {
+    if (k.startsWith("_") || v === null || v === undefined) return [];
+    const s = own(table, k);
+    if (s) return subIssue(v, s, `.${k}`, what, k);
+    const near = suggest(k, Object.keys(table));
+    return [{ path: `.${k}`, message: `unknown ${what} field '${k}'`, hint: near ? `did you mean '${near}'?` : `allowed: ${Object.keys(table).join(", ")}` }];
+  });
+}
+
+/** tableIssues for an object of which this kind does not read the `unread` sub-fields. */
+function readIssues(key: string, v: Dict, table: SubTable, unread: string[], what: string): SubIssue[] {
+  const read = Object.fromEntries(Object.entries(table).filter(([k]) => !unread.includes(k)));
+  return tableIssues(v, read, what).map((i) => (unread.includes(i.path.slice(1)) ? { ...i, message: `a ${what} does not read '${i.path.slice(1)}'`, hint: `remove it: set {${key}: {${i.path.slice(1)}: null}}` } : i));
+}
+
+export const effectIssues = (f: Dict, type: string): SubIssue[] => tableIssues(f, effectTable(type), `${type} effect`);
+
+const isDict = (v: unknown): v is Dict => !!v && typeof v === "object" && !Array.isArray(v);
+const SIZE_PART = /^\s*(\d+(\.\d*)?|\.\d+)(px|%)?\s*$/;
+
+/** The issues inside the value of clip field `key`, with paths relative to the field. A field of no interest here, or of a type its field table
+ *  already refuses, has none. */
+export function valueIssues(key: string, v: unknown): SubIssue[] {
+  if (key === "mask" && typeof v === "string") return v ? subIssue(v, OBJECT_FIELDS.mask.shape, "", "mask", "shape") : [];
+  if (key === "words" && Array.isArray(v))
+    return v.flatMap((w, i) => (isDict(w) ? tableIssues(w, WORD_FIELDS, "caption word") : [{ path: "", message: "a caption word must be an object", hint: "{text, start, end}" }])
+      .map((x) => ({ ...x, path: `[${i}]${x.path}` })));
+  if ((key === "size" || key === "focus") && Array.isArray(v)) {
+    const size = key === "size", ok = (x: unknown) => size
+      ? (typeof x === "number" ? x : typeof x === "string" && SIZE_PART.test(x) ? parseFloat(x) : 0) > 0
+      : typeof x === "number" && x >= 0 && x <= 1;
+    return v.length === 2 && v.every(ok) ? []
+      : [{ path: "", message: size ? `size must be [w, h], each > 0 in px or %, got ${JSON.stringify(v)}` : `focus must be [fx, fy], each 0..1, got ${JSON.stringify(v)}` }];
+  }
+  const table = own(OBJECT_FIELDS, key);
+  if (!table || !isDict(v)) return [];
+  const shape = v.shape ?? "rect";
+  if (key === "motion" && !FREQ_MOTIONS.includes(v.type)) return readIssues(key, v, table, ["freq"], `${v.type} motion`);
+  if (key === "mask" && MASKS.includes(shape)) return readIssues(key, v, table, maskUnread(shape), `${shape} mask`);
+  const out = tableIssues(v, table, key);
+  if (key === "crop" && !out.length)
+    for (const [a, b] of [["left", "right"], ["top", "bottom"]])
+      if ((v[a] ?? 0) + (v[b] ?? 0) >= 1) out.push({ path: `.${b}`, message: `crop ${a} + ${b} must be < 1: nothing of the picture is left` });
+  return out;
+}
+
 export type FieldTable = Record<string, [string[], string]>;
 export const T = (...t: string[]) => t; // allowed json types: number,string,boolean,object,array,null
-export const effectTable = (type: string): FieldTable => Object.fromEntries(effectKeys(type).map((k) => [k, [k === "type" ? T("string") : T("number", "string"), k === "type" ? "effect name" : EFFECT_SPECS[type].doc]]));
 type FilterField = { kind: "number"; lo: number; hi: number; def: number } | { kind: "color"; def: string } | { kind: "path" };
 const fnum = (lo: number, hi: number, def: number): FilterField => ({ kind: "number", lo, hi, def });
 /** One source of truth for the clip filters: each parameter's kind, range and default. Validation, the filter graph and the
@@ -255,11 +365,11 @@ export const VISUAL_FIELDS: FieldTable = {
   enter: [T("string", "object"), "entrance animation: name or {type, duration, ease}: " + ENTER_EXIT.join(",")],
   exit: [T("string", "object"), "exit animation: name or {type, duration, ease}"],
   transition: [T("string", "object"), "transition into this clip (the two clips' sound crossfades over it when the previous one ends within it; one that plays on past it keeps its sound): on a magnetic track FROM the previous clip; on another track from the clip it starts over (pair.ts): " + TRANSITIONS.join(",")],
-  motion: [T("string", "object"), "continuous motion: name or {type, amount}: " + MOTIONS.join(",")],
+  motion: [T("string", "object"), "continuous motion: name or {type, amount, freq (Hz; " + FREQ_MOTIONS.join("|") + ")}: " + MOTIONS.join(",")],
   radius: ranged("radius", "rounded corner radius px"),
   shadow: [T("object", "boolean"), "{color, x, y, blur} drop shadow"],
   border: [T("object"), "{color, width} outline around the layer box"],
-  mask: [T("object", "string"), "{shape: " + MASKS.join("|") + ", x, y, width, height (0..1 of layer), feather px, invert, angle}"],
+  mask: [T("object", "string"), "{shape: " + MASKS.join("|") + ", x, y, width, height (0..1 of layer), feather px, radius px (rect), invert, angle (linear, mirror)}"],
   effects: [T("array"), "list of {type, ...params, start?, duration?}: " + Object.keys(EFFECTS).join(",")],
   pending: [T("object"), "{op: args} vision requests (auto_reframe, track_to) waiting for prepare; written by those ops, cleared when prepared"],
 };

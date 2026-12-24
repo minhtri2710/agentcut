@@ -3,16 +3,17 @@ import { parseKfs, speedIntegral } from "./anim.ts";
 import { audioFxIssues } from "./audiofx.ts";
 import { COLOR_SPACES, colourIssue, GRADE_FIELDS, gradeIssues, LOOKS, NO_MATRIX } from "./color.ts";
 import { ease } from "./ease.ts";
-import { type ClipRef, clipDur, clipStart, lengthTarget, PAIR, playedCut, refOf, REF_FIELDS, sameCut } from "./layout.ts";
+import { type ClipRef, clipDur, clipStart, computedDuration, lengthTarget, PAIR, playedCut, refOf, REF_FIELDS, sameCut } from "./layout.ts";
 import { playsFrom } from "./pair.ts";
 import { own } from "./own.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
+import { timeValue } from "./time-parse.ts";
 import {
   allClips, ANIMATABLE, ASSET_FIELDS, ASSET_KINDS, ASSET_NUMBERS, BLENDS, CAPTION_STYLES, type Clip, CLIP_RANGES, CLIP_TYPES,
-  EASINGS, EFFECTS, effectTable, ENTER_EXIT, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
-  type Issue, keyframeRange, linkedAudio, MARGIN, MASKS, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
+  EASINGS, EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
+  type Issue, keyframeRange, linkedAudio, MARGIN, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
-  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, VISUAL_TYPES,
+  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES,
 } from "./schema.ts";
 
 /** per clip-reference field: [message for a missing target, its hint, message for the clip itself, its hint] */
@@ -74,14 +75,13 @@ function clipColorIssues(c: Clip, path: string, issues: Issue[]) {
   for (const key of ["color", "fill", "highlight_color", "highlight_bg"]) {
     if (fields[key]?.[0].includes("string")) colorIssue(c[key], `${path}.${key}`, issues);
   }
-  for (const key of ["stroke", "border", "shadow", "glow", "background"]) {
-    if (!fields[key]) continue;
-    const v = c[key];
-    if (typeof v === "string" && (key === "glow" || key === "background")) colorIssue(v, `${path}.${key}`, issues);
-    else if (v && typeof v === "object") colorIssue(v.color, `${path}.${key}.color`, issues);
-  }
-  if (fields.gradient && Array.isArray(c.gradient?.colors))
-    c.gradient.colors.forEach((v: unknown, i: number) => colorIssue(v, `${path}.gradient.colors[${i}]`, issues));
+  for (const key of ["glow", "background"]) if (fields[key] && typeof c[key] === "string") colorIssue(c[key], `${path}.${key}`, issues);
+}
+
+/** The sub-fields of the clip's object and list values (schema.ts OBJECT_FIELDS). */
+function clipValueIssues(c: Clip, path: string, issues: Issue[]) {
+  const fields = fieldsFor(c.type);
+  for (const [k, v] of Object.entries(c)) if (own(fields, k)) for (const i of valueIssues(k, v)) issues.push({ level: "error", ...i, path: `${path}.${k}${i.path}` });
 }
 
 function checkFields(obj: Dict, fields: FieldTable, path: string, issues: Issue[], what: string) {
@@ -132,7 +132,7 @@ export function validate(tl: Timeline, o: ValidateOpts = {}): Issue[] {
   else (st.effects || []).forEach((f: any, fi: number) => {
     const ft = typeof f === "string" ? f : f?.type;
     if (!own(EFFECTS, ft)) issues.push({ level: "error", path: `$.settings.effects[${fi}]`, message: `unknown effect '${ft}'`, hint: `effects: ${Object.keys(EFFECTS).join(", ")}` });
-    else if (f && typeof f === "object") checkFields(f, effectTable(ft), `$.settings.effects[${fi}]`, issues, `${ft} effect`);
+    else if (f && typeof f === "object") for (const i of effectIssues(f, ft)) issues.push({ level: "error", ...i, path: `$.settings.effects[${fi}]${i.path}` });
   });
   for (const k of ["width", "height"]) {
     const v = st[k];
@@ -243,6 +243,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
       p = `${p}<${c.id ?? "?"}>`;
       checkFields(c, fieldsFor(c.type), p, issues, c.type);
       clipColorIssues(c, p, issues);
+      clipValueIssues(c, p, issues);
       rangeIssues(c, p, issues);
       for (const k of ["x", "y"]) if (typeof c[k] === "string" && !/^\s*-?(\d+(\.\d*)?|\.\d+)(px|%)?\s*$/.test(c[k]))
         issues.push({ level: "error", path: `${p}.${k}`, message: `${k} ${JSON.stringify(c[k])} is not a length`, hint: "use px (540) or percent ('50%')" });
@@ -307,7 +308,6 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         if (c.type !== "text") issues.push({ level: "error", path: `${p}.reveal`, message: "reveal is for text clips" });
         else for (const i of revealIssues(c.reveal)) issues.push({ level: "error", path: `${p}.reveal${i.path}`, message: i.message, hint: i.hint });
       }
-      if (c.mask) checkName(typeof c.mask === "string" ? c.mask : c.mask.shape, MASKS, `${p}.mask`, issues, "mask shape");
       (Array.isArray(c.filters) ? c.filters : []).forEach((f: any, fi: number) => {
         const ft = typeof f === "string" ? f : f?.type;
         if (!own(FILTERS, ft)) { const s = suggest(ft, Object.keys(FILTERS)); issues.push({ level: "error", path: `${p}.filters[${fi}]`, message: `unknown filter '${ft}'`, hint: s ? `did you mean '${s}'?` : `filters: ${Object.keys(FILTERS).join(", ")}` }); }
@@ -334,7 +334,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
       (Array.isArray(c.effects) ? c.effects : []).forEach((f: any, fi: number) => {
         const ft = typeof f === "string" ? f : f?.type;
         if (!own(EFFECTS, ft)) { const s = suggest(ft, Object.keys(EFFECTS)); issues.push({ level: "error", path: `${p}.effects[${fi}]`, message: `unknown effect '${ft}'`, hint: s ? `did you mean '${s}'?` : `effects: ${Object.keys(EFFECTS).join(", ")}` }); }
-        else if (f && typeof f === "object") checkFields(f, effectTable(ft), `${p}.effects[${fi}]`, issues, `${ft} effect`);
+        else if (f && typeof f === "object") for (const i of effectIssues(f, ft)) issues.push({ level: "error", ...i, path: `${p}.effects[${fi}]${i.path}` });
       });
       for (const [prop, kfs] of Object.entries(c.keyframes || {})) {
         const n0 = issues.length;
@@ -342,8 +342,9 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         if (prop === "speed" && !RAMPS.has(c.type)) { issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `a ${c.type} clip cannot ramp its speed`, hint: "speed ramps work on video clips" + ("speed" in fieldsFor(c.type) ? "; this clip takes a constant `speed`" : "") }); continue; }
         if (!Array.isArray(kfs) || !kfs.length) { issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: "keyframes must be a non-empty list of [t, value, easing?]" }); continue; }
         for (const k of kfs as any[]) {
-          const kk = Array.isArray(k) ? k : k && typeof k === "object" ? [k.t, k.v ?? k.value, k.ease] : null;
-          if (!kk || kk.length < 2 || kk[1] === undefined) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `bad keyframe ${JSON.stringify(k)}; use [t, value] or [t, value, 'ease_out']` });
+          const kk = Array.isArray(k) ? k : k && typeof k === "object" ? [k.t ?? 0, k.v ?? k.value, k.ease] : null;
+          if (!kk || kk.length < 2 || kk.length > 3 || kk[1] === undefined || !Number.isFinite(timeValue(kk[0])) || !Number.isFinite(Number(kk[1]))
+            || (!Array.isArray(k) && Object.keys(k).some((key) => !KEYFRAME_KEYS.includes(key)))) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `bad keyframe ${JSON.stringify(k)}; use [t, value] or [t, value, 'ease_out']` });
           else if (kk[2] && !EASINGS.includes(kk[2])) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `unknown easing '${kk[2]}'`, hint: `easings: ${EASINGS.join(", ")}` });
           else if (prop === "speed") {
             const v = Number(kk[1]);
@@ -403,9 +404,9 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         for (const seen = new Set<Clip>(); x && x.end_at === undefined && !seen.has(x); x = lengthTarget(x) === undefined ? undefined : byId(lengthTarget(x)!)) seen.add(x);
         if (x?.end_at !== undefined) issues.push({ level: "error", path: `${p}.match_duration`, message: `on a magnetic track this length follows '${x.id}', whose length comes from end_at and is settled after the track is laid out`, hint: "give the clip its own duration, or put it on a track that is not magnetic" });
       }
+      if (c.until_end && computedDuration(c)) issues.push({ level: "error", path: `${p}.match_duration`, message: "until_end and match_duration both set the length", hint: "keep one" });
       if (typeof c.match_duration === "string") {
         const at = `${p}.match_duration`;
-        if (c.until_end) issues.push({ level: "error", path: at, message: "until_end and match_duration both set the length", hint: "keep one" });
         const t = byId(c.match_duration), bad = (message: string, hint: string) => issues.push({ level: "error", path: at, message, hint });
         if (!t || t === c) { /* a missing or self target is reported with the other clip references */ }
         else if (t.until_end) bad(`'${t.id}' has until_end, so its length follows the timeline end`, "follow a clip with its own duration");
