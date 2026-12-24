@@ -34,12 +34,13 @@ export function speedIntegral(kfs: any[], t: number, step = 1 / 240): number {
   return acc;
 }
 
-/** speedIntegral(kfs, t) for many t at once: one pass over 0..tmax, then O(1) per query (audio.ts samples it at every picture frame of a ramped clip). */
-export function speedSampler(kfs: any[], tmax: number, step = 1 / 240): (t: number) => number {
-  const cum = [0];
-  for (let x = 0; x < tmax; x += step) cum.push(cum[cum.length - 1] + kfValue(kfs, Math.min(tmax, x + step / 2)) * Math.min(step, tmax - x));
+/** speedIntegral(kfs, t) for many t at once, in any order: each step is integrated once, as far as the latest t asked for, then a query is O(1) (the picture and the sound of a ramped clip sample it at every frame). */
+export function speedSampler(kfs: any[], step = 1 / 240): (t: number) => number {
+  const cum = [0]; // cum[k]: the integral from 0 to k * step
   return (t) => {
-    const k = Math.min(cum.length - 1, Math.floor(t / step + 1e-9)), x = k * step;
+    if (!(t > 0)) return 0;
+    const k = Math.floor(t / step + 1e-9), x = k * step;
+    while (cum.length <= k) cum.push(cum[cum.length - 1] + kfValue(kfs, (cum.length - 0.5) * step) * step);
     return cum[k] + (t > x ? kfValue(kfs, Math.min(t, x + step / 2)) * (t - x) : 0);
   };
 }

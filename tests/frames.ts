@@ -673,6 +673,35 @@ console.log("what the chat's frame note names: the clips a region covers as draw
   } finally { await RQ.close(); }
 }
 
+console.log("a speed ramp's source time: integrated once per clip, not once per frame");
+{
+  const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
+  const { speedIntegral } = await import("../src/anim.ts");
+  const DUR = 4, FPS = 30, P = join(tmp, "ramp-cost"), made = api.create(P, { width: 64, height: 36, fps: FPS });
+  const src = join(tmp, "ramp-src.mp4");
+  ff("-f", "lavfi", "-i", "color=c=gray:s=64x36:r=30:d=8", "-pix_fmt", "yuv420p", "-c:v", "libx264", src);
+  const kfs = [[0, 0.5], [1.5, 2, "ease_in_out"], [DUR, 1]];
+  await api.apply(P, [{ op: "add_clip", track: "main", src, duration: DUR, id: "fwd" }, { op: "add_clip", track: "main", src, duration: DUR, id: "rev", reverse: true },
+    { op: "set_keyframes", id: "fwd", prop: "speed", keyframes: kfs }, { op: "set_keyframes", id: "rev", prop: "speed", keyframes: kfs }], { revision: made.revision });
+  const pj = new Project(P), R = new Renderer(pj.absolutized(resolve(pj.load())), 1);
+  // every evaluation of a clip's ramp looks its parsed keyframes up by the array the clip holds: count those
+  const ramps = new Set<object>(R.layers.map((L) => L.c.keyframes!.speed));
+  let evals = 0;
+  const get = WeakMap.prototype.get;
+  try {
+    WeakMap.prototype.get = function (this: WeakMap<object, unknown>, key: object) { if (ramps.has(key)) evals++; return get.call(this, key); };
+    for (let i = 0; i < 2 * DUR * FPS; i++) await R.frame(i / FPS);
+    WeakMap.prototype.get = get;
+    const bound = 2 * (DUR * 240 + 2 * DUR * FPS); // per clip: one pass over its 1/240 s steps, and a constant per frame
+    check(`drawing two ramped clips evaluates each ramp once over, plus a constant per frame (${evals} evaluations, at most ${bound})`, evals > 0 && evals <= bound, { evals, bound });
+    // forward, then backwards, then before the clip and past its end
+    const times = [...Array.from({ length: 41 }, (_, i) => i / 10), ...Array.from({ length: 41 }, (_, i) => (40 - i) / 10 + 0.0137), -0.5, 0, 6.25];
+    const [fwd, rev] = R.layers, used = (t: number) => speedIntegral(kfs, t);
+    const off = times.flatMap((t) => [["forward", fwd.sourceAt(t), used(t)], ["reversed", rev.sourceAt(t), Math.max(0, DUR - used(t))]].filter(([, got, want]) => Math.abs((got as number) - (want as number)) > 1e-8).map((x) => [t, ...x]));
+    check("  and its source times are speedIntegral's, forward, backwards, reversed and outside the clip", off.length === 0, off.slice(0, 5));
+  } finally { WeakMap.prototype.get = get; await R.close(); }
+}
+
 console.log("retained frames: random access reuses decoded slots without a new decoder, within a byte cap");
 {
   const { frameStore, stillStore } = await import("../src/frame-store.ts");
