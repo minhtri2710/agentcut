@@ -81,6 +81,7 @@ async function editor(name: string, options: Record<string, unknown> = {}, plant
     return (await r.json()) as any;
   };
   const events: any[] = [], stop = new AbortController();
+  let listening = false; // the server sends a page events only from its first one (the state) on: no run starts before it
   const sse = await fetch(base + "/api/events", { signal: stop.signal });
   (async () => {
     const rd = sse.body!.getReader(); let buf = "";
@@ -88,22 +89,31 @@ async function editor(name: string, options: Record<string, unknown> = {}, plant
       for (;;) {
         const { value, done } = await rd.read(); if (done) break;
         buf += new TextDecoder().decode(value);
+        listening ||= buf.includes("\n\n");
         for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) { const m = /^event: chat\ndata: (.*)$/.exec(buf.slice(0, i)); if (m) events.push(JSON.parse(m[1])); }
       }
     } catch { /* aborted */ }
   })();
+  await until(() => listening, 10_000);
   await call("/api/chat/review", { on: true });
-  const idle = (ms = 10_000) => until(async () => !(await call("/api/chat")).busy, ms);
+  // The server's answers and its event stream are two connections with no order between them, so a run's end is told by counting, not by when it came:
+  // the server runs one message at a time and ends each run it accepted with one done event, so the nth done on the stream is the nth run's.
+  let accepted = 0;
+  const dones = () => events.filter((e) => e.kind === "done");
+  /** send one message; nth: which run of this editor it is (0: refused) */
+  const send = async (cli: string) => { const sent = await call("/api/chat", { review: true, message: "hi", cli }); return { ...sent, nth: sent.ok ? ++accepted : 0 }; };
+  /** the done event of run nth, or undefined when none came within `ms` */
+  const done = async (nth: number, ms: number) => { await until(() => dones().length >= nth, ms); return dones()[nth - 1]; };
+  /** no run goes on, and the stream has told the end of every run */
+  const idle = (ms = 10_000) => until(async () => !(await call("/api/chat")).busy && dones().length >= accepted, ms);
   /** send one message; the done event of that run, or undefined when none came within `ms` */
   const run = async (cli: string, ms = 15_000) => {
-    const n = events.length, sent = await call("/api/chat", { review: true, message: "hi", cli });
-    if (!sent.ok) return { error: `not accepted: ${sent.error?.code}` };
-    await until(() => events.slice(n).some((e) => e.kind === "done"), ms);
-    return events.slice(n).find((e) => e.kind === "done");
+    const sent = await send(cli);
+    return sent.ok ? done(sent.nth, ms) : { error: `not accepted: ${sent.error?.code}` };
   };
-  const start = async (cli: string) => { rmSync(record, { force: true }); const sent = await call("/api/chat", { review: true, message: "hi", cli }); return sent.ok && until(() => existsSync(record), 15_000); };
+  const start = async (cli: string) => { rmSync(record, { force: true }); const sent = await send(cli); return sent.ok && until(() => existsSync(record), 15_000); };
   const close = async () => { stop.abort(); ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); await api.closeFrameCache(dir); };
-  return { dir, call, events, run, start, idle, close };
+  return { dir, call, send, done, run, start, idle, close };
 }
 const recorded = () => JSON.parse(readFileSync(record, "utf8"));
 /** the review token the run was given, read the way the CLI gets it: its config file (or inline), or session/new for ACP */
@@ -176,11 +186,10 @@ for (const [kind, options] of [["deadline", { chatSetupMs: 5_000 }], ["stop", {}
     try {
       if (phase === "session/load") await e.run("devin"); // a session to load
       hang(phase);
-      const n = e.events.length, sent = await e.call("/api/chat", { review: true, message: "hi", cli: "devin" });
+      const sent = await e.send("devin");
       const asked = await until(() => existsSync(seen) && readFileSync(seen, "utf8").includes(phase + "\n"), 15_000);
       if (kind === "stop") await e.call("/api/chat/stop", {});
-      await until(() => e.events.slice(n).some((x) => x.kind === "done"), kind === "stop" ? 8_000 : 15_000);
-      const done = e.events.slice(n).find((x) => x.kind === "done"), gone = await gonePids();
+      const done = await e.done(sent.nth, kind === "stop" ? 8_000 : 15_000), gone = await gonePids();
       rmSync(mode, { force: true });
       const next = await e.run("devin");
       check(kind === "stop" ? `Stop ends an agent hanging in ${phase} that ignores SIGTERM${WIN ? "" : ", its own child too"}; the next message runs`
@@ -204,10 +213,9 @@ console.log("the folder taken away mid-run");
   try {
     writeFileSync(hold, "");
     const up = await e.start("claude"), folder = up ? dirname(recorded().cwd) : "";
-    const n = e.events.length;
     if (up) try { rmSync(folder, { recursive: true, force: true }); } catch { /* Windows keeps a running process's folder: only what is in it goes */ }
     rmSync(hold, { force: true });
-    await until(() => e.events.slice(n).some((x) => x.kind === "done"), 10_000);
+    await e.idle();
     const next = await e.run("claude");
     check("a run whose folder was removed still ends, and the next message runs", up && await e.idle() && !!next && !next.error, { next });
   } finally { rmSync(hold, { force: true }); await e.close(); }
