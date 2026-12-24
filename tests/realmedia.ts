@@ -1,6 +1,6 @@
 // Audio / subtitle / TTS features on real speech (macOS `say`, Vietnamese voice Linh) mixed with noise, room reverb and a
 // music-like bed: enhance_voice, pitch on speech, soft subtitles in mp4/mov/mkv/webm, add_voiceover -> captions -> render.
-// Skips (exit 0) when `say` or the Linh voice is unavailable (Linux CI). Run: bun tests/realmedia.ts [--keep]
+// Fails (exit 1) when `say` or the Linh voice is missing: there is no skip (scripts/test.ts runs it on macOS only). Run: bun tests/realmedia.ts [--keep]
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -8,8 +8,10 @@ import { applyLatest, check, failures, ff, makeTmp, probeJson, probeValue, remov
 
 const voices = spawnSync("say", ["-v", "?"], { encoding: "utf8" });
 if (voices.error || !/^Linh\b/m.test(voices.stdout ?? "")) {
-  console.log(`SKIPPED: realmedia: ${voices.error ? "`say` not available (macOS only)" : "macOS voice 'Linh' not installed"}`);
-  process.exit(0);
+  console.error(`FAILED: realmedia: ${voices.error
+    ? "`say` not found: this suite needs macOS, which ships it as /usr/bin/say"
+    : "macOS voice 'Linh' not installed: System Settings > Accessibility > Spoken Content (or Read & Speak) > System Voice > Manage Voices > Vietnamese > Linh"}`);
+  process.exit(1);
 }
 
 const tmp = makeTmp("realmedia");
