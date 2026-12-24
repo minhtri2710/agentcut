@@ -7,6 +7,7 @@ import { type Clip, clipEnd, clipStart, EditError, parseColor, TEXTY, type Timel
 import { cachedSubject, type SubjectAt } from "./ops-vision.ts";
 import { withHashes } from "./file-hash.ts";
 import { type Layer, Renderer } from "./render.ts";
+import { toLinear } from "./color.ts";
 import { overFace, overlap as inter, reviewScale, safeZones } from "./safe-area.ts";
 import { FACE_SURE } from "./vision.ts";
 
@@ -33,10 +34,9 @@ const area = (b: Box) => Math.max(0, b[2]) * Math.max(0, b[3]);
 const grow = (b: Box, dx: number, dy = dx): Box => [b[0] - dx, b[1] - dy, b[2] + 2 * dx, b[3] + 2 * dy];
 /** WCAG relative luminance of an sRGB colour (0..255 channels) */
 const lum = (r: number, g: number, b: number) => {
-  const f = (v: number) => { const x = v / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  return 0.2126 * toLinear(r / 255) + 0.7152 * toLinear(g / 255) + 0.0722 * toLinear(b / 255);
 };
-const LUT = Array.from({ length: 256 }, (_, i) => { const x = i / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+const LUT = Array.from({ length: 256 }, (_, i) => toLinear(i / 255));
 export const ratio = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 
 /** How a text is read against what is under it: its own opaque box or outline (then the picture does not matter), or its fill on the picture. */

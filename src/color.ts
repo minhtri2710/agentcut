@@ -2,6 +2,9 @@
 import { own } from "./own.ts";
 import { type Dict, EditError, isNum } from "./parse.ts";
 
+/** sRGB: a stored channel or grey sample (0..1) to linear light */
+export const toLinear = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+
 export type Grade = Record<string, any>;
 type Rgb = [number, number, number];
 type Pts = [number, number][];
