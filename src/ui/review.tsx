@@ -7,6 +7,7 @@ import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
 import { changed, findClip, openPath, select, st } from "./state.ts";
+import { start } from "./time.ts";
 import type { ApiError, Dict, Issue } from "./types.ts";
 import { seek } from "./viewer.tsx";
 import { cleanWhy } from "../why.ts";
@@ -25,7 +26,7 @@ export function goTo(f: Dict) {
 
 /** a validation issue's clip: its path names it as <id> */
 const issueClip = (i: Issue) => /<([^>]+)>/.exec(i.path)?.[1];
-function issueAt(i: Issue): Dict { const id = issueClip(i), c = id ? findClip(id) : null; return { id, t: c ? Number(c.start ?? 0) : undefined }; }
+function issueAt(i: Issue): Dict { const id = issueClip(i), c = id ? findClip(id) : null; return { id, t: c ? start(c) : undefined }; }
 
 export function Review() {
   const rv = st.review, r = rv && rv.result, stale = !!(r && st.S && st.S.revision !== r.revision);

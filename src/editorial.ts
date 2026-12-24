@@ -5,6 +5,7 @@
 import { legibility, MIN_CONTRAST, ratio } from "./compose.ts";
 import { type Catalog, DUP_BITS, DUP_SHARE, hashShare, readCatalog, readWords } from "./catalog.ts";
 import { kfValue } from "./anim.ts";
+import { toLinear } from "./color.ts";
 import { type Clip, clipDur, clipStart, linkedAudio, parseTime, type Timeline, type Track } from "./model.ts";
 
 export interface EditorialFinding {
@@ -16,10 +17,9 @@ export interface EditorialFinding {
 export const REPEAT_SHARE = DUP_SHARE, MIN_REPEAT_SAMPLES = 2, SAME_SOURCE_GAP = 0.5, MONOTONE_RUN = 6, MONOTONE_TOL = 0.08, LUMA_JUMP = 0.3, DARK = 0.08, UNREADABLE = 2, SPEECH_WORDS = 3, EVENT_CONF = 0.5;
 
 const r2 = (x: number) => Math.round(x * 100) / 100, r3 = (x: number) => Math.round(x * 1000) / 1000, clamp = (x: number) => Math.min(1, Math.max(0, x));
-const linear = (v: number) => ((v + 0.055) / 1.055) ** 2.4; // a grey sample (0..1, as stored) to relative luminance
 const encode = (x: number) => (x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);
 /** the light of a sample after the clip's own exposure grade (stops) */
-const graded = (l: number, c: Clip) => encode(Math.min(1, linear(l) * 2 ** Number(c.color?.exposure ?? 0)));
+const graded = (l: number, c: Clip) => encode(Math.min(1, toLinear(l) * 2 ** Number(c.color?.exposure ?? 0)));
 
 interface Shot { c: Clip; start: number; dur: number; from: number; to: number; cat: Catalog | null; path: string }
 const visual = (tl: Timeline) => tl.tracks.filter((t) => !t.hidden && (t.kind ?? "video") !== "audio");
@@ -87,7 +87,7 @@ export function editorial(tl: Timeline, root: string, o: { beats: number[]; tol:
     if (!qa.length || !qb.length) continue;
     const la = qa.reduce((s, q) => s + graded(A.cat!.samples.luma[q], A.c), 0) / qa.length, lb = qb.reduce((s, q) => s + graded(B.cat!.samples.luma[q], B.c), 0) / qb.length, jump = Math.abs(la - lb);
     if (jump < LUMA_JUMP || Math.min(la, lb) < DARK) continue;
-    const stops = Math.min(3, Math.max(-3, Math.log2(linear(la) / linear(lb)))), base = Number(B.c.color?.exposure ?? 0), exposure = Math.round(Math.min(3, Math.max(-3, base + stops)) * 10) / 10;
+    const stops = Math.min(3, Math.max(-3, Math.log2(toLinear(la) / toLinear(lb)))), base = Number(B.c.color?.exposure ?? 0), exposure = Math.round(Math.min(3, Math.max(-3, base + stops)) * 10) / 10;
     out.push({ type: "continuity_light", t: r3(B.start), id: B.c.id, confidence: r2(Math.min(0.9, 0.4 + jump)),
       message: `the cut into ${B.c.id} jumps ${Math.round(la * 100)}% -> ${Math.round(lb * 100)}% mean light (${stops > 0 ? "+" : ""}${r2(stops)} stops)`,
       hint: "match the shots' exposure (update_clip color.exposure), or cut on a transition if the change is the point",
@@ -108,7 +108,7 @@ export function editorial(tl: Timeline, root: string, o: { beats: number[]; tol:
     if (!S.cat) continue;
     const q = span(S.cat, S.from + (mid - S.start) * (Number(under.speed ?? 1) || 1), S.from + (mid - S.start) * (Number(under.speed ?? 1) || 1) + S.cat.step)[0];
     if (q === undefined) continue;
-    const y = linear(S.cat.samples.luma[q]), rt = ratio(leg.fill, y);
+    const y = toLinear(S.cat.samples.luma[q]), rt = ratio(leg.fill, y);
     if (rt >= UNREADABLE) continue;
     const box = leg.fill > 0.4 ? "#000000b3" : "#ffffffd9";
     out.push({ type: "text_unreadable", t: r3(clipStart(c)), end: r3(clipStart(c) + clipDur(c)), id: c.id, confidence: r2(clamp(0.4 + (UNREADABLE - rt) / 2 * 0.5)),

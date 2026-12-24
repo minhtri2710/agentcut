@@ -19,7 +19,7 @@ function titleNeed(tl: { tracks: { clips: Clip[] }[] }, shot: Clip): number {
   for (const tr of tl.tracks) for (const c of tr.clips) {
     if (c.type !== "text" || c.attach_to !== shot.id || c.enabled === false) continue;
     const chars = [...String(c.text ?? "").replace(/\s+/g, " ").trim()].length;
-    need = Math.max(need, Number(c.offset ?? 0) + Math.max(1, chars / CPS) + Number(c.end_offset ?? 0));
+    need = Math.max(need, parseTime(c.offset ?? 0) + Math.max(1, chars / CPS) + parseTime(c.end_offset ?? 0));
   }
   return Math.ceil(need * 1000 - 1e-6) / 1000; // up to the millisecond: review compares the exact reading time
 }

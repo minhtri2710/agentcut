@@ -16,12 +16,12 @@ const P = join(tmp, "proj"), M = join(P, "media"), S = "size=320x180:rate=24";
 api.create(P, { width: 320, height: 180, fps: 24 });
 const pic = (name: string, src: string, d = 8) => ff("-f", "lavfi", "-i", src + (src.includes("=") ? ":" : "=") + S + ":duration=" + d, "-pix_fmt", "yuv420p", join(M, name));
 pic("bars.mp4", "smptebars"); pic("rgb.mp4", "rgbtestsrc"); pic("test.mp4", "testsrc2");
-pic("dark.mp4", "color=c=0x303030", 4); pic("light.mp4", "color=c=0xe0e0e0", 4);
+pic("dark.mp4", "color=c=0x303030", 4); pic("light.mp4", "color=c=0xe0e0e0", 4); pic("black.mp4", "color=c=black", 4);
 // a clip with a quiet base and one loud burst at 1.0-1.3 s: a detectable sound event (a level rise, not a named sound)
 ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=4", "-f", "lavfi", "-i", "sine=f=300:duration=4,volume='if(between(t,1,1.3),1,0.0001)':eval=frame", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(M, "burst.mp4"));
 ff("-f", "lavfi", "-i", "sine=f=200:duration=4", join(M, "bed.wav"));
 ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=4", "-f", "lavfi", "-i", "sine=f=250:duration=4", "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(M, "talk.mp4")); // steady sound: no event
-const ids = ["bars", "rgb", "test", "dark", "light", "burst", "talk"];
+const ids = ["bars", "rgb", "test", "dark", "light", "black", "burst", "talk"];
 await applyLatest(P, [...ids.map((n) => ({ op: "import_media", path: join(M, n + ".mp4"), id: n })), { op: "import_media", path: join(M, "bed.wav"), id: "bed" }]);
 await api.moments.index(P);
 const rv = async () => (await api.review(P, { black: false })) as any;
@@ -84,6 +84,10 @@ await applyLatest(P, [{ op: "update_clip", id: "tx", set: { background: null } }
 await applyLatest(P, main({ asset: "dark", in: 0, duration: 3, id: "bg2" }));
 r = await rv();
 check("  false positive: white text over a dark shot is not flagged", of(r, "text_unreadable").length === 0, of(r, "text_unreadable"));
+await wipe();
+await applyLatest(P, [...main({ asset: "black", in: 0, duration: 3, id: "bg" }), { op: "add_clip", track: "text", type: "text", text: "DARK ON BLACK", at: 0.5, duration: 2, id: "tx", color: "#333333" }]);
+r = await rv();
+check("  the ratio over black is the WCAG one (black is light 0: sRGB has a straight segment there)", of(r, "text_unreadable")[0]?.basis.ratio === 1.66, of(r, "text_unreadable"));
 await wipe();
 
 console.log("original sound");
