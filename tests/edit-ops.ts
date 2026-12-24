@@ -2403,7 +2403,7 @@ console.log("update_clip speed keeps the source a clip plays; remove_clip closes
 }
 console.log("object-valued clip fields and effect params are checked by sub-key");
 {
-  const { TEXT_PRESETS, CAPTION_PRESETS } = await import("../src/presets.ts");
+  const { TEXT_PRESETS, CAPTION_PRESETS, expandPreset } = await import("../src/presets.ts");
   const clips: Record<string, any> = {
     text: { type: "text", text: "hi" }, image: { type: "image", asset: "i" }, shape: { type: "shape" }, color: { type: "color", color: "red" },
     captions: { type: "captions", words: [{ text: "a", start: 0, end: 1 }] },
@@ -2466,8 +2466,8 @@ console.log("object-valued clip fields and effect params are checked by sub-key"
     const stale = errorsOf({ ...clips.image, mask: { shape: "circle", radius: 4 }, motion: { type: "shake", freq: 2 } });
     check("  a sub-field the shape or motion does not read: the hint says to set it to null", stale.length === 2 && /radius: null/.test(stale[0].hint ?? "") && /freq: null/.test(stale[1].hint ?? ""), stale);
   }
-  const styled = [...Object.entries(TEXT_PRESETS).map(([n, p]) => [n, { type: "text", text: "hi", ...p.make("hi") }] as const),
-    ...Object.entries(CAPTION_PRESETS).map(([n, p]) => [n, { ...clips.captions, ...p.make("hi") }] as const)]
+  const styled = [...Object.keys(TEXT_PRESETS).map((n) => [n, { type: "text", text: "hi", ...expandPreset("text", n, "hi", {}) }] as const),
+    ...Object.keys(CAPTION_PRESETS).map((n) => [n, { ...clips.captions, ...expandPreset("captions", n, "hi", {}) }] as const)]
     .flatMap(([n, c]) => errorsOf(c).map((i: any) => [n, i.path, i.message]));
   check("  every text and caption preset is accepted", !styled.length, styled);
   // what the program itself writes passes the same validator: every template, direction, composition and library preview, and the examples
