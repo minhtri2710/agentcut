@@ -664,7 +664,7 @@ export function summarize(tl: Timeline): string {
     for (const c of tr.clips) {
       const s = clipStart(c), d = clipDur(c);
       let desc = c.type;
-      if (c.asset) desc += ` ${c.asset}${c.in ? `@${Number(c.in).toFixed(2)}` : ""}`;
+      if (c.asset) desc += ` ${c.asset}${c.in ? `@${parseTime(c.in).toFixed(2)}` : ""}`;
       if (c.text) { const t = String(c.text).replace(/\n/g, " / "); desc += ` "${t.slice(0, 40)}${t.length > 40 ? "…" : ""}"`; }
       if (c.type === "captions") desc += ` style=${c.style ?? "karaoke"} words=${(c.words || []).length}${c.srt ? " srt" : ""}`;
       if (c.type === "shape") desc += ` ${c.shape ?? "rect"}`;

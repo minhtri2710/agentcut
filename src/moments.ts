@@ -15,7 +15,7 @@ import { inp } from "./ffinput.ts";
 import { holdLut } from "./hdr-lut.ts";
 import { releaseFile } from "./holds.ts";
 import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
-import { type Asset, clone, conversionChain, conversionOf, type Dict, EditError, pictureColour, resolve, type Timeline } from "./model.ts";
+import { type Asset, clipDur, clipStart, clone, conversionChain, conversionOf, type Dict, EditError, parseTime, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
@@ -351,8 +351,8 @@ function placesOf(tl: Timeline, asset: string, s: number, e: number) {
   const out: { id: string; t: number }[] = [];
   for (const tr of tl.tracks) for (const c of tr.clips ?? []) {
     if (c.asset !== asset || !playsForward(c) || c.enabled === false) continue;
-    const speed = Number(c.speed ?? 1) || 1, in0 = Number(c.in ?? 0), dur = Number(c.duration ?? 0), from = Math.max(s, in0), to = Math.min(e || s + 1e-3, in0 + dur * speed);
-    if (to > from || (e === s && from >= in0 && from <= in0 + dur * speed)) out.push({ id: c.id, t: r3(Number(c.start ?? 0) + (from - in0) / speed) });
+    const speed = Number(c.speed ?? 1) || 1, in0 = parseTime(c.in ?? 0), dur = clipDur(c), from = Math.max(s, in0), to = Math.min(e || s + 1e-3, in0 + dur * speed);
+    if (to > from || (e === s && from >= in0 && from <= in0 + dur * speed)) out.push({ id: c.id, t: r3(clipStart(c) + (from - in0) / speed) });
   }
   return out;
 }

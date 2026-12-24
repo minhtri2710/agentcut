@@ -10,6 +10,7 @@ import type { OpHelpers } from "./ops.ts";
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 /** the fields a text or captions preset sets, and where it sits: a direction clears them before it applies its preset, so no field of the old style outlives it (a kept y would beat the new safe position, a kept box would sit under new light text) */
 const STYLE = ["font", "font_size", "color", "stroke", "background", "shadow", "glow", "gradient", "uppercase", "enter", "exit", "rotation", "italic", "letter_spacing", "align", "line_height",
+  "weight", "reveal",
   "highlight_color", "highlight_bg", "style", "max_words", "position", "margin", "max_width", "x", "y"];
 /** characters per second a title is read at: review's text_too_short rule */
 const CPS = 15;
@@ -19,7 +20,7 @@ function titleNeed(tl: { tracks: { clips: Clip[] }[] }, shot: Clip): number {
   for (const tr of tl.tracks) for (const c of tr.clips) {
     if (c.type !== "text" || c.attach_to !== shot.id || c.enabled === false) continue;
     const chars = [...String(c.text ?? "").replace(/\s+/g, " ").trim()].length;
-    need = Math.max(need, Number(c.offset ?? 0) + Math.max(1, chars / CPS) + Number(c.end_offset ?? 0));
+    need = Math.max(need, parseTime(c.offset ?? 0) + Math.max(1, chars / CPS) + parseTime(c.end_offset ?? 0));
   }
   return Math.ceil(need * 1000 - 1e-6) / 1000; // up to the millisecond: review compares the exact reading time
 }

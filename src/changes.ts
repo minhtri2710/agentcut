@@ -1,11 +1,11 @@
 // What one history step changed, as the page's activity list shows it: clips added, removed or changed (with the fields before and after), tracks,
 // markers and settings. Pure: two saved timelines in, the list out. Times are timeline seconds of the state the clip is in (a removed clip: where it was),
 // so a change can be found on the timeline; a clip inside a compound is placed at its compound, and so are the compound's own tracks (inside).
-import { clone, EditError, isSpeech, parseTime, resolve, type Clip, type Timeline, type Track } from "./model.ts";
+import { clone, EditError, isSpeech, PAIR, parseTime, resolve, transitionOf, type Clip, type Timeline, type Track } from "./model.ts";
 import { enterExitOf } from "./anim.ts";
 import { compressorMemory } from "./audiofx.ts";
-import { clipEnd, clipStart } from "./layout.ts";
-import { TRANSITION_SECONDS } from "./pair.ts";
+import { clipDur, clipEnd, clipStart } from "./layout.ts";
+import { playsFrom, transitionSpan } from "./pair.ts";
 
 export type Field = { key: string; before?: string; after?: string };
 export type Change = {
@@ -30,13 +30,22 @@ function fields(a: Record<string, unknown>, b: Record<string, unknown>, skip: st
 }
 
 /** root: the top-level track the clip plays on (a nested clip: its compound's); i: its place in its track's list */
-type Placed = { c: Clip; track: string; root: string; inside?: string; t: number; end: number; i: number };
+type Placed = { c: Clip; track: string; root: string; inside?: string; t: number; end: number; i: number; blend?: Blend };
+/** the transition into a top-level clip as the renderer and the mix play it (pair.ts): what it plays from, its seconds, whether the sound fades too */
+type Blend = { from: string; d: number; sound: boolean };
+function blendOf(tr: Track, i: number): Blend | undefined {
+  const c = tr.clips[i], spec = tr.kind !== "audio" && c.transition && PAIR.drawn(c) ? transitionOf(c) : null, p = spec ? playsFrom(tr, i, PAIR) : null;
+  if (!spec || !p || !PAIR.drawn(p)) return undefined;
+  const d = transitionSpan(spec.duration, clipDur(c), clipDur(p));
+  return { from: p.id, d, sound: clipEnd(p) <= clipStart(c) + d + 1e-4 };
+}
 /** every clip by id, with where it plays: a top-level clip at its own time, a nested one at its compound's */
 function placed(tl: Timeline): Map<string, Placed> {
   const out = new Map<string, Placed>(), r = resolve(clone(tl));
   const walk = (tracks: Track[], inside: Placed | undefined) => {
-    for (const tr of tracks) for (const c of tr.clips || []) {
+    for (const tr of tracks) for (const [i, c] of (tr.clips || []).entries()) {
       const p: Placed = inside ? { c, track: tr.id, root: inside.root, inside: inside.c.id, t: inside.t, end: inside.end, i: 0 } : { c, track: tr.id, root: tr.id, t: +clipStart(c).toFixed(3), end: +clipEnd(c).toFixed(3), i: 0 };
+      if (!inside) p.blend = blendOf(tr, i);
       if (c.id && !out.has(c.id)) out.set(c.id, p);
       if (c.type === "compound" && Array.isArray(c.tracks)) walk(c.tracks, p);
     }
@@ -129,13 +138,12 @@ export function parseScope(v: unknown): Scope | undefined {
   return Object.keys(s).length ? s : undefined;
 }
 
-/** where a change to a clip is seen or heard: [t0, t1] of it, widened by what plays beyond it (a transition before its start, ducking around a speech clip,
- *  a track compressor after it) */
+/** where a change to a clip is seen or heard: [t0, t1] of it, widened by what plays beyond it (ducking around a speech clip, a track compressor after it). A
+ *  transition plays inside the incoming clip's own span (from its start, on every track), so it widens nothing */
 function reach(p: Placed, tracks: Map<string, Track>, t0 = p.t, t1 = p.end): [number, number] {
-  const tr = tracks.get(p.root), tx = p.inside ? undefined : p.c.transition;
-  const into = tx && t0 <= p.t ? (typeof tx === "object" && tx.duration !== undefined ? parseTime(tx.duration) : TRANSITION_SECONDS) : 0;
+  const tr = tracks.get(p.root);
   const duck = tr && isSpeech(tr.role) ? 0.25 : 0, memory = tr ? compressorMemory(tr.compressor) : 0;
-  return [t0 - Math.max(into, duck), t1 + duck + memory];
+  return [t0 - duck, t1 + duck + memory];
 }
 
 /** the motions spread over a clip's whole length (anim.ts motionMods: they read tl / D); the others repeat in clip time */
@@ -197,13 +205,17 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   const insideChanged = (a: Placed, b: Placed) => (a.c.type === "compound" || b.c.type === "compound") && (!same(a.c.tracks, b.c.tracks) || !same(nestedAssets(before, a.c), nestedAssets(after, b.c)));
   for (const id of new Set([...A.keys(), ...B.keys()])) {
     const a = A.get(id), b = B.get(id), recorded = !!a && !!b && (recordChanged(a, b) || insideChanged(a, b));
-    const changed = !a || !b || a.track !== b.track || a.root !== b.root || a.t !== b.t || a.end !== b.end || reordered.has(id) || moved.has(b.root) || recorded || fields(a.c, b.c, ["tracks"]).length > 0;
-    if (!changed) continue;
+    // its partner gone, new or resized changes how a clip starts with no field or time of its own changed
+    const rewired = !!a && !!b && !same(a.blend, b.blend);
+    const own = !a || !b || a.track !== b.track || a.root !== b.root || a.t !== b.t || a.end !== b.end || reordered.has(id) || moved.has(b.root) || recorded || fields(a.c, b.c, ["tracks"]).length > 0;
+    if (!own && !rewired) continue;
     const what = !a ? "adds" : !b ? "removes" : "changes";
     if (clips.has(id)) out.push(`it ${what} protected clip '${id}'`);
     const tr = [a?.root, b?.root].find((x) => x !== undefined && tracks.has(x));
     if (tr !== undefined) out.push(`it ${what} clip '${id}' on protected track '${tr}'`);
-    const off = s.range ? changedSpans(a, b, tracksA, tracksB, recorded || (!!b && moved.has(b.root))).find(([r0, r1]) => r0 < lo - eps || r1 > hi + eps) : undefined;
+    const spans = own ? changedSpans(a, b, tracksA, tracksB, recorded || (!!b && moved.has(b.root))) : [];
+    if (rewired) { const d = Math.max(a.blend?.d ?? 0, b.blend?.d ?? 0); spans.push(reach(a, tracksA, a.t, a.t + d), reach(b, tracksB, b.t, b.t + d)); }
+    const off = s.range ? spans.find(([r0, r1]) => r0 < lo - eps || r1 > hi + eps) : undefined;
     if (off) out.push(`it ${what} clip '${id}' where it plays at ${+off[0].toFixed(3)}-${+off[1].toFixed(3)} s, outside the allowed range ${lo}-${hi} s`);
   }
   const holds = (t: Track | undefined) => !!t && (tracks.has(t.id) || (t.clips || []).some((c) => clips.has(c.id)));

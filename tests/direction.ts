@@ -110,6 +110,11 @@ console.log("titles");
   check("  the shot a title is attached to is long enough to read it (15 chars/s), and review finds the title neither unsafe nor too short", shotOfTitle.duration >= 0.1 + 26 / 15 - 1e-6 && !rvT.findings.some((f: any) => (f.type === "text_unsafe" || f.type === "text_too_short") && f.id === "ti"), [shotOfTitle.duration, rvT.findings.filter((f: any) => f.id === "ti")]);
   check("  the row says the title set the length", w.results[0].shots.find((x: any) => x.id === "s2").title_need > 0, w.results[0].shots.find((x: any) => x.id === "s2"));
   await undoLatest(P, 2);
+
+  await applyLatest(P, [{ op: "update_clip", id: "ti", set: { text: "Trốn trong tổ ong một mình", match_duration: true, offset: "500ms", end_offset: "0:00.2" } }]);
+  const ws = await applyLatest(P, [{ op: "apply_direction", name: "playful" }]), held = main(await tl()).find((c: any) => c.id === "s2");
+  check("a title's offset and end offset given as time strings count in the time its shot needs", held.duration >= 0.7 + 26 / 15 - 1e-6 && ws.results[0].shots.find((x: any) => x.id === "s2").title_need > 0, [held, ws.results[0].shots.find((x: any) => x.id === "s2")]);
+  await undoLatest(P, 2);
 }
 
 console.log("seek");

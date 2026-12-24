@@ -2401,6 +2401,137 @@ console.log("update_clip speed keeps the source a clip plays; remove_clip closes
     !at(rt, "cut") && !at(rt, "a") && near(at(rt, "next").start, 10) && near(at(rt, "b").start, 1)
     && JSON.stringify(rr.map((r: any) => [r.op, r.removed])) === JSON.stringify([["remove_clip", "cut"], ["remove_clip", "a"]]), rr);
 }
+console.log("object-valued clip fields and effect params are checked by sub-key");
+{
+  const { TEXT_PRESETS, CAPTION_PRESETS, expandPreset } = await import("../src/presets.ts");
+  const clips: Record<string, any> = {
+    text: { type: "text", text: "hi" }, image: { type: "image", asset: "i" }, shape: { type: "shape" }, color: { type: "color", color: "red" },
+    captions: { type: "captions", words: [{ text: "a", start: 0, end: 1 }] },
+  };
+  const errorsOf = (clip: any, effects?: any[]) => {
+    const tl = newTimeline(64, 64, 30);
+    if (effects) tl.settings.effects = effects;
+    tl.tracks.find((t: any) => t.id === "overlay")!.clips.push({ id: "k", start: 0, duration: 2, ...structuredClone(clip) });
+    return validate(tl).filter((i: any) => i.level === "error" && !i.path.endsWith(".asset"));
+  };
+  // [clip type, field, value, the path refused below the clip (null: accepted)]
+  const rows: [string, string, unknown, string | null][] = [
+    ["image", "crop", { left: 0.1, right: 0.2, top: 0, bottom: 0.3 }, null],
+    ["image", "crop", { lefft: 0.1 }, "crop.lefft"], ["image", "crop", { left: "10%" }, "crop.left"], ["image", "crop", { top: -0.1 }, "crop.top"],
+    ["image", "crop", { left: 1 }, "crop.left"], ["image", "crop", { left: 0.5, right: 0.5 }, "crop.right"], ["image", "crop", { top: 0.6, bottom: 0.6 }, "crop.bottom"],
+    ["image", "mask", { shape: "rect", x: -0.2, y: 1.2, width: 0.5, height: 0, feather: 4, invert: true, radius: 8 }, null], ["image", "mask", "circle", null],
+    ["image", "mask", { shape: "linear", angle: -30, feather: 4 }, null], ["image", "mask", { shape: "mirror", angle: 90, height: 0.4 }, null], ["image", "mask", { radius: 4 }, null],
+    ["image", "mask", { shape: "circle", radius: 4 }, "mask.radius"], ["image", "mask", { angle: 30 }, "mask.angle"], ["image", "mask", { shape: "linear", height: 0.4 }, "mask.height"], ["image", "mask", { shape: "mirror", width: 0.4 }, "mask.width"],
+    ["image", "mask", "none", "mask"], ["image", "mask", { shape: "none" }, "mask.shape"], ["image", "mask", { shape: "blob" }, "mask.shape"], ["image", "mask", { fether: 2 }, "mask.fether"],
+    ["image", "mask", { feather: -1 }, "mask.feather"], ["image", "mask", { width: -0.5 }, "mask.width"], ["image", "mask", { invert: 1 }, "mask.invert"], ["image", "mask", { radius: -1 }, "mask.radius"],
+    ["image", "shadow", true, null], ["image", "shadow", { color: "black", x: -4, y: 8, blur: 0 }, null],
+    ["image", "shadow", { blurr: 2 }, "shadow.blurr"], ["image", "shadow", { blur: -1 }, "shadow.blur"], ["image", "shadow", { x: "4" }, "shadow.x"], ["image", "shadow", { color: "nocolour" }, "shadow.color"],
+    ["image", "border", { color: "white", width: 0 }, null], ["image", "border", { width: -2 }, "border.width"], ["image", "border", { size: 2 }, "border.size"],
+    ["text", "stroke", { color: "black", width: 3 }, null], ["shape", "stroke", { width: -1 }, "stroke.width"], ["text", "stroke", { width: "3px" }, "stroke.width"], ["shape", "stroke", { colour: "red" }, "stroke.colour"],
+    ["color", "gradient", { colors: ["red", "blue"], angle: -45 }, null], ["text", "gradient", { colors: [] }, "gradient.colors"], ["shape", "gradient", { colors: "red" }, "gradient.colors"],
+    ["color", "gradient", { colors: ["red", "nocolour"] }, "gradient.colors[1]"], ["color", "gradient", { angle: "45deg" }, "gradient.angle"], ["color", "gradient", { stops: [] }, "gradient.stops"],
+    ["text", "glow", "#fff", null], ["text", "glow", { color: "#fff", blur: -3 }, "glow.blur"], ["text", "glow", { radius: 3 }, "glow.radius"],
+    ["text", "background", { color: "red", padding: 0, radius: 0 }, null], ["text", "background", { padding: -1 }, "background.padding"], ["text", "background", { radius: -1 }, "background.radius"], ["text", "background", { pad: 1 }, "background.pad"],
+    ["text", "enter", { type: "pop", duration: "300ms", ease: "linear" }, null], ["text", "enter", { type: "pop", durration: 1 }, "enter.durration"],
+    ["text", "enter", { type: "pop", duration: 0 }, "enter.duration"], ["text", "exit", { type: "fade", duration: -1 }, "exit.duration"], ["text", "exit", { type: "fade", ease: "easeOut" }, "exit.ease"],
+    ["image", "transition", { type: "crossfade", duration: -0.5 }, "transition.duration"], ["image", "transition", { type: "crossfade", ease: "nope" }, "transition.ease"], ["image", "transition", { type: "crossfade", amount: 2 }, "transition.amount"],
+    ["image", "motion", { type: "pulse", amount: 0, freq: 2 }, null], ["image", "motion", { type: "ken_burns", amount: -1 }, "motion.amount"], ["image", "motion", { type: "ken_burns", amount: "2" }, "motion.amount"],
+    ["image", "motion", { type: "shake", freq: 2 }, "motion.freq"], ["image", "motion", { type: "float", freq: -1 }, "motion.freq"], ["image", "motion", { type: "shake", duration: 1 }, "motion.duration"],
+    ["captions", "words", [{ word: "a", s: "500ms", e: 1 }], null], ["captions", "words", [{ text: "a", start: 0, end: 1, confidence: 1 }], "words[0].confidence"],
+    ["captions", "words", ["a"], "words[0]"], ["captions", "words", [{ text: 3, start: 0, end: 1 }], "words[0].text"], ["captions", "words", [{ text: "a", start: true, end: 1 }], "words[0].start"],
+    ["image", "effects", [{ type: "glitch", intensity: 1, start: "1s", duration: 0.5 }, { type: "flash", at: -0.1 }, { type: "rgb_split", amount: -8 }, { type: "hue", degrees: -90 }], null],
+    ["image", "size", [120, "50%"], null], ["image", "size", [0, 40], "size"], ["image", "size", [40], "size"], ["image", "size", ["wide", 40], "size"],
+    ["image", "focus", [0, 1], null], ["image", "focus", [1.5, 0.5], "focus"], ["image", "focus", ["0.5", 0.5], "focus"],
+    ["image", "keyframes", { scale: [{ t: "500ms", value: 1, ease: "linear" }, [1, 2]] }, null], ["image", "keyframes", { scale: [{ t: 0, v: 1, esae: "linear" }] }, "keyframes.scale"],
+    ["image", "keyframes", { opacity: [["soon", 1]] }, "keyframes.opacity"], ["image", "keyframes", { x: [[0, "10%"]] }, "keyframes.x"], ["image", "keyframes", { x: [[0, 1, "linear", 2]] }, "keyframes.x"],
+    ...([["glitch", "intensity", 2], ["vhs", "intensity", -0.1], ["brightness", "amount", -1], ["contrast", "amount", -1], ["saturate", "amount", -1], ["rgb_split", "amount", "8"], ["letterbox", "ratio", 0],
+      ["strobe", "freq", 0], ["blur", "radius", -1], ["hue", "degrees", "90"], ["grain", "start", -1], ["grain", "duration", 0], ["flash", "at", "soon"]] as const)
+      .map(([type, k, v]): [string, string, unknown, string] => ["image", "effects", [{ type, [k]: v }], `effects[0].${k}`]),
+  ];
+  const wrong = rows.flatMap(([type, field, value, path]) => {
+    const got = errorsOf({ ...clips[type], [field]: value });
+    const ok = path === null ? !got.length : got.length === 1 && got[0].path.endsWith(`<k>.${path}`) && !!got[0].message;
+    return ok ? [] : [{ type, field, value, want: path, got: got.map((i: any) => i.path) }];
+  });
+  check(`${rows.length} rows: unknown sub-fields, wrong types and unrenderable values are refused at their path, the rest accepted`, !wrong.length, wrong);
+  const global = errorsOf(clips.color, [{ type: "vignette", intensity: 3 }]);
+  check("  settings.effects params are ranged too", global.length === 1 && global[0].path === "$.settings.effects[0].intensity", global);
+  { // {type: "none"} is off, as the string is: no overlap, no animation
+    const off = newTimeline(64, 64, 30);
+    off.tracks.find((t: any) => t.id === "main")!.clips.push({ id: "p", type: "color", start: 0, duration: 2 }, { id: "q", type: "color", start: 0, duration: 2, transition: { type: "none" } });
+    resolve(off);
+    check("  a transition of type none overlaps nothing, as the string \"none\"", off.tracks.find((t: any) => t.id === "main")!.clips[1].start === 2 && !validate(off).some((i: any) => i.level === "error"), off.tracks[0]);
+  }
+  { // update_clip merges objects, so a changed shape can leave a sub-field behind: the hint says how to drop it
+    const stale = errorsOf({ ...clips.image, mask: { shape: "circle", radius: 4 }, motion: { type: "shake", freq: 2 } });
+    check("  a sub-field the shape or motion does not read: the hint says to set it to null", stale.length === 2 && /radius: null/.test(stale[0].hint ?? "") && /freq: null/.test(stale[1].hint ?? ""), stale);
+  }
+  const styled = [...Object.keys(TEXT_PRESETS).map((n) => [n, { type: "text", text: "hi", ...expandPreset("text", n, "hi", {}) }] as const),
+    ...Object.keys(CAPTION_PRESETS).map((n) => [n, { ...clips.captions, ...expandPreset("captions", n, "hi", {}) }] as const)]
+    .flatMap(([n, c]) => errorsOf(c).map((i: any) => [n, i.path, i.message]));
+  check("  every text and caption preset is accepted", !styled.length, styled);
+  // what the program itself writes passes the same validator: every template, direction, composition and library preview, and the examples
+  {
+    const { TEMPLATES } = await import("../src/presets.ts");
+    const { DIRECTIONS } = await import("../src/directions.ts");
+    const { COMPOSITIONS, sampleParams } = await import("../src/motion.ts");
+    const { LOOKS } = await import("../src/color.ts");
+    const { EFFECTS, TRANSITIONS } = await import("../src/schema.ts");
+    const still = join(m, "p.png"), tone = join(tmp, "shipped.wav");
+    ff("-f", "lavfi", "-i", "sine=frequency=440:duration=8", tone);
+    const bed = [{ op: "add_clip", track: "main", src: still, duration: 3 }, { op: "add_clip", track: "main", src: still, duration: 3 }, { op: "add_clip", track: "text", text: "Hi", at: 0, duration: 2 }];
+    const perTemplate: Record<string, Record<string, unknown>> = { listicle: { items: [{ text: "One", media: still }, { text: "Two", media: still }] } };
+    const args: Record<string, unknown> = { media: [still, still], music: tone, title: "Hi", text: "Hi", author: "Me", hook: "Hook", cta: "Go", points: ["One", "Two"], };
+    const example = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, "..", "examples", name), "utf8"), (_, v) =>
+      typeof v === "string" ? v.replace(/\/ABS\/[\w/.-]+?\.(mp4|jpg|png|mp3)/g, (_m, ext) => (ext === "mp3" ? tone : ext === "mp4" ? join(m, "a.mp4") : still)) : v).ops
+      .filter((op: any) => op.op !== "add_voiceover" && op.op !== "snap_to_beats");
+    const cases: [string, any[]][] = [
+      ...Object.entries(TEMPLATES).map(([name, t]): [string, any[]] => [`template ${name}`, [{ op: "apply_template", name, ...Object.fromEntries(Object.keys(t.args).map((k) => [k, perTemplate[name]?.[k] ?? args[k]]).filter(([, v]) => v !== undefined)) }]]),
+      ...Object.keys(DIRECTIONS).map((name): [string, any[]] => [`direction ${name}`, [...bed, { op: "apply_direction", name }]]),
+      ...Object.keys(COMPOSITIONS).map((name): [string, any[]] => [`composition ${name}`, [{ op: "add_composition", name, at: 0, duration: 3, params: sampleParams(name, still) }]]),
+      ["every look, effect and transition", [...Object.keys(LOOKS).map((look) => ({ op: "add_clip", track: "main", src: still, duration: 1, color: { look } })),
+        ...Object.keys(EFFECTS).map((type) => ({ op: "add_effect", type })), ...TRANSITIONS.map((type) => ({ op: "add_clip", track: "main", src: still, duration: 2, transition: { type, duration: 0.3 } }))]],
+      ["the reels example", example("reels-promo.ops.json")], ["the template example", example("template-promo.json")],
+    ];
+    const failed: unknown[] = [];
+    for (const [i, [name, ops]] of cases.entries()) {
+      try {
+        const p = join(tmp, `shipped-${i}`);
+        api.create(p, { preset: "reels" });
+        await applyLatest(p, ops);
+        const tl = (await api.info(p, "json")).timeline;
+        const errors = validate(tl).filter((i: any) => i.level === "error");
+        if (errors.length) failed.push([name, errors.slice(0, 3)]);
+      } catch (e: any) { failed.push([name, e.code, e.message]); }
+    }
+    check(`  ${cases.length} shipped templates, directions, compositions, presets and examples are accepted`, !failed.length, failed);
+  }
+  { // a direction sets the title's type: nothing of the old type is left to override its preset
+    const p = join(tmp, "shipped-type");
+    api.create(p, { preset: "reels" });
+    await applyLatest(p, [{ op: "add_clip", track: "text", id: "t", text: "Hi", at: 0, duration: 2, weight: 100, reveal: { unit: "word" } }, { op: "apply_direction", name: "playful" }]);
+    const tl = (await api.info(p, "json")).timeline;
+    const t = tl.tracks.flatMap((x: any) => x.clips).find((c: any) => c.id === "t") as any;
+    check("apply_direction replaces a title's weight and reveal with its preset's", t.weight === undefined && t.reveal === undefined, t);
+  }
+  // until_end and an attached length both set the duration: the op and validate refuse the pair
+  const [base] = await applyOps(null as any, newTimeline(64, 64, 30), [
+    { op: "add_clip", track: "main", type: "color", id: "bg", duration: 10 },
+    { op: "add_clip", track: "overlay", type: "color", id: "a", at: 1, duration: 2 }]);
+  const pinned = { op: "add_clip", track: "text", type: "color", id: "b", attach_to: "a", match_duration: true };
+  const refusal = (ops: any[]) => applyOps(null as any, structuredClone(base), ops).then(() => null, (e: any) => e);
+  const refused = [
+    await refusal([{ ...pinned, until_end: true }]),
+    await refusal([pinned, { op: "update_clip", id: "b", set: { until_end: true } }]),
+    await refusal([{ ...pinned, match_duration: false, until_end: true }, { op: "update_clip", id: "b", set: { match_duration: true } }]),
+  ];
+  check("until_end with match_duration:true on an attached clip is refused with a hint (add, and either update)",
+    refused.every((e) => e?.code === "bad_value" && /until_end/.test(e.message) && !!e.hint), refused.map((e) => e && [e.code, e.message]));
+  const [hand] = await applyOps(null as any, structuredClone(base), [pinned]);
+  hand.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "b")!.until_end = true;
+  const both = validate(hand).filter((i: any) => i.level === "error");
+  check("  and validate reports it once", both.length === 1 && both[0].path.endsWith("<b>.match_duration") && !!both[0].hint, both);
+}
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

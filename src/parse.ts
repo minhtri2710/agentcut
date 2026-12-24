@@ -28,6 +28,7 @@ export function normAnim(v: unknown, dflt: number): Anim | null {
   if (typeof v === "string") return { type: v, duration: dflt };
   if (typeof v === "object") {
     const d: any = { ...(v as Dict) };
+    if (d.type === "none" || d.type === "") return null;
     d.duration = parseTime(d.duration ?? dflt, "duration");
     return d;
   }
