@@ -1040,6 +1040,22 @@ writeFileSync(process.argv[3], r.data);\n`);
   }
 }
 
+console.log("an encoder killed by a signal ends the frame loop");
+{
+  const { encodeFrames } = await import("../src/encode.ts"), { ChildProcess } = await import("node:child_process");
+  const proto = ChildProcess.prototype as any, spawned = proto.spawn, px = Buffer.alloc(64 * 64 * 4);
+  let enc: any, drawn = 0;
+  proto.spawn = function (o: any) { if (o.args?.includes("rawvideo")) enc = this; return spawned.call(this, o); };
+  const r: any = { fps: 24, W: 64, H: 64, close: async () => {}, pixels: () => px, frame: async () => {
+    if (++drawn === 5) { const gone = new Promise((ok) => enc.once("exit", ok)); enc.kill("SIGKILL"); await gone; }
+  } };
+  let code = "done";
+  try { await encodeFrames(r, 0, 0, 200, ["-c:v", "libx264"], join(tmp, "killed.mp4")); }
+  catch (e: any) { code = e.code ?? e.message; }
+  finally { proto.spawn = spawned; }
+  check("an encoder killed by a signal: encode_failed, and no frame is drawn after it is gone", code === "encode_failed" && drawn === 5, { code, drawn });
+}
+
 console.log("CJK text: an installed CJK font fills in, and glyphs no font has are reported");
 {
   const { loadCanvas, C } = await import("../src/canvas.ts");

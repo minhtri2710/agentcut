@@ -129,7 +129,7 @@ export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: numb
   sink?.on("error", () => { /* the encoder exited before reading it all: its status, or the feed's own failure, says why */ });
   const feeding = fed?.feed(sink!, signal ? AbortSignal.any([signal, unfed.signal]) : unfed.signal).catch((e) => { feedFailure = e; stopEncoder(); });
   try {
-    for (let i = i0; i < i1 && !broken && !feedFailure && enc.exitCode === null; i++) {
+    for (let i = i0; i < i1 && !broken && !feedFailure && enc.exitCode === null && enc.signalCode === null; i++) {
       signal?.throwIfAborted();
       // a frame still being drawn when the abort comes is not waited for (a 4K frame can outlast the MCP server's stop): the loop leaves at once,
       // close() below stops its decoders (a closed renderer starts none), and the abandoned frame's own failure is dropped
