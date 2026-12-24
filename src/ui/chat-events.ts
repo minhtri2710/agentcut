@@ -3,11 +3,8 @@ import { forget } from "./audition.ts";
 import { changed, st, statusChanged } from "./state.ts";
 import type { Dict } from "./types.ts";
 
-/** an event of the chat agent's run (the server's "chat" event): kept in the log; a user message starts a run, done ends it */
+/** an event of the chat agent's run (the server's "chat" event): kept in the log. Whether a run goes on is the mode's news (onChatMode), not theirs */
 export function onChatEvent(e: Dict) {
-  if (e.kind === "user") st.chat.busy = true;
-  if (e.kind === "done") st.chat.busy = false;
-  if (e.kind === "user" || e.kind === "done") statusChanged(); // the status line says when the agent edits alongside
   if (e.kind !== "session") st.chat.log.push(e);
   changed();
 }
@@ -30,6 +27,6 @@ export function answered(id: string) {
 export function onChatMode(v: Dict) {
   if (typeof v.seq !== "number" || v.seq < st.chat.modeSeq) return;
   st.chat.modeSeq = v.seq; st.chat.review = !!v.review;
-  if (typeof v.busy === "boolean" && v.busy !== st.chat.busy) { st.chat.busy = v.busy; statusChanged(); }
+  if (st.chat.busy !== !!v.busy) { st.chat.busy = !!v.busy; statusChanged(); } // the status line says when the agent edits alongside
   changed();
 }
