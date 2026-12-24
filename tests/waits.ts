@@ -549,7 +549,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     const path = process.env.PATH;
     process.env.PATH = `${bin}${delimiter}${path}`;
     try {
-      for (const how of ["the page goes away", "the editor closes"]) {
+      for (const how of ["the page goes away", "the editor closes", "Stop is pressed"]) {
         rmSync(ran, { force: true });
         reset();
         const ui = await startUi(d, { port: 0 }), rev = await revision(d), notes = join(d, "previews", "chat");
@@ -563,18 +563,28 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
         const body = JSON.stringify({ message: "what is this?", review: false, cli: "claude", frame: { revision: rev, t: 0.5, region: [0, 0, 1, 1], consent: true } });
         const rq = request({ agent: false, host: "127.0.0.1", port: ui.port, path: "/api/chat", method: "POST", headers: { "content-type": "application/json" } });
         rq.on("error", () => {});
+        const answered = new Promise<any>((ok) => rq.on("response", (r) => { let s = ""; r.on("data", (c) => (s += c)); r.on("end", () => ok(JSON.parse(s))); }));
         rq.end(body);
         await within(20_000, at);
+        let during: any, stopped: any;
         if (how === "the page goes away") rq.destroy();
-        else { ui.server.closeAllConnections(); ui.server.close(); }
-        await within(20_000, Promise.all(sockets));
+        else if (how === "the editor closes") { ui.server.closeAllConnections(); ui.server.close(); }
+        else {
+          during = await (await fetch(`${ui.url}api/chat`)).json();
+          stopped = await (await fetch(`${ui.url}api/chat/stop`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+        }
+        if (how !== "Stop is pressed") await within(20_000, Promise.all(sockets));
         open();
         const ended = await within(20_000, drawn.then(() => "drawn", (e) => e.name)); // the request that is gone stops its own draw
         await sleep(500); // long enough for a stand-in agent that had been started to have written
         proto.frame = spy;
         const sent = existsSync(ran), left = files(notes);
+        if (how === "Stop is pressed") {
+          const told = await within(20_000, answered), after: any = await (await fetch(`${ui.url}api/chat`)).json();
+          check("  while the frame is drawn the chat is busy, and Stop ends it: the message is refused as aborted", during.busy === true && stopped.stopping === true && told.error?.code === "aborted" && after.busy === false && after.seq > during.seq, { during, stopped, told, after });
+        }
         let again: any = { ok: true };
-        if (how === "the page goes away") {
+        if (how !== "the editor closes") {
           again = await (await fetch(`${ui.url}api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "again", review: false, cli: "claude" }) })).json();
           await within(20_000, (async () => { while (!existsSync(ran)) await sleep(20); })());
           ui.server.closeAllConnections();

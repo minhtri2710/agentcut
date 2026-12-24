@@ -129,13 +129,14 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let assetsKey: string | undefined;
   let assets: Record<string, Asset> | undefined;
 
-  /** the chat's mode as every page shows it: review on or off, and whether a run is going on */
-  /** seq: counts the mode's changes, so a page keeps the newest it heard of when an older answer arrives late */
-  let modeSeq = 0;
-  let starting = false; // a message's frame is being drawn: the run starts after it
+  /** the chat's mode as every page shows it: review on or off, and whether a run goes on (from the message's acceptance to the run's end).
+   *  seq rises with every change of either, so a page keeps the newest it heard of when an older answer arrives late; it starts at the clock, so a page
+   *  that outlived an editor takes the next one's news */
+  let modeSeq = Date.now();
   const chatMode = () => ({ review: chat.review, busy: !!chat.ctl, seq: modeSeq });
-  /** the waiting edit as every page shows it; seq counts its changes (shown, answered, expired), so a page keeps the newest it heard of when an older read arrives late */
-  let proposalSeq = 0;
+  const modeChanged = () => { modeSeq++; broadcast("chatmode", chatMode()); };
+  /** the waiting edit as every page shows it; seq counts its changes (shown, answered, expired) as modeSeq does the mode's */
+  let proposalSeq = Date.now();
   const proposalNews = () => ({ seq: proposalSeq, proposal: pending?.view ?? null });
   const state = async (): Promise<Dict> => ({ ...(await api.info(root, "json")), history: p.history() });
   const send = (res: ServerResponse, event: string, data: unknown) => { if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
@@ -287,12 +288,12 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/chat/reject") return json(res, 200, { ok: true, ...(await answer(body.id, false)) });
       if (path === "/api/chat/review") {
         if (typeof body.on !== "boolean") throw new EditError("review takes {on: true|false}", "bad_request");
-        if (chat.ctl || starting) throw new EditError("the agent is answering: its run keeps the mode it started with", "busy", "change it when the run has ended, or stop it");
-        if (chat.review !== body.on) { chat.review = body.on; modeSeq++; broadcast("chatmode", chatMode()); }
+        if (chat.ctl) throw new EditError("the agent is answering: its run keeps the mode it started with", "busy", "change it when the run has ended, or stop it");
+        if (chat.review !== body.on) { chat.review = body.on; modeChanged(); }
         return json(res, 200, { ok: true, ...chatMode() });
       }
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
-      if (path === "/api/chat/reset") { if (chat.ctl || starting) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
+      if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
       if (path === "/api/review") return json(res, 200, { ok: true, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
@@ -617,38 +618,44 @@ export async function startUi(project: string | undefined, o: { port?: number; c
    *  review: the mode the sending page shows; a page that missed a change (another tab, a dropped stream) is refused, so no run starts in a mode the person did not see.
    *  scope: what this run's edits may change (changes.ts), enforced by its MCP server and on each proposal. frame: the picture the person points at, sent only with
    *  consent: true (else bad_request, nothing sent); it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/.
-   *  gone: the request closed (the page left, or the editor is closing) before the frame was ready: no picture is kept and no run starts. */
+   *  gone: the request closed (the page left, or the editor is closing) before the frame was ready: no picture is kept and no run starts, as when
+   *  the chat is stopped meanwhile. */
   async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown, gone?: AbortSignal) {
     if (typeof message !== "string" || !message.trim() || message.length > 20_000) throw new EditError("a chat message is text of 1 to 20000 characters", "bad_request");
     if (!isChatCli(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
     if (typeof review !== "boolean") throw new EditError("a chat message names the review mode the page shows (review: true|false)", "bad_request");
     const scope = parseScope(scopeIn), want = frameWanted(frameIn);
-    if (chat.ctl || starting) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
+    if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
     if (review !== chat.review) throw new EditError(`review mode is ${chat.review ? "on" : "off"} now, not as this page showed it; nothing was sent`, "conflict", "the panel shows the current mode: check it and send again");
+    const ctl = new AbortController(), release = () => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; modeChanged(); };
+    chat.ctl = ctl; // the chat is this message's from here on: no other message, mode change or reset gets in while its frame is drawn, and Stop ends it
+    modeChanged();
     let frame: FrameNote | undefined;
-    if (want) {
-      starting = true;
-      try {
+    try {
+      if (want) {
         const out = join(root, "previews", "chat", chatFrameName(want.revision, want.t, randomBytes(3).toString("hex")));
         ensureDir(root, join(root, "previews", "chat"));
-        const n = await api.frameNote(root, want.revision, want.t, want.region, out, gone);
+        const n = await api.frameNote(root, want.revision, want.t, want.region, out, gone ? AbortSignal.any([gone, ctl.signal]) : ctl.signal);
         frame = { ...n, image: out, url: fileUrl(out) };
-      } finally { starting = false; }
-      if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
-      if (review !== chat.review) throw new EditError(`review mode is ${chat.review ? "on" : "off"} now, not as this page showed it; nothing was sent`, "conflict", "the panel shows the current mode: check it and send again");
+      }
+      if (closed) throw new EditError("the editor is closing", "aborted");
+      ctl.signal.throwIfAborted();
+      if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
+      const token = chat.review ? randomBytes(24).toString("hex") : undefined;
+      const folder = chatFolder(); // before chat.session is read: a new folder drops it
+      running = runChat(cli, root, folder, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
+        if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
+        broadcast("chat", e);
+      }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
+      chat.token = token; chat.scope = scope;
+      ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
+      broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
+    } catch (e) {
+      release();
+      if (ctl.signal.aborted && !closed) throw new EditError("the chat was stopped before the run started; nothing was sent", "aborted");
+      throw e;
     }
-    if (closed) throw new EditError("the editor is closing", "aborted");
-    if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
-    const ctl = new AbortController(), token = chat.review ? randomBytes(24).toString("hex") : undefined;
-    const folder = chatFolder(); // before chat.session is read: a new folder drops it
-    const run = runChat(cli, root, folder, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
-      if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
-      broadcast("chat", e);
-    }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
-    chat.ctl = ctl; chat.token = token; chat.scope = scope; running = run;
-    ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
-    broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
-    run.finally(() => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; expire("the chat run ended", "aborted"); broadcast("chatmode", chatMode()); rest(); }); // a page whose stream came back mid-run was told busy on connect and never hears this run's done
+    void running.finally(() => { release(); expire("the chat run ended", "aborted"); rest(); });
     return { started: true, ...(frame ? { frame } : {}) };
   }
 

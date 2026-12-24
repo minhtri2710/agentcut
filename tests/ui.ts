@@ -1581,7 +1581,7 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       const got = (k: string) => waitEvent((e) => e.event === "chat" && e.data.kind === k);
       check("POST /api/chat runs the agent: the message, its text, tool call, tool result and end reach every page as chat events", first.j.ok && await got("user") && await got("text") && await got("tool") && await got("tool_result") && await got("done")
         && events.some((e) => e.event === "chat" && e.data.kind === "tool" && e.data.name === "project_info"), events.filter((e) => e.event === "chat").map((e) => e.data));
-      // a page that connected while the run was ending was told busy and can have missed its done event, so the end is also the mode's own news
+      // the page takes busy from the mode's news alone, so the run's end is told there and not only by its done event
       const lastUser = events.findLastIndex((e) => e.event === "chat" && e.data.kind === "user");
       check("  when the run ends the server says so on the stream (chatmode busy false after the user event), for a page whose stream came back mid-run", await waitEvent((e) => e.event === "chatmode" && e.data.busy === false && events.indexOf(e) > lastUser), events.slice(lastUser).map((e) => [e.event, e.data.kind ?? e.data.busy]));
       check("  outside the project, with the message on stdin (a leading '-' is not an option), and the next message resumes its session", await idle() && (await jget("/api/chat")).j.session === "s1"
@@ -1592,6 +1592,35 @@ ${waitIf ? `if (fs.existsSync(${JSON.stringify(waitIf)})) await new Promise((r) 
       check("  one run at a time: a second message while it answers is busy (409)", run.j.ok && again.status === 409 && again.j.error.code === "busy", again);
       const t0 = Date.now(), stop = await jget("/api/chat/stop", { method: "POST", body: {} });
       check("  stop ends the run at once and says so", stop.j.stopping === true && await idle() && Date.now() - t0 < 3000 && await waitEvent((e) => e.event === "chat" && e.data.kind === "done" && e.data.stopped === true));
+      { // busy is ordered by seq: each start and end raises it and is told, so an answer read before one and arriving after it changes nothing
+        // by path: the page's modules are typechecked with the DOM (src/ui/tsconfig.json), not with the tests
+        const page = (m: string) => import(join(import.meta.dir, "../src/ui", m));
+        const { onChatEvent, onChatMode } = await page("chat-events.ts"), { st } = await page("state.ts");
+        const mode = async () => (await jget("/api/chat")).j;
+        const before = await mode(), n = events.length;
+        await jget("/api/chat", { method: "POST", body: { review: false, message: "slow" } });
+        const during = await mode();
+        await jget("/api/chat/stop", { method: "POST", body: {} });
+        await idle();
+        const after = await mode();
+        const news = () => events.slice(n).filter((e) => e.event === "chatmode").map((e) => [e.data.busy, e.data.seq]);
+        const told = await waitEvent(() => JSON.stringify(news()) === JSON.stringify([[true, during.seq], [false, after.seq]]));
+        await waitEvent((e) => events.indexOf(e) >= n && e.event === "chat" && e.data.kind === "done");
+        check("  seq rises when a run starts and when it ends, and the stream tells each", told && before.seq < during.seq && during.seq < after.seq, { before: before.seq, during: during.seq, after: after.seq, news: news() });
+        const run = events.slice(n), ended = run.findIndex((e) => e.event === "chat" && e.data.kind === "done");
+        const hear = (part: typeof run) => { for (const e of part) { if (e.event === "chat") onChatEvent(e.data); if (e.event === "chatmode") onChatMode(e.data); } };
+        onChatMode(before);
+        hear(run.slice(0, ended));
+        onChatMode(before);
+        const lateIdle = st.chat.busy;
+        hear(run.slice(ended));
+        onChatMode(during);
+        check("  the page keeps the newer state when an older answer arrives late: busy after the start, idle after the end", lateIdle === true && st.chat.busy === false, { lateIdle, lateBusy: st.chat.busy });
+        const next = await startUi(dir, { port: 0 }), fresh = (await jget("/api/chat", { port: next.port })).j;
+        next.server.closeAllConnections?.();
+        await new Promise((ok) => next.server.close(ok));
+        check("  a restarted editor's news is newer than what a page heard from the one before, so a reconnected page takes it", fresh.seq > after.seq && fresh.proposal_seq > after.proposal_seq, { after: [after.seq, after.proposal_seq], fresh: [fresh.seq, fresh.proposal_seq] });
+      }
       rmSync(slow);
       { // however a run ends, a page that has been told "done" can send the next message. This stand-in prints its end, then a text, and stays alive while `hold` exists:
         // once that text has reached the page the server has read the end, so whether it told the page "done" before the run was over is known, not timed
@@ -1627,7 +1656,8 @@ await wait(${JSON.stringify(hold)});`);
       process.env.PATH = join(tmp, "no-agent-bin"); // a folder that does not exist: no program is found
 
       const none = await jget("/api/chat"), refused = await jget("/api/chat", { method: "POST", body: { review: false, message: "hi" } });
-      check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency", [none.j, refused.j]);
+      const left = (await jget("/api/chat")).j;
+      check("with no agent CLI on PATH the panel is told how to install one, and a message is missing_dependency; the chat is not left busy", none.j.available === false && /Claude Code \(claude\), pi, omp or devin/.test(none.j.hint) && refused.j.error?.code === "missing_dependency" && left.busy === false, [none.j, refused.j, left]);
     } finally { process.env.PATH = PATH; }
     // a start the reaper's guard refuses (here: a runtime dir with mode 0755) is an error of the call, thrown before anything starts, as a missing
     // CLI is: the page gets it as the POST's answer. A rejection after startChat answered `started` would go unhandled and end the editor. Run in a
