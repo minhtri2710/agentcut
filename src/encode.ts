@@ -102,16 +102,20 @@ function planOutput(ext: string, tl: Timeline, o: { codec?: string; alpha?: bool
 }
 
 /** vt: the parent's VideoToolbox answers (videoToolboxKnown), so a worker never tries it itself. */
-export interface SegmentJob { tl: Timeline; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; v: string[]; out: string; vt: Record<string, boolean> }
+export interface SegmentJob { tl: Timeline; scale: number; fontDirs: string[]; t0: number; i0: number; i1: number; fps: number; v: string[]; out: string; vt: Record<string, boolean> }
 
 
 /** The sound an encode muxes: a mixed file, or (fed) 16-bit stereo PCM at sr that feed writes into the encoder's fd 3 while the frames go in, then ends. */
 type EncodeAudio = { a: string[] } & ({ wav: string } | { sr: number; feed: (sink: Writable, signal?: AbortSignal) => Promise<void> });
 
+/** A gif's frame rate and width are at most these; its frames are drawn at that rate, so none is drawn to be dropped. */
+const GIF_FPS = 15, GIF_WIDTH = 540;
+
 /** Render frames [i0, i1) to `out` (video only, or muxed with audio when given). `signal` stops the encoder and ends the loop. */
 export async function encodeFrames(r: Renderer, t0: number, i0: number, i1: number, v: string[], out: string,
-  audio?: EncodeAudio, onFrame?: (done: number) => void, signal?: AbortSignal) {
-  const fps = r.fps, n = i1 - i0, fed = audio && "feed" in audio ? audio : undefined;
+  audio?: EncodeAudio, onFrame?: (done: number) => void, signal?: AbortSignal, fps = r.fps) {
+  // frame i is the picture at t0 + i / fps; r keeps the project's own fps, which times its effects
+  const n = i1 - i0, fed = audio && "feed" in audio ? audio : undefined;
   const args = ["-v", "error", "-y", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${r.W}x${r.H}`, "-r", String(fps), ...inp("pipe:0")];
   if (audio) args.push(...(fed ? ["-f", "s16le", "-ar", String(fed.sr), "-ac", "2", ...inp("pipe:3")] : inp((audio as { wav: string }).wav)), "-map", "0:v", "-map", "1:a");
   args.push(...v, ...(audio ? audio.a : ["-an"]), "-t", (n / fps).toFixed(6), out);
@@ -226,12 +230,22 @@ async function renderAudio(tl: Timeline, root: string, output: string, ext: stri
   return res;
 }
 
-/** What a video output draws: its plan, the timeline and the scale. Frame profiles use it too, so they draw what a render draws. */
+/** A written gif as ffprobe reads it: its frame delays are whole centiseconds, so its length and rate are not exactly frames / fps. */
+async function gifFacts(path: string, signal?: AbortSignal) {
+  const r = await run("ffprobe", ["-v", "error", "-count_packets", "-show_entries", "stream=width,height,nb_read_packets:format=duration", "-of", "json", ...inp(path)], { signal });
+  if (r.status !== 0) throw new EditError(`cannot read the gif just written: ${r.stderr.slice(-400)}`, "encode_failed");
+  const j = JSON.parse(r.stdout), s = j.streams[0], seconds = Number(j.format.duration), frames = Number(s.nb_read_packets);
+  // fps: frames over length (ffprobe's avg_frame_rate overstates a gif's)
+  return { duration: +seconds.toFixed(3), frames, width: Number(s.width), height: Number(s.height), fps: +(frames / seconds).toFixed(3) };
+}
+
+/** What a video output draws: its plan, the timeline, the scale and the frames per second. Frame profiles use it too, so they draw what a render draws. */
 export function outputDraw(tl: Timeline, extension: string, o: RenderOpts = {}) {
   const ext = extension.toLowerCase(), gif = ext === GIF;
   if (!gif && !FORMATS[ext]) throw new EditError(`unsupported output format '${ext}'`, "bad_format", `use ${ENCODED_EXTS.join(", ")}`);
   const plan = planOutput(ext, tl, o);
-  return { plan, tl: flattenIfOpaque(tl, plan.alpha), scale: gif ? Math.min(o.scale ?? 1, 0.5) : o.scale ?? 1 };
+  const fps = gif ? Math.min(Number(tl.settings.fps), GIF_FPS) : Number(tl.settings.fps);
+  return { plan, tl: flattenIfOpaque(tl, plan.alpha), scale: gif ? Math.min(o.scale ?? 1, 0.5) : o.scale ?? 1, fps };
 }
 
 export async function renderVideo(tl: Timeline, root: string, output: string, o: RenderOpts = {}) {
@@ -248,7 +262,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   const tries = Promise.all([vtEnc ? videoToolbox(vtEnc) : true, hwDecodeWorks(tl)]);
   const [encOk, decOk] = o.signal ? await Promise.race([tries, new Promise<never>((_, no) => o.signal!.addEventListener("abort", () => no(o.signal!.reason), { once: true }))]) : await tries;
   o.signal?.throwIfAborted();
-  const { plan, tl: rtl, scale } = outputDraw(tl, ext, o);
+  const { plan, tl: rtl, scale, fps: rate } = outputDraw(tl, ext, o);
   if (!encOk) plan.warnings.push(`VideoToolbox did not finish a test encode with ${vtEnc} within ${VT_PROBE_MS / 1000} s: encoded with ${plan.v[1]} instead (this process does not try it again)`);
   if (!decOk) plan.warnings.push(`VideoToolbox did not finish a test decode within ${VT_PROBE_MS / 1000} s: sources of 2560x1440 or more were decoded in software (this process does not try it again)`);
   const { v, mux, a } = plan;
@@ -258,10 +272,11 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   probe.close();
   const start = o.start ?? 0, end = Math.min(o.end ?? T, T);
   if (end - start <= 0) throw new EditError("nothing to render (duration is 0 or range empty)", "empty", "add clips or fix start/end");
-  const n = Math.round((end - start) * fps);
+  // the frames drawn: the range in project frames, and for a gif the frames its own rate has over the same span
+  const span = Math.round((end - start) * fps), n = gif ? Math.max(Math.min(span, 1), Math.round((span * rate) / fps)) : span;
   if (o.workers !== undefined && !(Number.isInteger(o.workers) && o.workers >= 1)) throw new EditError(`workers must be a whole number >= 1, got ${JSON.stringify(o.workers)}`, "bad_value");
   if (o.preview && ext !== ".mp4") throw new EditError(`a preview is an .mp4, not ${ext}`, "bad_format");
-  const workers = o.preview ? 1 : o.workers ?? defaultWorkers(n, fps);
+  const workers = o.preview ? 1 : o.workers ?? defaultWorkers(n, rate);
   const began = performance.now();
   // no audible clip (and a gif has no audio): no mix, no audio stream
   const audible = !gif && audioSources(tl).length > 0;
@@ -269,6 +284,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   sweepDeadParts(output);
   const part = liveTemp(partSibling(output, root)), tmp = liveTemp(scratchDir(root, "render"));
   o.onPart?.(part);
+  let file: Awaited<ReturnType<typeof gifFacts>> | undefined; // a gif's size, rate and length are read back from the file
   try {
     const wav = join(tmp, "mix.wav");
     const mix = async (signal?: AbortSignal) => { if (audible) await buildAudio(structuredClone(tl), wav, start, end, signal); };
@@ -292,7 +308,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
         } } : undefined, (d) => o.progress?.(d, n), o.signal);
     } else if (workers <= 1) {
       await mix(o.signal);
-      await encodeFrames(new Renderer(structuredClone(rtl), scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal);
+      await encodeFrames(new Renderer(structuredClone(rtl), scale), start, 0, n, [...v, ...mux], target, audible ? { wav, a } : undefined, (d) => o.progress?.(d, n), o.signal, rate);
     } else {
       // segments are joined with `-c:v copy`, so their container must carry the codec (and alpha) losslessly; .mov keeps the encoder's
       // time base, where Matroska's millisecond timestamps would round each frame and leave a joined .mp4 a few ms short of n / fps
@@ -300,7 +316,7 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       const bounds = Array.from({ length: workers + 1 }, (_, k) => Math.round((n * k) / workers));
       const jobs: SegmentJob[] = [];
       for (let k = 0; k < workers; k++) if (bounds[k + 1] > bounds[k])
-        jobs.push({ tl: rtl, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`), vt: videoToolboxKnown() });
+        jobs.push({ tl: rtl, scale, fontDirs: o.fontDirs ?? [], t0: start, i0: bounds[k], i1: bounds[k + 1], fps: rate, v, out: join(tmp, `seg${String(k).padStart(3, "0")}${segExt}`), vt: videoToolboxKnown() });
       const done = new Array(jobs.length).fill(0);
       const cmd = workerCommand();
       // the first failure (a worker, the audio mix, or the caller's abort) stops every other worker and the mix; all of them have exited
@@ -338,17 +354,18 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
       const list = join(tmp, "list.txt");
       // each segment's length from the frame grid (whole microseconds of its cumulative bounds, so no rounding adds up): FFmpeg 5.1 otherwise
       // places a segment after the previous one's millisecond-rounded .mov duration, which moves the later frames off the grid and can drop the last
-      const us = (i: number) => Math.round((i / fps) * 1e6);
+      const us = (i: number) => Math.round((i / rate) * 1e6);
       createFile(list, jobs.map((j) => `file '${j.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'\nduration ${us(j.i1) - us(j.i0)}us\n`).join(""));
       const cc = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", "-f", "concat", "-safe", "0", ...inp(list), ...(audible ? inp(wav) : []),
-        "-map", "0:v", ...(audible ? ["-map", "1:a"] : []), "-c:v", "copy", ...mux, ...(audible ? a : ["-an"]), "-t", (n / fps).toFixed(6), target], { signal: o.signal });
+        "-map", "0:v", ...(audible ? ["-map", "1:a"] : []), "-c:v", "copy", ...mux, ...(audible ? a : ["-an"]), "-t", (n / rate).toFixed(6), target], { signal: o.signal });
       if (cc.status !== 0) throw new EditError(`concat failed: ${cc.stderr.slice(-600)}`, "encode_failed");
     }
     if (gif) {
       const g = await run("ffmpeg", ["-v", "error", "-y", ...inp(target), ...VIDEO_MAP, "-vf",
-        `fps=${Math.min(fps, 15)},scale=${Math.min(W, 540)}:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse`, part], { signal: o.signal });
+        `fps=${rate},scale=${Math.min(W, GIF_WIDTH)}:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse`, part], { signal: o.signal });
       if (g.status !== 0) throw new EditError(`gif conversion failed: ${g.stderr.slice(-400)}`, "encode_failed");
     }
+    if (gif) file = await gifFacts(part, o.signal);
     await commitWhenFree(part, output, o.signal);
   } finally {
     await removeTemp(tmp);
@@ -356,9 +373,9 @@ export async function renderVideo(tl: Timeline, root: string, output: string, o:
   }
   const el = (performance.now() - began) / 1000;
   const res: Record<string, unknown> = {
-    output, duration: +(n / fps).toFixed(3), frames: n, width: W, height: H, fps, range: [start, end], workers,
+    output, ...(file ?? { duration: +(n / fps).toFixed(3), frames: n, width: W, height: H, fps }), range: [start, end], workers,
     codec: gif ? "gif" : plan.codec, alpha: plan.alpha, has_audio: audible, encoder: gif ? "gif" : o.preview ? PREVIEW_VIDEO[1] : v[1],
-    render_seconds: +el.toFixed(2), speed_x: +((n / fps) / el).toFixed(2), size_bytes: statSync(output).size,
+    render_seconds: +el.toFixed(2), speed_x: +((n / rate) / el).toFixed(2), size_bytes: statSync(output).size,
   };
   if (plan.warnings.length) res.warnings = plan.warnings;
   return res;

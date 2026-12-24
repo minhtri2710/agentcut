@@ -477,6 +477,61 @@ console.log("colour: the pixels agree with the tags");
   check("a gif made from the same frame keeps the green", g[1] >= 250 && g[0] <= 6 && g[2] <= 6, g);
 }
 
+console.log("gif: only the frames it keeps are drawn, and the result describes the file");
+{
+  const { Renderer } = await import("../src/render.ts"), { resolve } = await import("../src/model.ts");
+  // the source's grey level names its frame: 20 + 6 * N
+  const count = join(tmp, "gif-count.mp4");
+  ff("-f", "lavfi", "-i", "nullsrc=s=64x48:r=30:d=1.2", "-vf", "geq=lum='20+6*N':cb=128:cr=128", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "1", "-crf", "1", count);
+  let made = 0;
+  const gifOf = async (fps: number, ops: Record<string, unknown>[], o: Record<string, unknown> = {}) => {
+    const G = join(tmp, `gif-${made++}`);
+    api.create(G, { width: W, height: H, fps });
+    await applyLatest(G, ops as never);
+    const gp = openProject(G), timeline = () => gp.absolutized(openProject(G).load()), file = join(G, "renders", "o.gif");
+    const drawn: number[] = [], totals: number[] = [], frame = Renderer.prototype.frame;
+    Renderer.prototype.frame = function (this: InstanceType<typeof Renderer>, t: number, ...rest: any[]) { drawn.push(t); return frame.call(this, t, ...rest); };
+    let res: any;
+    try { res = await renderVideo(timeline(), gp.root, file, { workers: 1, progress: (_d, n) => totals.push(n), ...o }); }
+    finally { Renderer.prototype.frame = frame; }
+    const s = probeJson(file).streams[0], packets = Number(probeValue(file, "stream=nb_read_packets", { countPackets: true })), seconds = Number(probeValue(file, "format=duration")), [num, den] = probeValue(file, "stream=r_frame_rate").split("/").map(Number);
+    // fps is the file's frames over its length: ffprobe's avg_frame_rate overstates a gif's (50/3 for 450 frames in 30 s)
+    const read = { duration: +seconds.toFixed(3), frames: packets, width: Number(s.width), height: Number(s.height), fps: +(packets / seconds).toFixed(3) };
+    const said = { duration: res.duration, frames: res.frames, width: res.width, height: res.height, fps: res.fps };
+    return { file, drawn, totals, read, said, res, timeline, rate: num / den, describes: JSON.stringify(read) === JSON.stringify(said) };
+  };
+  const shot = { op: "add_clip", track: "main", src: count, duration: 1 };
+  for (const [fps, frames] of [[30, 15], [60, 15], [25, 15], [29.97, 15], [24, 15], [10, 10]] as const) {
+    const g = await gifOf(fps, [shot]);
+    check(`a ${fps} fps project's gif draws its ${frames} frames and no more, and the result is what ffprobe reads`, g.drawn.length === frames && g.totals.at(-1) === frames && g.read.frames === frames && g.rate === frames && g.describes && Math.abs(g.read.duration - 1) <= 0.07, { drawn: g.drawn.length, total: g.totals.at(-1), rate: g.rate, said: g.said, read: g.read });
+  }
+  const part = await gifOf(30, [shot], { start: 0.2, end: 0.8 });
+  check("a gif of a range draws the range's frames from its start", part.drawn.length === 9 && part.drawn.every((t, i) => Math.abs(t - (0.2 + i / 15)) < 1e-9) && part.describes, { drawn: part.drawn, said: part.said });
+  const G = 160 * 120 * 4;
+  const pixels = (file: string) => spawnSync("ffmpeg", ["-v", "error", "-i", file, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { maxBuffer: 1 << 26 }).stdout as Buffer;
+  const got = pixels(part.file), level = (i: number) => got[i * G + (60 * 160 + 80) * 4 + 1];
+  const shown = Array.from({ length: 9 }, (_, i) => Math.round((level(i) * 219 / 255 + 16 - 20) / 6));
+  check("  and each shows the source frame of its own time", shown.every((n, i) => Math.abs(n - (6 + 2 * i)) <= 1), shown);
+  // an effect's timing counts in project frames (which glitch is drawn when): the gif's picture at t is the timeline's picture at t
+  const bars = join(tmp, "gif-bars.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1.2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "10", bars);
+  const fx = await gifOf(30, [{ op: "add_clip", track: "main", src: bars, duration: 1, id: "v" }, { op: "add_effect", id: "v", type: "glitch" }]);
+  const seen = pixels(fx.file), R = new Renderer(resolve(fx.timeline()), 0.5);
+  const diffs: number[] = [];
+  try {
+    for (let i = 0; i < 15; i++) {
+      await R.frame(i / 15);
+      const want = R.pixels(), have = seen.subarray(i * G, (i + 1) * G);
+      let sum = 0;
+      for (let p = 0; p < G; p++) sum += Math.abs(want[p] - have[p]);
+      diffs.push(+(sum / G).toFixed(1));
+    }
+  } finally { await R.close(); }
+  check(`a gif with a glitch shows the timeline's picture at each of its times (worst mean difference ${Math.max(...diffs)})`, seen.length === 15 * G && Math.max(...diffs) < 12, diffs);
+  const two = await gifOf(30, [{ op: "add_clip", track: "main", type: "color", color: "#00ff00", duration: 7 }], { workers: 2 });
+  check("a gif drawn by 2 workers keeps its length and describes the file", two.res.workers === 2 && two.totals.at(-1) === 105 && two.read.frames === 105 && two.describes && Math.abs(two.read.duration - 7) <= 0.07, { said: two.said, read: two.read, workers: two.res.workers, total: two.totals.at(-1) });
+}
+
 console.log("invalid combos");
 const bad = async (label: string, o: any, file: string, code = "bad_codec") => {
   const e = await expectError(() => renderVideo(tl(), p.root, out(file), o));

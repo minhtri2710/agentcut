@@ -18,7 +18,7 @@ async function runSegment(jobFile: string) {
   await encodeFrames(r, job.t0, job.i0, job.i1, job.v, job.out, undefined, (d) => {
     const now = performance.now();
     if (now - last > 250 || d === job.i1 - job.i0) { last = now; process.stdout.write(`P ${d}\n`); }
-  }, stop.signal);
+  }, stop.signal, job.fps);
 }
 
 /** The worker entry for every launch (this file under node/bun, and the compiled binary's `__segment`): an EditError reaches the parent as one "E <json>" line so its code, message and hint survive; anything else is a stack on stderr. */
