@@ -327,7 +327,7 @@ function followTarget(tl: Timeline, c: Clip | null, ref: string): string {
 
 /** until_end and a followed length both set the duration */
 function lengthOnce(c: Clip) {
-  if (c.until_end && typeof c.match_duration === "string")
+  if (c.until_end && computedDuration(c))
     throw new EditError("until_end and match_duration both set the length; keep one", "bad_value", `update_clip id=${c.id} until_end=null, or match_duration=null`);
 }
 
