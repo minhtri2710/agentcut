@@ -134,6 +134,8 @@ check("markdown report", String((await call("feedback_summary", { markdown: true
   check("index_moments indexes the media as a job; find_moments returns their moments with what measured them and the add_clip to insert one",
     ix.json.status === "done" && ix.json.result.indexed.length === 2 && fm.json.ok && fm.json.total >= 2 && fm.json.results.every((m: any) => m.provenance.measures && m.insert?.op === "add_clip") && /no visual concept model/.test(fm.json.searched),
     { ix: ix.json, fm: fm.json });
+  const sg = await call("suggest_shorts", { project: IP, asset: "no-such" }), unknown = await call("suggest_shorts", { project: IP, min: 3 });
+  check("suggest_shorts refuses an unknown asset and an unknown argument", sg.json.error?.code === "not_found" && /unrecognized/i.test(JSON.stringify(unknown.json)), { sg: sg.json, unknown: unknown.json });
 }
 const gone = await call("render_status", { job_id: "nope", wait_seconds: 0 });
 check("render_status of an unknown job: not_found with a hint to re-run prepare/render", !gone.json.ok && gone.json.error.code === "not_found" && /prepare|render/.test(gone.json.error.hint ?? ""), gone.json);

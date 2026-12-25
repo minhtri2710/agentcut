@@ -134,6 +134,111 @@ console.log("a container that starts late");
     { next: next.faces, disk: onDisk.faces, piece: next.pieces[0].face });
 }
 
+console.log("shorts: suggest");
+{
+  const SH = await import("../src/shorts.ts"), { transcriptFile } = await import("../src/catalog.ts");
+  const { writeFileSync, mkdirSync, copyFileSync } = await import("node:fs"), { dirname } = await import("node:path");
+  const Q = join(tmp, "shorts"), QM = join(Q, "media");
+  api.create(Q, { width: 320, height: 180, fps: 12 });
+  /** one spoken sentence per 3 s of tone with 0.8 s of silence after it; "gain" the tone's amplitude, "noise" the amplitude of a constant white noise */
+  const talk = (file: string, n: number, o: { gain?: number; noise?: number; dark?: boolean } = {}) => {
+    const len = n * 3.8 + 0.8, on = Array.from({ length: n }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+    ff("-f", "lavfi", "-i", (o.dark ? "color=c=0x060606:size=320x180:rate=12" : "testsrc2=size=320x180:rate=12") + ":duration=" + len, "-f", "lavfi", "-i",
+      "aevalsrc='" + (o.gain ?? 0.3) + "*sin(2*PI*300*t)*(" + on + ")+" + (o.noise ?? 0) + "*(random(0)*2-1)':s=48000:d=" + len, "-pix_fmt", "yuv420p", "-c:a", "aac", join(QM, file));
+    return len;
+  };
+  /** the saved words of a talk(): sentence i spoken in [0.8+3.8i, 3.8+3.8i], every time moved "shift" s late (what an engine's times do) */
+  const say = (file: string, texts: string[], shift = 0.25) => {
+    const words = texts.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text, start: +(0.8 + i * 3.8 + k * d + shift).toFixed(3), end: +(0.8 + i * 3.8 + (k + 1) * d + shift).toFixed(3) })); });
+    const f = transcriptFile(Q, join(QM, file));
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, JSON.stringify({ language: "en", words, engine: "whisper", model: null }));
+  };
+  const EN = ["Why do plants turn toward light?", "The stem grows faster in shade.", "A hormone collects on that side.", "Cells there stretch and grow longer.",
+    "Seven days of this bends it.", "Farmers use the trick for tomatoes."];
+  const VI = ["hôm nay mình nói về cà phê", "hạt rang đậm có vị đắng hơn", "nước nóng quá làm cháy bột", "bạn nên đợi ba mươi giây", "sau đó rót thật chậm tay", "ly cà phê sẽ thơm hơn"];
+  talk("en.mp4", 6); talk("vi.mp4", 6); talk("quiet.mp4", 6, { gain: 0.006 }); talk("room.mp4", 6, { noise: 0.012 }); talk("loud.mp4", 6, { noise: 0.3 });
+  talk("dark.mp4", 6, { dark: true }); talk("again.mp4", 6); talk("mute.mp4", 2); talk("new.mp4", 2);
+  const files = ["en", "vi", "quiet", "room", "loud", "dark", "again", "mute", "new"];
+  await applyLatest(Q, files.map((id) => ({ op: "import_media", path: join(QM, id + ".mp4"), id })));
+  await api.moments.index(Q, { assets: files.filter((f) => f !== "new") });
+  say("en.mp4", EN); say("vi.mp4", VI); say("quiet.mp4", EN); say("room.mp4", EN); say("loud.mp4", EN); say("dark.mp4", EN);
+  say("again.mp4", [EN[0], EN[1], EN[2], EN[0], EN[1], EN[2]]); say("mute.mp4", []);
+  const sug = (o: Record<string, unknown>) => api.shorts.suggest(Q, { min: 6, max: 12, ...o }) as any;
+  const code = (o: Record<string, unknown>) => { try { sug(o); return "no error"; } catch (e: any) { return e.code; } };
+  /** the tone plays in [0.8+3.8i, 3.8+3.8i]: a cut is inside a pause when no tone is within 60 ms of it */
+  const quietAt = (t: number) => Array.from({ length: 6 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([a, b]) => t < a - 0.06 || t > b + 0.06);
+  const cutsOk = (r: any) => r.candidates.length > 0 && r.candidates.every((c: any) => quietAt(c.start) && quietAt(c.end) && !c.warnings.some((w: string) => /pause/.test(w)));
+  const apart = (r: any) => r.candidates.every((c: any, i: number) => r.candidates.every((d: any, k: number) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3));
+
+  const en = sug({ asset: "en" });
+  check("suggest: ranked candidates that do not overlap, each inside the asked lengths, with its opening words, text and measured reasons", en.candidates.length >= 2 && apart(en)
+    && en.candidates.every((c: any, i: number) => c.rank === i + 1 && c.duration >= 6 && c.duration <= 12 && Math.abs(c.end - c.start - c.duration) < 2e-3 && c.text.startsWith(c.opening) && c.reasons.length > 1) && /heuristic/.test(en.ranking), en);
+  check("  a candidate starts at a sentence start and ends at a sentence end", en.candidates.every((c: any) => EN.some((s) => c.text.startsWith(s)) && /[.?]$/.test(c.text)), en.candidates.map((c: any) => c.text));
+  check("  its cuts lie in measured quiet although every word time is 0.25 s late", cutsOk(en), en.candidates.map((c: any) => [c.start, c.end, c.warnings]));
+  check("  an opening question ranks its stretch first", en.candidates[0].text.startsWith(EN[0]) && en.candidates[0].reasons.some((r: string) => /question/.test(r)), en.candidates[0]);
+  check("  the same input gives the same output", JSON.stringify(sug({ asset: "en" })) === JSON.stringify(en));
+  check("  limit bounds the list", sug({ asset: "en", limit: 1 }).candidates.length === 1);
+  const vi = sug({ asset: "vi" });
+  check("unpunctuated Vietnamese is split into sentences at its measured pauses", cutsOk(vi) && apart(vi) && vi.candidates.every((c: any) => VI.some((s) => c.text.startsWith(s)) && VI.some((s) => c.text.endsWith(s))), vi.candidates);
+  check("a quiet recording: the level comes from the file's own sound, and the cuts stay in its pauses", cutsOk(sug({ asset: "quiet" })), sug({ asset: "quiet" }));
+  check("a recording with room noise: the cuts stay in its pauses", cutsOk(sug({ asset: "room" })), sug({ asset: "room" }));
+  const loud = sug({ asset: "loud" });
+  check("noise as loud as the speech: no pause is measurable and the result says so, on every candidate too", loud.warnings.some((w: string) => /no pause/.test(w))
+    && loud.candidates.every((c: any) => c.warnings.some((w: string) => /start is not in a measured pause/.test(w)) || c.start === 0), loud);
+  const dark = sug({ asset: "dark" });
+  check("a dark picture is a warning, never a reason to drop a stretch, and ranks by it lower", dark.candidates.length === en.candidates.length && dark.candidates.every((c: any) => c.warnings.some((w: string) => /dark/.test(w)))
+    && dark.candidates[0].score < en.candidates[0].score, { dark: dark.candidates[0], en: en.candidates[0] });
+  const again = sug({ asset: "again" });
+  check("the same words said twice appear once", again.candidates.filter((c: any) => c.text.includes(EN[0])).length === 1 && again.candidates.filter((c: any) => c.text.includes(EN[1])).length === 1, again.candidates.map((c: any) => c.text));
+  await applyLatest(Q, [{ op: "annotate_moment", asset: "en", start: 1, end: 2, label: "skip this" }], { author: "Linh" });
+  const labelled = sug({ asset: "en" });
+  check("a candidate lists the labels that overlap it, and they change nothing else", JSON.stringify(labelled.candidates[0].labels) === '[{"start":1,"end":2,"label":"skip this","by":"Linh"}]'
+    && JSON.stringify(labelled.candidates.map((c: any) => ({ ...c, labels: [] }))) === JSON.stringify(en.candidates), labelled.candidates);
+
+  check("refusals: several video assets and none named; not indexed; no transcript; no spoken words", code({}) === "ambiguous_asset" && code({ asset: "new" }) === "not_indexed"
+    && code({ asset: "zz" }) === "not_found" && code({ asset: "mute" }) === "no_speech", [code({}), code({ asset: "new" }), code({ asset: "zz" }), code({ asset: "mute" })]);
+  await api.moments.index(Q, { assets: ["new"] });
+  const none = (() => { try { sug({ asset: "new" }); } catch (e: any) { return e; } })() as any;
+  check("  without a transcript: no_transcript, naming index_moments words=true (nothing is transcribed)", none?.code === "no_transcript" && /words=true/.test(none.hint), none?.toJSON?.());
+  check("  bad ranges are refused, never clamped", [{ min: 0 }, { min: -1 }, { min: 20, max: 10 }, { max: Infinity }, { min: 70, max: undefined }, { limit: 0 }, { limit: 1.5 }, { limit: 1000 }].every((o) => code({ asset: "en", ...o }) === "bad_value"),
+    [{ min: 0 }, { min: -1 }, { min: 20, max: 10 }, { max: Infinity }, { min: 70, max: undefined }, { limit: 0 }, { limit: 1.5 }, { limit: 1000 }].map((o) => code({ asset: "en", ...o })));
+  const one = join(tmp, "one");
+  api.create(one, { width: 320, height: 180, fps: 12 });
+  copyFileSync(join(QM, "en.mp4"), join(one, "media", "en.mp4"));
+  await applyLatest(one, [{ op: "import_media", path: join(one, "media", "en.mp4"), id: "talk" }]);
+  await api.moments.index(one);
+  const f = transcriptFile(one, join(one, "media", "en.mp4"));
+  writeFileSync(f, readFileSync(transcriptFile(Q, join(QM, "en.mp4"))));
+  const only = api.shorts.suggest(one, { min: 6, max: 12 }) as any;
+  check("with one video asset it needs no name", only.asset === "talk" && only.candidates.length >= 2, only);
+  const c = runCli(["-p", one, "shorts", "suggest", "--min", "6", "--max", "12", "--limit", "2"], { author: "cli" });
+  check("CLI shorts suggest returns the same candidates", c.status === 0 && c.json.ok && JSON.stringify(c.json.candidates) === JSON.stringify(only.candidates.slice(0, 2)), c.json ?? c.stderr);
+  check("CLI shorts with an unknown subcommand is a usage error", runCli(["-p", one, "shorts", "cut"], { author: "cli" }).status === 2);
+
+  // two hours of words and levels, ranked without any file
+  const n = 7200 * 3, env = Array.from({ length: 7200 * 16 }, (_, i) => (i % 64 < 52 ? -18 : -80));
+  const words = Array.from({ length: n }, (_, i) => ({ text: "w" + ((i * 7919) % 5003) + (i % 11 === 10 ? "." : ""), start: +((i * 7200) / n).toFixed(3), end: +(((i + 1) * 7200) / n).toFixed(3) }));
+  const at = performance.now(), big = SH.rankStretches({ words, env, duration: 7200, min: 15, max: 60, limit: 10 }), ms = performance.now() - at;
+  check("2 h synthetic transcript ranked in " + ms.toFixed(0) + " ms", big.candidates.length === 10 && ms < 1000, { ms, n: big.candidates.length });
+  // the worst case of the duplicate check: every sentence the same, at the longest length allowed
+  const same = Array.from({ length: n }, (_, i) => ({ text: "w" + (i % 8) + (i % 8 === 7 ? "." : ""), start: words[i].start, end: words[i].end }));
+  const at2 = performance.now(), rep = SH.rankStretches({ words: same, env, duration: 7200, min: 15, max: SH.SUGGEST.longest, limit: 50 }), ms2 = performance.now() - at2;
+  check("2 h of one repeated sentence, at the longest length: one candidate in " + ms2.toFixed(0) + " ms", SH.SUGGEST.longest === 600 && rep.candidates.length === 1 && ms2 < 5000, { ms2, n: rep.candidates.length });
+  // two one-word sentences with a short pause between them and a long one after the second: each break takes the pause at its own words
+  const spoken = [[0.8, 1.3], [1.5, 1.8], [2.8, 4.8]], level = Array.from({ length: 6 * 16 }, (_, i) => (spoken.some(([a, b]) => i / 16 >= a && i / 16 < b) ? -18 : -80));
+  const short = SH.rankStretches({ words: [{ text: "Stop.", start: 0.8, end: 1.3 }, { text: "Go.", start: 1.5, end: 1.8 }, { text: "Wait.", start: 2.8, end: 4.8 }], env: level, duration: 6, min: 0.2, max: 1.2, limit: 10 });
+  const cut = Object.fromEntries(short.candidates.map((c) => [c.text, [c.start, c.end]]));
+  check("short sentences are cut at their own pauses, in order", cut["Stop."]?.[1] >= 1.3 && cut["Stop."][1] <= 1.5 && cut["Go."]?.[0] >= 1.3 && cut["Go."][0] <= 1.5 && cut["Go."][1] >= 1.8 && cut["Go."][1] <= 2.8, cut);
+  const rare = SH.pausesOf(Array.from({ length: 1600 }, (_, i) => (i % 400 >= 200 && i % 400 < 210 ? -80 : -18)), 100);
+  check("a speaker who pauses under 3% of the time still has measured pauses", rare.runs.length === 4 && rare.level !== null, rare);
+  // a very short sentence between two near pauses: the breaks never take them out of order, so no two candidates overlap
+  const spokenAt = [[0.5, 2], [2.1875, 2.25], [2.4375, 4]], ev = Array.from({ length: 5 * 16 }, (_, i) => (spokenAt.some(([a, b]) => i / 16 >= a && i / 16 < b) ? -18 : -80));
+  const tight = SH.rankStretches({ words: [{ text: "One.", start: 0.5, end: 2.3 }, { text: "Two.", start: 2.3, end: 2.35 }, { text: "Three.", start: 2.4, end: 4 }], env: ev, duration: 5, min: 0.05, max: 2.2, limit: 10 });
+  check("cuts of short sentences stay in the order of the words", tight.candidates.length >= 2 && tight.candidates.every((c, i) => c.end > c.start && tight.candidates.every((d, k) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3)), tight.candidates);
+  check("a length over the longest allowed is refused", code({ asset: "en", max: 601 }) === "bad_value");
+}
+
 console.log("cli");
 const cli = runCli(["-p", P, "moments", "find", "chó", "--limit", "3"], { author: "cli" });
 check("CLI moments find searches the catalog", cli.status === 0 && cli.json.ok && cli.json.results[0]?.asset === "a", cli.json);

@@ -19,7 +19,7 @@ import { type Asset, clipDur, clipStart, clone, conversionChain, conversionOf, t
 import { usesLut } from "./color.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
-import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
+import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, pictureFaults, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
 import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
 import type { Project } from "./project.ts";
@@ -327,9 +327,7 @@ function judge(pc: Piece, kind: string) {
   const tags: string[] = [], ex: { reason: string; value: number }[] = [];
   const picture = kind !== "audio", flat = picture && pc.contrast < 0.03;
   if (picture) {
-    if (flat) ex.push({ reason: "flat", value: pc.contrast });
-    if (pc.luma < 0.1) ex.push({ reason: "dark", value: pc.luma }); else if (pc.luma > 0.9) ex.push({ reason: "overexposed", value: pc.luma });
-    if (!flat && pc.sharp < 0.05) ex.push({ reason: "blurry", value: pc.sharp });
+    ex.push(...pictureFaults(pc));
     if (pc.luma < 0.25) tags.push("dark"); else if (pc.luma > 0.75) tags.push("bright");
     if (!flat && pc.sharp >= 0.1) tags.push("sharp");
     if (kind === "video") tags.push(pc.motion < 0.012 ? "static" : pc.motion < 0.05 ? "moving" : "fast");
