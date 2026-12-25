@@ -14,7 +14,7 @@ const api = await import("./author-api.ts");
 const { startUi } = await import("../src/ui.ts");
 
 const WIN = process.platform === "win32";
-const bin = join(tmp, "bin"), record = join(tmp, "record.json"), hold = join(tmp, "hold"), mode = join(tmp, "mode"), seen = join(tmp, "seen"), pids = join(tmp, "pids");
+const bin = join(tmp, "bin"), record = join(tmp, "record.json"), hold = join(tmp, "hold"), mode = join(tmp, "mode"), seen = join(tmp, "seen"), pids = join(tmp, "pids"), refusal = join(tmp, "refusal.json");
 process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
 const q = JSON.stringify;
 const PLANTED = "planted-by-the-project";
@@ -34,7 +34,8 @@ ${RECORD}
 put(rec);
 for (let i = 0; i < 3000 && fs.existsSync(${q(hold)}); i++) await new Promise((r) => setTimeout(r, 20));
 if (fs.existsSync(${q(mode)}) && fs.readFileSync(${q(mode)}, "utf8") === "fail") process.exit(3);
-process.stdout.write(${q(end.map((l) => q(l) + "\n").join(""))});`;
+if (fs.existsSync(${q(refusal)})) { const r = JSON.parse(fs.readFileSync(${q(refusal)}, "utf8")); process.stderr.write(r.stderr ?? ""); process.stdout.write((r.lines ?? []).map((l) => JSON.stringify(l) + "\\n").join("")); process.exitCode = r.code ?? 0; }
+else process.stdout.write(${q(end.map((l) => q(l) + "\n").join(""))});`;
 fakeBin(bin, "claude", jsonAgent([{ type: "system", subtype: "init", session_id: "s1" }, { type: "result", subtype: "success", session_id: "s1", result: "ok" }]));
 for (const cli of ["pi", "omp"]) fakeBin(bin, cli, jsonAgent([{ type: "session", id: "p1" }, { type: "agent_end" }]));
 // devin speaks ACP. The mode file names the call it never answers ("initialize", "session/new", ...): then it also ignores SIGTERM and, on POSIX, has a
@@ -65,7 +66,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     for (let i = 0; i < 3000 && fs.existsSync(${q(hold)}); i++) await new Promise((r) => setTimeout(r, 20));
     if (how === "slow prompt") await new Promise((r) => setTimeout(r, 7000));
     if (how === "fail") process.exit(3);
-    send({ id: m.id, result: { stopReason: "end_turn" } });
+    if (fs.existsSync(${q(refusal)})) send({ id: m.id, error: JSON.parse(fs.readFileSync(${q(refusal)}, "utf8")).rpc });
+    else send({ id: m.id, result: { stopReason: "end_turn" } });
   }
 }`);
 
@@ -169,6 +171,41 @@ for (const cli of ["claude", "pi", "omp", "devin"]) {
     check("  closing the editor during a run removes its folder", last && !!folder && !inside(e.dir, folder) && await until(() => !existsSync(folder), 10_000), { folder, left: folder && files(folder) });
     check("  and nothing was written under .agentcut/chat by any of it", q(files(join(e.dir, ".agentcut", "chat"))) === before, files(join(e.dir, ".agentcut", "chat")));
   } finally { rmSync(hold, { force: true }); rmSync(mode, { force: true }); await e.close(); }
+}
+
+console.log("a provider refuses the request");
+{
+  // the shape pi recorded from a real refusal: the status, then the response body as it came
+  const LIMIT = "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-28 15:08:19", body = q({ code: "1310", message: LIMIT });
+  const piSays = (errorMessage: string) => ({ lines: [{ type: "session", id: "p1" }, { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage } }, { type: "agent_end" }] });
+  const overloaded = q({ type: "error", error: { type: "rate_limit_error", message: "Number of requests has exceeded your limit" }, request_id: "req_example" });
+  const rows: [string, string, object, string][] = [
+    ["pi: the provider's message, with its reset time", "pi", piSays(`429: ${body}`), `429: ${LIMIT}`],
+    ["omp: a reset time the body gives beside its message is said", "omp", piSays(q({ error: { type: "usage_limit_reached", message: "The usage limit has been reached", resets_at: 1798470499 } })), "The usage limit has been reached (resets 2026-12-28 15:08 UTC)"],
+    ["pi: a wait in seconds is said", "pi", piSays(`429 ${q({ error: { message: "Too many requests" }, retry_after: 30 })}`), "429 Too many requests (try again in 30 s)"],
+    ["claude: the result's error", "claude", { lines: [{ type: "result", subtype: "success", is_error: true, session_id: "s1", result: `API Error: 429 ${overloaded}` }] }, "API Error: 429 Number of requests has exceeded your limit"],
+    ["a CLI that exits on a printed body", "claude", { stderr: `starting\nError: 429 ${JSON.stringify({ error: { message: LIMIT } }, null, 2)}\n`, code: 1 }, `Error: 429 ${LIMIT}`],
+    ["devin: a JSON-RPC error's own detail, not its generic title", "devin", { rpc: { code: -32603, message: "Internal error", data: { details: `429: ${body}` } } }, `429: ${LIMIT}`],
+    ["a body cut off mid-way still gives its message", "pi", piSays(`429: ${body.slice(0, -1)}`), `429: ${LIMIT}`],
+    ["a body with no message gives a short one", "pi", piSays('500: {"code":"1310","trace":['), "500: the provider gave no readable reason; run pi in a terminal to see it"],
+    ["plain text is unchanged", "pi", piSays("fetch failed: {host} refused the connection"), "fetch failed: {host} refused the connection"],
+    ["plain stderr is its last line, unchanged", "claude", { stderr: "warning\nnot signed in\n", code: 1 }, "not signed in"],
+    ["a JSON log line written earlier does not hide the error", "claude", { stderr: `${q({ level: "info", msg: "starting" })}\nError: not signed in\n`, code: 1 }, "Error: not signed in"],
+    ["  nor does one that has a message of its own", "claude", { stderr: `${q({ level: "warn", message: "old config key" })}\nError: not signed in\n`, code: 1 }, "Error: not signed in"],
+    ["  and a body printed over several lines after one is still read", "claude", { stderr: `${q({ level: "info", msg: "starting" })}\nError: 429 ${JSON.stringify({ error: { message: LIMIT } }, null, 2)}\n`, code: 1 }, `Error: 429 ${LIMIT}`],
+    ["a stack line after a body does not replace it", "claude", { stderr: `Error: 429 ${q({ error: { message: "limit" } })}\n    at foo (x.js:1:2)\n`, code: 1 }, "Error: 429 limit"],
+  ];
+  const e = await editor("proj-refused");
+  try {
+    for (const [what, cli, said, expected] of rows) {
+      writeFileSync(refusal, q(said));
+      const done = await e.run(cli);
+      check(what, done?.error === expected, done?.error);
+    }
+    const { chatEvents } = await import("../src/chat.ts");
+    const shown = chatEvents(q({ type: "assistant", error: "rate_limit", message: { content: [{ type: "text", text: `API Error: 429 ${overloaded}` }] } }));
+    check("claude's own error reply is read the same way", q(shown) === q([{ kind: "text", text: "API Error: 429 Number of requests has exceeded your limit" }]), shown);
+  } finally { rmSync(refusal, { force: true }); await e.close(); }
 }
 
 console.log("an ACP agent that does not answer");
