@@ -5,10 +5,12 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve as presolve } from "node:path";
 import { currentWords, supply } from "./analyze.ts";
 import { catalogFile, clamp01, pictureFaults, readCatalog, readWords, sampleQuality, transcriptFile, type Samples } from "./catalog.ts";
+import { loadCanvas } from "./canvas.ts";
 import { withHashes } from "./file-hash.ts";
 import { safeName } from "./ingest.ts";
-import { allClips, type Dict, EditError, parseTime } from "./model.ts";
+import { allClips, type Dict, EditError, parseTime, resolve as resolveTimes } from "./model.ts";
 import { applyOps } from "./ops.ts";
+import { subjectJob } from "./ops-vision.ts";
 import { outsideProject, staged } from "./portable.ts";
 import { missingFor } from "./prepare.ts";
 import { CAPTION_DEFAULT, CAPTION_PRESETS } from "./presets.ts";
@@ -31,6 +33,8 @@ const PAUSE = 3 * ENV, LEAD = 0.25, TAIL = 0.3, SENTENCE_PAUSE = 0.45, LONG_PAUS
 const SPAN = 10, UNDER = 28, ABOVE = 6;
 /** a candidate with this share of its runs of three words already in the better ones says nothing new */
 const SAME = 0.5;
+/** a shot change this close inside a stretch's start or end shows another shot for a moment */
+const SLIVER = 0.5;
 const TEXT_MAX = 2000, OPENING_WORDS = 12;
 const SENTENCE_END = /[.!?…]["'”’)\]]*$/u;
 
@@ -60,6 +64,30 @@ const inside = (r: Pause, duration: number): [number, number] => [r.a <= 0 ? 0 :
 /** where a stretch that starts after pause r begins, and where one that ends before it ends; the two never cross */
 export const startCut = (r: Pause, duration: number) => r3(Math.max(inside(r, duration)[0], r.b - LEAD, (r.a + r.b) / 2));
 export const endCut = (r: Pause, duration: number) => r3(Math.min(inside(r, duration)[1], r.a + TAIL, (r.a + r.b) / 2));
+
+/** The source's shot changes (the moment catalog's: the first frame of each new shot) and one frame of it in seconds. */
+export interface Shots { cuts: readonly (readonly [number, number])[]; frame: number }
+
+const floorMs = (t: number) => Math.floor(t * 1000 + 1e-6) / 1000;
+/** A start or end with the shot change beside it left out. sound: where the speech of the stretch starts (start) or stops (end). A shot change between
+ *  that and the edge, or within one level bin of the sound (where the source cuts sound and picture together), takes the edge: a start just after it, an
+ *  end half a frame before it, so no frame of the other shot is drawn. A shot change further inside the speech is left: moving there would clip a word. */
+export function offShot(which: "start" | "end", t: number, sound: number, o: Shots): number {
+  const near = o.cuts.map((c) => c[0]).filter((c) => (which === "start" ? c > t - 0.001 && c <= sound + ENV : c >= sound - ENV && c < t + o.frame / 2));
+  if (!near.length) return t;
+  return which === "start" ? r3(Math.max(...near) + 0.001) : floorMs(Math.min(...near) - o.frame / 2);
+}
+
+/** Seconds of another shot seen at the start and at the end of a stretch (null: none within SLIVER). */
+export function slivers(start: number, end: number, o: Shots): { start: number | null; end: number | null } {
+  // under half a frame no picture of the other shot is drawn
+  const at = o.cuts.map((c) => c[0]).filter((c) => c > start + o.frame / 2 && c < end - o.frame / 2 + 0.001);
+  const head = Math.max(-1, ...at.filter((c) => c - start < SLIVER)), tail = Math.min(Infinity, ...at.filter((c) => end - c < SLIVER));
+  return { start: head < 0 ? null : r3(head - start), end: tail === Infinity ? null : r3(end - tail) };
+}
+const sliverWarnings = (s: { start: number | null; end: number | null }) => [
+  ...(s.start === null ? [] : [`the source changes shot ${s.start.toFixed(2)} s after the start: the shot before shows first`]),
+  ...(s.end === null ? [] : [`the source changes shot ${s.end.toFixed(2)} s before the end: the next shot shows`])];
 
 interface Cut { t: number; measured: boolean }
 /** words[from..to] with where a stretch would cut before and after them */
@@ -111,7 +139,7 @@ function sentencesOf(words: readonly Word[], p: Pauses, duration: number): Sente
 /** sums of v over [0, i), so a stretch is measured in one subtraction */
 const sums = (n: number, v: (i: number) => number) => { const s = new Float64Array(n + 1); for (let i = 0; i < n; i++) s[i + 1] = s[i] + v(i); return s; };
 
-export interface Measures { words: readonly Word[]; env: readonly number[]; duration: number; pictures?: { samples: Samples; step: number } | null }
+export interface Measures { words: readonly Word[]; env: readonly number[]; duration: number; pictures?: { samples: Samples; step: number } | null; shots?: Shots | null }
 
 /** Ranked, non-overlapping stretches of whole sentences, each between min and max seconds. A heuristic over measures: it knows nothing of meaning. */
 export function rankStretches(o: Measures & { min: number; max: number; limit: number }) {
@@ -119,6 +147,13 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
   const warnings: string[] = [], p = pausesOf(o.env, o.duration);
   if (p.level === null) warnings.push("no pause is measurable in this sound (music, noise or nonstop speech): cuts follow word times and may clip a word; listen to each one");
   const S = words.length ? sentencesOf(words, p, o.duration) : [];
+  const shots = o.shots ?? { cuts: [], frame: 0 };
+  // each sentence's edges leave out a shot change beside them; lengths and measures are of the moved edges
+  for (const x of S) {
+    const quiet = (t: number) => p.runs.find((r) => t >= r.a && t <= r.b);
+    x.start = { ...x.start, t: offShot("start", x.start.t, quiet(x.start.t)?.b ?? words[x.from].start, shots) };
+    x.end = { ...x.end, t: offShot("end", x.end.t, quiet(x.end.t)?.a ?? words[x.to].end, shots) };
+  }
 
   const bins = o.env.length, level = p.level ?? p.loud - UNDER;
   const loudN = sums(bins, (i) => (o.env[i] >= level ? 1 : 0)), loudDb = sums(bins, (i) => (o.env[i] >= level ? o.env[i] : 0));
@@ -183,10 +218,11 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
       ...(c.signals.picture_quality === null ? [] : [`picture quality ${c.signals.picture_quality} of 1`]),
       ...(c.signals.dead_air > 0 ? [`pauses of ${DEAD} s or more: ${Math.round(c.signals.dead_air * 100)}% of it (lowers the rank)`] : [])];
     const warn = [...(c.a.measured ? [] : ["start is not in a measured pause: it may clip a word"]), ...(c.b.measured ? [] : ["end is not in a measured pause: it may clip a word"]),
+      ...sliverWarnings(slivers(c.a.t, c.b.t, shots)),
       ...c.bad.map((x) => `picture ${x.name} in ${Math.round(x.share * 100)}% of it`)];
     return { rank: k + 1, start: c.a.t, end: c.b.t, duration: r3(c.b.t - c.a.t), opening: said.slice(0, OPENING_WORDS).join(" "),
       text: text.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX)}…` : text, sentences: count, score: c.score, reasons, warnings: warn,
-      signals: { ...c.signals, opens: opens[c.i], start_in_pause: c.a.measured, end_in_pause: c.b.measured, faults: c.bad } };
+      signals: { ...c.signals, opens: opens[c.i], start_in_pause: c.a.measured, end_in_pause: c.b.measured, other_shot: slivers(c.a.t, c.b.t, shots), faults: c.bad } };
   });
   return { candidates, warnings };
 }
@@ -209,6 +245,9 @@ function videoAsset(p: Project, asset: string | undefined) {
   return { tl, id, a, abs };
 }
 
+/** one frame of the source in seconds (30 fps when the file does not say) */
+const frameOf = (fps: unknown) => 1 / (Number(fps) > 0 ? Number(fps) : 30);
+
 /** suggest_shorts: ranked candidates of one video asset of the project, from its saved catalog and words. Nothing is analysed or changed here. */
 export function suggestShorts(p: Project, o: SuggestOpts = {}) {
   const min = o.min ?? SUGGEST.min, max = o.max ?? SUGGEST.max, limit = o.limit ?? SUGGEST.limit;
@@ -221,7 +260,7 @@ export function suggestShorts(p: Project, o: SuggestOpts = {}) {
   if (!cat?.audio) throw new EditError(`asset '${id}' is not indexed as the file is now`, "not_indexed", index);
   if (!saved) throw new EditError(`asset '${id}' has no saved transcript`, "no_transcript", index);
   if (!saved.words.some((w) => /[\p{L}\p{N}]/u.test(w.text))) throw new EditError(`no spoken words were heard in asset '${id}'`, "no_speech", ownPicks);
-  const r = rankStretches({ words: saved.words, env: cat.audio.env, duration: cat.duration, pictures: { samples: cat.samples, step: cat.step }, min, max, limit });
+  const r = rankStretches({ words: saved.words, env: cat.audio.env, duration: cat.duration, pictures: { samples: cat.samples, step: cat.step }, shots: { cuts: cat.cuts, frame: frameOf(a.fps) }, min, max, limit });
   const labels = (a.moments ?? []) as { start: number; end: number; label: string; by?: string }[];
   return { asset: id, file: basename(a.path), revision: tl.revision, duration: cat.duration, language: saved.language, min, max,
     candidates: r.candidates.map((c) => ({ ...c, labels: labels.filter((m) => m.end > c.start && m.start < c.end) })), warnings: r.warnings,
@@ -269,9 +308,9 @@ function plan(picks: unknown, duration: number): Planned[] {
 }
 
 /** The asked stretch with each end that would cut into sound moved into the nearest measured pause within MAKE.window (startCut/endCut, the cuts
- *  suggest_shorts makes). An end already in a pause, or at the edge of the file, stays. What could not be checked or moved is a warning.
+ *  suggest_shorts makes). An end already in a pause, at a shot change (where suggest_shorts puts one) or at the edge of the file stays. What could not be checked or moved is a warning.
  *  pauses: a string says why nothing could be checked; null, that there is no sound to cut into. */
-function settle(asked: Span, pauses: Pauses | string | null, duration: number): { used: Span; warnings: string[] } {
+function settle(asked: Span, pauses: Pauses | string | null, duration: number, shots: Shots): { used: Span; warnings: string[] } {
   if (pauses === null) return { used: asked, warnings: [] };
   if (typeof pauses === "string") return { used: asked, warnings: [pauses] };
   const warnings: string[] = [];
@@ -279,6 +318,11 @@ function settle(asked: Span, pauses: Pauses | string | null, duration: number): 
     const t = asked[which], cutOf = which === "start" ? startCut : endCut;
     if (which === "start" ? t <= 1e-3 : t >= duration - 1e-3) return t;
     if (pauses.runs.some((r) => { const [lo, hi] = inside(r, duration); return t >= lo - 1e-3 && t <= hi + 1e-3; })) return t;
+    const shot = shots.cuts.find(([c]) => (which === "start" ? t - c >= 0 && t - c <= 0.002 : c - t >= 0 && c - t <= shots.frame))?.[0];
+    if (shot !== undefined) {
+      if (!pauses.runs.some((r) => (which === "start" ? shot >= r.a && shot <= r.b + ENV : shot >= r.a - ENV && shot <= r.b))) warnings.push(`${which} is at a shot change but not in a measured pause: it may clip a word`);
+      return t;
+    }
     let best: number | null = null;
     for (const r of pauses.runs) { const c = cutOf(r, duration); if (Math.abs(c - t) <= MAKE.window && (best === null || Math.abs(c - t) < Math.abs(best - t))) best = c; }
     if (best === null) warnings.push(`${which} is not in a measured pause and none is within ${MAKE.window} s: it may clip a word`);
@@ -290,7 +334,8 @@ function settle(asked: Span, pauses: Pauses | string | null, duration: number): 
 }
 
 type Framing = { mode: "source" | "follow" | "blur"; why: string; subject?: string };
-type Captions = { preset: string; words: number } | { off: string };
+/** place: what was changed from the preset to keep the captions clear; unchecked: why the faces below were not looked at */
+type Captions = { preset: string; words: number; place?: Dict; unchecked?: string } | { off: string };
 export interface Short { title: string; folder: string; asked: Span; used: Span; duration: number; framing: Framing; captions: Captions; warnings: string[] }
 
 /** make_shorts: one new project per pick in the folder `out`, each playing that stretch of the source file where it is. Each is built whole or not at
@@ -324,7 +369,9 @@ export async function makeShorts(p: Project, o: MakeOpts) {
     : !modelCached(FACE_MODEL.name) ? "the face model is not downloaded (prepare with allow_download=true gets it)" : null;
 
   const build = async (x: Planned, folder: string, midway: () => void) => {
-    const { used, warnings } = settle(x.asked, pauses, cat?.duration ?? length);
+    const shots = { cuts: cat?.cuts ?? [], frame: frameOf(a.fps) };
+    const { used, warnings } = settle(x.asked, pauses, cat?.duration ?? length, shots);
+    warnings.push(...sliverWarnings(slivers(used.start, used.end, shots)));
     let framing: Framing = { mode: "source", why: "the source already has the target shape" }, captioned: Captions = { off: noWords ?? "" };
     await staged(folder, async (tmp) => {
       const q = Project.create(tmp, { width, height, fps, name: x.title });
@@ -366,7 +413,26 @@ export async function makeShorts(p: Project, o: MakeOpts) {
         try {
           await apply([{ op: "add_captions", transcribe: id, preset: captions }]);
           const made = [...allClips(next.tracks)].find((c) => c.type === "captions")!;
-          captioned = { preset: captions, words: made.words.length };
+          // the preset's place knows nothing of the picture: move the captions off the face below and out from under the app UI
+          let unchecked: string | undefined;
+          if (framing.mode === "source") {
+            if (follow) unchecked = follow;
+            else {
+              try {
+                const shown = q.absolutized(resolveTimes(next)), under = [...allClips(shown.tracks)].find((c) => c.id === clip)!;
+                await compute(await withHashes(() => subjectJob(null, shown, under, 6, q.root), o.signal), undefined, o.signal, false, undefined, true);
+              } catch (e) {
+                if (!(e instanceof EditError) || o.signal?.aborted) throw e;
+                unchecked = e.message;
+              }
+            }
+          } else if (framing.mode === "blur") unchecked = framing.why;
+          await loadCanvas();
+          const { clearCaptions } = await import("./compose.ts");
+          const placed = await clearCaptions(q.absolutized(resolveTimes(next)), q.root, made.id, o.signal);
+          if (placed.set) await apply([{ op: "update_clip", id: made.id, set: placed.set }]);
+          if (placed.problems.length) warnings.push(`no place keeps the captions clear: ${placed.problems.join("; ")} (look with preview_frame, then move or restyle them)`);
+          captioned = { preset: captions, words: made.words.length, ...(placed.set && { place: placed.set }), ...(unchecked && { unchecked }) };
         } catch (e) {
           if (!(e instanceof EditError) || e.code !== "no_words") throw e;
           captioned = { off: "no saved word falls in this stretch" };
