@@ -8,7 +8,7 @@
 import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import { applyLatest, check, CLI_TS, cliEnv, clipOf, failures, ff, isAlive, makeTmp, probeValue, removeTmp, settled, sleep, undoLatest } from "./harness.ts";
 
 const tmp = makeTmp("vision");
@@ -18,7 +18,7 @@ const api = await import("./author-api.ts");
 // this suite's rows are about vision requests and prepare, not concurrency: a write reads the project's revision (info) and applies at it
 const V = await import("../src/vision.ts");
 const M = await import("../src/model.ts");
-const { hashFile } = await import("../src/file-hash.ts"); // the job builders are synchronous: a file they key is hashed first
+const { hashFile, withHashes } = await import("../src/file-hash.ts"); // the job builders are synchronous: a file they key is hashed first
 const A = await import("../src/anim.ts");
 
 const t0 = performance.now();
@@ -56,6 +56,10 @@ else if (job.cmd === "subject" && process.env.FAKE_SUBJECT) { // a scenario: wha
   const sc = process.env.FAKE_SUBJECT, face = (score, faces = 1) => ({ kind: "face", x: 0.5, y: 0.5, w: 0.2, h: 0.3, score, faces });
   out = { samples: ts.map((t, i) => ({ t, ...(sc === "faces" ? face(0.95) : sc === "mixed" ? (i < n / 2 ? face(0.95) : { kind: "saliency", x: 0.5, y: 0.5, score: 0.5 })
     : sc === "low" ? face(i === 2 ? 0.62 : 0.95) : sc === "several" ? face(0.95, i === 1 ? 3 : 1) : sc === "saliency" ? { kind: "saliency", x: 0.5, y: 0.5, score: 0.5 } : { kind: "none", score: 0 }) })) };
+}
+else if (job.cmd === "subject" && process.env.FAKE_SHOTS) { // FAKE_SHOTS = {cuts: [source s], x: [subject x of each shot, null = nothing found]}
+  const s = JSON.parse(process.env.FAKE_SHOTS), shot = (t) => s.cuts.filter((c) => t + 0.5 / job.fps > c + 1e-6).length;
+  out = { cuts: s.cuts, samples: ts.map((t) => s.x[shot(t)] === null ? { t, kind: "none", score: 0 } : { t, x: s.x[shot(t)], y: 0.5, w: 0.2, h: 0.3, kind: "face", score: 1, faces: 1 }) };
 }
 else if (job.cmd === "subject" && n === 1) out = { samples: [{ t: 0, x: 0.8, y: 0.5, kind: "face", score: 1, faces: 1 }] };
 else if (job.cmd === "subject") // subject walks 0.1 -> 0.9 with jitter, one outlier and one empty sample
@@ -228,6 +232,55 @@ check("render follows: end shows the right (blue) side", isColor(px(f1.image, 13
   const e1 = edge(0.4 + (0.2 * 3.9) / 4); // 54
   check("animated focus 0.4 -> 0.6: the same place at the start", isColor(await side(0.05, Math.round(e0 - 10)), [255, 0, 0]) && isColor(await side(0.05, Math.round(e0 + 10)), [0, 0, 255]), { e0 });
   check("animated focus: at 3.9 s (focus 0.595) the edge has moved to the expected place", isColor(await side(3.9, Math.round(e1 - 10)), [255, 0, 0]) && isColor(await side(3.9, Math.round(e1 + 10)), [0, 0, 255]), { e1 });
+}
+
+// shot changes: the framing at any moment comes only from samples of the shot on screen, and changes on the new shot's first frame, never as a pan
+{
+  const S = join(tmp, "shots"), cached = await import("../src/ops-vision.ts");
+  api.create(S, { preset: "reels" });
+  // 640x360 into 1080x1920, so a subject x inside [0.158, 0.842] is the focus itself; `f` = the focus the renderer reads at frame j
+  const f = (c: any, j: number) => A.kfValue(c.keyframes.focus_x, j / 30);
+  const reframe = async (clip: Record<string, unknown>, shots: { cuts: number[]; x: (number | null)[] }, fps = 6) => {
+    process.env.FAKE_SHOTS = JSON.stringify(shots);
+    const added: any = (await apply(S, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), ...clip }]))[0];
+    const res: any = (await applyPrep(S, [{ op: "auto_reframe", id: added.id, fps }]))[0];
+    delete process.env.FAKE_SHOTS;
+    return { res, c: await clipOf(S, added.id), id: added.id as string };
+  };
+  // shot changes at source 1.01 s and 2.5 s: the renderer's first frames of the new shots are 30 and 75
+  const three = await reframe({ duration: 4 }, { cuts: [1.01, 2.5], x: [0.3, 0.7, 0.45] });
+  const sides = [f(three.c, 0), f(three.c, 29), f(three.c, 30), f(three.c, 74), f(three.c, 75), f(three.c, 119)];
+  check("shots: each shot holds its own subject up to its last frame and the framing jumps on the next one", sides.every((v, i) => near(v, [0.3, 0.3, 0.7, 0.7, 0.45, 0.45][i])), { sides, kfs: three.c.keyframes?.focus_x });
+  // in 0.5 s at speed 2: source 1.01 s is clip-local 0.255 s (frame 8 is the first of the new shot), source 2.5 s is 1 s (frame 30)
+  const fast = await reframe({ in: 0.5, duration: 1.5, speed: 2 }, { cuts: [1.01, 2.5], x: [0.3, 0.7, 0.45] });
+  const quick = [f(fast.c, 7), f(fast.c, 8), f(fast.c, 29), f(fast.c, 30)];
+  check("shots: with an in-point and speed the jumps land on the clip's own frames", quick.every((v, i) => near(v, [0.3, 0.7, 0.7, 0.45][i])), { quick, kfs: fast.c.keyframes?.focus_x });
+  // a shot with no subject between two, and a shot shorter than the sample step (3.01-3.05 s, no sample)
+  const blind = await reframe({ duration: 3.9 }, { cuts: [1.01, 2.01, 3.01, 3.05], x: [0.3, null, 0.7, 0.2, 0.6] });
+  const bl = [f(blind.c, 29), f(blind.c, 30), f(blind.c, 59), f(blind.c, 60), f(blind.c, 90), f(blind.c, 92)];
+  check("shots: a shot with nothing to follow is centred and said so, and one too short to be sampled keeps the framing before it",
+    bl.every((v, i) => near(v, [0.3, 0.5, 0.5, 0.7, 0.7, 0.6][i])) && blind.res.warnings?.some((w: string) => /1 of 4 shots: it is centred/.test(w)), { bl, warnings: blind.res.warnings });
+  // no shot change on screen (none, or one after the clip ends): the path is the whole clip smoothed and thinned as one
+  const one = await reframe({ duration: 2 }, { cuts: [], x: [0.3] }), past = await reframe({ duration: 2 }, { cuts: [3], x: [0.3, 0.7] });
+  check("shots: a clip with no shot change on screen is framed as one, and a shot after its end has no part in it",
+    JSON.stringify(past.c.keyframes) === JSON.stringify(one.c.keyframes) && one.c.keyframes.focus_x.every((k: any) => k.length === 2 && near(k[1], 0.3)) && past.res.samples === one.res.samples, { one: one.c, past: past.c });
+  // a freeze frame shows one picture, whatever its source range goes through afterwards
+  const still = await reframe({ duration: 3, freeze: true }, { cuts: [1.01], x: [0.3, 0.7] });
+  check("shots: a freeze frame is framed on its picture alone", near(still.c.focus[0], 0.3) && !still.c.keyframes, { c: still.c, res: still.res });
+  // the cached subject a layout check reads is the shot's own, on both sides of the change
+  const doc = JSON.parse(readFileSync(join(S, "project.json"), "utf8")); for (const a of Object.values(doc.assets) as any[]) a.path = resolvePath(S, a.path);
+  const sub = (await withHashes(() => cached.cachedSubject(S, doc, doc.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === three.id)))) as any;
+  const cx = [29 / 30, 1].map((t) => { const s = sub.at(t); return s && s.box[0] + s.box[2] / 2; });
+  check("shots: the cached subject either side of a change is that shot's own, framed at the centre", cx.every((v) => near(v, 540, 2)), { cx });
+  // track_to without a box follows each shot's subject and jumps with it
+  process.env.FAKE_SHOTS = JSON.stringify({ cuts: [1.01], x: [0.3, 0.7] });
+  await apply(S, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2.2, id: "tt" }]);
+  const at = (await api.info(S) as any).duration - 2.2;
+  await applyPrep(S, [{ op: "add_clip", track: "text", text: "me", at, duration: 2.2, id: "tag" }, { op: "track_to", id: "tag", target: "tt" }]);
+  delete process.env.FAKE_SHOTS;
+  const tag = await clipOf(S, "tag"), tx = [0, 29, 30, 65].map((j) => A.kfValue(tag.keyframes.x, j / 30));
+  // the target is not reframed: canvas x of source x is 540 + (x - 0.5) * 3413.33
+  check("shots: track_to follows each shot's subject and jumps with the shot", tx.every((v, i) => near(v, 540 + ([0.3, 0.3, 0.7, 0.7][i] - 0.5) * (1920 * 16 / 9), 2)), { tx, kfs: tag.keyframes.x });
 }
 
 const ri = (await applyPrep(P, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "auto_reframe", id: "img1" }]))[1];
@@ -1076,6 +1129,30 @@ print(json.dumps([sum(1 << k for k in range(16) if f.b[(2 * 160 + 10 * k + 5) * 
         const whole = (await slots(lateTs, null, null, 6)), vsTs = (await api.probe(lateTs)).video_start;
         check("helper: a read of the whole file (the matte) starts at the clip clock's 0: the first samples are the first picture, held to its start, and the count covers the picture's end",
           Array.isArray(whole) && whole[0] === 0 && whole[Math.floor(vsTs * 6) - 1] === 0 && Math.abs(whole.length - (vsTs + 4) * 6) <= 1, { whole, vs: vsTs });
+      }
+
+      { // shot changes come from the same decode as the samples: the real reader text against the real ffmpeg
+        const cdriver = join(run, "cuts.py"), cutFile = join(m, "cuts.mp4");
+        // flat grey levels 40, 200 and 90, changing at frame 37 (1.48 s) and frame 83 (3.32 s) of 25 a second: between two samples at 6 a second
+        ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=25:d=4,format=yuv420p,geq=lum='if(lt(N,37),40,if(lt(N,83),200,90))':cb=128:cr=128", "-c:v", "libx264", "-preset", "veryfast", "-g", "250", cutFile);
+        writeFileSync(cdriver, `import json, sys
+sys.path.insert(0, sys.argv[1])
+g = {"__name__": "helper"}
+exec(compile(open(sys.argv[2]).read().split("\\njob = json.loads(")[0], "helper", "exec"), g)
+a = json.loads(sys.argv[3])
+cuts = []
+read = lambda **kw: [f.b[0] for f in g["frames"](a["path"], a["start"], a["dur"], 6, 160, 90, container_start=a["cs"], seek=a["seek"], **kw)]
+print(json.dumps({"with": read(cuts=cuts), "without": read(), "cuts": cuts}))
+`);
+        const p = await api.probe(cutFile);
+        const shots = (start: number, dur: number) => {
+          const r = spawnSync("python3", ["-I", "-S", "-B", cdriver, stubs, script, JSON.stringify({ path: cutFile, start, dur, cs: p.container_start, seek: inputSeek(start, preRoll(p as any, p.fps), p.video_start) })], { cwd: run, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: join(run, "home") } });
+          return r.status === 0 ? JSON.parse(r.stdout) : { err: r.stderr.slice(-300) };
+        };
+        const whole = shots(0, 4), part = shots(2, 2), still = shots(1.6, 1.4);
+        check("helper: the shot changes of a range are the first frames of the new shots, in seconds from its start; one before the range or after it is left out",
+          [[whole, [1.48, 3.32]], [part, [1.32]], [still, []]].every(([got, want]: any) => got.cuts?.length === want.length && got.cuts.every((c: number, i: number) => near(c, want[i])) && JSON.stringify(got.with) === JSON.stringify(got.without)),
+          { whole, part, still });
       }
 
       // stdin closed while a decode and an encode are in flight: the helper stops both ffmpeg children before it exits, so the

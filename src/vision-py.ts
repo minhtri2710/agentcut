@@ -1,7 +1,7 @@
 // Python helper for the vision features, run through `uv run --with <pkgs>` (see vision.ts). Kept as a TS string so the
 // same script ships with src/, dist/ and the compiled binary. It reads one JSON job from argv[1], prints one JSON result.
 // Frames are decoded by FFmpeg (same decoder as the renderer) and handed over as raw bytes; progress lines go to stderr.
-import { FPS_END } from "./media.ts";
+import { CUT_SCORE, CUT_SIDE, FPS_END } from "./media.ts";
 import { VIDEO_MAP } from "./ffinput.ts";
 import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
 import { usesLut } from "./color.ts";
@@ -69,7 +69,7 @@ _MATRICES = ${JSON.stringify(COLOR_SPACES)}  # the project's COLOR_SPACES
 
 _CONVERT = ${JSON.stringify(Object.fromEntries(CONVERSIONS.map((k) => [k, conversionChain(k, usesLut(k) ? HELPER_LUT : undefined).join(",")])))}  # the project's conversion to BT.709 for each key (conversionChain in color.ts): the filters FrameSource runs, a PQ or HLG LUT read from the run dir
 
-def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, container_start=None, seek=None, group=None):  # group: an image's stream group (a HEIC/AVIF tile grid or alpha pair), read through a filter graph as FrameSource reads it
+def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, container_start=None, seek=None, group=None, cuts=None):  # cuts: a list that gets the time of each shot change in the range, seconds from start, found in this same decode (reads at a frame rate only). # group: an image's stream group (a HEIC/AVIF tile grid or alpha pair), read through a filter graph as FrameSource reads it
     if group is not None and (type(group) is not int or group < 0): raise SystemExit("group is not a stream group index: %r" % (group,))  # matrix: the picture is tagged with it before the conversion, as FrameSource reads it; only a name in the list above. convert: a key of _CONVERT, run right after
     if matrix is not None and matrix not in _MATRICES: raise SystemExit("matrix is not a name this helper reads with: %r" % (matrix,))
     if convert is not None and convert not in _CONVERT: raise SystemExit("convert is not a conversion this helper has: %r" % (convert,))
@@ -80,11 +80,20 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
     if seek is not None: args += ["-ss", "%.6f" % seek]
     # Sample i is the picture at start + i/fps on the clip clock (the container start and the in-point are subtracted), as FrameSource slots a clip: before the first picture, the first one holds.
     # A range has round(dur * fps) samples while the picture lasts. The read ends with the last slot that starts before the picture ends; eof_action=pass keeps that slot when the last frame rounds into it.
-    clock = "settb=1/1000000,setpts=PTS-%.6f/TB,fps=%.6f:start_time=0:${FPS_END}," % (container_start + (start or 0), float(fps)) if fps else ""
+    stamp = "settb=1/1000000,setpts=PTS-%.6f/TB," % (container_start + (start or 0)) if fps else ""
+    slots = "fps=%.6f:start_time=0:${FPS_END}," % float(fps) if fps else ""
     cut = "trim=end=%.6f," % ((int(dur * fps + 0.5) - 0.25) / fps) if fps and dur is not None else ""
-    vf = clock + cut + ("setparams=colorspace=%s," % matrix if matrix else "") + (_CONVERT[convert] + "," if convert else "") + "scale=%d:%d:flags=bicubic" % (w, h)
-    pick = ["-filter_complex", "[0:g:%d]%s[o]" % (group, vf), "-map", "[o]"] if group is not None else ${JSON.stringify(VIDEO_MAP)} + ["-vf", vf]
+    vf = slots + cut + ("setparams=colorspace=%s," % matrix if matrix else "") + (_CONVERT[convert] + "," if convert else "") + "scale=%d:%d:flags=bicubic" % (w, h)
+    find = cuts is not None and fps
+    if group is not None: pick = ["-filter_complex", "[0:g:%d]%s[o]" % (group, stamp + vf), "-map", "[o]"]
+    elif find:  # every decoded frame goes to scdet before the frame rate drops most of them; its picture is a second output, so it runs to the end of the range
+        k = ${CUT_SIDE}.0 / max(w, h)
+        g = "[%s]%ssplit[c][s];[c]%sscale=%d:%d:flags=area,format=gray,scdet=threshold=${CUT_SCORE},metadata=mode=print:key=lavfi.scd.time:file=cuts.txt[cv];[s]%s[o]" % (
+            ${JSON.stringify(VIDEO_MAP[1])}, stamp, "trim=end=%.6f," % dur if dur is not None else "", max(2, round(w * k / 2) * 2), max(2, round(h * k / 2) * 2), vf)
+        pick = ["-filter_complex", g, "-map", "[o]"]
+    else: pick = ${JSON.stringify(VIDEO_MAP)} + ["-vf", stamp + vf]
     args += ["-protocol_whitelist", "file,pipe", "-i", path] + pick + ["-an", "-sn", "-f", "rawvideo", "-pix_fmt", fmt, "-"]
+    if find: args += ["-map", "[cv]", "-f", "null", os.devnull]
     errf = tempfile.TemporaryFile()  # a file, not a pipe: ffmpeg never blocks on a full stderr pipe while we read stdout
     p = _spawn(args, stdout=subprocess.PIPE, stderr=errf)
     n = w * h * (3 if fmt in ("bgr24", "rgb24") else 4)
@@ -98,6 +107,9 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
         sys.stderr.write("${HELPER_PROGRESS} %d\n" % i); sys.stderr.flush()  # frames done, read by vision.ts
     p.stdout.close(); p.wait(); errf.seek(0); err = errf.read().decode("utf8", "replace")
     if p.returncode != 0: raise SystemExit("ffmpeg exited %s: %s" % (p.returncode, err.strip()[:400]))  # a decoder that died silently still means a short result
+    if find and i:  # (no picture, no shot change) in the run dir, the helper's cwd; frames before the range (the seek's pre-roll) have times below 0
+        with open("cuts.txt") as f:  # one "frame:N pts:P pts_time:T" line per shot change; P is exact (microseconds, settb), the printed times are rounded to 6 digits
+            cuts.extend(t for t in (int(l.split("pts:")[1].split()[0]) / 1e6 for l in f if l.startswith("frame:")) if t > 0)
 
 def _verify(path, sha):  # every model is hashed right before it is loaded; a job with no sha256 is refused
     if not sha: raise SystemExit("the job has no sha256 for the model file: " + path)
@@ -115,8 +127,8 @@ def subject(j):
     det = cv2.FaceDetectorYN.create(j["face_model"], "", (w, h), face_min, 0.3, 5000)  # YuNet: score threshold, NMS threshold, top-k before NMS
     sal = cv2.saliency.StaticSaliencyFineGrained_create()  # spectral residual aliases on flat footage
     c01 = lambda v: min(1.0, max(0.0, v))  # a face box may reach past the frame edge
-    out = []
-    for i, f in enumerate(frames(j["path"], j.get("start"), j.get("duration"), j.get("fps"), w, h, container_start=j.get("container_start"), seek=j.get("seek"), group=j.get("group"))):
+    out, cuts = [], []
+    for i, f in enumerate(frames(j["path"], j.get("start"), j.get("duration"), j.get("fps"), w, h, container_start=j.get("container_start"), seek=j.get("seek"), group=j.get("group"), cuts=cuts)):
         t = (j.get("start") or 0) + i / j["fps"] if j.get("fps") else 0
         _, fs = det.detect(f)  # None, or one row per face: x, y, w, h, ten landmark values, score
         fs = [r for r in (fs if fs is not None else []) if float(r[14]) >= face_min]
@@ -137,12 +149,13 @@ def subject(j):
         cx, cy = (wt * xs).sum() / s / w, (wt * ys).sum() / s / h
         out.append({"t": round(t, 4), "x": round(float(cx + 0.5 / w), 4), "y": round(float(cy + 0.5 / h), 4),
                     "kind": "saliency", "score": round(float(m[mask > 0].mean() / 255), 4)})
-    return {"samples": out}
+    return {"samples": out, "cuts": [round((j.get("start") or 0) + t, 6) for t in cuts]}
 
 def track(j):
     import cv2
     w, h, fps, s = j["w"], j["h"], j["fps"], j["start"]
-    fr = list(frames(j["path"], s, j["duration"], fps, w, h, container_start=j.get("container_start"), seek=j.get("seek")))
+    cuts = []
+    fr = list(frames(j["path"], s, j["duration"], fps, w, h, container_start=j.get("container_start"), seek=j.get("seek"), cuts=cuts))
     if not fr: raise SystemExit("no frames decoded in the tracking range")
     i0 = min(len(fr) - 1, max(0, round((j["at"] - s) * fps)))
     bx, by, bw, bh = j["box"]
@@ -162,7 +175,7 @@ def track(j):
         x, y, bw2, bh2 = b
         out.append({"t": round(s + i / fps, 4), "x": round((x + bw2 / 2) / w, 4), "y": round((y + bh2 / 2) / h, 4),
                     "w": round(bw2 / w, 4), "h": round(bh2 / h, 4), "ok": ok})
-    return {"samples": out, "init_index": i0}
+    return {"samples": out, "init_index": i0, "cuts": [round(s + t, 6) for t in cuts]}
 
 def _rvm(path, w, h):  # Robust Video Matting: the four recurrent states carry over from frame to frame, in reading order
     import numpy as np, onnxruntime as ort

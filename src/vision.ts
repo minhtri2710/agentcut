@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { hashOf, withHashes } from "./file-hash.ts";
-import { inputSeek } from "./media.ts";
+import { inputSeek, TIE_BIAS } from "./media.ts";
 import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
 import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
@@ -187,7 +187,8 @@ const specOf = (kind: Kind): KindSpec => KINDS[kind];
 /** The files `d` leaves in the cache (cache.ts counts them as referenced). */
 export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
 export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
-export const readResult = (d: Derived): { samples: Sample[] } => JSON.parse(readFileSync(d.file, "utf8"));
+/** `cuts`: the source times of the shot changes in the analysed range (the first frame of each new shot); a still has none */
+export const readResult = (d: Derived): { samples: Sample[]; cuts?: number[] } => JSON.parse(readFileSync(d.file, "utf8"));
 
 /** The run dirs' folder, as named (helperRoot checks it before a run); a run dir is `vision-<pid>-<mkdtemp suffix>` (runPid: its pid, null for any other name). */
 export const helperRuns = () => join(userCache(), "helper-runs");
@@ -464,6 +465,47 @@ export function smoothPath(ts: number[], vs: (number | undefined)[], sigma: numb
     const den = sw * stt - st * st;
     return den > 1e-12 * sw * sw ? (sv * stt - st * stv) / den : sv / sw;
   });
+}
+
+// ---------------------------------------------------------------- shots
+// A framing path never crosses a shot change: the samples are split by the shot they picture, each shot is smoothed and thinned on its own, and the
+// keyframes jump on the first output frame of the new shot.
+/** Samples by shot. `of[i]`: the shot sample i pictures; `from[k]`: the clip-local time from which shot k is on screen; `at[i]`: the sample's clip-local
+ *  time held inside its shot's time on screen (where a keyframe for it goes). */
+export interface Shots { of: number[]; from: number[]; at: number[] }
+/** times and cuts in source seconds; fps: the samples' rate; in0/speed: the clip's; rate: the project's frame rate. */
+export function shotsOf(times: number[], cuts: number[], o: { fps: number; in0: number; speed: number; rate: number }): Shots {
+  // the renderer's first frame of each new shot (media.ts TIE_BIAS); shot changes on one output frame count as the last of them
+  const frame = (c: number) => Math.floor(((c - o.in0) / o.speed) * o.rate + 0.5 + TIE_BIAS);
+  const seen = cuts.filter((c, i) => i === cuts.length - 1 || frame(cuts[i + 1]) > frame(c));
+  // the helper's frame rate filter gives sample i the latest frame less than half a sample step after its time
+  const of = times.map((t) => seen.filter((c) => t + 0.5 / o.fps > c + 1e-6).length);
+  // the jump goes half a frame before the new shot's first frame, clear of rounding
+  const from = [-Infinity, ...seen.map((c) => (frame(c) - 0.5) / o.rate)];
+  const at = times.map((t, i) => Math.min((from[of[i] + 1] ?? Infinity) - 0.5 / o.rate, Math.max(from[of[i]], (t - o.in0) / o.speed)));
+  return { of, from, at };
+}
+/** smoothPath over each shot's samples on their own */
+export function smoothShots(ts: number[], vs: (number | undefined)[], of: number[], sigma: number): number[] {
+  const out: number[] = [];
+  for (const k of new Set(of)) {
+    const idx = ts.map((_, i) => i).filter((i) => of[i] === k);
+    smoothPath(idx.map((i) => ts[i]), idx.map((i) => vs[i]), sigma).forEach((v, j) => { out[idx[j]] = v; });
+  }
+  return out;
+}
+/** Keyframe points of the paths, each shot thinned on its own. `jump` marks the first point of a shot after another: it goes on the shot change and
+ *  the value before it holds until then. A shot with no sample keeps the framing before it (after it, when it opens the clip). */
+export function thinShots(shots: Shots, series: number[][], tol: number): { t: number; v: number[]; jump: boolean }[] {
+  const out: { t: number; v: number[]; jump: boolean }[] = [];
+  for (const k of [...new Set(shots.of)].sort((a, b) => a - b)) {
+    let idx = shots.of.map((_, i) => i).filter((i) => shots.of[i] === k);
+    idx = idx.filter((i, j) => !j || shots.at[i] > shots.at[idx[j - 1]] + 1e-6);
+    const ts = idx.map((i) => shots.at[i]), vs = series.map((s) => idx.map((i) => s[i])), jump = out.length > 0;
+    if (jump && ts[0] > shots.from[k] + 1e-6) { ts.unshift(shots.from[k]); for (const s of vs) s.unshift(s[0]); }
+    simplify(ts, vs, tol).forEach((i, j) => out.push({ t: ts[i], v: vs.map((s) => s[i]), jump: jump && j === 0 }));
+  }
+  return out;
 }
 
 /** Ramer-Douglas-Peucker on a 1-D or 2-D path; returns kept indices (first and last always kept). */

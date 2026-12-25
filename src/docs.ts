@@ -68,7 +68,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 
   vision: `
 ## AI vision (optional: needs uv; results cached in .agentcut/cache)
-{"op":"auto_reframe","id":"vid1","smooth":0.8}     16:9 shot in 9:16: smoothed keyframes.focus_x/focus_y follow face (YuNet, confidence score) else most salient region
+{"op":"auto_reframe","id":"vid1","smooth":0.8}     16:9 shot in 9:16: smoothed keyframes.focus_x/focus_y follow face (YuNet, confidence score) else most salient region; jumps at source shot changes, never pans across one
 {"op":"remove_background","id":"vid2","model":"u2net_human_seg"}   alpha matte (cached, deterministic); off=true removes it; rvm_mobilenetv3 (15 MB, weights GPL-3.0, in capabilities.matte_models) keeps a person's matte temporally steady in video
 {"op":"track_to","id":"txt1","target":"vid1","box":[400,600,200,200],"at":2}   overlay follows object in canvas-px box at timeline time 'at' (no box = follow subject); writes x/y keyframes + attach_to
 - Targets must have a static layout (no position/rotation/motion/speed ramp/hflip/vflip/stabilize); missing uv -> missing_dependency.
