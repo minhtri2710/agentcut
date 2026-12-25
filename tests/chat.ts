@@ -190,6 +190,10 @@ console.log("a provider refuses the request");
     ["a body with no message gives a short one", "pi", piSays('500: {"code":"1310","trace":['), "500: the provider gave no readable reason; run pi in a terminal to see it"],
     ["plain text is unchanged", "pi", piSays("fetch failed: {host} refused the connection"), "fetch failed: {host} refused the connection"],
     ["plain stderr is its last line, unchanged", "claude", { stderr: "warning\nnot signed in\n", code: 1 }, "not signed in"],
+    ["a JSON log line written earlier does not hide the error", "claude", { stderr: `${q({ level: "info", msg: "starting" })}\nError: not signed in\n`, code: 1 }, "Error: not signed in"],
+    ["  nor does one that has a message of its own", "claude", { stderr: `${q({ level: "warn", message: "old config key" })}\nError: not signed in\n`, code: 1 }, "Error: not signed in"],
+    ["  and a body printed over several lines after one is still read", "claude", { stderr: `${q({ level: "info", msg: "starting" })}\nError: 429 ${JSON.stringify({ error: { message: LIMIT } }, null, 2)}\n`, code: 1 }, `Error: 429 ${LIMIT}`],
+    ["a stack line after a body does not replace it", "claude", { stderr: `Error: 429 ${q({ error: { message: "limit" } })}\n    at foo (x.js:1:2)\n`, code: 1 }, "Error: 429 limit"],
   ];
   const e = await editor("proj-refused");
   try {

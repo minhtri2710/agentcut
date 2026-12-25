@@ -112,10 +112,14 @@ function errorText(raw: string, cli: string): string {
   return head ? `${head} ${text}` : text;
 }
 
-/** the error of a CLI that ended without reporting one: the last thing it wrote to stderr, from the line a JSON body starts on when it printed one */
+/** the error of a CLI that ended without reporting one: the last line it wrote to stderr, or, when its last entry (a line with the indented and
+ *  closing lines under it) holds a JSON body, that entry: an earlier log line never stands in for a later error */
 function lastWords(stderr: string): string {
-  const s = stderr.trim(), at = s.search(BODY);
-  return at < 0 ? s.slice(s.lastIndexOf("\n") + 1) : s.slice(s.lastIndexOf("\n", s.indexOf("{", at)) + 1);
+  const lines = stderr.trim().split("\n");
+  let i = lines.length - 1;
+  while (i > 0 && /^[\s}\]]/.test(lines[i]!)) i--;
+  const entry = lines.slice(i).join("\n");
+  return BODY.test(entry) ? entry : lines.at(-1)!;
 }
 
 const texts = (c: unknown) => (Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("") : String(c ?? "")).slice(0, 400);
