@@ -511,7 +511,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
 
   async function speechRuns(id: unknown, signal: AbortSignal) {
     if (typeof id !== "string") throw new EditError("speech-runs takes {asset: id}", "bad_request");
-    return (await fillerRuns(asset(id).abs, undefined, signal)).speech;
+    return (await fillerRuns(asset(id).abs, signal)).speech;
   }
 
   /** A review-mode run's batch (its MCP server's apply_ops, POST /api/chat/proposal with the run's token): checked as a dry run on the revision the agent read, shown

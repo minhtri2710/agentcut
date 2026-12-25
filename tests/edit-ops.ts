@@ -1382,8 +1382,8 @@ fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
     check("  the result lists what was removed, with timeline times before the cut, and the seconds removed",
       listed(r.removed) === JSON.stringify([["Um,", 0.85, 1.15], ["uh", 1.85, 2.05], ["erm.", 2.2, 2.45], ["Ờ", 4.25, 4.85], ["ỪM", 4.25, 4.85]]) && near(r.removed_seconds, 1.5, 0.01), r);
     const [k] = r.left_in, held = cut.find((c: any) => c.id === k?.id);
-    check("  a filler with no pause after it is left in and reported with the piece that holds it and its time after the cut",
-      r.left_in.length === 1 && k.text === "hmm" && k.id === r.segments[2] && near(k.start, held.start + 3.25 - 2.45, 0.01) && near(k.end, held.start + 3.55 - 2.45, 0.01), r.left_in);
+    check("  a filler with no pause after it is left in and reported with the piece that holds it and roughly where to listen, never a stretch to cut",
+      r.left_in.length === 1 && k.text === "hmm" && k.id === r.segments[2] && near(k.near, held.start + 3.4 - 2.45, 0.051) && Object.keys(k).sort().join() === "id,near,text", r.left_in);
     check("  the whole cut is one undo step", api.history(A).undo.length === undo0 + 1);
     await api.undo(A, 1, (await api.info(A)).revision);
     check("  and undo puts the clip back", JSON.stringify((await timeline(A)).tracks) === before);
@@ -1404,7 +1404,7 @@ fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
     const N = await project("fill-hum", [{ ...add, src: humSrc }]), steady = JSON.stringify((await timeline(N)).tracks);
     const rn = await run(N, { id: "talk" });
     check("remove_fillers cuts nothing from sound without a pause, and says the fillers cannot be separated",
-      JSON.stringify((await timeline(N)).tracks) === steady && rn.removed.length === 0 && rn.removed_seconds === 0 && rn.left_in.length === 6 && rn.left_in.every((w: any) => w.id === "talk") && /no pause/.test(rn.note), rn);
+      JSON.stringify((await timeline(N)).tracks) === steady && rn.removed.length === 0 && rn.removed_seconds === 0 && rn.left_in.length === 6 && rn.left_in.every((w: any) => w.id === "talk") && /no pause/.test(rn.note) && /approximate/.test(rn.note) && !/remove_range/.test(rn.note), rn);
 
     const quietSrc = join(m, "quiet.mov");
     ff("-i", talkSrc, "-c:v", "copy", "-af", "volume=-30dB", "-c:a", "pcm_s16le", quietSrc);
@@ -1412,8 +1412,9 @@ fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
     const rq = await run(Q, { id: "talk" });
     check("remove_fillers measures pauses against the file's own loudness: a quiet recording is cut at the same places", close(source(await all(Q)), [[0, 0.85], [1.15, 1.85], [2.45, 4.25], [4.85, 6]]) && rq.left_in.length === 1, { rq, cut: source(await all(Q)) });
     await api.undo(Q, 1, (await api.info(Q)).revision);
-    const forced = await run(Q, { id: "talk", noise_db: -35 });
-    check("remove_fillers noise_db sets the pause level itself", forced.removed.length === 0 && forced.segments.join() === "talk", forced);
+    // a level above the real pauses makes sound that only dips look like pauses, and a run a fragment of it: the level is not the caller's to set
+    const forced = await run(Q, { id: "talk", noise_db: -35 }).catch((e) => e);
+    check("remove_fillers takes no pause level: noise_db is refused", /noise_db/.test(forced.message ?? "") && (await all(Q)).length === 1, forced.removed ? forced : { code: forced.code, message: forced.message });
 
     const noisySrc = join(m, "noisy.mov");
     ff("-i", talkSrc, "-f", "lavfi", "-i", "aevalsrc='0.008*(2*random(0)-1)':s=48000:d=6", "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=first:normalize=0", "-c:v", "copy", "-c:a", "pcm_s16le", noisySrc);
@@ -1432,9 +1433,9 @@ fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
     check("remove_fillers refuses a clip that would have nothing left", refused.code === "bad_value" && /remove_clip/.test(refused.hint) && JSON.stringify((await timeline(G)).tracks) === full, { code: refused.code, message: refused.message });
 
     const n = asrRuns().length, codes: string[] = [];
-    for (const bad of [{ words: "um" }, { words: [] }, { words: [1] }, { words: ["..."] }, { words: ["you know"] }, { language: 5 }, { language: "" }, { noise_db: "-30" }, { noise_db: 0 }, { noise_db: -200 }, { noise_db: -81 }])
+    for (const bad of [{ words: "um" }, { words: [] }, { words: [1] }, { words: ["..."] }, { words: ["you know"] }, { language: 5 }, { language: "" }])
       codes.push(await run(E, { id: "talk", ...bad }).then(() => "ok", (e) => (e.hint ? e.code : `${e.code} without hint`)));
-    check("remove_fillers refuses bad words, language and noise_db arguments before any engine runs", codes.every((c) => c === "bad_value") && asrRuns().length === n, codes);
+    check("remove_fillers refuses bad words and language arguments before any engine runs", codes.every((c) => c === "bad_value") && asrRuns().length === n, codes);
     const picture = await project("fill-picture", [{ op: "add_clip", track: "main", src: join(m, "p.png"), id: "pic" }]);
     check("remove_fillers needs a video or audio clip", (await run(picture, { id: "pic" }).catch((e) => e.code)) === "bad_type");
 

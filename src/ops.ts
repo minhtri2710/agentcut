@@ -990,35 +990,36 @@ op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapC
     return { segments: ids, kept_seconds: +(kept / speed).toFixed(3), removed_seconds: +((cout - cin - kept) / speed).toFixed(3) };
   });
 
-op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/audio clip: its word transcript says which they are, and each is cut where its sound begins and ends, between two pauses; a video's detached audio is cut the same way. Two limits: speech engines often leave fillers out of a transcript, and those cannot be found; a filler run into the word before or after it is left in and listed in left_in.",
-  { id: "clip id", words: `words to cut instead of the default list (${DEFAULT_FILLERS.join(", ")})`, language: "transcript language, e.g. vi or en (auto)", noise_db: "level counted as a pause, -80 to -20 dB (default: follows the file's loudness)" }, (p, tl, a) => {
+op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/audio clip: its word transcript says which they are, and each is cut where its sound begins and ends, between two pauses; a video's detached audio is cut the same way. Two limits: speech engines often leave fillers out of a transcript, and those cannot be found; a filler run into the word before or after it is left in and listed in left_in, with only an approximate time to listen near (the speech engine's, not a place to cut).",
+  { id: "clip id", words: `words to cut instead of the default list (${DEFAULT_FILLERS.join(", ")})`, language: "transcript language, e.g. vi or en (auto)" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_fillers needs a video or audio clip", "bad_type");
-    const list = a.words ?? undefined, language = a.language ?? undefined, noiseDb = a.noise_db ?? undefined;
+    const list = a.words ?? undefined, language = a.language ?? undefined;
     if (list !== undefined && !(Array.isArray(list) && list.length && list.every((w) => typeof w === "string" && fillerKey(w) && !/\s/.test(w.trim()))))
       throw new EditError("words must be a list of single words", "bad_value", 'e.g. words=["um","like"]; leave it out for the default list');
     if (language !== undefined && (typeof language !== "string" || !language.trim())) throw new EditError("language must be a language code", "bad_value", "e.g. language=vi, or leave it out to detect it");
-    if (noiseDb !== undefined && !(typeof noiseDb === "number" && noiseDb >= -80 && noiseDb <= -20)) throw new EditError("noise_db must be a number from -80 to -20", "bad_value", "leave it out to follow the file's loudness; raise it (e.g. -28) for a noisy recording");
     resolve(tl);
     const la = cuttable(tl, c, "remove_fillers");
     const path = p.abs(tl.assets[c.asset].path);
     const res = AN.analysis(p, { kind: "transcribe", path, language });
-    const { speech } = AN.analysis(p, { kind: "filler_runs", path, noiseDb });
+    const { speech } = AN.analysis(p, { kind: "filler_runs", path });
     const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0), cout = cin + clipDur(c) * speed, cs = clipStart(c);
     const { keep, removed, left } = planFillerCuts(res.words, speech, cin, cout, list);
     if (removed.length && !keep.length) throw new EditError(`removing the filler words leaves nothing of '${c.id}'`, "bad_value", `remove_clip id=${c.id}`);
     const said = removed.map((w) => ({ text: w.text, start: round6(cs + (w.start - cin) / speed), end: round6(cs + (w.end - cin) / speed) })); // timeline seconds before the cut
     const ids = removed.length ? keepSegments(tl, tr, ci, c, la, keep) : [c.id];
     resolve(tl);
-    // a filler left in: the piece that holds it and its timeline seconds after the cut, which is what remove_range takes
-    const left_in = left.flatMap((w) => keep.flatMap(([s, e], j) => {
-      const from = Math.max(s, w.start), to = Math.min(e, w.end), at = clipStart(findClip(tl, ids[j])[2]);
-      return to > from ? [{ text: w.text, id: ids[j], start: round6(at + (from - s) / speed), end: round6(at + (to - s) / speed) }] : [];
-    }));
+    // a filler left in: the piece that holds it and, to the tenth of a second, where to listen after the cut. Only the engine's word times say that, too rough to cut at
+    const left_in = left.flatMap((w) => {
+      const held = keep.map(([s, e]) => Math.min(e, w.end) - Math.max(s, w.start)), k = held.indexOf(Math.max(...held)); // the piece that holds most of it
+      if (!(held[k]! > 0)) return [];
+      const [s, e] = keep[k]!, t = Math.min(e, Math.max(s, (w.start + w.end) / 2));
+      return [{ text: w.text, id: ids[k]!, near: +(clipStart(findClip(tl, ids[k]!)[2]) + (t - s) / speed).toFixed(1) }];
+    });
     const kept = removed.length ? keep.reduce((x, [s, e]) => x + e - s, 0) : cout - cin;
-    const note = removed.length ? undefined
-      : left.length ? `nothing was cut, so '${c.id}' is unchanged: no pause separates the filler words heard from the sound around them (listen, then remove_range)`
-      : `no filler word in the transcript of '${c.id}', so it is unchanged (speech engines often leave fillers out)`;
+    const approximate = "left_in times (near) are the speech engine's and approximate: listen there, do not cut at them";
+    const note = left.length ? `${removed.length ? "" : `nothing was cut, so '${c.id}' is unchanged: `}no pause separates the filler words in left_in from the sound around them; ${approximate}`
+      : removed.length ? undefined : `no filler word in the transcript of '${c.id}', so it is unchanged (speech engines often leave fillers out)`;
     return { segments: ids, removed: said, left_in, removed_seconds: +((cout - cin - kept) / speed).toFixed(3), ...(note && { note }) };
   });
 
