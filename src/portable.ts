@@ -108,6 +108,30 @@ async function sweepDead(parent: string) {
   }
 }
 
+/** A new folder is never written inside the project it is made from, except under its renders/. */
+export function outsideProject(p: Project, out: string, what: string) {
+  const rel = relative(p.root, out);
+  if (!outside(rel) && !(rel.split(sep)[0] === "renders" && rel !== "renders")) throw new EditError(`${out} is inside the project`, "bad_value", `write ${what} outside the project, or into a folder under its renders/`);
+}
+
+/** Make the folder `out` whole or not at all: `build` fills a hidden folder beside it, which is then renamed into place. A failure or a cancel removes the
+ *  hidden folder, the one a killed process left is removed by the next call into the same parent, and an existing `out` is never written into. */
+export async function staged<T>(out: string, build: (tmp: string) => Promise<T>): Promise<T> {
+  const parent = ensureParent(out);
+  await sweepDead(parent);
+  const tmp = join(parent, `.${basename(out)}.portable-${process.pid}-${randomBytes(6).toString("hex")}`);
+  let ok = false;
+  try {
+    const made = await build(tmp);
+    if (lexists(out)) throw new EditError(`${out} appeared while it was made`, "exists", "name a new folder");
+    renameSync(tmp, out);
+    ok = true;
+    return made;
+  } finally {
+    if (!ok) await removeTemp(tmp);
+  }
+}
+
 /** A portable copy of project `p` at the new folder `out` (outside the project, or under its renders/). includeUnused keeps assets no clip uses
  *  (the media pool); by default they are left out and listed. revision: the copy is refused (conflict) when the project is no longer at it. */
 export async function packageProject(p: Project, o: { out: string; revision?: number; includeUnused?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void }) {
@@ -161,12 +185,9 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
   tl.revision = 0;
   const body = JSON.stringify(tl, null, 2);
 
-  const parent = ensureParent(out);
-  await sweepDead(parent);
-  const tmp = join(parent, `.${basename(out)}.portable-${process.pid}-${randomBytes(6).toString("hex")}`);
   const total = copies.reduce((n, c) => n + c.bytes, 0) + 1;
-  let done = 0, ok = false;
-  try {
+  let done = 0;
+  await staged(out, async (tmp) => {
     const q = Project.create(tmp, { empty: true });
     const lim = makeLimiter(4);
     await Promise.all(copies.map((c) => lim(async () => {
@@ -182,13 +203,8 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
     const rewritten = layout.rewritten();
     if (rewritten) throw changed(rewritten);
     await writeFileWhenFree(join(q.root, "project.json"), body, q.root, o.signal);
-    if (lexists(out)) throw new EditError(`${out} appeared while the copy was made`, "exists", "name a new folder");
-    renameSync(tmp, out);
-    ok = true;
-    o.progress?.(total, total);
-  } finally {
-    if (!ok) await removeTemp(tmp);
-  }
+  });
+  o.progress?.(total, total);
   return {
     output: out, revision: tl0.revision, files: copies.length, bytes: total - 1, shared,
     copied: copies.map((c) => ({ role: c.role, to: c.to })), omitted, warnings,

@@ -862,6 +862,11 @@ export const moments = {
 /** Shorts from a long video (shorts.ts): suggest ranks candidate stretches of one source asset from what index_moments saved; it changes nothing. */
 export const shorts = {
   suggest: (project: string | undefined, o: SHORTS.SuggestOpts = {}) => SHORTS.suggestShorts(openProject(project), o),
+  make: async (project: string | undefined, o: SHORTS.MakeOpts) => {
+    const p = openProject(project);
+    await loadCanvas(); // captions are measured with the fonts
+    return { ok: true, project: p.root, ...(await SHORTS.makeShorts(p, { ...o, out: o.out && given(o.out) })) };
+  },
 };
 
 export const cache = {

@@ -136,6 +136,12 @@ check("markdown report", String((await call("feedback_summary", { markdown: true
     { ix: ix.json, fm: fm.json });
   const sg = await call("suggest_shorts", { project: IP, asset: "no-such" }), unknown = await call("suggest_shorts", { project: IP, min: 3 });
   check("suggest_shorts refuses an unknown asset and an unknown argument", sg.json.error?.code === "not_found" && /unrecognized/i.test(JSON.stringify(unknown.json)), { sg: sg.json, unknown: unknown.json });
+  const source = readFileSync(join(IP, "project.json"), "utf8");
+  const sh = await call("make_shorts", { project: IP, asset: "a", picks: [{ start: 0, end: 1, title: "Một" }], output: join(tmp, "mcp-shorts"), wait_seconds: 60 });
+  check("make_shorts makes a project as a job and leaves the source as it was", sh.json.status === "done" && sh.json.result.shorts.length === 1 && existsSync(join(tmp, "mcp-shorts", "Một", "project.json"))
+    && readFileSync(join(IP, "project.json"), "utf8") === source, sh.json);
+  const taken = await call("make_shorts", { project: IP, asset: "a", picks: [{ start: 0, end: 1, title: "Một" }], output: join(tmp, "mcp-shorts"), wait_seconds: 60 });
+  check("make_shorts into a taken name is a failed job naming why", taken.json.ok === false && taken.json.error?.code === "exists", taken.json);
 }
 const gone = await call("render_status", { job_id: "nope", wait_seconds: 0 });
 check("render_status of an unknown job: not_found with a hint to re-run prepare/render", !gone.json.ok && gone.json.error.code === "not_found" && /prepare|render/.test(gone.json.error.hint ?? ""), gone.json);
@@ -490,6 +496,8 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const lpi = await callL("package_project", { output: join(LP, "renders", "pkg"), revision: lrev });
   check("locked MCP package_project refuses a folder outside the project and writes one under its renders/", lpo.json.error?.code === "forbidden" && !existsSync(join(tmp, "locked-pkg"))
     && lpi.json.ok && existsSync(join(LP, "renders", "pkg", "project.json")), { lpo: lpo.json, lpi: lpi.json });
+  const lsh = await callL("make_shorts", { picks: [{ start: 0, end: 1 }], output: join(tmp, "locked-shorts") });
+  check("locked MCP make_shorts refuses a folder outside the project", lsh.json.error?.code === "forbidden" && !existsSync(join(tmp, "locked-shorts")), lsh.json);
   { // every tool that takes a file or folder to write (output / out) refuses one outside the project, before it writes anything; a text that would move gives suggest_layout a picture to write
     await callL("apply_ops", { revision: lrev, ops: [{ op: "add_clip", track: "main", type: "color", color: "#334455", duration: 2 }, { op: "add_clip", track: "text", text: "TOP", at: 0, duration: 2, position: "top" }] });
     const OUTSIDE = join(tmp, "locked-writes"), rev = (await callL("project_info", {})).json.revision;
@@ -499,7 +507,7 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const tried = await Promise.all(writers.map(async ({ t, k }) => ({ name: t.name, r: await callL(t.name, { ...Object.fromEntries((t.inputSchema.required ?? []).map((f: string) => [f, fill(t.inputSchema.properties[f])])), ...extra[t.name], [k]: join(OUTSIDE, t.name) }) })));
     const inside = await callL("suggest_layout", { ...extra.suggest_layout, out: join(LP, "previews", "layout-in") });
     check("locked MCP: every tool with an output path (render, tts, exports, package, suggest_layout previews) refuses one outside the project and writes nothing there; suggest_layout still writes inside",
-      ["render", "tts", "export_timeline", "export_captions", "package_project", "suggest_layout"].every((n) => tried.some((x) => x.name === n)) && tried.every((x) => x.r.json?.error?.code === "forbidden") && !existsSync(OUTSIDE)
+      ["render", "tts", "export_timeline", "export_captions", "package_project", "make_shorts", "suggest_layout"].every((n) => tried.some((x) => x.name === n)) && tried.every((x) => x.r.json?.error?.code === "forbidden") && !existsSync(OUTSIDE)
       && inside.json.ok === true && inside.json.previews?.length === 1 && existsSync(inside.json.previews[0].image), { tried: tried.map((x) => [x.name, x.r.json?.error?.code ?? x.r.json?.ok]), outside: existsSync(OUTSIDE), inside: inside.json });
   }
   if (process.platform !== "win32") { // the path the lock checks is the path read or written: a link inside the project that leads out, then "..", or a dangling link
@@ -1003,6 +1011,11 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       const namer = new Client({ name: "chat-agent", version: "1" });
       await namer.connect(new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env as Record<string, string>, ...unscoped, AGENTCUT_TTS_URL: "http://127.0.0.1:" + (srv.address() as any).port + "/v1" } }));
       const named = callOn(namer), r1 = await rev();
+      const limited = new Client({ name: "chat-agent", version: "1" });
+      await limited.connect(new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env as Record<string, string>, ...server.env } }));
+      const shortsAt = join(SP, "renders", "shorts"), making = await callOn(limited)("make_shorts", { picks: [{ start: 0, end: 1 }], output: shortsAt });
+      check("make_shorts is refused while the chat's edits are limited", making.json.error?.code === "forbidden" && /limited/.test(making.json.error.message) && !existsSync(shortsAt), making.json);
+      await limited.close();
       const recolor = { op: "update_clip", id: "s1", set: { color: "#00ff00" } };
       const other = await named("apply_ops", { revision: r1, ops: [recolor], only: ["s2"] });
       const speaking = await named("apply_ops", { revision: r1, ops: [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy", at: 5 }, recolor], only: [] });
@@ -1024,6 +1037,8 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     const r1 = disk().revision, prop = await callOn(reviewer)("apply_ops", { revision: r1, ops: [{ op: "remove_clip", id: "box" }] });
     check("  in review mode the limits hold too: a proposal that touches a protected clip is out_of_scope and never shown", prop.json.error?.code === "out_of_scope" && (await chat()).proposal === null && disk().revision === r1, prop.json);
     const named = callOn(reviewer), recolor = [{ op: "update_clip", id: "s1", set: { color: "#0000ff" } }], title = [{ op: "add_clip", track: "text", text: "ONE", at: 0, duration: 1 }];
+    const shortsAt = join(SP, "renders", "shorts"), making = await named("make_shorts", { picks: [{ start: 0, end: 1 }], output: shortsAt });
+    check("  make_shorts is refused in review mode: the person starts a write", making.json.error?.code === "forbidden" && /review/.test(making.json.error.message) && !existsSync(shortsAt), making.json);
     const single = await named("apply_ops", { revision: r1, ops: recolor, only: ["s2"] });
     const alts = await named("propose_alternatives", { revision: r1, only: ["s2"], alternatives: [{ label: "title", ops: title }, { label: "blue", ops: recolor }] });
     check("  a review proposal and each alternative keep to only: refused before the person sees it, naming the alternative",

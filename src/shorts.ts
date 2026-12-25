@@ -1,11 +1,21 @@
 // Which stretches of a long recording could stand alone as shorts. rankStretches works on saved measures only (the transcript words and the moment
 // catalog), so it needs no ffmpeg; suggestShorts reads them for one source asset. A cut is placed in measured quiet, never on a word's time alone:
 // engines misplace words (see fillers.ts). Word times only say which pause belongs to which sentence break.
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
-import { clamp01, pictureFaults, readCatalog, readWords, sampleQuality, type Samples } from "./catalog.ts";
-import { EditError } from "./model.ts";
-import type { Project } from "./project.ts";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve as presolve } from "node:path";
+import { currentWords, supply } from "./analyze.ts";
+import { catalogFile, clamp01, pictureFaults, readCatalog, readWords, sampleQuality, transcriptFile, type Samples } from "./catalog.ts";
+import { withHashes } from "./file-hash.ts";
+import { safeName } from "./ingest.ts";
+import { allClips, type Dict, EditError, parseTime } from "./model.ts";
+import { applyOps } from "./ops.ts";
+import { outsideProject, staged } from "./portable.ts";
+import { missingFor } from "./prepare.ts";
+import { CAPTION_DEFAULT, CAPTION_PRESETS } from "./presets.ts";
+import { Project } from "./project.ts";
+import { copyFile, ensureDir, ensureRoot, lexists, writeFileWhenFree } from "./safe-write.ts";
+import { presetSize } from "./schema.ts";
+import { compute, FACE_MODEL, modelCached, visionEngine } from "./vision.ts";
 import { ENV } from "./sound.ts";
 
 /** longest: a short is far under this, and it bounds how many stretches are weighed */
@@ -182,22 +192,28 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
 
 export interface SuggestOpts { asset?: string; min?: number; max?: number; limit?: number }
 
-/** suggest_shorts: ranked candidates of one video asset of the project, from its saved catalog and words. Nothing is analysed or changed here. */
-export function suggestShorts(p: Project, o: SuggestOpts = {}) {
-  const min = o.min ?? SUGGEST.min, max = o.max ?? SUGGEST.max, limit = o.limit ?? SUGGEST.limit;
-  if (!(Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min && max <= SUGGEST.longest)) throw new EditError(`lengths must be seconds with 0 < min <= max <= ${SUGGEST.longest}, got min ${min}, max ${max}`, "bad_value", `e.g. min ${SUGGEST.min}, max ${SUGGEST.max}`);
-  if (!(Number.isInteger(limit) && limit >= 1 && limit <= SUGGEST.maxLimit)) throw new EditError(`limit must be a whole number 1..${SUGGEST.maxLimit}`, "bad_value");
+/** The video asset the shorts come from, with its file. */
+function videoAsset(p: Project, asset: string | undefined) {
   const tl = p.load(), videos = Object.keys(tl.assets).filter((id) => tl.assets[id].kind === "video");
-  if (o.asset === undefined && videos.length !== 1) {
+  if (asset === undefined && videos.length !== 1) {
     throw new EditError(videos.length ? `the project has ${videos.length} video assets: name one` : "the project has no video asset", videos.length ? "ambiguous_asset" : "not_found",
       videos.length ? `asset: one of ${videos.join(", ")}` : "import the long video first (import_files)");
   }
-  const id = o.asset ?? videos[0];
+  const id = asset ?? videos[0];
   if (!Object.hasOwn(tl.assets, id)) throw new EditError(`asset '${id}' not found`, "not_found", `video assets: ${videos.join(", ") || "none"}`);
   const a = tl.assets[id];
   if (a.kind !== "video") throw new EditError(`asset '${id}' is ${a.kind}, not video`, "bad_type", `video assets: ${videos.join(", ") || "none"}`);
   const abs = p.abs(a.path);
   if (!existsSync(abs)) throw new EditError(`the file of asset '${id}' is missing: ${abs}`, "missing_media", "relink_asset to where it is now");
+  return { tl, id, a, abs };
+}
+
+/** suggest_shorts: ranked candidates of one video asset of the project, from its saved catalog and words. Nothing is analysed or changed here. */
+export function suggestShorts(p: Project, o: SuggestOpts = {}) {
+  const min = o.min ?? SUGGEST.min, max = o.max ?? SUGGEST.max, limit = o.limit ?? SUGGEST.limit;
+  if (!(Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min && max <= SUGGEST.longest)) throw new EditError(`lengths must be seconds with 0 < min <= max <= ${SUGGEST.longest}, got min ${min}, max ${max}`, "bad_value", `e.g. min ${SUGGEST.min}, max ${SUGGEST.max}`);
+  if (!(Number.isInteger(limit) && limit >= 1 && limit <= SUGGEST.maxLimit)) throw new EditError(`limit must be a whole number 1..${SUGGEST.maxLimit}`, "bad_value");
+  const { tl, id, a, abs } = videoAsset(p, o.asset);
   const ownPicks = "choose stretches yourself: find_moments to look, then make_shorts with your picks";
   if (a.has_audio !== true) throw new EditError(`asset '${id}' has no sound, so no spoken words to suggest from`, "no_speech", ownPicks);
   const cat = readCatalog(p.root, abs), saved = readWords(p.root, abs), index = `run index_moments words=true assets=["${id}"] (CLI: moments index --words --ids ${id}), then ask again`;
@@ -210,4 +226,174 @@ export function suggestShorts(p: Project, o: SuggestOpts = {}) {
     candidates: r.candidates.map((c) => ({ ...c, labels: labels.filter((m) => m.end > c.start && m.start < c.end) })), warnings: r.warnings,
     ranking: "heuristic over measures only (speech rate and level, an opening question or digit, picture quality; dead air, unmeasured cuts and picture faults lower it); it does not judge meaning, so read the text. Source seconds of the file: timeline edits are not applied",
     next: "make_shorts with the picks you choose as [{start, end, title}] (these candidates or your own stretches)" };
+}
+
+// ---------------------------------------------------------------- make: one project per pick
+
+/** maxPicks: as many as suggest can list. length: no shorter than this. window: how far an end is moved to reach a pause. name: folder name bytes. */
+export const MAKE = { preset: "shorts", maxPicks: SUGGEST.maxLimit, length: 0.1, window: 1, name: 100 };
+const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+
+/** A title as a folder name every system accepts, "" when nothing of it is left. */
+function folderName(title: string) {
+  let n = "";
+  for (const ch of safeName(title)) { if (Buffer.byteLength(n + ch) > MAKE.name) break; n += ch; }
+  n = n.replace(/[. ]+$/, "");
+  return DEVICE.test(n) ? `_${n}` : n;
+}
+const nameKey = (n: string) => n.normalize("NFC").toLowerCase();
+
+export interface Pick { start: number | string; end: number | string; title?: string }
+export interface MakeOpts { asset?: string; picks: Pick[]; out: string; preset?: string; captions?: string; signal?: AbortSignal; progress?: (done: number, total: number) => void }
+interface Span { start: number; end: number }
+interface Planned { title: string; name: string; asked: Span }
+
+function plan(picks: unknown, duration: number): Planned[] {
+  if (!Array.isArray(picks) || !picks.length || picks.length > MAKE.maxPicks) throw new EditError(`picks must be a list of 1..${MAKE.maxPicks} stretches`, "bad_value", 'picks: [{"start": 12.5, "end": 47, "title": "..."}] in seconds of the source video');
+  const taken = new Set<string>();
+  return picks.map((pick: any, i) => {
+    const at = `picks[${i}]`;
+    if (!pick || typeof pick !== "object" || Array.isArray(pick)) throw new EditError(`${at} must be {start, end, title?}`, "bad_value");
+    const unknown = Object.keys(pick).filter((k) => !["start", "end", "title"].includes(k));
+    if (unknown.length) throw new EditError(`${at} has unknown field ${unknown.join(", ")}`, "bad_value", "a pick is {start, end, title?}");
+    const start = parseTime(pick.start, `${at}.start`), end = parseTime(pick.end, `${at}.end`);
+    if (!(start >= 0 && end - start >= MAKE.length - 1e-9 && end <= duration + 1e-3)) throw new EditError(`${at}: ${start}-${end} s is not a stretch of the source (0-${r3(duration)} s, at least ${MAKE.length} s long)`, "bad_value");
+    if (pick.title !== undefined && (typeof pick.title !== "string" || !pick.title.trim())) throw new EditError(`${at}.title must be text`, "bad_value", "leave title out to have the folder named by number");
+    const title = pick.title?.trim() ?? `short ${i + 1}`, base = folderName(title) || `short ${i + 1}`;
+    let name = base;
+    for (let n = 2; taken.has(nameKey(name)); n++) name = `${base} ${n}`;
+    taken.add(nameKey(name));
+    return { title, name, asked: { start, end: Math.min(end, duration) } };
+  });
+}
+
+/** The asked stretch with each end that would cut into sound moved into the nearest measured pause within MAKE.window (startCut/endCut, the cuts
+ *  suggest_shorts makes). An end already in a pause, or at the edge of the file, stays. What could not be checked or moved is a warning.
+ *  pauses: a string says why nothing could be checked; null, that there is no sound to cut into. */
+function settle(asked: Span, pauses: Pauses | string | null, duration: number): { used: Span; warnings: string[] } {
+  if (pauses === null) return { used: asked, warnings: [] };
+  if (typeof pauses === "string") return { used: asked, warnings: [pauses] };
+  const warnings: string[] = [];
+  const move = (which: "start" | "end") => {
+    const t = asked[which], cutOf = which === "start" ? startCut : endCut;
+    if (which === "start" ? t <= 1e-3 : t >= duration - 1e-3) return t;
+    if (pauses.runs.some((r) => { const [lo, hi] = inside(r, duration); return t >= lo - 1e-3 && t <= hi + 1e-3; })) return t;
+    let best: number | null = null;
+    for (const r of pauses.runs) { const c = cutOf(r, duration); if (Math.abs(c - t) <= MAKE.window && (best === null || Math.abs(c - t) < Math.abs(best - t))) best = c; }
+    if (best === null) warnings.push(`${which} is not in a measured pause and none is within ${MAKE.window} s: it may clip a word`);
+    return best ?? t;
+  };
+  const used = { start: move("start"), end: move("end") };
+  if (used.end - used.start < MAKE.length) return { used: asked, warnings: ["the pauses near its ends would leave nothing of it: the times are as asked and may clip a word"] };
+  return { used, warnings };
+}
+
+type Framing = { mode: "source" | "follow" | "blur"; why: string; subject?: string };
+type Captions = { preset: string; words: number } | { off: string };
+export interface Short { title: string; folder: string; asked: Span; used: Span; duration: number; framing: Framing; captions: Captions; warnings: string[] }
+
+/** make_shorts: one new project per pick in the folder `out`, each playing that stretch of the source file where it is. Each is built whole or not at
+ *  all (portable.ts staged); the source project is only read, nothing is transcribed and nothing is rendered. */
+export async function makeShorts(p: Project, o: MakeOpts) {
+  o.signal?.throwIfAborted();
+  const { tl, id, a, abs } = videoAsset(p, o.asset);
+  const length = Number(a.video_duration ?? a.duration);
+  const planned = plan(o.picks, length);
+  const preset = o.preset ?? MAKE.preset, [width, height] = presetSize(preset);
+  const captions = o.captions ?? CAPTION_DEFAULT;
+  if (captions !== "off" && !Object.hasOwn(CAPTION_PRESETS, captions)) throw new EditError(`unknown caption preset '${captions}'`, "bad_value", `captions: ${Object.keys(CAPTION_PRESETS).join(", ")}, or off`);
+  if (typeof o.out !== "string" || !o.out.trim()) throw new EditError("make_shorts needs the folder to write the shorts into", "bad_value", "e.g. /path/to/shorts");
+  const out = presolve(o.out);
+  outsideProject(p, out, "the shorts");
+  const there = lexists(out) ? statSync(out, { throwIfNoEntry: false }) : undefined;
+  if (lexists(out) && !there?.isDirectory()) throw new EditError(`${out} is not a folder`, "bad_value", "name a folder for the shorts");
+  const existing = new Set(there ? readdirSync(out).map(nameKey) : []), clash = planned.filter((x) => existing.has(nameKey(x.name))).map((x) => x.name);
+  if (clash.length) throw new EditError(`${out} already has ${clash.join(", ")}`, "exists", "retitle those picks, or name another folder: nothing is ever overwritten");
+  ensureRoot(out); // the last check: makes the folder, or says it cannot be written
+
+  const cat = readCatalog(p.root, abs), words = currentWords(p.root, abs);
+  const measured = () => { const m = pausesOf(cat!.audio!.env, cat!.duration); return m.level === null ? "no pause is measurable in this sound: the ends were not moved and may clip a word" : m; };
+  const pauses = a.has_audio !== true ? null
+    : cat?.audio ? measured()
+    : `the ends were not checked against sound: the source is not indexed (index_moments assets=["${id}"], then make the short again, or listen to them)`;
+  const noWords = captions === "off" ? "captions off" : a.has_audio !== true ? "the source has no sound"
+    : words ? null : `no saved words to caption from${readWords(p.root, abs) ? " that the current transcription engine made" : ""}: run index_moments words=true, then make the short again, or add_captions in it`;
+  const rate = Number(a.fps), fps = rate > 0 ? Math.min(rate, 60) : 30;
+  const follow = !visionEngine().available ? "uv, which runs the subject detection, is not installed"
+    : !modelCached(FACE_MODEL.name) ? "the face model is not downloaded (prepare with allow_download=true gets it)" : null;
+
+  const build = async (x: Planned, folder: string, midway: () => void) => {
+    const { used, warnings } = settle(x.asked, pauses, cat?.duration ?? length);
+    let framing: Framing = { mode: "source", why: "the source already has the target shape" }, captioned: Captions = { off: noWords ?? "" };
+    await staged(folder, async (tmp) => {
+      const q = Project.create(tmp, { width, height, fps, name: x.title });
+      q.signal = o.signal;
+      midway();
+      o.signal?.throwIfAborted();
+      // what the source already measured and heard of this file: the short never measures or transcribes it again
+      for (const [from, to, has] of [[catalogFile(p.root, abs), catalogFile(q.root, abs), !!cat], [transcriptFile(p.root, abs), transcriptFile(q.root, abs), !!words]] as const) {
+        if (!has) continue;
+        ensureDir(q.root, dirname(to));
+        copyFile(from, to, q.root);
+      }
+      let next = q.load();
+      const apply = async (ops: Dict[]) => { let results: Dict[]; [next, results] = await applyOps(q, next, ops); return results; };
+      await apply([{ op: "import_media", path: abs, id }]);
+      if (a.moments) next.assets[id].moments = a.moments;
+      const same = Math.abs(a.width! / a.height! - width / height) < 0.01;
+      await apply([{ op: "add_clip", track: "main", asset: id, in: used.start, duration: r3(used.end - used.start), ...(same ? {} : { fit: follow ? "blur" : "cover" }) }]);
+      const clip = [...allClips(next.tracks)].find((c) => c.type === "video")!.id;
+      if (!same && follow) framing = { mode: "blur", why: follow };
+      else if (!same) {
+        const plain = next;
+        try {
+          await apply([{ op: "auto_reframe", id: clip }]);
+          const { jobs } = await withHashes(() => missingFor(q, next), o.signal);
+          for (const d of jobs) await compute(d, undefined, o.signal, false, undefined, true); // nothing is fetched: packages uv does not have make this fit blur
+          const [result] = await apply([{ op: "auto_reframe", id: clip }]);
+          framing = { mode: "follow", why: "the vision engine and face model are here", subject: result.subject };
+          warnings.push(...(result.warnings ?? []));
+        } catch (e) {
+          if (!(e instanceof EditError) || o.signal?.aborted) throw e;
+          framing = { mode: "blur", why: `the subject could not be followed: ${e.message}` };
+          next = plain;
+          await apply([{ op: "update_clip", id: clip, set: { fit: "blur" } }]);
+        }
+      }
+      if (!noWords) {
+        supply(q, { kind: "transcribe", path: q.abs(next.assets[id].path), language: undefined, range: undefined }, words!);
+        try {
+          await apply([{ op: "add_captions", transcribe: id, preset: captions }]);
+          const made = [...allClips(next.tracks)].find((c) => c.type === "captions")!;
+          captioned = { preset: captions, words: made.words.length };
+        } catch (e) {
+          if (!(e instanceof EditError) || e.code !== "no_words") throw e;
+          captioned = { off: "no saved word falls in this stretch" };
+        }
+      }
+      q.requireValid(next);
+      o.signal?.throwIfAborted();
+      await writeFileWhenFree(join(q.root, "project.json"), JSON.stringify(next, null, 2), q.root, o.signal);
+    });
+    return { title: x.title, folder, asked: x.asked, used, duration: r3(used.end - used.start), framing, captions: captioned, warnings } satisfies Short;
+  };
+
+  const shorts: Short[] = [], failed: { title: string; asked: Span; error: Dict }[] = [], n = planned.length;
+  for (let i = 0; i < n; i++) {
+    const x = planned[i];
+    try {
+      o.signal?.throwIfAborted();
+      shorts.push(await build(x, join(out, x.name), () => o.progress?.(i + 0.5, n)));
+    } catch (e: any) {
+      if (o.signal?.aborted) {
+        const unfinished = planned.slice(i).map((v) => v.title);
+        throw new EditError(`cancelled: ${shorts.length} of ${n} shorts are finished and kept, ${unfinished.length} were not made`, "aborted", `the finished ones are in ${out}`, undefined, { shorts, failed, unfinished });
+      }
+      failed.push({ title: x.title, asked: x.asked, error: e instanceof EditError ? e.toJSON() : { code: "internal", message: String(e?.message ?? e) } });
+    }
+    o.progress?.(i + 1, n);
+  }
+  if (!shorts.length) throw new EditError(`none of the ${n} shorts could be made: ${failed[0].error.message}`, String(failed[0].error.code), failed[0].error.hint as string | undefined, undefined, { failed });
+  return { asset: id, file: basename(a.path), revision: tl.revision, output: out, preset, shorts, failed,
+    next: "open each folder as a project (contact_sheet to look, render draft=true to hear it); each is edited on its own and the source project is unchanged" };
 }

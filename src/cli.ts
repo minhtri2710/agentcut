@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "gui
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "only", "min", "max"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "only", "min", "max", "picks", "captions"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -57,6 +57,8 @@ Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the proj
              (searches labels from annotate_moment, transcript words, file names and the measured tags; there is no visual concept model)
 Shorts:      shorts suggest [--asset ID] [--min 15] [--max 60] [--limit 10]  (ranked stretches of one source video that could stand alone, from
              moments index --words; heuristic; changes nothing)
+             shorts make --picks '[{"start":12.5,"end":47,"title":"..."}]' -o DIR [--asset ID] [--preset shorts] [--captions PRESET|off]  (each pick as its own
+             new project folder in DIR; renders nothing, the source project is unchanged)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema · ops · capabilities · mcp (start the MCP server on stdio)
@@ -340,7 +342,12 @@ export async function main(argv = process.argv.slice(2)) {
       case "shorts": {
         const sub = pos.shift();
         if (sub === "suggest" && !pos.length) res = api.shorts.suggest(P, { asset: f.asset, min: num(f.min, "--min"), max: num(f.max, "--max"), limit: num(f.limit, "--limit") });
-        else return emit({ ok: false, error: { code: "usage", message: `unknown shorts command '${[sub ?? "", ...pos].join(" ").trim()}'`, hint: "shorts suggest [--asset ID] [--min S] [--max S] [--limit N]" } }, 2);
+        else if (sub === "make" && !pos.length) {
+          const form = "shorts make --picks JSON -o DIR";
+          let picks: any;
+          try { picks = JSON.parse(need(f.picks, "JSON", form, { file: true })); } catch (e) { if (e instanceof EditError) throw e; throw new EditError("--picks is a JSON list of {start, end, title?}", "bad_json"); }
+          res = await api.shorts.make(P, { asset: f.asset, picks, out: need(f.output, "DIR", form, { file: true }), preset: f.preset, captions: f.captions, signal, progress });
+        } else return emit({ ok: false, error: { code: "usage", message: `unknown shorts command '${[sub ?? "", ...pos].join(" ").trim()}'`, hint: "shorts suggest [--asset ID] [--min S] [--max S] [--limit N] | shorts make --picks JSON -o DIR" } }, 2);
         break;
       }
       case "prepare": {
