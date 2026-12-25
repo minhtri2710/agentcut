@@ -327,19 +327,17 @@ try {
     const go = async (r: { id: string }) => { await page("Fetch.continueRequest", { requestId: r.id }).catch(() => {}); };
     const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:${zoomPps}}})()`);
     const X = (s: number) => rb.x + s * rb.pps, total = parseFloat(await js(`$("dur").textContent`)), fps = load().settings.fps;
-    // the pointer keeps moving, every 25 ms (under the 32 ms pause the page once waited for), until stopped: a drag that is never still
-    let moving = false, mover: Promise<void> = Promise.resolve(), sent = 0;
-    const drag = (from: number, to: number) => {
-      moving = true; sent = 0;
-      mover = (async () => {
-        for (let i = 1; moving; i++, sent = i) {
-          const s = i <= 20 ? from + ((to - from) * i) / 20 : to + (i % 2 ? 1 / rb.pps : 0);
-          await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: X(s), y: rb.y, button: "left" });
-          await sleep(25);
-        }
-      })();
-    };
-    const stop = async () => { moving = false; await mover; };
+    // the pointer keeps moving, every 25 ms (under the 32 ms pause the page once waited for), until stopped: a drag that is never still. The page's own
+    // timer makes the moves: sent from this process, a stall here of STILL_MS was a rest, which rightly asks for the exact picture mid-drag. A stall of
+    // the page delays the next move along with the viewer's STILL_MS timer, and the move, due first, runs first. Press and release are real input.
+    const drag = (from: number, to: number) => js(`(function () { var ruler = $("ruler"), i = 0; window.__sent = 0;
+      window.__drag = setInterval(function () {
+        i++; var s = i <= 20 ? ${from} + ${to - from} * i / 20 : ${to} + (i % 2 ? ${1 / rb.pps} : 0);
+        ruler.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: ${rb.x} + s * ${rb.pps}, clientY: ${rb.y} }));
+        window.__sent = i;
+      }, 25); })()`);
+    const sent = () => js("window.__sent") as Promise<number>;
+    const stop = () => js("clearInterval(window.__drag)");
     const press = (s: number, type: "mousePressed" | "mouseReleased") => page("Input.dispatchMouseEvent", { type, x: X(s), y: rb.y, button: "left", clickCount: 1 });
     const shownWidth = () => js(`$("frame").naturalWidth`) as Promise<number>;
     ws!.addEventListener("message", listen);
@@ -349,13 +347,13 @@ try {
       await js(`window.__mv = []; document.addEventListener("mousemove", window.__mvf = function () { window.__mv.push(performance.now()); }, true); true`);
       const restGap = () => js(`window.__mv.slice(1).reduce(function (m, x, i) { return Math.max(m, x - window.__mv[i]); }, 0)`) as Promise<number>;
       await press(0.5, "mousePressed");
-      drag(0.5, 1.5);
+      await drag(0.5, 1.5);
       const first = await until(() => held.some(light), 8000, 20);
       await sleep(600); // the drag goes on; the held request is still unanswered
-      await until(() => sent > 22, 8000, 20); // and has reached its end (a loaded machine sends the moves late)
+      await until(async () => (await sent()) > 22, 8000, 20); // and has reached its end (a loaded machine sends the moves late)
       const asked = held.slice();
       check("a drag asks for a light picture while the pointer moves, and only one while that one is unanswered (not one per move)",
-        first && asked.length === 1 && light(asked[0]), { asked, restGapMs: Math.round(await restGap()), sent });
+        first && asked.length === 1 && light(asked[0]), { asked, restGapMs: Math.round(await restGap()), sent: await sent() });
       if (asked[0]) await go(asked[0]);
       const next = await until(() => held.length > 1, 8000, 20);
       const lightShown = await untilPage("light picture", `$("frame").naturalWidth > 0 && $("frame").naturalWidth < ${1080 * full}`);
@@ -380,7 +378,7 @@ try {
       // a new revision while a light request is on its way: the release asks for the new revision's full picture; a reply of the old one never replaces it
       held.length = 0;
       await press(2.5, "mousePressed");
-      drag(2.5, 1);
+      await drag(2.5, 1);
       await until(() => held.some(light), 8000, 20);
       const rev0 = load().revision;
       await applyLatest(dir, [{ op: "add_marker", t: 4.5, label: "scrub" }]);
@@ -400,7 +398,7 @@ try {
       // a drag past the end: the release asks for the last frame, which the server answers
       held.length = 0;
       await press(total - 1, "mousePressed");
-      drag(total - 1, total + 1);
+      await drag(total - 1, total + 1);
       await until(() => held.some(light), 8000, 20);
       await stop();
       await js(`$("vstat").textContent = ""`);
@@ -412,7 +410,7 @@ try {
       check("a drag past the end asks for the last frame, and it is shown", !!end && Math.abs(end.t - (total - 1 / fps)) < 1e-3
         && await untilPage("end picture", `$("vstat").textContent.indexOf("ms/frame") > 0 && $("frame").naturalWidth === ${1080 * full}`), { end, vstat: await js(`$("vstat").textContent`) });
     } finally {
-      moving = false; await mover;
+      await stop().catch(() => {});
       await page("Fetch.disable").catch(() => {});
       for (const r of held) await go(r);
       ws!.removeEventListener("message", listen);
