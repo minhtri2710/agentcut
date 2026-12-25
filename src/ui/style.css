@@ -139,6 +139,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #cform2{display:flex;flex-direction:column;gap:8px}
 #climits{font-size:12px;display:flex;flex-direction:column;gap:6px}#climits summary{cursor:pointer}.cprot{flex-wrap:wrap;gap:4px}#ctracks{border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:4px 12px}
 #cpointed{display:flex;flex-direction:column;gap:4px;font-size:12px}.cframe img{display:block;max-width:100%;max-height:120px;margin-top:6px;border-radius:6px}.cscope{font-size:11px;opacity:.85;margin-top:4px}
+#csel{font-size:12px;min-width:0}.cuser .csel{font-size:11px;opacity:.85;margin-top:4px}.csel,#csel,.conly{overflow-wrap:anywhere}
 #cprop{border:1px solid var(--color-border-warning,var(--accent));border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--raised);max-height:55%;flex-shrink:0}
 #cprop .cpropbody{display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0;flex:1 1 auto}
 #cprop .cpropgo{flex-wrap:wrap;flex:0 0 auto}#cprop .cpropgo>*{flex-shrink:0}

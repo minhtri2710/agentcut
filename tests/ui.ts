@@ -1656,6 +1656,10 @@ console.log("chat only");
   const expand = await allowed([{ op: "expand_compound", id: "cmp" }], ["cmp"]);
   const closed = await run([{ op: "expand_compound", id: "cmp" }], []);
   check("  a named compound covers its inside: it can be expanded; unnamed, it cannot", boxed.ok && expand.ok && refused(closed, /'cmp'/), { boxed, expand, closed });
+  const { selectionNote } = await import("../src/changes.ts");
+  const note = selectionNote(disk(), ["o2"], [0, 1]);
+  check("  a selected clip inside a compound is described at its compound's time; a range lists the top-level clips that play in it",
+    note.clips.length === 1 && note.clips[0].inside === "cmp" && note.clips[0].start === 0.5 && note.range!.clips.map((c) => c.id).sort().join() === "bed,cmp,m0", note);
   const base = disk(), edit = (f: (tracks: any[]) => void) => { const n = structuredClone(base); f(n.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "cmp").tracks); return n; };
   const one = edit((ts) => { ts[0].clips[0].color = "#abcdef"; }), two = edit((ts) => { for (const c of ts[0].clips) c.color = "#abcdef"; });
   const v = [onlyViolations(base, one, ["o1"]), onlyViolations(base, one, []), onlyViolations(base, two, ["o1"]), onlyViolations(base, two, ["cmp"])];

@@ -944,7 +944,23 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     await until(() => argsWritten(argsAt), 20_000);
     const a0: string[] = JSON.parse(readFileSync(argsAt, "utf8")), env0 = mcpServer(a0).env;
     check("chat limits are off by default: no scope reaches the run's server or the agent", plain.j.ok && env0.AGENTCUT_SCOPE === undefined && !/limited this conversation/.test(a0[a0.indexOf("--append-system-prompt") + 1]), env0);
-    await stop(); rmSync(argsAt, { force: true });
+    const sent = async () => { await until(() => argsWritten(argsAt) && existsSync(argsAt + ".msg") && readFileSync(argsAt + ".msg", "utf8") !== "", 20_000); const args: string[] = JSON.parse(readFileSync(argsAt, "utf8")); return { msg: readFileSync(argsAt + ".msg", "utf8"), args, prompt: args[args.indexOf("--append-system-prompt") + 1] }; };
+    const bare = await sent();
+    check("  with nothing selected the message reaches the agent unchanged, and every run is told to change only what is mentioned, with only on each batch",
+      bare.msg === "edit" && /Change only what the person mentions/.test(bare.prompt) && /only=\[/.test(bare.prompt), bare.msg);
+    await stop(); rmSync(argsAt, { force: true }); rmSync(argsAt + ".msg", { force: true });
+    const pickedRun = await post("/api/chat", { message: "make this brighter", cli: "claude", review: false, selection: { clips: ["s2", "s2"], range: [0.5, 1] } });
+    const withSel = await sent();
+    check("a selection goes after the message as context: the clip's type, track and times, the marked range and what plays in it; it is no limit",
+      pickedRun.j.ok && withSel.msg.startsWith("make this brighter\n\n[") && /"s2" \(video on main, 2-4 s\)/.test(withSel.msg) && withSel.msg.match(/"s2"/g)!.length === 1
+      && /range 0\.5-1 s[^\]]*"s1" \(color on main, 0-2 s\)/.test(withSel.msg) && !/"box"/.test(withSel.msg) && /not a limit/.test(withSel.msg) && mcpServer(withSel.args).env.AGENTCUT_SCOPE === undefined, withSel.msg);
+    await stop(); rmSync(argsAt, { force: true }); rmSync(argsAt + ".msg", { force: true });
+    const refusedSel = [];
+    for (const selection of ["s2", [], {}, { clips: [] }, { clips: "s2" }, { clips: [1] }, { clips: [""] }, { range: [2, 1] }, { range: [0] }, { clips: ["s2"], tracks: [] }, { clips: Array.from({ length: 201 }, (_, i) => "c" + i) }])
+      refusedSel.push((await post("/api/chat", { message: "x", cli: "claude", review: false, selection })).j.error?.code);
+    const unknownSel = await post("/api/chat", { message: "x", cli: "claude", review: false, selection: { clips: ["s2", "gone"] } });
+    check("  a malformed or oversized selection is bad_request, an id that is not on the timeline not_found; no run starts",
+      refusedSel.every((c) => c === "bad_request") && unknownSel.j.error?.code === "not_found" && /gone/.test(unknownSel.j.error?.message) && !(await chat()).busy && !existsSync(argsAt), { refusedSel, unknownSel: unknownSel.j });
     const scope = { range: [2, 4], clips: ["box"] };
     const run = await post("/api/chat", { message: "edit within limits", cli: "claude", review: false, scope });
     await until(() => argsWritten(argsAt), 20_000);

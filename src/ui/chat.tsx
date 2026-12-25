@@ -12,7 +12,7 @@ import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { fail, show } from "./messages.ts";
 import { answered, onChatMode, onProposal } from "./chat-events.ts";
-import { changed, findClip, st, statusChanged, total } from "./state.ts";
+import { changed, findClip, select, st, statusChanged, total } from "./state.ts";
 import { takeOf, watch } from "./audition.ts";
 import { stopPlay } from "./jobs.ts";
 import type { ApiError, Dict } from "./types.ts";
@@ -115,6 +115,7 @@ function Proposal({ v }: { v: Dict }) {
       <div className="cpropbody">
       <h3 id="cprop-title">{many ? t("propAlts", v.author, alts.length, v.revision) : t("propTitle", v.author, ops, v.revision)}</h3>
       {v.scope && <div className="mut cscope">{t("scopeShown", scopeLabel(v.scope))}</div>}
+      {v.only && <div className="mut conly">{v.only.length ? t("onlyShown", v.only.join(", ")) : t("onlyNew")}</div>}
       {many ? (
         <div role="radiogroup" aria-labelledby="cprop-title" className="calts">
           {alts.map((a, k) => (
@@ -155,13 +156,22 @@ function scopeOf(): Dict | undefined {
   if (L.tracks.length) s.tracks = L.tracks;
   return Object.keys(s).length ? s : undefined;
 }
+const selectedIds = () => [...new Set([...st.picked, ...(st.sel ? [st.sel] : [])])];
+/** what goes along with the next message as context: the selected clips and the in/out marks; neither: undefined */
+function selectionOf(): Dict | undefined {
+  const { a, b } = st.range, clips = selectedIds().filter((id) => findClip(id)), s: Dict = {};
+  if (clips.length) s.clips = clips;
+  if (a !== null || b !== null) s.range = [a ?? 0, b ?? total()];
+  return Object.keys(s).length ? s : undefined;
+}
 const fix = (x: number) => +x.toFixed(2);
+const selectionLabel = (s: Dict) => [s.clips ? t("selClips", s.clips.join(", ")) : "", s.range ? t("scopeRange", fix(s.range[0]), fix(s.range[1])) : ""].filter(Boolean).join(" · ");
 const scopeLabel = (s: Dict) => [s.range ? t("scopeRange", fix(s.range[0]), fix(s.range[1])) : "", s.clips ? t("scopeClips", s.clips.join(", ")) : "", s.tracks ? t("scopeTracks", s.tracks.join(", ")) : ""].filter(Boolean).join(" · ");
 
 /** what the next messages may change: the in/out range, protected clips and tracks (the server refuses every other edit of the run) */
 function Limits() {
   const L = st.chat.limits, { a, b } = st.range, hasRange = a !== null || b !== null, busy = st.chat.busy, lost = lostLimits();
-  const picked = [...new Set([...st.picked, ...(st.sel ? [st.sel] : [])])].filter((id) => !L.clips.includes(id));
+  const picked = selectedIds().filter((id) => !L.clips.includes(id));
   return (
     <details id="climits" open={!!scopeOf() || lost.length > 0}>
       <summary>{t("limits")}{scopeOf() ? " · " + scopeLabel(scopeOf()!) : ""}</summary>
@@ -200,6 +210,7 @@ function Entry({ e }: { e: Dict }) {
   if (e.kind === "user") return (
     <div className="cuser">{e.text}
       {e.frame && <a className="cframe" href={e.frame.url} target="_blank" rel="noreferrer"><img src={e.frame.url} alt={t("frameAlt")} /></a>}
+      {e.selection && <div className="csel">{t("selShown", selectionLabel(e.selection))}</div>}
       {e.scope && <div className="cscope">{t("scopeShown", scopeLabel(e.scope))}</div>}
     </div>
   );
@@ -219,19 +230,20 @@ export function Chat() {
   if (!eng.available) return <div id="chat" className="pbody"><EmptyState isCompact icon={ico(Bot)} title={t("chat")} description={t("chatMissing", eng.hint)} /></div>;
   const send = (ev: React.FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
-    const message = msg.trim(), p = st.chat.point, scope = scopeOf();
+    const message = msg.trim(), p = st.chat.point, scope = scopeOf(), selection = selectionOf();
     if (!message) return;
     if (p && !st.chat.consent) { fail({ message: t("pointNeedsConsent") }); return; }
     const lost = lostLimits();
     if (lost.length) { fail({ message: t("limitsLost", lost.join("; ")) }); return; }
     // the mode shown goes with the message: the server refuses it (conflict) when another page changed the mode, and the panel then shows the mode as it is.
     // A frame of a revision that is no longer the project's is a conflict too: the person pointed at a picture that changed, so it is dropped
-    api("/api/chat", { message, cli: st.chat.cli, review: st.chat.review, ...(scope ? { scope } : {}), ...(p ? { frame: { ...p, consent: true } } : {}) })
+    api("/api/chat", { message, cli: st.chat.cli, review: st.chat.review, ...(scope ? { scope } : {}), ...(selection ? { selection } : {}), ...(p ? { frame: { ...p, consent: true } } : {}) })
       .then(() => { setMsg(""); st.chat.point = null; st.chat.consent = false; changed(); }, (e: ApiError) => {
         fail(e);
         if (e.code === "conflict") { if (p && p.revision !== st.S?.revision) { st.chat.point = null; st.chat.consent = false; changed(); } resyncChat(); }
       });
   };
+  const selection = selectionOf();
   return (
     <div id="chat" className="pbody">
       {eng.clis.length > 1 && (
@@ -248,6 +260,8 @@ export function Chat() {
       <form id="cform2" onSubmit={send}>
         <TextArea htmlName="msg" label={t("chat")} isLabelHidden rows={3} placeholder={t("chatPlaceholder")} value={msg} onChange={setMsg}
           onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form!.requestSubmit(); } }} />
+        {selection && <div className="row"><div id="csel" className="mut grow">{t("selSending", selectionLabel(selection))}</div>
+          {selection.clips && <IconButton id="cselclear" size="sm" variant="ghost" label={t("selClear")} tooltip={t("selClear")} icon={ico(X)} onClick={() => { st.picked = []; select(null); }} />}</div>}
         <Pointed />
         <div className="row">
           <Button id="csend" type="submit" size="sm" variant="primary" icon={ico(Send)} label={t("chatSend")} isDisabled={st.chat.busy || (!!st.chat.point && !st.chat.consent) || lostLimits().length > 0} />

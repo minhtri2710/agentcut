@@ -138,6 +138,34 @@ export function parseScope(v: unknown): Scope | undefined {
   return Object.keys(s).length ? s : undefined;
 }
 
+/** What the person had selected in the page when they sent a chat message (ui.ts startChat): clips and the in/out marks. Context for the agent, never a limit. */
+export type Selection = { clips?: string[]; range?: [number, number] };
+const MAX_SELECTED = 200;
+
+/** a selection as the page sends it; none is absent, so an empty one is refused */
+export function parseSelection(v: unknown): Selection | undefined {
+  if (v === undefined || v === null) return undefined;
+  const bad = (m: string) => new EditError(`selection ${m}`, "bad_request", `selection is {clips?: [1 to ${MAX_SELECTED} clip ids], range?: [start, end] in seconds}, at least one of them`);
+  if (typeof v !== "object" || Array.isArray(v)) throw bad("must be an object");
+  const { clips, range, ...rest } = v as Record<string, unknown>;
+  if (Object.keys(rest).length) throw bad(`has unknown field ${Object.keys(rest)[0]}`);
+  if (clips === undefined && range === undefined) throw bad("names nothing");
+  if (clips !== undefined && !(Array.isArray(clips) && clips.length && clips.length <= MAX_SELECTED && clips.every((s) => typeof s === "string" && s))) throw bad(`clips must be a list of 1 to ${MAX_SELECTED} ids`);
+  if (range !== undefined && !(Array.isArray(range) && range.length === 2 && range.every((n) => typeof n === "number" && Number.isFinite(n)) && range[0] >= 0 && range[0] < range[1])) throw bad("range must be [start, end] with 0 <= start < end");
+  return { ...(clips ? { clips: [...new Set(clips as string[])] } : {}), ...(range ? { range: range as [number, number] } : {}) };
+}
+
+type SelectedClip = { id: string; type: string; track: string; inside?: string; start: number; end: number };
+
+/** the selection as the timeline holds it: each clip where it plays (a nested one at its compound's time), and the top-level clips that play in the range;
+ *  throws not_found for an id that is not on the timeline */
+export function selectionNote(tl: Timeline, clips: string[] = [], range?: [number, number]) {
+  const all = placed(tl), unknown = clips.filter((id) => !all.has(id));
+  if (unknown.length) throw new EditError(`the selection names no clip on the timeline: ${unknown.join(", ")}; nothing was sent`, "not_found", "select the clips again and resend");
+  const note = (id: string): SelectedClip => { const p = all.get(id)!; return { id, type: p.c.type, track: p.track, ...(p.inside ? { inside: p.inside } : {}), start: p.t, end: p.end }; };
+  return { clips: clips.map(note), ...(range ? { range: { start: range[0], end: range[1], clips: [...all].filter(([, p]) => !p.inside && p.t < range[1] && p.end > range[0]).map(([id]) => note(id)) } } : {}) };
+}
+
 /** where a change to a clip is seen or heard: [t0, t1] of it, widened by what plays beyond it (ducking around a speech clip, a track compressor after it). A
  *  transition plays inside the incoming clip's own span (from its start, on every track), so it widens nothing */
 function reach(p: Placed, tracks: Map<string, Track>, t0 = p.t, t1 = p.end): [number, number] {

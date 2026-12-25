@@ -2517,7 +2517,7 @@ ch.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initializ
 const rev = JSON.parse((await rpc("tools/call", { name: "project_info", arguments: {} })).result.content[0].text).revision;
 const ops = /say/.test(msg) ? [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy" }] : [{ op: "add_marker", t: 1, label: "rv" }];
 const alternatives = [{ label: "marker A", ops: [{ op: "add_marker", t: 1, label: "rvA" }] }, { label: "dark background", ops: [{ op: "set_settings", background: "#202020" }] }];
-const tool = /options/.test(msg) ? "propose_alternatives" : "apply_ops", input = tool === "apply_ops" ? { revision: rev, ops } : { revision: rev, alternatives }, toolName = "mcp__agentcut__" + tool;
+const tool = /options/.test(msg) ? "propose_alternatives" : "apply_ops", input = tool === "apply_ops" ? { revision: rev, ops, ...(/just/.test(msg) ? { only: [/just ([a-z0-9]+)/.exec(msg)[1]] } : {}) } : { revision: rev, alternatives }, toolName = "mcp__agentcut__" + tool;
 ${lines2({ type: "system", subtype: "init", session_id: "s2" })}
 ${lines2({ type: "assistant", message: { content: [{ type: "tool_use", name: "@toolName@", input: "@input@" }] } })}
 const r = (await rpc("tools/call", { name: tool, arguments: input })).result;
@@ -2536,7 +2536,10 @@ ch.stdin.end(); await new Promise((ok) => ch.on("close", ok));`);
       await click("#creject");
       check("  Reject: the panel says nothing changed, the agent's call fails as rejected, project.json is untouched",
         await untilPage("rejected", `!$("cprop") && !!document.querySelector("#clog .creview.rejected") && /✗/.test($("clog").textContent) && !__off("csend")`, 20_000) && load().revision === r0, await js(`$("clog").textContent.slice(-300)`));
-      await ask("mark it again");
+      const onlyId = load().tracks.find((t: any) => t.id === "main").clips[0].id;
+      await ask(`mark it, just ${onlyId}`);
+      check("  a batch that declares only shows the clips it may change",
+        (await js(`$("cprop").querySelector(".conly") ? $("cprop").querySelector(".conly").textContent : ""`)).includes(onlyId), await js(`$("cprop") ? $("cprop").textContent : "none"`));
       await click("#capprove");
       check("  Approve: the batch applies once, by the agent, and the page shows the new revision",
         await untilPage("approved", `!$("cprop") && !!document.querySelector("#clog .creview.approved") && !__off("csend")`, 20_000) && await untilFile((tl) => tl.revision === r0 + 1 && (tl.markers ?? []).length === m0 + 1)
@@ -2820,6 +2823,47 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       await untilPage("run ended", `!__off("csend")`, 20_000);
       await js(`[].forEach.call(document.querySelectorAll("#climits .cchip"), function (b) { b.click(); })`);
       await untilPage("unprotected", `!document.querySelector("#climits .cchip")`);
+    }
+    // the selection goes along as context: shown before sending, sent, logged; nothing selected, nothing shown or sent
+    {
+      const got = join(tmp, "chat-selection.json");
+      fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8")).mcpServers.agentcut;
+fs.writeFileSync(${JSON.stringify(got)}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null }));
+process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s4", result: "ok" }) + "\\n");`);
+      const id = load().tracks.find((t: any) => t.id === "main").clips[0].id;
+      const send = async (msg: string) => {
+        rmSync(got, { force: true });
+        await js(`(function(){var f=$("cform2"); __set(f.elements.msg, ${JSON.stringify(msg)}); f.requestSubmit();})()`);
+        await until(() => existsSync(got), 20_000);
+        await untilPage("run ended", `!__off("csend")`, 20_000);
+        return existsSync(got) ? JSON.parse(readFileSync(got, "utf8")) : { msg: "" };
+      };
+      const lastUser = `[].slice.call(document.querySelectorAll("#clog .cuser")).pop()`;
+      await reload(); // a fresh page has nothing selected and no marks
+      await click("#tab-chat");
+      await untilPage("chat panel", `!!document.querySelector("#cform2 textarea")`);
+      check("selection: with nothing selected nothing is shown", !(await js(`!!$("csel")`)));
+      const none = await send("hello");
+      check("  and the message goes unchanged, logged with nothing beside it", none.msg === "hello" && await untilPage("plain", `(function(){ var u = ${lastUser}; return u.textContent === "hello"; })()`), none);
+      await clickClip(id);
+      await seekTo(0.25); await press("i", "KeyI", 73);
+      await seekTo(1); await press("o", "KeyO", 79);
+      check("selection: before sending, the composer shows the selected clip and the marked range",
+        await untilPage("shown", `!!$("csel") && $("csel").textContent.indexOf(${JSON.stringify(id)}) >= 0 && /0\.25–1 s/.test($("csel").textContent)`), await js(`$("csel") ? $("csel").textContent : "none"`));
+      for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+        await lang(l); await viewport(w, h);
+        await js(`$("csel").scrollIntoView({ block: "center", inline: "end" })`);
+        check(`  the selection line fits its panel (${l}, ${w} px)`, await js(`(function(){ var n = $("csel"), b = n.getBoundingClientRect(), p = $("chat").getBoundingClientRect(); return n.scrollWidth <= n.clientWidth + 1 && b.left >= p.left - 1 && b.right <= p.right + 1; })()`));
+        await shot(`chat-selection-${l}-${w}`);
+        await js(`$("main").scrollLeft = 0`);
+      }
+      await lang("en"); await viewport(1440);
+      const sel = await send("brighter here");
+      check("  sent: the agent gets the clip and the range after the message, with no limit; the log shows what went along",
+        sel.msg.startsWith("brighter here\n\n[") && sel.msg.includes(`"${id}" (`) && /range 0\.25-1 s/.test(sel.msg) && sel.scope === null
+        && await untilPage("logged", `(function(){ var u = ${lastUser}; return !!u.querySelector(".csel") && u.querySelector(".csel").textContent.indexOf(${JSON.stringify(id)}) >= 0 && /0\.25–1 s/.test(u.querySelector(".csel").textContent); })()`), { sel, log: await js(`${lastUser}.textContent`) });
+      await click("#cselclear");
+      check("  the composer's button deselects the clips; the marked range stays", await untilPage("deselected", `!$("cselclear") && /0\\.25–1 s/.test($("csel").textContent) && $("csel").textContent.indexOf(${JSON.stringify(id)}) < 0 && !document.querySelector(".clip.sel")`), await js(`$("csel") && $("csel").textContent`));
     }
     } finally { process.env.PATH = PATH; }
     await click("#tab-media");
