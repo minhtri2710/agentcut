@@ -69,6 +69,59 @@ export function chatLaunch(cli: ChatCli, root: string, scratch: string, session?
 }
 
 const toolName = (n: unknown) => String(n).replace(/^mcp__agentcut_{1,2}/, ""); // claude, pi and devin: mcp__agentcut__<tool>; omp: mcp__agentcut_<tool>
+/** where a JSON body starts inside an error text */
+const BODY = /\[?\s*\{\s*"/;
+
+/** the provider's own words inside an error body (the shapes providers use: error.message, message, detail), undefined when it has none */
+function reason(v: any): string | undefined {
+  if (typeof v === "string") return v.trim() || undefined;
+  if (Array.isArray(v)) return reason(v[0]);
+  if (!v || typeof v !== "object") return undefined;
+  for (const k of ["error", "message", "detail", "details", "error_description"]) {
+    const said = k === "error" && typeof v[k] === "string" ? undefined : reason(v[k]);
+    if (said) return said;
+  }
+  return reason(typeof v.error === "string" ? v.error : undefined);
+}
+
+/** when the body says the limit ends beside its message: a time, or a wait in seconds */
+function resets(v: any): string {
+  for (const o of [v?.error, v]) {
+    const at = o?.resets_at ?? o?.reset_at, wait = o?.resets_in_seconds ?? o?.retry_after_seconds ?? o?.retry_after;
+    const when = new Date(typeof at === "number" && at < 1e12 ? at * 1000 : at ?? NaN);
+    if (Number.isFinite(when.getTime())) return ` (resets ${when.toISOString().slice(0, 16).replace("T", " ")} UTC)`;
+    if (Number(wait) > 0) return ` (try again in ${Math.ceil(Number(wait))} s)`;
+  }
+  return "";
+}
+
+/** A CLI's error as the person reads it. A provider's refusal arrives as "[status: ]{JSON body}": what stands before the body is kept, the body is
+ *  replaced by the message in it (and its reset time, when the message has none), and a body with no message by a short note. Other text is unchanged. */
+function errorText(raw: string, cli: string): string {
+  const at = raw.search(BODY);
+  if (at < 0) return raw;
+  const head = raw.slice(0, at).trimEnd(), body = raw.slice(at).trim(), end = Math.max(body.lastIndexOf("}"), body.lastIndexOf("]")) + 1;
+  let v: any, after = "", said: string | undefined;
+  try { v = JSON.parse(body.slice(0, end)); after = body.slice(end).split("\n")[0]!; said = reason(v); } catch {
+    // cut off, or not quite JSON: the message string is still there to read
+    const m = /"(?:message|detail|error_description)"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(body);
+    if (m) try { said = reason(JSON.parse(m[1]!)); } catch { said = undefined; }
+  }
+  const text = said === undefined ? `the provider gave no readable reason; run ${cli} in a terminal to see it`
+    : errorText(said, cli) + (/(reset|retry|try again)\D*\d/i.test(said) ? "" : resets(v)) + after; // some wrap one body in another's message
+  return head ? `${head} ${text}` : text;
+}
+
+/** the error of a CLI that ended without reporting one: the last line it wrote to stderr, or, when its last entry (a line with the indented and
+ *  closing lines under it) holds a JSON body, that entry: an earlier log line never stands in for a later error */
+function lastWords(stderr: string): string {
+  const lines = stderr.trim().split("\n");
+  let i = lines.length - 1;
+  while (i > 0 && /^[\s}\]]/.test(lines[i]!)) i--;
+  const entry = lines.slice(i).join("\n");
+  return BODY.test(entry) ? entry : lines.at(-1)!;
+}
+
 const texts = (c: unknown) => (Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("") : String(c ?? "")).slice(0, 400);
 
 /** one claude stream-json line as chat events (an unknown line is none) */
@@ -77,7 +130,7 @@ export function chatEvents(line: string): ChatEvent[] {
   try { m = JSON.parse(line); } catch { return []; }
   if (m.type === "system" && m.subtype === "init" && m.session_id) return [{ kind: "session", session: m.session_id }];
   const parts: any[] = Array.isArray(m.message?.content) ? m.message.content : [];
-  if (m.type === "assistant") return parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: p.text }] : p.type === "tool_use" ? [{ kind: "tool", name: toolName(p.name), input: p.input }] : []);
+  if (m.type === "assistant") return parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: m.error ? errorText(p.text, "claude") : p.text }] : p.type === "tool_use" ? [{ kind: "tool", name: toolName(p.name), input: p.input }] : []);
   if (m.type === "user") return parts.filter((p) => p.type === "tool_result").map((p) => ({ kind: "tool_result", ok: !p.is_error, text: texts(p.content) }));
   if (m.type === "result") return [{ kind: "done", session: m.session_id, ...(m.is_error ? { error: String(m.result ?? m.subtype) } : {}) }];
   return [];
@@ -156,7 +209,7 @@ function acpRun(ch: ChildProcess, root: string, cwd: string, message: string, se
       if (shown.has(u.toolCallId) && (u.status === "completed" || u.status === "failed")) on({ kind: "tool_result", ok: u.status === "completed", text: texts(u.rawOutput ?? u.content?.map?.((c: any) => c.content ?? c)) });
     }
   });
-  const fail = (r: any) => r?.error?.message ?? String(r?.error ?? "");
+  const fail = (r: any) => reason(r?.error?.data) ?? r?.error?.message ?? String(r?.error ?? ""); // data holds the cause when message is only "Internal error"
   return (async () => {
     const init = await setup("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentcut", version: "1" } });
     if (init.error) return { error: fail(init) };
@@ -203,7 +256,7 @@ export function runChat(cli: ChatCli, root: string, scratch: string, message: st
     ch.stdin.on("error", () => {}); // a CLI that exits before reading: its close below reports it
     let err = "", done: ChatEvent | undefined;
     const end = (e: ChatEvent) => { if (e.kind === "done") done ??= e; else on(e); };
-    ch.stderr.on("data", (c) => { err = (err + c).slice(-2000); });
+    ch.stderr.on("data", (c) => { err = (err + c).slice(-8000); });
     ch.on("error", (e) => { err += e.message; });
     if (L.protocol === "acp") acpRun(ch, root, L.cwd, message, session, end, setupMs, review, scope).then(
       (r) => { if (!signal.aborted) end({ kind: "done", session: r.session, ...(r.error ? { error: r.error } : {}) }); terminate(ch); },
@@ -215,7 +268,8 @@ export function runChat(cli: ChatCli, root: string, scratch: string, message: st
     }
     ch.on("close", async (code) => {
       for (const f of left()) await removeTemp(f);
-      on(done ?? (signal.aborted ? { kind: "done", stopped: true } : { kind: "done", error: err.trim().split("\n").pop() || `${cli} exited ${code}` }));
+      const e: ChatEvent = done ?? (signal.aborted ? { kind: "done", stopped: true } : { kind: "done", error: lastWords(err) || `${cli} exited ${code}` });
+      on(e.kind === "done" && e.error ? { ...e, error: errorText(e.error, cli) } : e); // the one place every run's error passes
       ok();
     });
   });

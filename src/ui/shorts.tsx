@@ -20,13 +20,14 @@ import type { ApiError, Dict, Job } from "./types.ts";
 interface Row { key: number; on: boolean; title: string; start: number | null; end: number | null; c: Dict }
 /** why it ranks where it does, and what to check, in the page's language: made from the measures, as the English reasons and warnings are */
 function measured(c: Dict) {
-  const s = c.signals as { words_per_second: number; picture_quality: number | null; dead_air: number; opens: "question" | "number" | null; start_in_pause: boolean; end_in_pause: boolean; faults: { name: "dark" | "overexposed" | "flat" | "blurry"; share: number }[] };
+  const s = c.signals as { words_per_second: number; picture_quality: number | null; dead_air: number; opens: "question" | "number" | null; start_in_pause: boolean; end_in_pause: boolean; faults: { name: "dark" | "overexposed" | "flat" | "blurry"; share: number }[]; other_shot: { start: number | null; end: number | null } };
   const fault = { dark: "shDark", overexposed: "shOver", flat: "shFlat", blurry: "shBlurry" } as const;
   return {
     reasons: [t("shSentences", c.sentences as number), t("shPace", s.words_per_second), ...(s.opens ? [t(s.opens === "question" ? "shQuestion" : "shNumber")] : []),
       ...(s.start_in_pause && s.end_in_pause ? [t("shClean")] : []), ...(s.picture_quality === null ? [] : [t("shQuality", s.picture_quality)]),
       ...(s.dead_air > 0 ? [t("shDead", Math.round(s.dead_air * 100))] : [])],
-    warnings: [...(s.start_in_pause ? [] : [t("shStartCut")]), ...(s.end_in_pause ? [] : [t("shEndCut")]), ...s.faults.map((f) => t(fault[f.name], Math.round(f.share * 100)))],
+    warnings: [...(s.start_in_pause ? [] : [t("shStartCut")]), ...(s.end_in_pause ? [] : [t("shEndCut")]), ...(s.other_shot.start === null ? [] : [t("shShotStart", s.other_shot.start.toFixed(2))]), ...(s.other_shot.end === null ? [] : [t("shShotEnd", s.other_shot.end.toFixed(2))]),
+      ...s.faults.map((f) => t(fault[f.name], Math.round(f.share * 100)))],
   };
 }
 
@@ -136,12 +137,12 @@ function Results({ m }: { m: Made }) {
       {m.error && m.status !== "cancelled" && !m.failed.length && <div className="shwarn">{errText(m.error)}</div>}
       <ul>
         {m.shorts.map((s) => {
-          const framing = s.framing as { mode: string; why: string }, captions = s.captions as { words?: number; off?: string }, used = s.used as { start: number; end: number };
+          const framing = s.framing as { mode: string; why: string }, captions = s.captions as { words?: number; off?: string; place?: Dict; unchecked?: string }, used = s.used as { start: number; end: number };
           return (
             <li key={s.folder as string} className="shresult">
               <div className="row"><b>{s.title as string}</b><span className="grow" /><span className="mono mut">{used.start.toFixed(2)}–{used.end.toFixed(2)}</span>
                 <Button size="sm" className="shopen" label={t("shOpen")} isLoading={view.opening === s.folder} onClick={() => openShort(s.folder as string)} /></div>
-              <div className="mut">{[t(FRAMING[framing.mode as keyof typeof FRAMING]) + ": " + framing.why, captions.off ?? t("shCaptioned", captions.words!)].join(" · ")}</div>
+              <div className="mut">{[t(FRAMING[framing.mode as keyof typeof FRAMING]) + ": " + framing.why, captions.off ?? t("shCaptioned", captions.words!), ...(captions.place ? [t("shPlaced")] : []), ...(captions.unchecked ? [t("shUnchecked", captions.unchecked)] : [])].join(" · ")}</div>
               {(s.warnings as string[]).length > 0 && <div className="shwarn">{(s.warnings as string[]).join(" · ")}</div>}
               {view.link?.folder === s.folder && <a className="shlink" href={view.link!.url} target="_blank" rel="noreferrer">{view.link!.url}</a>}
             </li>

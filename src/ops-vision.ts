@@ -88,6 +88,7 @@ export function cachedSubject(root: string, tl: Timeline, c: Clip): { at: (T: nu
   catch (e) { if (e instanceof EditError || e instanceof SyntaxError) return { unchecked: `the cached subject analysis of ${c.id} cannot be read: ${e.message}` }; throw e; }
   const L = layout(tl, c), s0 = clipStart(c), { in0, speed } = srcRange(c), fps = Number(d.job.fps) || 0;
   const samples = raw.map((s) => ({ T: s0 + (s.t - in0) / speed, s }));
+  const shots = a.kind === "image" ? null : clipShots(tl, c, d, raw.map((s) => s.t));
   const at = (T: number, s: V.Sample): SubjectAt | null => {
     const score = s.score ?? 0;
     if (s.kind === "saliency") return { kind: "saliency", point: srcToCanvas(tl, c, L, T - s0, s.x!, s.y!), score };
@@ -99,9 +100,12 @@ export function cachedSubject(root: string, tl: Timeline, c: Clip): { at: (T: nu
   return {
     step,
     at: (T) => {
-      // a still has one sample for all of the clip; a video the nearest sample, at most one sample step away
-      const q = a.kind === "image" ? samples[0] : samples.reduce((b, x) => (Math.abs(x.T - T) < Math.abs(b.T - T) ? x : b), samples[0]);
-      return q && (a.kind === "image" || Math.abs(q.T - T) <= step) ? at(T, q.s) : null;
+      // a still has one sample for all of the clip; a video the nearest sample of the shot on screen, at most one sample step away
+      const shot = shots?.from.filter((x) => x <= T - s0 + 1e-6).length;
+      const near = shots ? samples.filter((_, i) => shots.of[i] === shot! - 1) : samples;
+      const still = a.kind === "image" || c.freeze;
+      const q = still ? samples[0] : near.reduce((b, x) => (Math.abs(x.T - T) < Math.abs(b.T - T) ? x : b), near[0]);
+      return q && (still || Math.abs(q.T - T) <= step) ? at(T, q.s) : null;
     },
   };
 }
@@ -128,19 +132,29 @@ function preOf(a: VAsset) { // how far before its in-point a read of this video 
   return preRoll(a as Dict as VideoFacts, a.fps);
 }
 /** Subject analysis job for a clip's source range. */
-function subjectJob(p: Project | null, tl: Timeline, c: Clip, fps: number, dir = root(p)) {
+export function subjectJob(p: Project | null, tl: Timeline, c: Clip, fps: number, dir = root(p)) {
   const a = asset(tl, c), { in0, len } = srcRange(c);
   return V.subjectJob(absPath(p, a.path), a.kind === "image" ? { still: true, srcW: a.width, srcH: a.height, group: a.stream_group, root: dir }
     : { start: in0, duration: len, fps, container_start: a.container_start, pre: preOf(a), video_start: a.video_start, srcW: a.width, srcH: a.height, root: dir });
 }
-/** Cached subject samples as [clip-local t, source fraction x, y | undefined]. `within` = [from, to] clip-local seconds keeps only the samples
- *  in that span; the counts and the summary describe exactly the samples kept. */
+/** The shots of an analysis of the clip's source (`times`: its samples, source seconds) */
+function clipShots(tl: Timeline, c: Clip, d: V.Derived, times: number[]) {
+  const { in0, speed } = srcRange(c);
+  // a freeze frame holds one picture, whatever the source does after it (a box tracked on one has no shot changes either)
+  return V.shotsOf(times, c.freeze ? [] : V.readResult(d).cuts ?? [], { fps: Number(d.job.fps) || 1, in0, speed, rate: tl.settings.fps });
+}
+/** Cached subject samples as [clip-local t, source fraction x, y | undefined] and the shots they picture. `within` = [from, to] clip-local seconds keeps
+ *  only the samples in that span, and a shot that is never on screen in it has none; the counts and the summary describe exactly the samples kept. */
 function subjectTrack(tl: Timeline, c: Clip, d: V.Derived, within?: [number, number]) {
-  const a = asset(tl, c), { in0, speed } = srcRange(c);
-  const at = (s: V.Sample) => (a.kind === "image" ? 0 : (s.t - in0) / speed);
-  const samples = V.subjectSamples(d).filter((s) => !within || (at(s) >= within[0] - 1e-6 && at(s) <= within[1] + 1e-6));
+  const a = asset(tl, c), { in0, speed } = srcRange(c), [lo, hi] = within ?? [0, clipDur(c)];
+  const still = a.kind === "image" || c.freeze; // one picture for all of the clip: its first sample, whatever span is asked for
+  const at = (s: V.Sample) => (still ? lo : (s.t - in0) / speed);
+  const all = still ? V.subjectSamples(d).slice(0, 1) : V.subjectSamples(d), shots = still ? { of: [0], from: [-Infinity], at: [lo] } : clipShots(tl, c, d, all.map((s) => s.t));
+  const inSpan = all.map((s, i) => i).filter((i) => !within || (at(all[i]) >= lo - 1e-6 && at(all[i]) <= hi + 1e-6));
+  const seen = inSpan.filter((i) => Math.max(lo, shots.from[shots.of[i]]) < Math.min(hi, shots.from[shots.of[i] + 1] ?? Infinity));
+  const keep = seen.length ? seen : inSpan, samples = keep.map((i) => all[i]);
   const pts = samples.map((s) => ({ t: at(s), x: s.kind === "none" ? undefined : s.x, y: s.kind === "none" ? undefined : s.y }));
-  return { pts, face_samples: samples.filter((s) => s.kind === "face").length, n: samples.length, ...V.subjectSummary(samples) };
+  return { pts, shots: { from: shots.from, of: keep.map((i) => shots.of[i]), at: keep.map((i) => shots.at[i]) }, face_samples: samples.filter((s) => s.kind === "face").length, n: samples.length, ...V.subjectSummary(samples) };
 }
 
 const PREPARE_HINT = "run prepare (CLI: agentcut prepare --author NAME; MCP: prepare, then render_status) to compute it; preview and render need it";
@@ -162,18 +176,13 @@ function ready(c: Clip, op: string, req: Dict, d: V.Derived | null): d is V.Deri
 const pick = (a: Dict, keys: string[]) => Object.fromEntries(keys.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
 const pendingResult = (id: string, extra: Dict = {}) => ({ id, pending: true, ...extra, hint: PREPARE_HINT });
 
-/** keyframes [t, v] from a dense path, simplified within tol */
-function toKfs(ts: number[], vs: number[], tol: number) {
-  return V.simplify(ts, [vs], tol).map((i) => [round6(ts[i]), r4(vs[i])]);
-}
-
 export function registerVisionOps(h: OpHelpers) {
   const get = (tl: Timeline, id: unknown): Clip => {
     if (id === undefined || id === null || id === "") throw new EditError("missing 'id'", "missing_arg", "pass a clip id or a ref like 'main#1'");
     return findClip(tl, h.resolveRef(tl, String(id)))[2];
   };
 
-  h.op("auto_reframe", "Follow the subject (the largest face found by YuNet, with a confidence score, else the most salient region) inside a cover-fitted clip: writes smoothed keyframes.focus_x/focus_y (the subject position as the source point the view centres on, 0..1 after crop, kept within what the view can reach) so a 16:9 shot stays framed in 9:16 (or any crop). The result says what was followed: subject = face|saliency|mixed|none, plus warnings (no face found, low confidence, several faces) to check with preview_frame; samples counts the analysis samples and face_samples those with a face. Needs uv (downloads opencv on first use); the 0.23 MB face model is downloaded only by prepare with allow_download=true (CLI: prepare --allow-download), else prepare fails with code model_not_cached. The analysis is cached per file+range; when it is not cached yet the request is recorded (clip.pending, result pending=true) and prepare computes it and writes the keyframes.",
+  h.op("auto_reframe", "Follow the subject (the largest face found by YuNet, with a confidence score, else the most salient region) inside a cover-fitted clip: writes smoothed keyframes.focus_x/focus_y, each shot of the source framed on its own: at a shot change the framing jumps on the new shot's first frame (a 'hold' keyframe), and a shot with nothing to follow is centred (warned) (the subject position as the source point the view centres on, 0..1 after crop, kept within what the view can reach) so a 16:9 shot stays framed in 9:16 (or any crop). The result says what was followed: subject = face|saliency|mixed|none, plus warnings (no face found, low confidence, several faces) to check with preview_frame; samples counts the analysis samples and face_samples those with a face. Needs uv (downloads opencv on first use); the 0.23 MB face model is downloaded only by prepare with allow_download=true (CLI: prepare --allow-download), else prepare fails with code model_not_cached. The analysis is cached per file+range; when it is not cached yet the request is recorded (clip.pending, result pending=true) and prepare computes it and writes the keyframes.",
     { id: "video/image clip", fps: "analysis samples per second (6)", smooth: "smoothing sigma seconds (0.8; higher = calmer camera)", tolerance: "max focus error kept when thinning keyframes (0.01)", axis: "auto|x|y|both (auto = the axis that can pan)" },
     (p, tl, a) => {
       resolve(tl);
@@ -197,13 +206,16 @@ export function registerVisionOps(h: OpHelpers) {
       };
       const kf = (c.keyframes ??= {});
       delete kf.focus_x; delete kf.focus_y;
-      const f0 = c.focus ?? [0.5, 0.5], out: Dict = { id: c.id, samples: tr.n, face_samples: tr.face_samples, subject: tr.subject, ...(tr.warnings && { warnings: tr.warnings }) };
+      // a shot where nothing was found is centred; say so when other shots had something to follow
+      const shotIds = [...new Set(tr.shots.of)], blind = shotIds.filter((k) => !tr.pts.some((q, i) => tr.shots.of[i] === k && q.x !== undefined)).length;
+      const warnings = [...(tr.warnings ?? []), ...(blind && blind < shotIds.length ? [`nothing to follow was found in ${blind} of ${shotIds.length} shots: ${blind > 1 ? "they are" : "it is"} centred`] : [])];
+      const f0 = c.focus ?? [0.5, 0.5], out: Dict = { id: c.id, samples: tr.n, face_samples: tr.face_samples, subject: tr.subject, ...(warnings.length && { warnings }) };
       const axes: [boolean, "x" | "y", 0 | 1][] = [[wantX, "x", 0], [wantY, "y", 1]];
       for (const [want, ax, i] of axes) {
         if (!want) continue;
-        const path = V.smoothPath(ts, tr.pts.map((q) => q[ax]), sigma).map((u) => ax === "x"
+        const path = V.smoothShots(ts, tr.pts.map((q) => q[ax]), tr.shots.of, sigma).map((u) => ax === "x"
           ? toFocus(u, L.a.width, L.cl, L.sx, L.w, L.ow) : toFocus(u, L.a.height, L.ct, L.sy, L.h, L.oh));
-        const k = toKfs(ts, path, tol);
+        const k = V.thinShots(tr.shots, [path], tol).map((q) => [round6(q.t), r4(q.v[0]), ...(q.jump ? ["hold"] : [])] as [number, number, string?]);
         if (k.length === 1 || L.a.kind === "image") { f0[i] = k[0][1]; continue; }
         kf[`focus_${ax}`] = k;
         out[`focus_${ax}`] = k.length;
@@ -258,7 +270,7 @@ export function registerVisionOps(h: OpHelpers) {
       const req = { ...pick(a, ["box", "at", "shift", "tracker", "fps", "smooth"]), target: t.id };
       // the box maps to source pixels through the target's focus: a pending reframe of the target must land first
       if (t.pending?.auto_reframe) { ready(f, "track_to", req, null); return pendingResult(f.id, { waiting_for: `auto_reframe ${t.id}` }); }
-      let pts: { T: number; u?: number; v?: number }[], lost = 0, followed: Dict = {};
+      let pts: { T: number; u?: number; v?: number }[], shots: V.Shots, lost = 0, followed: Dict = {};
       if (a.box !== undefined) {
         if (!Array.isArray(a.box) || a.box.length !== 4) throw new EditError("box must be [x, y, w, h]", "bad_value", "top-left corner + size in canvas px or %, e.g. [400, 600, 200, 200]");
         const [bx, by, bw, bh] = a.box.map((v: any, i: number) => parseLen(v, i % 2 ? H0 : W0));
@@ -270,25 +282,33 @@ export function registerVisionOps(h: OpHelpers) {
         if (a.tracker && !["csrt", "kcf"].includes(a.tracker)) throw new EditError(`unknown tracker '${a.tracker}'`, "bad_value", "csrt|kcf");
         const d = V.trackJob(absPath(p, L.a.path), { start: srcAt(s0), duration: (s1 - s0) * speed, at: srcAt(at), box: sb, fps, container_start: L.a.container_start, pre: preOf(L.a), video_start: L.a.video_start, tracker: a.tracker, srcW: L.a.width, srcH: L.a.height, root: root(p) });
         if (!ready(f, "track_to", req, d)) return pendingResult(f.id);
-        pts = V.readResult(d).samples.map((s) => { if (!s.ok) lost++; return { T: ts0 + (s.t - in0) / speed, u: s.ok ? s.x : undefined, v: s.ok ? s.y : undefined }; });
+        const found = V.readResult(d).samples;
+        pts = found.map((s) => { if (!s.ok) lost++; return { T: ts0 + (s.t - in0) / speed, u: s.ok ? s.x : undefined, v: s.ok ? s.y : undefined }; });
+        shots = clipShots(tl, t, d, found.map((s) => s.t));
       } else {
         const d = subjectJob(p, tl, t, Math.min(fps, 10));
         if (!ready(f, "track_to", req, d)) return pendingResult(f.id);
         const tr = subjectTrack(tl, t, d, [s0 - ts0, s1 - ts0]);
         followed = { subject: tr.subject, ...(tr.warnings && { warnings: tr.warnings }) };
         pts = tr.pts.map((q) => ({ T: ts0 + q.t, u: q.x, v: q.y }));
+        shots = tr.shots;
         if (!pts.length) throw new EditError("no subject samples in the overlap", "vision_failed", "pass box to track a specific object");
       }
       const Ts = pts.map((q) => q.T), sigma = num(a.smooth, 0.15, "smooth");
-      const us = V.smoothPath(Ts, pts.map((q) => q.u), sigma), vs = V.smoothPath(Ts, pts.map((q) => q.v), sigma);
+      const us = V.smoothShots(Ts, pts.map((q) => q.u), shots.of, sigma), vs = V.smoothShots(Ts, pts.map((q) => q.v), shots.of, sigma);
       const [dx, dy] = Array.isArray(a.shift) ? [parseLen(a.shift[0], W0), parseLen(a.shift[1], H0)] : [0, 0];
-      const xy = Ts.map((T, i) => srcToCanvas(tl, t, L, T - ts0, us[i], vs[i]));
-      const lt = Ts.map((T) => T - fs0), X = xy.map((q) => q[0] + dx), Y = xy.map((q) => q[1] + dy);
-      const keep = V.simplify(lt, [X, Y], 1.5);
-      f.keyframes = { ...(f.keyframes ?? {}), x: keep.map((i) => [round6(lt[i]), Math.round(X[i] * 10) / 10]), y: keep.map((i) => [round6(lt[i]), Math.round(Y[i] * 10) / 10]) };
+      // a shot where the object is never found keeps the follower where it was
+      const found = new Set(shots.of.filter((_, i) => pts[i].u !== undefined));
+      const use = Ts.map((_, i) => i).filter((i) => !found.size || found.has(shots.of[i]));
+      // mapped at the sample's time inside its shot: the target's own focus jumps there
+      const xy = use.map((i) => srcToCanvas(tl, t, L, shots.at[i], us[i], vs[i]));
+      const shift = ts0 - fs0; // target-local -> follower-local seconds
+      const kfs = V.thinShots({ of: use.map((i) => shots.of[i]), from: shots.from.map((x) => x + shift), at: use.map((i) => shots.at[i] + shift) }, [xy.map((q) => q[0] + dx), xy.map((q) => q[1] + dy)], 1.5);
+      const kf = (axis: number) => kfs.map((q) => [round6(q.t), Math.round(q.v[axis] * 10) / 10, ...(q.jump ? ["hold"] : [])]);
+      f.keyframes = { ...(f.keyframes ?? {}), x: kf(0), y: kf(1) };
       delete f.position;
       if (!f.attach_to) { f.attach_to = t.id; f.offset = round6(fs0 - ts0); delete f.start; }
-      return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: keep.length, attached_to: f.attach_to, ...followed };
+      return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: kfs.length, attached_to: f.attach_to, ...followed };
     });
 }
 
