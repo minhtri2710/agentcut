@@ -492,6 +492,9 @@ export const TIE_BIAS = 0.0327;
  *  stream's first slot, which `readFrame` takes for an empty stream (a source that ends well inside its probed length). It decides the frame the clip holds at the end, so `pixelKey` names it like TIE_BIAS. */
 export const FPS_END = "eof_action=pass";
 
+/** Shot changes, as the moment catalog and the vision helper find them: FFmpeg scdet at CUT_SCORE (0-100) on a grey picture CUT_SIDE px on its long side. */
+export const CUT_SCORE = 10, CUT_SIDE = 192;
+
 /** Seconds decoded before a stream's first slot, so the frames a slot depends on (the reorder delay and, after a seek, the open-GOP frames before its keyframe) are decoded:
  *  at least a quarter second and the frames held back, plus, in a format whose seek can land after the target, the longest keyframe gap, so a keyframe lies in the stretch.
  *  The vision job builder seeks this far before its in-point too (inputSeek). */

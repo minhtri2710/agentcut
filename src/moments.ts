@@ -17,6 +17,7 @@ import { releaseFile } from "./holds.ts";
 import { filterPath, HWACCEL, preRoll, videoToolbox } from "./media.ts";
 import { type Asset, clipDur, clipStart, clone, conversionChain, conversionOf, type Dict, EditError, parseTime, pictureColour, resolve, type Timeline } from "./model.ts";
 import { usesLut } from "./color.ts";
+import { CUT_SCORE, CUT_SIDE } from "./media.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
 import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, pictureFaults, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
@@ -27,10 +28,8 @@ import { ensureDir, writeFileWhenFree } from "./safe-write.ts";
 import * as V from "./vision.ts";
 import { withHashes } from "./file-hash.ts";
 
-/** the long side of the analysed picture, px (grey) */
-const LONG = 192;
-/** scdet threshold (0-100) for a cut, and the score that counts as a sure one */
-const CUT_SCORE = 10, SURE_CUT = 30;
+/** the scdet score that counts as a sure cut */
+const SURE_CUT = 30;
 /** a shot shorter than this joins its neighbour; a longer one than MAX_PIECE is cut into even pieces */
 const MIN_SHOT = 0.4, MAX_PIECE = 5;
 /** the sound is measured mono at RATE: its level every ENV seconds (onsets), its spectrum every STEP */
@@ -41,7 +40,7 @@ const NICE = 10;
 
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 const even = (v: number) => Math.max(2, Math.round(v / 2) * 2);
-const frameSize = (w: number, h: number): [number, number] => (w >= h ? [LONG, even((LONG * h) / w)] : [even((LONG * w) / h), LONG]);
+const frameSize = (w: number, h: number): [number, number] => (w >= h ? [CUT_SIDE, even((CUT_SIDE * h) / w)] : [even((CUT_SIDE * w) / h), CUT_SIDE]);
 const hex8 = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
 const powerMean = (db: number[]) => (db.length ? r3(10 * Math.log10(db.reduce((s, d) => s + 10 ** (d / 10), 0) / db.length)) : null);
 const median = (xs: number[]) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[s.length >> 1]; };
