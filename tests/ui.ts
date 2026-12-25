@@ -1581,6 +1581,88 @@ console.log("chat scope");
     kb.ok && refused(kbLonger, /'kb'/) && exitLonger.ok && refused(exStretch, /'ex'/) && plain.ok && plainStretch.ok, { kbLonger, exStretch, plainStretch });
 }
 
+// ---------------------------------------------------------------- chat only: a batch that names the clips it may change (changes.ts onlyViolations)
+console.log("chat only");
+{
+  const { onlyViolations } = await import("../src/changes.ts");
+  const od = join(tmp, "only"), made = api.create(od, { preset: "square" });
+  ff("-f", "lavfi", "-i", "color=c=blue:size=320x240", "-frames:v", "1", join(media, "only2.jpg"));
+  // main (magnetic): m0 0-2, m1 2-4, m2 3.5-5.5 (crossfade), a title attached to m1, a text following m2's length, free overlays o1 and o2 in time order, a bed to the end
+  await api.apply(od, [
+    { op: "add_clip", track: "main", type: "color", color: "#111111", duration: 2, id: "m0" },
+    { op: "add_clip", track: "main", src: join(media, "p.jpg"), duration: 2, id: "m1" },
+    { op: "add_clip", track: "main", type: "color", color: "#333333", duration: 2, id: "m2", transition: { type: "crossfade", duration: 0.5 } },
+    { op: "add_clip", track: "text", text: "T", attach_to: "m1", offset: 0.2, duration: 1, id: "title" },
+    { op: "add_clip", track: "text", text: "F", at: 6, match_duration: "m2", id: "follow" },
+    { op: "add_clip", track: "overlay", type: "color", color: "#ff0000", at: 0.5, duration: 1, id: "o1", size: ["20%", "20%"] },
+    { op: "add_clip", track: "overlay", type: "color", color: "#00ff00", at: 4.5, duration: 1, id: "o2", size: ["20%", "20%"] },
+    { op: "add_clip", track: "music", src: join(media, "a.mp4"), until_end: true, id: "bed" },
+    { op: "add_marker", t: 1, label: "here" },
+  ], { revision: made.revision });
+  const disk = () => JSON.parse(readFileSync(join(od, "project.json"), "utf8"));
+  const run = async (ops: any[], only: unknown, o: Record<string, unknown> = {}) => {
+    const before = readFileSync(join(od, "project.json"), "utf8");
+    try { const r = await api.apply(od, ops, (o.dryRun ? { only, ...o } : { revision: disk().revision, only, ...o }) as any); return { ok: true as const, r }; }
+    catch (e: any) { return { ok: false as const, code: e.code as string, message: e.message as string, hint: e.hint as string, same: readFileSync(join(od, "project.json"), "utf8") === before }; }
+  };
+  const undo = () => api.undo(od, 1, disk().revision);
+  type Ran = Awaited<ReturnType<typeof run>>;
+  const refused = (x: Ran, ...res: RegExp[]) => !x.ok && x.code === "out_of_scope" && x.same && res.every((re) => re.test(x.message));
+  const allowed = async (ops: any[], only: string[]) => { const x = await run(ops, only); if (x.ok) await undo(); return x; };
+
+  const trim = await allowed([{ op: "trim_clip", id: "m1", trim_end: 0.5 }], ["m1"]);
+  check("trimming a named main-track clip applies: later clips shift, the attached title, the following length and the until_end bed only follow", trim.ok, trim);
+  const other = await run([{ op: "update_clip", id: "m1", set: { opacity: 0.5 } }, { op: "update_clip", id: "o2", set: { opacity: 0.5 } }], ["m1"]);
+  check("  an edit to a clip not named is out_of_scope, names it, says what to do; nothing is written",
+    refused(other, /'o2'/) && !other.ok && !/'m1'/.test(other.message) && /only/.test(other.hint) && !/limited this chat/.test(other.hint), other);
+  const order = await run([{ op: "move_clip", id: "m0", index: 2 }], ["m2"]);
+  const among = await allowed([{ op: "move_clip", id: "m0", index: 2 }], ["m0"]);
+  const track = await run([{ op: "move_clip", id: "o1", track: "text" }], []);
+  check("  a named clip may be moved among the others; unnamed clips may not be reordered or moved to another track", among.ok && refused(order, /'m[01]'/) && refused(track, /'o1'.*track/), { among, order, track });
+  const ripple = await run([{ op: "remove_clip", id: "o1", ripple: true }], ["o1"]);
+  check("  a ripple that rewrites an unnamed free-track clip's own start is a change to it", refused(ripple, /'o2'/), ripple);
+  const orphan = await run([{ op: "remove_clip", id: "m1" }], ["m1"]);
+  const both = await allowed([{ op: "remove_clip", id: "m1" }], ["m1", "title"]);
+  check("  removing a named clip takes its attached clip with it: refused unless that one is named too", refused(orphan, /'title'.*attached to 'm1'/) && both.ok, { orphan, both });
+  const split = await allowed([{ op: "split_clip", id: "m1", at: 3 }], ["m1"]);
+  const added = await allowed([{ op: "add_track", id: "extra", kind: "video" }, { op: "add_clip", track: "extra", type: "color", color: "#0000ff", at: 1, duration: 1 }, { op: "add_marker", t: 3, label: "new" }], []);
+  const none = await run([{ op: "update_clip", id: "m0", set: { color: "#999999" } }], []);
+  check("  new clips, the pieces of a split, a new track and a new marker are allowed; an empty list allows no change to an existing clip", split.ok && added.ok && refused(none, /'m0'/), { split, added, none });
+  const settings = await run([{ op: "set_settings", background: "#101010" }], ["m0"]);
+  const trackSet = await run([{ op: "update_track", id: "music", set: { volume: 0.5 } }], ["bed"]);
+  const drawOrder = await run([{ op: "move_track", id: "overlay", index: 3 }], ["o1", "o2"]);
+  const marker = await run([{ op: "clear_markers" }], []);
+  check("  settings, an existing track's settings or draw order and existing markers cannot change under only",
+    refused(settings, /settings/) && refused(trackSet, /track 'music'/) && refused(drawOrder, /draw order/) && refused(marker, /marker/), { settings, trackSet, drawOrder, marker });
+  const asset = disk().tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "m1").asset;
+  const relink = [{ op: "relink_asset", id: asset, path: join(media, "only2.jpg") }];
+  const relinkNo = await run(relink, []), relinkYes = await allowed(relink, ["m1"]);
+  const label = await allowed([{ op: "annotate_moment", asset, start: 0, end: 1, label: "blue" }], []);
+  check("  a relink changes each clip that plays the file; a label for search changes none", refused(relinkNo, /'m1'/) && relinkYes.ok && label.ok, { relinkNo, relinkYes, label });
+  const unknown = await run([{ op: "add_marker", t: 2 }], ["m1", "nope"]);
+  const ref = await run([{ op: "add_marker", t: 2 }], ["main#0"]);
+  const bad: Ran[] = [];
+  for (const v of ["m1", [1], [""], { m1: true }]) bad.push(await run([{ op: "add_marker", t: 2 }], v));
+  check("  an id that is not on the timeline (a ref too) is not_found, a malformed list bad_request, before anything happens",
+    [unknown, ref].every((x) => !x.ok && x.code === "not_found" && x.same && !!x.hint) && bad.every((x) => !x.ok && x.code === "bad_request" && x.same), { unknown, ref, bad });
+  const dry = await run([{ op: "update_clip", id: "m0", set: { color: "#999999" } }], ["m1"], { dryRun: true });
+  let proposed: any;
+  try { await api.propose(od, [{ op: "update_clip", id: "m0", set: { color: "#999999" } }], { revision: disk().revision, author: "x", only: ["m1"] }); proposed = "accepted"; } catch (e: any) { proposed = e.code; }
+  const scoped = await run([{ op: "update_clip", id: "m0", set: { color: "#999999" } }], ["m0"], { scope: { clips: ["m0"] } });
+  check("  a dry run and a proposal are checked too, and a chat scope still holds beside it", !dry.ok && dry.code === "out_of_scope" && proposed === "out_of_scope" && refused(scoped, /protected clip 'm0'/), { dry, proposed, scoped });
+
+  // compounds: naming one covers what is inside; naming a clip inside covers that clip only
+  const boxed = await run([{ op: "make_compound", ids: ["o1", "o2"], id: "cmp" }], ["o1", "o2"]);
+  const expand = await allowed([{ op: "expand_compound", id: "cmp" }], ["cmp"]);
+  const closed = await run([{ op: "expand_compound", id: "cmp" }], []);
+  check("  a named compound covers its inside: it can be expanded; unnamed, it cannot", boxed.ok && expand.ok && refused(closed, /'cmp'/), { boxed, expand, closed });
+  const base = disk(), edit = (f: (tracks: any[]) => void) => { const n = structuredClone(base); f(n.tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "cmp").tracks); return n; };
+  const one = edit((ts) => { ts[0].clips[0].color = "#abcdef"; }), two = edit((ts) => { for (const c of ts[0].clips) c.color = "#abcdef"; });
+  const v = [onlyViolations(base, one, ["o1"]), onlyViolations(base, one, []), onlyViolations(base, two, ["o1"]), onlyViolations(base, two, ["cmp"])];
+  check("  a clip named inside a compound may change there; its unnamed neighbour or an unnamed compound may not",
+    v[0].length === 0 && v[1].some((m) => /'cmp'/.test(m)) && v[2].some((m) => /'o2'/.test(m)) && v[3].length === 0, v);
+}
+
 // ---------------------------------------------------------------- chat: the agent CLI (a stand-in claude here) on one message, its events to every page
 console.log("chat");
 {

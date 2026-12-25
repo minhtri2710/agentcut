@@ -1,7 +1,7 @@
 // What one history step changed, as the page's activity list shows it: clips added, removed or changed (with the fields before and after), tracks,
 // markers and settings. Pure: two saved timelines in, the list out. Times are timeline seconds of the state the clip is in (a removed clip: where it was),
 // so a change can be found on the timeline; a clip inside a compound is placed at its compound, and so are the compound's own tracks (inside).
-import { clone, EditError, isSpeech, PAIR, parseTime, resolve, transitionOf, type Clip, type Timeline, type Track } from "./model.ts";
+import { allClips, clone, EditError, isSpeech, lengthRuled, PAIR, parseTime, placeRuled, resolve, stretchedSounds, transitionOf, type Clip, type Timeline, type Track } from "./model.ts";
 import { enterExitOf } from "./anim.ts";
 import { compressorMemory } from "./audiofx.ts";
 import { clipDur, clipEnd, clipStart } from "./layout.ts";
@@ -186,6 +186,11 @@ function reorderedClips(before: Track[], after: Track[], into: Set<string>): Set
   return into;
 }
 
+/** a media record as far as it is seen or heard: labels (annotate_moment) are for search and change no picture or sound */
+const plays = (a: Timeline["assets"][string] | undefined) => { if (!a) return a; const { moments: _labels, ...rest } = a; return rest; };
+/** a clip's media record changed (relink_asset: another file, the same id): the clip changes with no field of its own changed */
+const recordChanged = (before: Timeline, after: Timeline, a: Placed, b: Placed) => typeof b.c.asset === "string" && !same(plays(before.assets?.[a.c.asset as string]), plays(after.assets?.[b.c.asset as string]));
+
 /** the ways an edit from `before` to `after` leaves the scope, one message each; empty: it stays inside. Clips are compared as saved and where they play
  *  (resolved), so a change that moves a clip by a ripple, an attachment or a computed length counts as a change to that clip; on a free track the draw order counts. */
 export function scopeViolations(before: Timeline, after: Timeline, s: Scope): string[] {
@@ -194,17 +199,15 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   const clips = new Set(s.clips ?? []), tracks = new Set(s.tracks ?? []), [lo, hi] = s.range ?? [-Infinity, Infinity];
   const reordered = reorderedClips(before.tracks, after.tracks, new Set());
   const moved = movedTracks(before.tracks, after.tracks);
-  // a clip's media record (relink_asset: another file, the same id) changes the clip with no field of its own changed
-  const recordChanged = (a: Placed, b: Placed) => typeof b.c.asset === "string" && !same(before.assets?.[a.c.asset as string], after.assets?.[b.c.asset as string]);
   // a compound plays what is inside it: its nested tracks (their clips, order and settings) and the media records they read are its picture and sound
   const nestedAssets = (tl: Timeline, c: Clip) => {
     const ids: string[] = [], walk = (ts: Track[]) => { for (const t of ts) for (const x of t.clips || []) { if (typeof x.asset === "string") ids.push(x.asset); if (Array.isArray(x.tracks)) walk(x.tracks); } };
     if (Array.isArray(c.tracks)) walk(c.tracks);
-    return ids.map((k) => { const a = tl.assets?.[k]; if (!a) return a; const { moments: _labels, ...plays } = a; return plays; }); // labels (annotate_moment) are for search: they change no picture or sound
+    return ids.map((k) => plays(tl.assets?.[k]));
   };
   const insideChanged = (a: Placed, b: Placed) => (a.c.type === "compound" || b.c.type === "compound") && (!same(a.c.tracks, b.c.tracks) || !same(nestedAssets(before, a.c), nestedAssets(after, b.c)));
   for (const id of new Set([...A.keys(), ...B.keys()])) {
-    const a = A.get(id), b = B.get(id), recorded = !!a && !!b && (recordChanged(a, b) || insideChanged(a, b));
+    const a = A.get(id), b = B.get(id), recorded = !!a && !!b && (recordChanged(before, after, a, b) || insideChanged(a, b));
     // its partner gone, new or resized changes how a clip starts with no field or time of its own changed
     const rewired = !!a && !!b && !same(a.blend, b.blend);
     const own = !a || !b || a.track !== b.track || a.root !== b.root || a.t !== b.t || a.end !== b.end || reordered.has(id) || moved.has(b.root) || recorded || fields(a.c, b.c, ["tracks"]).length > 0;
@@ -235,10 +238,93 @@ export function scopeViolations(before: Timeline, after: Timeline, s: Scope): st
   return out;
 }
 
+const refusal = (v: string[]) => `batch refused: ${v.slice(0, 5).join("; ")}${v.length > 5 ? `; and ${v.length - 5} more` : ""}; nothing was changed`;
+
 /** throws out_of_scope (nothing is saved) when the edit leaves the scope */
 export function checkScope(before: Timeline, after: Timeline, s: Scope | undefined) {
   if (!s) return;
   const v = scopeViolations(before, after, s);
-  if (v.length) throw new EditError(`batch refused: ${v.slice(0, 5).join("; ")}${v.length > 5 ? `; and ${v.length - 5} more` : ""}; nothing was changed`, "out_of_scope",
+  if (v.length) throw new EditError(refusal(v), "out_of_scope",
     "the person limited this chat's edits: change only clips inside the allowed range, never a protected clip or track (a change that moves later clips, e.g. a ripple on the main track, counts too); ask the person if the edit needs more", undefined, { scope: s });
+}
+
+/** A batch's `only` as sent (api.ts apply/propose): the ids of the existing clips it may change, possibly none; undefined is no such limit. */
+export function parseOnly(v: unknown): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !x)) throw new EditError("only must be a list of clip ids", "bad_request", ONLY_IDS);
+  return [...new Set(v as string[])];
+}
+const ONLY_IDS = "only lists ids of clips on the timeline as project_info shows them (not refs like 'main#1'); [] allows new clips and markers only";
+
+/** throws not_found when `only` names no clip of `tl`, before the batch does anything */
+export function requireOnly(tl: Timeline, only: string[]) {
+  const have = new Set([...allClips(tl.tracks)].map((c) => c.id)), unknown = only.filter((id) => !have.has(id));
+  if (unknown.length) throw new EditError(`only names no clip on the timeline: ${unknown.join(", ")}; nothing was changed`, "not_found", ONLY_IDS);
+}
+
+/** the saved fields of each clip that the timeline computes (layout.ts resolve): a change to one of these alone only follows another edit */
+function computedFields(tl: Timeline): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const walk = (tracks: Track[]) => {
+    const sounds = stretchedSounds({ ...tl, tracks });
+    for (const tr of tracks) for (const c of tr.clips || []) {
+      out.set(c.id, [...(tr.magnetic || placeRuled(c) ? ["start"] : []), ...(lengthRuled(c) || sounds.has(c) ? ["duration"] : [])]);
+      if (Array.isArray(c.tracks)) walk(c.tracks);
+    }
+  };
+  walk(tl.tracks);
+  return out;
+}
+
+/** the ways an edit from `before` to `after` changes something besides the clips in `only`, one message each; empty: it keeps to them. Clips are compared as
+ *  saved, without the computed fields: a clip that only shifts or follows is unchanged (unlike a scope's range, which judges where clips play). Naming a compound
+ *  covers what is inside it; a compound not named is held to the same rules inside, where also nothing may be added. New clips, tracks and markers are free. */
+export function onlyViolations(before: Timeline, after: Timeline, only: string[]): string[] {
+  const A = placed(before), B = placed(after), out: string[] = [], named = new Set(only);
+  for (const c of allClips(before.tracks)) if (named.has(c.id) && c.tracks) for (const x of allClips(c.tracks)) named.add(x.id); // parents come first
+  const ca = computedFields(before), cb = computedFields(after), reordered = new Set<string>();
+  const levels: [string | undefined, Track[], Track[]][] = [[undefined, before.tracks, after.tracks]];
+  for (const [id, a] of A) { const b = B.get(id); if (b && !named.has(id) && a.c.tracks && b.c.tracks) levels.push([id, a.c.tracks, b.c.tracks]); }
+  const others = (ts: Track[]) => ts.map((t) => ({ ...t, clips: (t.clips || []).filter((c) => !named.has(c.id)) }));
+  for (const [, xs, ys] of levels) reorderedClips(others(xs), others(ys), reordered);
+
+  for (const [id, a] of A) {
+    if (named.has(id)) continue;
+    const b = B.get(id), clip = `clip '${id}'` + (a.inside ? ` (inside compound '${a.inside}')` : "") + (a.c.attach_to ? ` (attached to '${a.c.attach_to}')` : "");
+    if (!b) { out.push(`it removes ${clip}`); continue; }
+    if (a.track !== b.track || a.inside !== b.inside) { out.push(`it moves ${clip} off track '${a.track}'`); continue; }
+    const follows = (ca.get(id) ?? []).filter((k) => cb.get(id)?.includes(k));
+    const changed = fields(a.c, b.c, ["tracks", ...follows]).map((f) => f.key);
+    if (recordChanged(before, after, a, b)) changed.push("media file");
+    if (changed.length) out.push(`it changes ${clip}: ${changed.join(", ")}`);
+    else if (reordered.has(id)) out.push(`it reorders ${clip} on track '${a.track}'`);
+  }
+  for (const [id, b] of B) if (!A.has(id) && b.inside && A.has(b.inside) && !named.has(b.inside)) out.push(`it adds clip '${id}' inside compound '${b.inside}'`);
+
+  for (const [inside, xs, ys] of levels) {
+    const now = new Map(ys.map((t) => [t.id, t])), had = new Set(xs.map((t) => t.id)), where = inside ? ` inside compound '${inside}'` : "";
+    for (const t of xs) {
+      const n = now.get(t.id);
+      if (!n) out.push(`it removes track '${t.id}'${where}`);
+      else if (fields(t as unknown as Record<string, unknown>, n as unknown as Record<string, unknown>, ["clips"]).length) out.push(`it changes the settings of track '${t.id}'${where}`);
+    }
+    for (const id of movedTracks(xs, ys)) out.push(`it changes the draw order of track '${id}'${where}`);
+    if (inside) for (const t of ys) if (!had.has(t.id)) out.push(`it adds track '${t.id}'${where}`);
+  }
+  if (!same(before.settings, after.settings)) out.push("it changes the project settings");
+  const markers = (after.markers ?? []).map((m) => JSON.stringify(m));
+  for (const m of before.markers ?? []) {
+    const i = markers.indexOf(JSON.stringify(m));
+    if (i < 0) out.push(`it changes the marker at ${m.t} s`);
+    else markers.splice(i, 1);
+  }
+  return out;
+}
+
+/** throws out_of_scope (nothing is saved) when the edit changes more than `only` */
+export function checkOnly(before: Timeline, after: Timeline, only: string[] | undefined) {
+  if (!only) return;
+  const v = onlyViolations(before, after, only);
+  if (v.length) throw new EditError(refusal(v), "out_of_scope",
+    "this batch may change only the clips listed in only: if the person mentioned the other clip too, add its id to only; else leave it alone, or ask them (settings, existing tracks and markers cannot change while only is given)", undefined, { only });
 }

@@ -192,6 +192,19 @@ console.log("history authors");
       check(`${what} with no author is missing_author, the hint names --author and $AGENTCUT_AUTHOR, nothing changes`, r.ok === false && r.error.code === "missing_author" && r.error.hint.includes("--author") && r.error.hint.includes("AGENTCUT_AUTHOR") && snap() === before, r);
     }
   }
+  {
+    // --only: the clips this batch may change
+    const O = join(tmp, "only"), OC = { cwd: O }, no = { cwd: O, ok: false };
+    cli(["init", O, "--preset", "reels"]);
+    for (const id of ["a", "b"]) cliLatest(["op", "add_clip", "track=text", "id=" + id, "text=x", "at=0", "duration=1"], OC);
+    const set = JSON.stringify([{ op: "update_clip", id: "a", set: { text: "y" } }]), before = cli(["info"], OC).revision;
+    const refusedApply = cliLatest(["apply", "--ops", set, "--only", "b"], no), refusedOp = cliLatest(["op", "update_clip", "id=a", "text=y", "--only="], no);
+    const elsewhere = cliLatest(["rm", "a", "--only", "a"], no);
+    check("apply and op --only refuse a change to a clip not listed (an empty list: any clip); commands that do not read it refuse the flag; nothing is saved",
+      refusedApply.error?.code === "out_of_scope" && refusedOp.error?.code === "out_of_scope" && elsewhere.error?.code === "usage" && cli(["info"], OC).revision === before, [refusedApply, refusedOp, elsewhere]);
+    const ok = cliLatest(["apply", "--ops", set, "--only", "b,a"], no);
+    check("  a listed clip applies", ok.ok === true && ok.revision === before + 1, ok);
+  }
   const n0 = cli(["history"], HC).undo.length;
   for (const [what, o] of [["--author you", { flag: ["--author", "you"] }], ["$AGENTCUT_AUTHOR=Unknown", { env: { AGENTCUT_AUTHOR: "Unknown" } }], ["a markup name", { flag: ["--author", "<b>"] }], ["an empty variable", { env: { AGENTCUT_AUTHOR: "" } }]] as const) {
     const r = mark(5, o);

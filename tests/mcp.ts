@@ -977,6 +977,24 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       const media = existsSync(join(SP, "media")) ? readdirSync(join(SP, "media")).filter((f) => f.startsWith("vo-")) : [];
       check("  a voiceover outside the limits is out_of_scope with no request to the speech provider and no file written", vo.json.error?.code === "out_of_scope" && hits === 0 && media.length === 0 && disk().revision === r0 + 1, { vo: vo.json.error ?? vo.json, hits, media });
     }
+    { // only: the clips one batch may change; a refused batch that speaks makes no speech request either
+      let hits = 0;
+      const srv = (await import("node:http")).createServer((q, s) => { q.resume(); q.on("end", () => { hits++; s.writeHead(500); s.end(); }); });
+      await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", ok));
+      const { AGENTCUT_SCOPE: _scope, ...unscoped } = server.env;
+      const namer = new Client({ name: "chat-agent", version: "1" });
+      await namer.connect(new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env as Record<string, string>, ...unscoped, AGENTCUT_TTS_URL: "http://127.0.0.1:" + (srv.address() as any).port + "/v1" } }));
+      const named = callOn(namer), r1 = await rev();
+      const recolor = { op: "update_clip", id: "s1", set: { color: "#00ff00" } };
+      const other = await named("apply_ops", { revision: r1, ops: [recolor], only: ["s2"] });
+      const speaking = await named("apply_ops", { revision: r1, ops: [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy", at: 5 }, recolor], only: [] });
+      const dry = await named("apply_ops", { ops: [recolor], dry_run: true, only: ["s2"] });
+      check("apply_ops only: a change to a clip not named is out_of_scope (a dry run too) with no request to the speech provider; nothing is written",
+        [other, speaking, dry].every((x) => x.json.error?.code === "out_of_scope") && /'s1'/.test(other.json.error?.message) && hits === 0 && disk().revision === r1, { other: other.json, speaking: speaking.json, dry: dry.json, hits });
+      const ok = await named("apply_ops", { revision: r1, ops: [recolor], only: ["s1"] });
+      check("  a change to the named clip applies", ok.json.ok && disk().revision === r1 + 1, ok.json);
+      await namer.close(); srv.close();
+    }
     await agent.close(); await stop(); rmSync(argsAt, { force: true });
     // review mode with limits: an out-of-scope proposal is refused before the person sees it
     await post("/api/chat/review", { on: true });
@@ -987,6 +1005,15 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     await reviewer.connect(new StdioClientTransport({ command: rs.command, args: rs.args, env: { ...process.env as Record<string, string>, ...rs.env } }));
     const r1 = disk().revision, prop = await callOn(reviewer)("apply_ops", { revision: r1, ops: [{ op: "remove_clip", id: "box" }] });
     check("  in review mode the limits hold too: a proposal that touches a protected clip is out_of_scope and never shown", prop.json.error?.code === "out_of_scope" && (await chat()).proposal === null && disk().revision === r1, prop.json);
+    const named = callOn(reviewer), recolor = [{ op: "update_clip", id: "s1", set: { color: "#0000ff" } }], title = [{ op: "add_clip", track: "text", text: "ONE", at: 0, duration: 1 }];
+    const single = await named("apply_ops", { revision: r1, ops: recolor, only: ["s2"] });
+    const alts = await named("propose_alternatives", { revision: r1, only: ["s2"], alternatives: [{ label: "title", ops: title }, { label: "blue", ops: recolor }] });
+    check("  a review proposal and each alternative keep to only: refused before the person sees it, naming the alternative",
+      [single, alts].every((x) => x.json.error?.code === "out_of_scope") && /alternative 2 \(blue\)/.test(alts.json.error?.message) && (await chat()).proposal === null && disk().revision === r1, { single: single.json, alts: alts.json });
+    const waiting = named("apply_ops", { revision: r1, ops: recolor, only: ["s1"] });
+    await until(async () => (await chat()).proposal, 20_000);
+    const view = (await chat()).proposal, approved = await post("/api/chat/approve", { id: view?.id }), got = await waiting;
+    check("  a proposal that keeps to only carries it, and approval applies it", view?.only?.join() === "s1" && approved.j.ok && got.json.ok && disk().revision === r1 + 1, { view, approved: approved.j, got: got.json });
     await reviewer.close(); await stop(); rmSync(argsAt, { force: true }); rmSync(argsAt + ".msg", { force: true });
     await post("/api/chat/review", { on: false });
     const badScope = await post("/api/chat", { message: "x", cli: "claude", review: false, scope: { range: [3, 1] } });
