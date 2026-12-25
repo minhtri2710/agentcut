@@ -26,7 +26,7 @@
 
 | Metric | Bound | Measured by | Reason |
 | --- | --- | --- | --- |
-| `AGENTS.md` size | <= 16384 bytes | `bun run check` | stays under the 16 KiB agent-harness truncation limit (measured: 11,236 bytes) |
+| `AGENTS.md` size | <= 16384 bytes | `bun run check` | stays under the 16 KiB agent-harness truncation limit (measured: 11,540 bytes) |
 | Value import cycles in `src/` | <= 0 | `bun run check` | keeps the module DAG acyclic (`parse` -> `color`/`schema` -> `layout` -> `validate` -> `model`) |
 
 ## Exceptions
