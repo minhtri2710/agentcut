@@ -741,6 +741,51 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
 }
 
+// the transcript panel's filler marks: the page's function over the server's words and speech runs names what remove_fillers cuts and leaves in
+{
+  const { fillerMarks } = await import("../src/ui/edits.ts");
+  const bin = join(tmp, "fill-bin"), model = join(tmp, "fill.bin"), talk = join(media, "fill-talk.mov"), proj = join(tmp, "fill-proj");
+  writeFileSync(model, "");
+  // tone bursts between pauses; the word times are off the sound, as engines' are
+  const bursts = [[0.2, 0.6], [0.85, 1.15], [1.85, 2.05], [2.7, 3], [3.25, 4], [4.25, 4.85], [5.1, 5.4]];
+  ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=6", "-f", "lavfi", "-i", `aevalsrc='0.3*sin(2*PI*440*t)*(${bursts.map(([a, b]) => `between(t,${a},${b})`).join("+")})':s=48000:d=6`, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", talk);
+  const said = [["Hello", 200, 750], ["um", 750, 1250], ["uh", 1800, 2150], ["nhé", 2650, 3100], ["hmm", 3250, 3550], ["ok", 3550, 4000], ["ờ", 4200, 4900], ["bye", 5050, 5450]] as const;
+  fakeBin(bin, "whisper-cli", `${ARGS}if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify(JSON.stringify({ result: { language: "en" }, transcription: said.map(([text, from, to]) => ({ text: " " + text, offsets: { from, to } })) }))});`);
+  const env = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
+  process.env.PATH = `${bin}${delimiter}${env.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = model;
+  let other: Awaited<ReturnType<typeof startUi>> | undefined;
+  try {
+    api.create(proj, { preset: "square" });
+    await applyLatest(proj, [{ op: "add_clip", track: "main", src: talk, id: "whole" }, { op: "add_clip", track: "overlay", src: talk, id: "trimmed", at: 8, in: 1.3, duration: 2.7 },
+      { op: "add_clip", track: "overlay", src: talk, id: "fast", at: 20, in: 0.9, speed: 2, duration: 2.1 }]);
+    other = await startUi(proj, { port: 0 });
+    const post = (path: string, body: unknown) => fetch(new URL(path, other!.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, j: (await r.json().catch(() => ({}))) as any }));
+    const tl = (await api.info(proj, "json")).timeline, clips = tl.tracks.flatMap((t: any) => t.clips), asset = clips[0].asset;
+    await post("/api/transcript", { asset });
+    // the engine's times are of the audio with its pauses removed: the saved words get the media times this row is about
+    const saved = join(proj, ".agentcut", "cache", readdirSync(join(proj, ".agentcut", "cache")).find((n) => n.startsWith("words-"))!);
+    writeFileSync(saved, JSON.stringify({ ...JSON.parse(readFileSync(saved, "utf8")), words: said.map(([text, from, to]) => ({ text, start: from / 1000, end: to / 1000 })) }));
+    const words = (await post("/api/transcript", { asset })).j.words, runs = await post("/api/speech-runs", { asset });
+    check("/api/speech-runs: the stretches of sound between the pauses of an asset", runs.status === 200 && runs.j.speech?.length === bursts.length && runs.j.speech.every((r: number[], i: number) => Math.abs(r[0] - bursts[i][0]) < 0.01 && Math.abs(r[1] - bursts[i][1]) < 0.01), runs);
+    const rows: unknown[] = [];
+    let same = true;
+    for (const c of clips) {
+      const marks = fillerMarks(c, words ?? [], runs.j.speech ?? []);
+      const r = (await api.apply(proj, [{ op: "remove_fillers", id: c.id }], { dryRun: true, author: "ui-test" })).results[0] as any;
+      const page = { cut: marks.cut.map((i) => words[i].text), left: marks.left.map((i) => words[i].text) };
+      const op = { cut: r.removed.map((w: any) => w.text), left: r.left_in.map((w: any) => w.text) };
+      rows.push({ id: c.id, page, op });
+      same &&= JSON.stringify(page) === JSON.stringify(op);
+    }
+    check("the words the page marks are the ones remove_fillers cuts and leaves in: a whole clip, a trimmed one, one at speed 2", same && (rows[0] as any).page.cut.join() === "um,uh,ờ" && (rows[0] as any).page.left.join() === "hmm" && (rows[1] as any).page.cut.join() !== (rows[0] as any).page.cut.join(), rows);
+    const bad = await post("/api/speech-runs", { asset: 5 });
+    check("  a speech-runs request without an asset id is bad_request", bad.status === 400 && bad.j.error?.code === "bad_request", bad);
+  } finally {
+    other?.server.closeAllConnections?.(); other?.server.close();
+    process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model;
+  }
+}
+
 // ---------------------------------------------------------------- render job
 console.log("render");
 const job = (await jget("/api/render", { method: "POST", body: { play: true, start: 0, end: 1 } })).j;

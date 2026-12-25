@@ -3327,6 +3327,50 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       await click("#txcut");
       check("  after the source was replaced, Cut changes nothing: it says so and shows the new words", await untilPage("stale", `${words} === "four,five" && $("msg").className === "err"`, 30_000)
         && load().revision === revStale, [await js(words), await js(`$("msg").textContent`), load().revision, revStale]);
+      // filler words: marked from the words and the sound's pauses, removed in one click
+      const speak = (said: [string, number, number][]) => asr(JSON.stringify({ transcription: said.map(([text, from, to]) => ({ text: " " + text, offsets: { from, to } })) }));
+      const bursts = [[0.2, 0.6], [0.9, 1.2], [1.5, 1.9], [2.2, 2.9], [3.2, 3.5]];
+      const record = (name: string, gate: number[][]) => ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=4", "-f", "lavfi", "-i", `aevalsrc='0.3*sin(2*PI*440*t)*(${gate.map(([a, b]) => `between(t,${a},${b})`).join("+")})':s=48000:d=4`, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(media, name));
+      const open = async (id: string, name: string, at: number) => {
+        await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: join(media, name), id, at, duration: 4 }]);
+        await untilPage(id + " seen", atRev(load().revision));
+        await clickClip(id);
+        await click("#txgo");
+      };
+      const marked = (cls: string) => `[].map.call(document.querySelectorAll("#words .word.${cls}"), function (w) { return w.textContent; }).join()`;
+      const button = `$("txfill") && [$("txfill").textContent, $("txfill").disabled || $("txfill").getAttribute("aria-disabled") === "true"]`;
+      speak([["so", 200, 400], ["uhm", 400, 600], ["um", 900, 1200], ["uh", 1500, 1900], ["hmm", 2200, 2550], ["yes", 2550, 2900], ["ờm", 3200, 3500]]);
+      record("fillers.mp4", bursts);
+      await open("fillers", "fillers.mp4", 30);
+      check("  fillers between pauses are marked for removal, one run into the next word as left in", await untilPage("marks", `${marked("fill")} === "um,uh,ờm" && ${marked("kept")} === "uhm,hmm"`, 30_000), [await js(marked("fill")), await js(marked("kept")), await js(`$("transcript").textContent`)]);
+      const said = await js(`[].map.call(document.querySelectorAll("#words .word.fill, #words .word.kept"), function (w) { return [w.getAttribute("aria-label"), getComputedStyle(w).textDecorationLine]; })`);
+      check("  a mark is more than a colour: a line through or under the word and a name that says it", said.length === 5 && said.every(([label, line]: string[]) => { const kept = /^(uhm|hmm),/.test(label); return label.includes(t(kept ? "txKept" : "txFill")) && line === (kept ? "underline" : "line-through"); }), said);
+      check("  the button says how many it removes, and the panel how many are left in", JSON.stringify(await js(button)) === JSON.stringify([t("txFillers", 3), false]) && (await js(`$("transcript").textContent`)).includes(t("txLeftIn", 2)), [await js(button), await js(`$("transcript").textContent`)]);
+      check("  and every button label is whole", await js(`["txcut", "txfill"].every(function (id) { return [].every.call($(id).querySelectorAll("*"), function (n) { return n.scrollWidth <= n.clientWidth || !n.clientWidth; }); })`));
+      await js(`$("msg").textContent = ""; $("msg").className = ""`);
+      await shot("fillers");
+      const before = load().revision, mine = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.filter((c: any) => c.asset === clipIn(tl, "fillers").asset);
+      await click("#txfill");
+      check("  one click removes them all in one revision", await untilFile((tl) => tl.revision === before + 1 && mine(tl).length === 4), mine(load()));
+      await untilPage("fillers cut seen", atRev(load().revision));
+      await click("#undo");
+      check("  and one undo restores the clip", await untilFile((tl) => tl.revision === before + 2 && mine(tl).length === 1 && mine(tl)[0].duration === 4), mine(load()));
+      await untilPage("fillers undo seen", atRev(load().revision));
+      // the source replaced after the words were marked
+      speak([["new", 200, 600], ["um", 900, 1200], ["words", 1500, 1900]]);
+      record("fillers.mp4", bursts.slice(0, 3));
+      const stale = load().revision;
+      await js(`$("msg").textContent = ""; $("msg").className = ""`);
+      await click("#txfill");
+      check("  after the source was replaced, removing changes nothing: it says so and shows the new words and marks", await untilPage("stale fillers", `${words} === "new,um,words" && ${marked("fill")} === "um" && $("msg").className === "err"`, 30_000) && load().revision === stale, [await js(words), await js(`$("msg").textContent`), load().revision, stale]);
+      speak([["plain", 200, 600], ["talk", 900, 1200]]);
+      record("plain.mp4", bursts.slice(0, 2));
+      await js(`window.__fetch = window.fetch; window.fetch = function (url, o) { return url === "/api/speech-runs" ? Promise.reject(new Error("held")) : window.__fetch(url, o); }`);
+      await open("plain", "plain.mp4", 36);
+      check("  pauses that cannot be read leave the words usable and offer to look again", await untilPage("runs failed", `${words} === "plain,talk" && !!$("txruns") && !$("txfill")`, 30_000), await js(`$("transcript").textContent`));
+      await js(`window.fetch = window.__fetch`);
+      await click("#txruns");
+      check("  with no filler the button is unavailable", await untilPage("no fillers", `${words} === "plain,talk" && JSON.stringify(${button}) === ${JSON.stringify(JSON.stringify([t("txFillers", 0), true]))}`, 30_000), await js(button));
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
   }

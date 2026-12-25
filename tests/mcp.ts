@@ -1017,6 +1017,35 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   check("a scope without the project lock, or one that is not a scope, refuses to start (exit 2)", scopeNoLock.status === 2 && /AGENTCUT_LOCK_PROJECT/.test(scopeNoLock.stderr) && scopeBad.status === 2 && /AGENTCUT_SCOPE/.test(scopeBad.stderr),
     { noLock: [scopeNoLock.status, scopeNoLock.stderr.slice(0, 300)], bad: [scopeBad.status, scopeBad.stderr.slice(0, 300)] });
 }
+{ // remove_fillers over a stand-in whisper.cpp: listed, and the same cut through the CLI and through MCP
+  const dir = join(tmp, "fillers"), bin = join(dir, "bin"), heard = join(dir, "heard.json"), model = join(dir, "model.bin"), media = join(dir, "talk.wav");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(model, "");
+  writeFileSync(heard, JSON.stringify({ result: { language: "en" }, transcription: ([["Hi", 200, 600], ["um,", 800, 1200], ["there", 1500, 2000], ["like", 2200, 2600]] as const).map(([text, from, to]) => ({ text: ` ${text}`, offsets: { from, to } })) }));
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
+  // four bursts of sound between pauses; the engine times the words off their sound
+  spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0.2,0.6)+between(t,0.85,1.15)+between(t,1.45,2)+between(t,2.25,2.6))':s=48000:d=3", media]);
+  const fenv: Record<string, string> = { ...env, PATH: `${bin}${delimiter}${process.env.PATH}`, AGENTCUT_WHISPER_MODEL: model, AGENTCUT_AUTHOR: "cli" };
+  const cli = (args: string[]) => JSON.parse(spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), ...args], { encoding: "utf8", env: fenv }).stdout);
+  const C = join(dir, "cli"), M = join(dir, "mcp");
+  for (const P of [C, M]) {
+    cli(["init", P, "--preset", "square"]);
+    cli(["op", "add_clip", "track=voice", `src=${media}`, "id=talk", "-p", P, "--revision", "0"]);
+  }
+  const words = cli(["op", "remove_fillers", "id=talk", 'words=["there"]', "-p", C, "--revision", "1", "--dry-run"]);
+  check("remove_fillers takes a words list on the CLI", words.results?.[0]?.removed?.map((w: any) => w.text).join() === "there", words);
+  const listed: any = cli(["ops"]), viaCli = cli(["op", "remove_fillers", "id=talk", "-p", C, "--revision", "1"]);
+  const c = new Client({ name: "agentcut-fillers-test", version: "1" });
+  await c.connect(new StdioClientTransport({ command: cmd[0], args: cmd.slice(1), env: fenv }));
+  const callF = callOn(c), caps: any = (await callF("capabilities")).json;
+  const viaMcp: any = (await callF("apply_ops", { project: M, revision: 1, ops: [{ op: "remove_fillers", id: "talk" }] })).json;
+  await c.close();
+  const want = { segments: 2, removed: [{ text: "um,", start: 0.85, end: 1.15 }], left_in: [], removed_seconds: 0.3 };
+  const got = (r: any) => r && { segments: r.segments?.length, removed: r.removed?.map((w: any) => ({ text: w.text, start: +w.start.toFixed(2), end: +w.end.toFixed(2) })), left_in: r.left_in, removed_seconds: +r.removed_seconds?.toFixed(2) };
+  check("remove_fillers is listed by capabilities and the ops reference", caps.ops.includes("remove_fillers") && JSON.stringify(listed).includes("remove_fillers"), listed.ok);
+  check("remove_fillers cuts the same through the CLI and MCP", JSON.stringify(got(viaCli.results?.[0])) === JSON.stringify(want) && JSON.stringify(got(viaMcp.results?.[0])) === JSON.stringify(want), { viaCli, viaMcp });
+}
+
 await client.close();
 console.log(`${failures() ? `✗ ${failures()} failed` : "OK - MCP checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
 await removeTmp(tmp);
