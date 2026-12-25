@@ -1,17 +1,17 @@
-// The task center's list: the background jobs this page started (export, prepare, play, import, package) with their progress and outcome, and the ones running that another
+// The task center's list: the background jobs this page started (export, prepare, play, import, package, moments, shorts) with their progress and outcome, and the ones running that another
 // page started (shown, never cancelled from here). A job this page owns can be cancelled; a Play is only left (its stream closed): the server stops
 // it once no page reads it, so a Play another page shares goes on. A job's events arrive in order on the stream; one that ended takes no later news.
 // After the stream reconnects, /api/jobs fills in what was missed; a job the server no longer knows is lost (it restarted), and says so.
 import { progressed } from "./state.ts";
 import type { ApiError, Dict, Job } from "./types.ts";
 
-export type TaskKind = "export" | "prepare" | "play" | "import" | "package" | "moments";
+export type TaskKind = "export" | "prepare" | "play" | "import" | "package" | "moments" | "shorts";
 export type Task = { id: string; kind: TaskKind; owned: boolean; status: string; progress: number; error?: ApiError; result?: Dict; url?: string;
   started: number; cancelling?: boolean; opts?: Dict };
 
 const KEEP = 8; // finished tasks shown, newest first; older ones drop off
 const list = new Map<string, Task>();
-const kindOf = (k?: string): TaskKind | null => (k === "export" || k === "prepare" || k === "play" || k === "import" || k === "package" || k === "moments" ? k : null);
+const kindOf = (k?: string): TaskKind | null => (k === "export" || k === "prepare" || k === "play" || k === "import" || k === "package" || k === "moments" || k === "shorts" ? k : null);
 
 /** the tasks, running first, then the newest */
 export const tasks = (): Task[] => [...list.values()].sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || b.started - a.started);

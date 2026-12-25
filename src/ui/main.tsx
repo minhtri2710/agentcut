@@ -16,6 +16,7 @@ import { startPrepare, startRender, startSheet } from "./jobs.ts";
 import { Chat } from "./chat.tsx";
 import { Dashboard } from "./dashboard.tsx";
 import { ExportDialog, openExport } from "./export.tsx";
+import { ShortsDialog } from "./shorts.tsx";
 import { TemplateDialog } from "./templates.tsx";
 import { MotionDialog } from "./motion.tsx";
 import { Library } from "./library.tsx";
@@ -153,6 +154,7 @@ function App() {
       <Timeline />
       <Consent />
       <ExportDialog />
+      <ShortsDialog />
       <TemplateDialog />
       <MotionDialog />
       <Commands />

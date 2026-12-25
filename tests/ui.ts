@@ -2628,6 +2628,69 @@ console.log("dashboard thumbnails");
   } finally { open(); Renderer.prototype.frame = draw; db.server.closeAllConnections?.(); await new Promise((ok) => db.server.close(ok)); }
 }
 
+console.log("shorts routes");
+{
+  const { transcriptFile } = await import("../src/catalog.ts");
+  const S = join(tmp, "shorts-src"), talk = join(media, "talk.mp4");
+  /** tone in [0.8+3.8i, 3.8+3.8i], silence between: four sentences */
+  const on = Array.from({ length: 4 }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+  ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=16", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*(" + on + ")':s=48000:d=16", "-pix_fmt", "yuv420p", "-c:a", "aac", talk);
+  api.create(S, { preset: "youtube" });
+  await applyLatest(S, [{ op: "import_media", path: talk, id: "talk" }]);
+  const se = await startUi(S, { port: 0 });
+  const post = (path: string, body: unknown) => jget(path, { method: "POST", body, port: se.port });
+  const job = async (id: string) => { for (let i = 0; i < 1200; i++) { const j = (await jget("/api/jobs", { port: se.port })).j.jobs.find((x: any) => x.id === id); if (j.status !== "running") return j; await sleep(50); } throw new Error("job " + id + " did not end"); };
+  const early = await post("/api/shorts/suggest", { asset: "talk", min: 3, max: 10 });
+  check("shorts: suggest on a source that is not indexed says so", early.status === 422 && early.j.error.code === "not_indexed", early.j);
+  await api.moments.index(S, { assets: ["talk"] });
+  const LINES = ["Why do plants turn?", "Stems grow in shade.", "A hormone collects there.", "Farmers use this trick."];
+  const words = LINES.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text, start: +(0.8 + i * 3.8 + k * d).toFixed(3), end: +(0.8 + i * 3.8 + (k + 1) * d).toFixed(3) })); });
+  const tf = transcriptFile(S, talk);
+  mkdirSync(dirname(tf), { recursive: true });
+  writeFileSync(tf, JSON.stringify({ language: "en", words, engine: "whisper", model: null }));
+  const before = readFileSync(join(S, "project.json"), "utf8");
+  const sug = await post("/api/shorts/suggest", { asset: "talk", min: 3, max: 10 });
+  check("  suggest lists ranked candidates with their text and reasons", sug.status === 200 && sug.j.candidates.length > 0 && sug.j.candidates.every((c: any) => c.text && c.reasons.length && c.end > c.start), sug.j);
+  const c = sug.j.candidates[0];
+  const refusals = [await post("/api/shorts/make", { asset: "talk", picks: [], captions: "tiktok" }), await post("/api/shorts/make", { asset: "talk", picks: [{ start: c.start, end: c.end }], output: join(tmp, "elsewhere") }),
+    await post("/api/shorts/suggest", { asset: "talk", out: "x" })];
+  check("  no pick, a path from the page, and an unknown field are refused before a job", refusals.every((r) => r.status >= 400) && !existsSync(join(tmp, "elsewhere")) && !(await jget("/api/jobs", { port: se.port })).j.jobs.some((x: any) => x.kind === "shorts"), refusals.map((r) => r.j));
+  const started = await post("/api/shorts/make", { asset: "talk", picks: [{ start: c.start, end: c.end, title: "Một" }, { start: 8.3, end: 15.2, title: "Hai" }] });
+  const done = await job(started.j.id);
+  const out = done.result?.output as string;
+  check("  make runs as a job writing into a new folder of renders/ the server names, and leaves the source as it was", started.j.kind === "shorts" && done.status === "done" && done.result.shorts.length === 2
+    && dirname(out) === join(se.project, "renders") && /^shorts-/.test(basename(out)) && existsSync(join(out, "Một", "project.json")) && readFileSync(join(S, "project.json"), "utf8") === before, done);
+  check("  and the result gives the command that opens them", String(started.j.command).startsWith("agentcut ui ") && started.j.output === out && String(started.j.command).includes(basename(out)), started.j);
+  const opened = await post("/api/shorts/open", { folder: done.result.shorts[0].folder });
+  const there = opened.j.url ? await jget("/api/state", { port: Number(new URL(opened.j.url).port) }) : null;
+  check("  open starts that short's own editor", opened.status === 200 && there?.j.ok && there.j.timeline.name === "Một", { opened: opened.j });
+  const again = await post("/api/shorts/open", { folder: done.result.shorts[0].folder });
+  check("    once: a second open answers with the same editor", again.j.url === opened.j.url, again.j);
+  const foreign = [await post("/api/shorts/open", { folder: S }), await post("/api/shorts/open", { folder: dir }), await post("/api/shorts/open", { folder: join(out, "..", "..") }), await post("/api/shorts/open", {})];
+  check("    a folder this editor did not make is not_found", foreign.every((r) => r.status === 404), foreign.map((r) => r.j));
+  const second = await job((await post("/api/shorts/make", { asset: "talk", picks: [{ start: 8.3, end: 15.2, title: "Hai" }], captions: "off" })).j.id);
+  check("  a later batch is its own folder; captions false makes none", second.status === "done" && second.result.output !== out && second.result.shorts[0].captions.off === "captions off", second);
+  // a second source whose index is held in ffmpeg, so an index is running while the next requests arrive
+  const bin = join(tmp, "shorts-bin"), release = join(tmp, "shorts-release"), more = join(media, "held.mp4");
+  copyFileSync(talk, more);
+  await applyLatest(S, [{ op: "import_media", path: more, id: "held" }]);
+  fakeBin(bin, "ffmpeg", `${ARGS}while (args.some((a) => a.endsWith("held.mp4")) && !fs.existsSync(${JSON.stringify(release)})) await new Promise((r) => setTimeout(r, 25));
+${passThrough(realBin("ffmpeg"))}`);
+  const PATH = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
+  try {
+    const idx = await post("/api/moments/index", {}), same = await post("/api/moments/index", {}), withWords = await post("/api/moments/index", { words: true, assets: ["held"] });
+    check("  an index with words is busy while one without them runs; the same request joins it", idx.status === 200 && same.j.id === idx.j.id && same.j.joined === true
+      && withWords.status === 409 && withWords.j.error.code === "busy", { idx: idx.j, same: same.j, withWords: withWords.j });
+    writeFileSync(release, "");
+    await job(idx.j.id);
+  } finally { writeFileSync(release, ""); process.env.PATH = PATH; }
+  se.server.closeAllConnections?.();
+  await new Promise((ok) => se.server.close(ok));
+  const gone = await fetch(opened.j.url).then(() => false, () => true);
+  check("  closing the editor closes the editors it opened", gone, opened.j.url);
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

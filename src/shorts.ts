@@ -185,7 +185,8 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
     const warn = [...(c.a.measured ? [] : ["start is not in a measured pause: it may clip a word"]), ...(c.b.measured ? [] : ["end is not in a measured pause: it may clip a word"]),
       ...c.bad.map((x) => `picture ${x.name} in ${Math.round(x.share * 100)}% of it`)];
     return { rank: k + 1, start: c.a.t, end: c.b.t, duration: r3(c.b.t - c.a.t), opening: said.slice(0, OPENING_WORDS).join(" "),
-      text: text.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX)}…` : text, sentences: count, score: c.score, reasons, warnings: warn, signals: c.signals };
+      text: text.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX)}…` : text, sentences: count, score: c.score, reasons, warnings: warn,
+      signals: { ...c.signals, opens: opens[c.i], start_in_pause: c.a.measured, end_in_pause: c.b.measured, faults: c.bad } };
   });
   return { candidates, warnings };
 }

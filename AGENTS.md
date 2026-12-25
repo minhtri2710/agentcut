@@ -5,7 +5,7 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
 For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI):
-`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/prepare/cache) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
+`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/prepare/cache) · `shorts` (one long video -> many short projects) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 ## Mental model
 - Canvas: settings.width x height @ fps. Presets: reels|tiktok|shorts|story 1080x1920, youtube|landscape 1920x1080, 720p 1280x720, 4k 3840x2160, square 1080x1080, portrait 1080x1350.
@@ -23,6 +23,9 @@ For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>`
 ## Fastest path: templates
 {"op":"apply_template","name":"promo","media":["/abs/a.mp4","/abs/b.jpg","/abs/c.mp4"],"hook":"Ra mắt sản phẩm","points":["Nhẹ hơn 30%","Pin 2 ngày"],"cta":"Mua ngay","music":"/abs/song.mp3"}
 Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.templates`). Directions restyle a cut you already have: `{"op":"apply_direction","name":"tender|playful|cinematic"}` (look, motion, shot lengths from the best-measured window of the moment catalog, transitions, title/caption type, music gain and ducking, cuts on the music's beats; ids stay; one undo step; `capabilities.directions`). Expand into normal clips; on a non-empty timeline they append a new section after main. `capabilities.engines` lists usable transcription, TTS and vision engines.
+
+## One long video -> many shorts
+`index_moments words=true` -> `suggest_shorts` (ranked by measures, not meaning: read the text) -> `make_shorts picks=[{start,end,title?}] output=DIR`: each pick is its OWN project; nothing is rendered (guide shorts).
 
 ## Workflow that works
 1. `create_project` (CLI: `agentcut init DIR --preset reels`) -> returns `revision: 0`. Pass your last-read revision on every write (`apply_ops`, `undo`, `redo`; CLI also requires `--author NAME` or `$AGENTCUT_AUTHOR`). Stale revision -> `conflict` naming who changed what; reload and resend.

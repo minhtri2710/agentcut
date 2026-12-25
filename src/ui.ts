@@ -106,7 +106,10 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   let importing: JobRecord | null = null; // the running folder import: one at a time
-  let indexing: JobRecord | null = null; // the running moment index: a second request joins it
+  let indexing: { record: JobRecord; words: boolean; assets: string | undefined } | null = null; // the running moment index: a request it covers joins it
+  let shorting: JobRecord | null = null; // the running make_shorts: one at a time
+  const shortFolders = new Set<string>(); // the short projects this editor made: the only ones it opens
+  const shortEditors = editorsOf(EDITOR_IDLE_MS, () => rest());
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const thumbs = new Map<string, Promise<Buffer>>();
   const waves = new Map<string, Promise<number[]>>();
@@ -152,7 +155,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let busy = 0, idleTimer: ReturnType<typeof setTimeout> | undefined;
   const rest = () => {
     clearTimeout(idleTimer);
-    if (!o.idle || closed || busy || runner.hasRunning() || chat.ctl) return;
+    if (!o.idle || closed || busy || runner.hasRunning() || chat.ctl || shortEditors.count()) return;
     idleTimer = setTimeout(() => { o.idle!.stopped(); server.closeAllConnections?.(); server.close(); }, o.idle.ms);
     idleTimer.unref?.();
   };
@@ -330,6 +333,15 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/import") return json(res, 200, { ok: true, ...importJob(body) });
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });
+      if (path === "/api/shorts/suggest") {
+        refuseUnknown(Object.keys(body), ["asset", "min", "max", "limit"], "suggest");
+        return json(res, 200, { ok: true, ...api.shorts.suggest(root, { asset: str(body.asset), min: body.min, max: body.max, limit: body.limit }) });
+      }
+      if (path === "/api/shorts/make") return json(res, 200, { ok: true, ...shortsJob(body) });
+      if (path === "/api/shorts/open") {
+        if (typeof body.folder !== "string" || !shortFolders.has(body.folder) || !existsSync(join(body.folder, "project.json"))) throw new EditError("this editor made no short there", "not_found", "open it with agentcut ui <folder>");
+        return json(res, 200, { ok: true, url: await shortEditors.open(body.folder) });
+      }
       if (path === "/api/moments/find") return json(res, 200, { ok: true, ...api.moments.find(root, { query: str(body.query), tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined, asset: str(body.asset), includeExcluded: body.include_excluded === true, limit: typeof body.limit === "number" ? body.limit : 60 }) });
       if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...(await api.cache.prune(root, { area: body.area === undefined ? undefined : String(body.area), dryRun: body.dry_run === true })) }); // generated files nothing uses now (area shared: the user cache's LUTs and analyses); never user data or a held file
     }
@@ -390,10 +402,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   function packageJob(body: Dict) {
     requireRevision(body.revision);
     p.checkRevision(body.revision, p.load().revision);
-    const name = safeName(String(p.load().name ?? "")) || "project", d = new Date(), pad = (n: number) => String(n).padStart(2, "0");
-    const stem = join(ensureDir(root, join(root, "renders")), `${name}-portable-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`);
-    let out = stem;
-    for (let n = 2; lexists(out); n++) out = `${stem}-${n}`;
+    const out = newRender(`${safeName(String(p.load().name ?? "")) || "project"}-portable`);
     let last = 0;
     const managed = runner.start({
       kind: "package",
@@ -404,18 +413,55 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     return managed.record;
   }
 
-  /** the moment catalog of the project's media, as a job: one at a time (a second request joins it); it measures only files not indexed at their version, at a low priority */
+  /** a free path in renders/ for something the server names itself: the stem and the time */
+  function newRender(stem: string) {
+    const d = new Date(), pad = (n: number) => String(n).padStart(2, "0");
+    const first = join(ensureDir(root, join(root, "renders")), `${stem}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`);
+    let out = first;
+    for (let n = 2; lexists(out); n++) out = `${first}-${n}`;
+    return out;
+  }
+
+  /** the moment catalog of the project's media, as a job: one at a time; it measures only files not indexed at their version, at a low priority.
+   *  A request the running one covers joins it; one that asks for more (speech, other assets) is busy. */
   function momentsJob(body: Dict) {
-    if (indexing) return { ...indexing, joined: true };
+    if (body.assets !== undefined && (!Array.isArray(body.assets) || !body.assets.every((x: unknown) => typeof x === "string"))) throw new EditError("assets must be a list of asset ids", "bad_request");
+    const assets = body.assets as string[] | undefined, words = body.words === true;
+    if (indexing) {
+      if ((words && !indexing.words) || (indexing.assets !== undefined && indexing.assets !== assets?.join())) throw new EditError("the media are being indexed", "busy", "wait for it to end, or cancel it in the task center");
+      return { ...indexing.record, joined: true };
+    }
     let last = 0;
     const managed = runner.start({
       kind: "moments",
-      run: (progress, signal) => api.moments.index(root, { words: body.words === true, subjects: body.subjects === true, signal, progress }),
+      run: (progress, signal) => api.moments.index(root, { assets, words, subjects: body.subjects === true, signal, progress }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
       onFinally: (j) => { indexing = null; broadcast("job", j); },
     });
-    indexing = managed.record;
+    indexing = { record: managed.record, words, assets: assets?.join() };
     return managed.record;
+  }
+
+  /** make_shorts as a job, into a new folder in renders/ (the page names no path). The answer says where, and the command that opens them all. */
+  function shortsJob(body: Dict) {
+    refuseUnknown(Object.keys(body), ["asset", "picks", "captions"], "shorts");
+    if (!Array.isArray(body.picks) || !body.picks.length) throw new EditError("choose at least one stretch", "bad_request");
+    if (shorting) throw new EditError("shorts are already being made", "busy", "wait for them, or cancel them in the task center");
+    const output = newRender("shorts");
+    let last = 0;
+    const managed = runner.start({
+      kind: "shorts",
+      run: (progress, signal) => api.shorts.make(root, { asset: str(body.asset), picks: body.picks, out: output, captions: str(body.captions), signal, progress }),
+      onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
+      onFinally: (j) => {
+        shorting = null;
+        // a cancel keeps the finished ones: its error lists them
+        for (const x of ((j.result as Dict)?.shorts ?? (j.error as Dict)?.shorts ?? []) as { folder: string }[]) shortFolders.add(x.folder);
+        broadcast("job", j);
+      },
+    });
+    shorting = managed.record;
+    return { ...managed.record, output, command: `agentcut ui ${shellArg(output)}` };
   }
 
   /** compute mattes / vision analyses and apply the pending vision requests (the slow step not_prepared asks for) */
@@ -738,6 +784,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     clearTimeout(idleTimer);
     unwatchFile(p.file, sync); // only its own: a newer editor of this project may already watch the file
     openProjects.delete(p);
+    shortEditors.close();
     chat.ctl?.abort();
     void Promise.resolve(running).finally(async () => { if (scratch) { await removeTemp(scratch.dir); scratch.release(); } }); // once the agent is gone
     expire("the editor closed", "aborted");
@@ -752,6 +799,26 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   rest();
   return { url: `http://127.0.0.1:${port}/`, port, project: root, revision: p.load().revision, server, use: rest }; // use: the time starts over
 }
+
+/** The editors a server opens for other project folders: one per folder, each on a free port and stopped once unused for idleMs (stopped is told), all
+ *  closed by close(). */
+function editorsOf(idleMs: number, stopped?: () => void) {
+  const editors = new Map<string, Promise<Awaited<ReturnType<typeof startUi>>>>();
+  const drop = (d: string) => { editors.delete(d); stopped?.(); };
+  return {
+    count: () => editors.size,
+    async open(d: string) {
+      if (!editors.has(d)) editors.set(d, startUi(d, { port: 0, idle: { ms: idleMs, stopped: () => drop(d) } }).catch((e) => { drop(d); throw e; }));
+      const editor = await editors.get(d)!;
+      editor.use(); // the page it is about to load has the whole time to connect
+      return editor.url;
+    },
+    close() { for (const e of editors.values()) e.then((u) => { u.server.closeAllConnections?.(); u.server.close(); }, () => {}); editors.clear(); },
+  };
+}
+
+/** a path as one word of a command the person pastes into a shell */
+const shellArg = (s: string) => (process.platform === "win32" ? `"${s}"` : `'${s.replaceAll("'", "'\\''")}'`);
 
 /** The checks every request passes first (DNS-rebinding / cross-origin guards: only our own host, only our own pages' requests, same-origin writes, no path traversal); the URL and its path, or
  *  undefined once it has answered. An upload is the file's bytes; every other POST is JSON. Neither type can be sent cross-site without a preflight, which these servers never answer. */
@@ -795,7 +862,7 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new EditError(`${dir} is not a folder`, "not_found", "pass a project folder, or a folder of projects");
   const { PAGE, ASSETS } = await loadPage(), dashPage = PAGE.replace('<div id="app">', '<div id="app" data-dashboard>');
   const root = realpathSync(dir);
-  const editors = new Map<string, Promise<Awaited<ReturnType<typeof startUi>>>>();
+  const editors = editorsOf(o.editorIdleMs ?? EDITOR_IDLE_MS);
   /** a project folder of this dashboard by its name: one path segment, an existing real project directory unless `fresh` (then free) */
   const folder = (name: unknown, fresh = false) => {
     if (typeof name !== "string" || !/^[^/\\\0]+$/.test(name) || name.startsWith(".")) throw new EditError(`'${String(name)}' is not a project folder name`, "bad_value", "one folder name, not starting with a dot");
@@ -852,17 +919,11 @@ export async function startDashboard(dir: string, o: { port?: number; editorIdle
       } finally { keep(); copying.delete(to); }
       return json(res, 200, { ok: true, name: body.as });
     }
-    if (path === "/api/open") {
-      const d = folder(body.name);
-      if (!editors.has(d)) editors.set(d, startUi(d, { port: 0, idle: { ms: o.editorIdleMs ?? EDITOR_IDLE_MS, stopped: () => editors.delete(d) } }).catch((e) => { editors.delete(d); throw e; }));
-      const editor = await editors.get(d)!;
-      editor.use(); // the page it is about to load has the whole time to connect
-      return json(res, 200, { ok: true, url: editor.url });
-    }
+    if (path === "/api/open") return json(res, 200, { ok: true, url: await editors.open(folder(body.name)) });
     return json(res, 404, { ok: false, error: { code: "not_found", message: "no such route" } });
   });
   await listen(server, o.port);
-  server.on("close", () => { for (const e of editors.values()) e.then((u) => { u.server.closeAllConnections?.(); u.server.close(); }, () => {}); });
+  server.on("close", () => editors.close());
   const port = (server.address() as any).port;
   return { url: `http://127.0.0.1:${port}/`, port, dashboard: root, projects: projects().length, server };
 }

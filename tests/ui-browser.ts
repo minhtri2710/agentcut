@@ -2792,7 +2792,7 @@ ch.stdin.end(); await new Promise((ok) => ch.on("close", ok));`);
     {
       const got = join(tmp, "chat-limits.json");
       fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8")).mcpServers.agentcut;
-fs.writeFileSync(${JSON.stringify(got)}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null }));
+fs.writeFileSync(${JSON.stringify(got + ".part")}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null })); fs.renameSync(${JSON.stringify(got + ".part")}, ${JSON.stringify(got)}); // there once it is whole
 process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s3", result: "ok" }) + "\\n");`);
       const firstClip = load().tracks.find((t: any) => t.id === "main").clips[0].id;
       await clickClip(firstClip);
@@ -2828,7 +2828,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     {
       const got = join(tmp, "chat-selection.json");
       fakeBin(bin, "claude", `${ARGS}const msg = fs.readFileSync(0, "utf8"); const cfg = JSON.parse(fs.readFileSync(after("--mcp-config"), "utf8")).mcpServers.agentcut;
-fs.writeFileSync(${JSON.stringify(got)}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null }));
+fs.writeFileSync(${JSON.stringify(got + ".part")}, JSON.stringify({ msg, scope: cfg.env.AGENTCUT_SCOPE ?? null })); fs.renameSync(${JSON.stringify(got + ".part")}, ${JSON.stringify(got)}); // there once it is whole
 process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s4", result: "ok" }) + "\\n");`);
       const id = load().tracks.find((t: any) => t.id === "main").clips[0].id;
       const send = async (msg: string) => {
@@ -3420,6 +3420,75 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
   }
   // The page over a history entry that cannot be read: the stream's error event reaches the message box (not a blank page), and once the entry is removed the page's own reconnect fills it in
   // and takes the no-state messages away. Before that state the page's writes, keys and zoom refuse by name instead of throwing.
+  console.log("make shorts");
+  {
+    // Make shorts: from the Moments view, a video with no transcript is indexed with speech from the dialog; its stretches are read, played, chosen and made
+    const shDir = join(tmp, "shorts-src"), talk = join(media, "talk.mp4"), shBin = join(tmp, "shorts-bin"), shModel = join(tmp, "shorts.bin");
+    /** tone in [0.8+3.8i, 3.8+3.8i], silence between: four sentences */
+    const tones = Array.from({ length: 4 }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+    ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=16", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*(" + tones + ")':s=48000:d=16", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", talk);
+    const said = ["Why do plants turn?", "Stems grow in shade.", "A hormone collects there.", "Farmers use this trick."].flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text: " " + text, offsets: { from: Math.round((0.8 + i * 3.8 + k * d) * 1000), to: Math.round((0.8 + i * 3.8 + (k + 1) * d) * 1000) } })); });
+    writeFileSync(shModel, "");
+    fakeBin(shBin, "whisper-cli", `${ARGS}if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify(JSON.stringify({ result: { language: "en" }, transcription: said }))});`);
+    api.create(shDir, { preset: "youtube" });
+    await applyLatest(shDir, [{ op: "add_clip", track: "main", src: talk }]);
+    const was = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
+    process.env.PATH = `${shBin}${delimiter}${was.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = shModel;
+    const shUi = await startUi(shDir, { port: 0 });
+    try {
+      await viewport(1440);
+      await page("Page.navigate", { url: shUi.url });
+      await untilPage("shorts project", `!!$("tab-media")`);
+      await click("#tab-media");
+      await js(`$("mkind").querySelector('[data-value="moments"]').click()`);
+      check("Make shorts: the Moments view offers it", await untilPage("moments of the shorts project", `!!$("mshorts")`), await js(`$("moments") ? $("moments").textContent.slice(0, 200) : "no moments view"`));
+      await click("#mshorts");
+      await untilPage("shorts dialog", `!!$("shfind") && $("shfind").offsetParent !== null`);
+      await js(`__set($("shmin"), "3"); __set($("shmax"), "10")`);
+      await click("#shfind");
+      check("Make shorts: a video that is not indexed says so, with a button that transcribes and indexes it", await untilPage("not indexed", `!!$("shindex") && $("sherror").textContent.indexOf("not_indexed") >= 0`), await js(`$("shorts").textContent.slice(0, 400)`));
+      await click("#shindex");
+      check("  after it the stretches are listed, each with its picture, text and reasons", await untilPage("candidates", `document.querySelectorAll("#shlist .short").length > 0 && [].every.call(document.querySelectorAll("#shlist .short"), function (n) { var i = n.querySelector("img.shthumb"); return i && i.naturalWidth > 0 && n.querySelector(".shwords").textContent.length > 0 && n.querySelector(".shreasons").textContent.indexOf("words per second") >= 0; })`, 60_000), await js(`$("shorts").textContent.slice(0, 600)`));
+      check("  nothing is chosen, so Create is off", await js(`__off("shgo")`));
+      await js(`document.querySelector("#shlist .short .shplay").click()`);
+      check("  Play plays that stretch of the source in the dialog", await untilPage("playing", `(function(){ var v = document.querySelector("#shlist video.shvideo"); return !!v && v.readyState >= 2 && v.currentSrc.indexOf("#t=") > 0 && v.currentTime > 0; })()`), await js(`(document.querySelector("#shlist video") || {}).currentSrc`));
+      await tabTo(`e.matches("#shlist .shpick input, #shlist .shpick")`);
+      await SPACE();
+      check("  the keyboard chooses a stretch", await untilPage("chosen", `!__off("shgo") && document.querySelectorAll("#shlist .short.on").length === 1`));
+      const labelled = `[].every.call(document.querySelectorAll("#shorts input:not([type=hidden])"), function (i) { return (i.labels && i.labels.length > 0) || i.getAttribute("aria-label") || i.getAttribute("aria-labelledby"); })`;
+      check("  every field of the dialog has a label", await js(labelled));
+      await js(`__set(document.querySelector("#shlist .short.on .shtitle input"), "Cây xanh")`);
+      for (const l of ["en", "vi"]) for (const w of [1440, 360]) {
+        await viewport(w);
+        await js(`document.querySelector('#lang [data-value="${l}"]').click()`);
+        await untilPage("shorts " + l, `document.querySelector('#lang [data-value="${l}"]').getAttribute("aria-checked") === "true"`);
+        check(`  ${l} at ${w} px: the dialog fits the window and nothing in it is wider than it`, await js(`(function(){ var d = document.querySelector("#shorts .shform"), r = d.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && d.scrollWidth <= d.clientWidth && [].every.call(d.querySelectorAll("button, input, video, img, code"), function (n) { var b = n.getBoundingClientRect(); return !b.width || (b.left >= r.left - 1 && b.right <= r.right + 1); }); })()`),
+          await js(`(function(){ var d = document.querySelector("#shorts .shform"); return [d.scrollWidth, d.clientWidth, d.getBoundingClientRect().right, innerWidth]; })()`));
+        check("    its reasons are in that language", await js(`document.querySelector("#shlist .shreasons").textContent`).then((x) => x.includes(l === "vi" ? "từ mỗi giây" : "words per second")));
+        await shot(`shorts-${l}-${w}`);
+      }
+      await viewport(1440); await lang("en");
+      await js(`$("shorts").querySelector(".shform").scrollTop = 0`);
+      await click("#shgo");
+      check("  Create makes it as a task and lists the short, its times, the folder and the command that opens it", await untilPage("made", `!!document.querySelector('#tasklist .task[data-kind="shorts"][data-status="done"]') && document.querySelectorAll("#shmade .shresult").length === 1 && $("shcommand").textContent.indexOf("agentcut ui ") === 0`, 60_000), await js(`$("shorts").textContent.slice(-600)`));
+      check("    the results are scrolled into view", await untilPage("results shown", `$("shmade").getBoundingClientRect().top < $("shorts").querySelector(".shform").getBoundingClientRect().bottom - 40`));
+      const [made] = readdirSync(join(shDir, "renders")).filter((f) => f.startsWith("shorts-"));
+      check("    in a new folder of renders/, under the title typed", !!made && existsSync(join(shDir, "renders", made, "Cây xanh", "project.json")), readdirSync(join(shDir, "renders")));
+      await js(`window.__opened = []; window.open = function () { var tab = { location: {}, close: function () {} }; window.__opened.push(tab); return tab; }`);
+      await js(`document.querySelector("#shmade .shopen").click()`);
+      check("    Open takes a new tab to that short's editor", await untilPage("opened", `window.__opened.length === 1 && /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/$/.test(window.__opened[0].location.href)`), await js(`JSON.stringify(window.__opened)`));
+      await shot("shorts-made");
+      await viewport(360); await js(`$("shmade").scrollIntoView({ block: "end" })`); await shot("shorts-made-360");
+      await viewport(1440);
+    } finally {
+      process.env.PATH = was.PATH;
+      if (was.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = was.model;
+      await page("Page.navigate", { url: ui.url }); // the checks after these use the suite's own page
+      await untilPage("the suite's page again", `!!$("tab-media") && $("rev").textContent.indexOf("rev ") === 0`);
+      shUi.server.closeAllConnections?.();
+      await new Promise((ok) => shUi.server.close(ok));
+    }
+  }
   console.log("page, unreadable history entry");
   {
     const badDir = join(tmp, "unreadable-entry");

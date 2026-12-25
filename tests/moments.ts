@@ -190,6 +190,9 @@ console.log("shorts: suggest");
   const dark = sug({ asset: "dark" });
   check("a dark picture is a warning, never a reason to drop a stretch, and ranks by it lower", dark.candidates.length === en.candidates.length && dark.candidates.every((c: any) => c.warnings.some((w: string) => /dark/.test(w)))
     && dark.candidates[0].score < en.candidates[0].score, { dark: dark.candidates[0], en: en.candidates[0] });
+  const s0 = en.candidates[0].signals, sd = dark.candidates[0].signals, sn = loud.candidates[0].signals;
+  check("  the signals say what the reasons and warnings say: the opening, both cuts in a pause, the faults of the picture", s0.opens === "question" && s0.start_in_pause === true && s0.end_in_pause === true && s0.faults.length === 0
+    && sd.faults.some((x: any) => x.name === "dark" && x.share >= 0.2 && x.share <= 1) && sn.end_in_pause === false, [s0, sd, sn]);
   const again = sug({ asset: "again" });
   check("the same words said twice appear once", again.candidates.filter((c: any) => c.text.includes(EN[0])).length === 1 && again.candidates.filter((c: any) => c.text.includes(EN[1])).length === 1, again.candidates.map((c: any) => c.text));
   await applyLatest(Q, [{ op: "annotate_moment", asset: "en", start: 1, end: 2, label: "skip this" }], { author: "Linh" });

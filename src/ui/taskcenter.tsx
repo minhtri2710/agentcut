@@ -14,7 +14,7 @@ import { st, useChannel } from "./state.ts";
 import { dismiss, runningCount, tasks, type Task } from "./tasks.ts";
 import type { Dict } from "./types.ts";
 
-const KIND: Record<Task["kind"], Key> = { export: "taskExport", prepare: "taskPrepare", play: "taskPlay", import: "taskImport", package: "taskPackage", moments: "taskMoments" };
+const KIND: Record<Task["kind"], Key> = { export: "taskExport", prepare: "taskPrepare", play: "taskPlay", import: "taskImport", package: "taskPackage", moments: "taskMoments", shorts: "taskShorts" };
 
 function outcome(x: Task): string {
   if (x.status === "running") return x.cancelling ? t("taskCancelling") : t("taskRunning", Math.round(x.progress * 100));
@@ -25,7 +25,7 @@ function outcome(x: Task): string {
 
 function Row({ x }: { x: Task }) {
   const file = x.status === "done" && x.kind === "export" && x.url ? String(x.result?.output ?? "").split(/[\\/]/).pop() : "";
-  const folder = x.status === "done" && x.kind === "package" ? String(x.result?.output ?? "") : ""; // a folder: shown by its path, there is nothing to download
+  const folder = x.status === "done" && (x.kind === "package" || x.kind === "shorts") ? String(x.result?.output ?? "") : ""; // a folder: shown by its path, there is nothing to download
   const left = x.kind === "package" && x.status === "done" ? (x.result?.omitted ?? []).length : 0;
   // a retry asks anew: a prepare carries no download consent (a missing model opens the dialog again), an export waits for the one running
   const retry = x.owned && (x.kind === "export" || x.kind === "prepare") && (x.status === "failed" || x.status === "cancelled"); // an import is planned again in the Media tab
