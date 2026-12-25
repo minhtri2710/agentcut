@@ -13,7 +13,7 @@ import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
-import { parseScope, type Scope } from "./changes.ts";
+import { parseScope, parseSelection, type Scope, selectionNote } from "./changes.ts";
 import { CHAT_CLIS, type ChatCli, chatEngine, type ChatEvent, type FrameNote, isChatCli, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
@@ -128,7 +128,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   /** the batch the review-mode run waits on (one at a time: its MCP call holds until it is answered); applying: approved, being saved */
   /** one choice of the waiting batch: its label, ops, the expect that binds its apply, and the states its previews draw (in memory only, never saved) */
   type Alt = { label: string; ops: Dict[]; expect: api.Expect; before: Timeline; next: Timeline; frames: Map<string, Promise<{ data: Buffer } | { error: string }>>; stamps: { before: string; next: string }; takes: Map<string, string> };
-  let pending: { id: string; alts: Alt[]; revision: number; author: string; why?: string; allowInvalid: boolean; scope?: Scope; view: Dict; res: ServerResponse; applying: boolean } | undefined;
+  let pending: { id: string; alts: Alt[]; revision: number; author: string; why?: string; allowInvalid: boolean; scope?: Scope; only?: string[]; view: Dict; res: ServerResponse; applying: boolean } | undefined;
   let assetsKey: string | undefined;
   let assets: Record<string, Asset> | undefined;
 
@@ -284,7 +284,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal }));
       if (path === "/api/undo") return json(res, 200, { ok: true, ...(await api.undo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) }); // steps: the history panel undoes back to an entry
       if (path === "/api/redo") return json(res, 200, { ok: true, ...(await api.redo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) });
-      if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame, gone.signal)) });
+      if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame, gone.signal, body.selection)) });
       if (path === "/api/chat/proposal") return proposal(body, res, gone.signal); // answered later: settle
       if (path === "/api/chat/audition") return json(res, 200, { ok: true, ...audition(body) });
       if (path === "/api/chat/approve") return json(res, 200, { ok: true, ...(await answer(body.id, true, body.alt)) });
@@ -477,11 +477,11 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     const token = typeof body.token === "string" ? Buffer.from(body.token) : Buffer.alloc(0), mine = Buffer.from(chat.token ?? "");
     if (!chat.token || token.length !== mine.length || !timingSafeEqual(token, mine)) throw new EditError("no chat run in review mode sent this", "forbidden", "only the review-mode chat run's MCP server proposes edits");
     if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
-    const list = alternativesOf(body), allowInvalid = body.allow_invalid === true, scope = chat.scope, alts: Alt[] = [], shown: Dict[] = [];
+    const list = alternativesOf(body), allowInvalid = body.allow_invalid === true, scope = chat.scope, only = body.only as string[] | undefined, alts: Alt[] = [], shown: Dict[] = []; // only: api.propose checks its shape
     for (const [k, a] of list.entries()) {
       let r: Awaited<ReturnType<typeof api.propose>>;
       try {
-        r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, why: body.why, allowInvalid, signal, scope });
+        r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, why: body.why, allowInvalid, signal, scope, only });
         // choosing an alternative applies it as one undo step: one that changes nothing would apply none, and looks like a choice that did something
         const bare = (tl: Dict) => JSON.stringify({ ...tl, revision: 0 });
         if (list.length > 1 && bare(r.states.before) === bare(r.states.next)) throw new EditError("it changes nothing", "bad_request", "send only alternatives that each change the timeline; keeping it as it is is the person's Reject all");
@@ -494,8 +494,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (!chat.token || !mine.equals(Buffer.from(chat.token)) || signal.aborted) throw new EditError("the chat run ended before its edit was shown", "aborted", "nothing was changed");
     if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
     p.checkRevision(body.revision as number, p.load().revision); // saved while it was checked: the live-sync poll may already have passed that revision
-    const id = randomBytes(8).toString("hex"), view = { id, author: body.author, revision: body.revision, ...(scope ? { scope } : {}), alternatives: shown };
-    pending = { id, alts, revision: body.revision, author: body.author, why: body.why, allowInvalid, scope, view, res, applying: false };
+    const id = randomBytes(8).toString("hex"), view = { id, author: body.author, revision: body.revision, ...(scope ? { scope } : {}), ...(only ? { only } : {}), alternatives: shown };
+    pending = { id, alts, revision: body.revision, author: body.author, why: body.why, allowInvalid, scope, only, view, res, applying: false };
     res.on("close", () => { if (pending?.id === id) expire("the agent stopped waiting for the review"); });
     proposalSeq++; broadcast("proposal", proposalNews());
   }
@@ -614,7 +614,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     const w = pending, a = w.alts[k as number], chosen = n > 1 ? { chosen: { alternative: k as number, label: a.label } } : {};
     w.applying = true;
     try {
-      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, why: w.why, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope })), ...chosen };
+      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, why: w.why, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope, only: w.only })), ...chosen };
       settle(200, r, { status: "approved", revision: r.revision, ...(n > 1 ? { alternative: k as number, label: a.label } : {}) });
       return r;
     } catch (e: any) {
@@ -630,13 +630,14 @@ export async function startUi(project: string | undefined, o: { port?: number; c
    *  consent: true (else bad_request, nothing sent); it is the exact frame of the revision the page shows (a newer one is a conflict), written to previews/chat/.
    *  gone: the request closed (the page left, or the editor is closing) before the frame was ready: no picture is kept and no run starts, as when
    *  the chat is stopped meanwhile. */
-  async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown, gone?: AbortSignal) {
+  async function startChat(message: unknown, cli: unknown = "claude", review?: unknown, scopeIn?: unknown, frameIn?: unknown, gone?: AbortSignal, selectionIn?: unknown) {
     if (typeof message !== "string" || !message.trim() || message.length > 20_000) throw new EditError("a chat message is text of 1 to 20000 characters", "bad_request");
     if (!isChatCli(cli)) throw new EditError(`unknown agent CLI ${JSON.stringify(cli)}`, "bad_request", `one of ${CHAT_CLIS.join(", ")}`);
     if (typeof review !== "boolean") throw new EditError("a chat message names the review mode the page shows (review: true|false)", "bad_request");
-    const scope = parseScope(scopeIn), want = frameWanted(frameIn);
+    const scope = parseScope(scopeIn), want = frameWanted(frameIn), selection = parseSelection(selectionIn);
     if (chat.ctl) throw new EditError("the agent is still answering", "busy", "wait for it, or stop it");
     if (review !== chat.review) throw new EditError(`review mode is ${chat.review ? "on" : "off"} now, not as this page showed it; nothing was sent`, "conflict", "the panel shows the current mode: check it and send again");
+    const selected = selection && selectionText(selectionNote(p.load(), selection.clips, selection.range)); // refuses an unknown id before anything starts
     const ctl = new AbortController(), release = () => { chat.ctl = undefined; chat.token = undefined; chat.scope = undefined; modeChanged(); };
     chat.ctl = ctl; // the chat is this message's from here on: no other message, mode change or reset gets in while its frame is drawn, and Stop ends it
     modeChanged();
@@ -653,13 +654,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
       const token = chat.review ? randomBytes(24).toString("hex") : undefined;
       const folder = chatFolder(); // before chat.session is read: a new folder drops it
-      running = runChat(cli, root, folder, frame ? `${message}\n\n${frameText(frame)}` : message, chat.session, (e) => {
+      running = runChat(cli, root, folder, [message, selected, frame && frameText(frame)].filter(Boolean).join("\n\n"), chat.session, (e) => {
         if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
         broadcast("chat", e);
       }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
       chat.token = token; chat.scope = scope;
       ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });
-      broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
+      broadcast("chat", { kind: "user", text: message, review: !!token, ...(scope ? { scope } : {}), ...(selection ? { selection } : {}), ...(frame ? { frame } : {}) } satisfies ChatEvent);
     } catch (e) {
       release();
       if (ctl.signal.aborted && !closed) throw new EditError("the chat was stopped before the run started; nothing was sent", "aborted");
@@ -681,6 +682,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (!Array.isArray(r) || r.length !== 4 || !r.every((x) => typeof x === "number" && Number.isFinite(x)) || r[0] < 0 || r[1] < 0 || !(r[2] > 0) || !(r[3] > 0) || r[0] + r[2] > 1 + 1e-9 || r[1] + r[3] > 1 + 1e-9)
       throw bad("region must be [x, y, w, h] inside 0..1 with w, h > 0");
     return { revision: f.revision, t: f.t, region: r as [number, number, number, number] };
+  }
+  /** the selection as the agent reads it, after the message */
+  function selectionText(s: ReturnType<typeof selectionNote>) {
+    const list = (xs: typeof s.clips) => xs.slice(0, 50).map((c) => `${JSON.stringify(c.id)} (${c.type} on ${c.track}${c.inside ? `, inside compound ${JSON.stringify(c.inside)}` : ""}, ${c.start}-${c.end} s)`).join(", ") + (xs.length > 50 ? `, and ${xs.length - 50} more` : "");
+    return `[Selected in the editor when sending (context, not a limit: "this", "these" or "here" in the message mean it; when the message names something else, follow the message).`
+      + (s.clips.length ? ` Selected clips: ${list(s.clips)}.` : "")
+      + (s.range ? ` Marked range ${s.range.start}-${s.range.end} s${s.range.clips.length ? `, where these play: ${list(s.range.clips)}` : ", where no clip plays"}.` : "") + "]";
   }
   /** the frame as the agent reads it, after the message */
   const frameText = (f: FrameNote) => `[The person points at the frame at t=${f.t} s of revision ${f.revision} (image: ${f.image}; view it with view_image), region x=${f.region[0]}, y=${f.region[1]}, w=${f.region[2]}, h=${f.region[3]} (0..1 of the frame). `

@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "gui
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "only"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -26,6 +26,8 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              from the previous result's "revision" (init returns 0). If the project moved past N the call fails with code "conflict", names who changed what, and changes nothing
              (undo needs no revision only while project.json is damaged; prepare takes none)
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
+             --only ID,ID (apply/op, optional): the existing clips this batch may change (--only= allows only additions); changing any other clip, settings, an existing
+             track or a marker is refused with code out_of_scope and nothing is saved. Clips that only shift or follow the edit, and new clips, are fine
              --why TEXT (apply/op, optional): one line, up to 500 characters, on why the batch was made; history, undo and redo list it with the entry (apply_direction and apply_template record their own when none is given)
 Import:      import PATH... [--plan] [--select a,b] [--copy]  (files and folders, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
@@ -228,6 +230,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (cmd === "sheet" && pos.length) return emit({ ok: false, error: { code: "usage", message: "sheet takes no positional arguments", hint: "pass --times a,b or -o out.jpg" } }, 2);
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
+  if (f.only !== undefined && cmd !== "apply" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `${cmd} does not take --only`, hint: "use apply or op, which take --only" } }, 2);
   if (typeof f.json === "string" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `--json takes JSON only after op NAME (op NAME --json '{...}'); for ${cmd} it is a switch, so the JSON after it was not read`, hint: "pass apply its ops with --ops '[...]', as a JSON file, or on stdin with '-'" } }, 2);
   const api = await import("./api.ts");
   const { declaredAuthor, requireRevision: needRevision } = await import("./project.ts");
@@ -237,6 +240,7 @@ export async function main(argv = process.argv.slice(2)) {
   const who = () => declaredAuthor(f.author ?? process.env.AGENTCUT_AUTHOR);
   // the revision the edit is based on (--revision N): required like the author, read before any work (a stdin read, an analysis); only a dry run may leave it out
   const based = (dry?: boolean) => { const r = num(f.revision, "--revision"); if (!dry) requireRevision(r); return r; };
+  const only = () => (f.only === undefined ? undefined : String(f.only).split(",").map((s) => s.trim()).filter(Boolean));
   const signal = cmd === "ui" ? undefined : onSignals(); // ui is a server: a signal ends it the default way
   let last = 0;
   const progress = f.quiet ? undefined : (d: number, n: number, download?: DownloadProgress) => { const now = Date.now(); if (now - last > 400 || d === n || (download && download.bytes === download.total_bytes)) { last = now; notice(JSON.stringify({ progress: +(d / n).toFixed(3), frame: d, frames: n, ...(download && { download }) })); } }; // render, prepare, review: one line per 0.4 s on stderr
@@ -248,8 +252,8 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.info(P, f.json ? "both" : "summary");
         if (f.text) { console.log(res.summary); return; }
         break;
-      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, why: f.why, signal }); break; }
-      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), signal }); break; }
+      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, why: f.why, only: only(), signal }); break; }
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), only: only(), signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
       case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
       case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap
