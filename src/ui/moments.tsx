@@ -12,6 +12,7 @@ import { t } from "./i18n.ts";
 import { onJobOf, settle } from "./jobs.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
+import { openShorts } from "./shorts.tsx";
 import { changed, select, st } from "./state.ts";
 import type { Dict, Job } from "./types.ts";
 import { seek } from "./viewer.tsx";
@@ -61,6 +62,7 @@ export function Moments() {
         <TextInput id="mquery" type="search" size="sm" label={t("momFind")} isLabelHidden placeholder={t("momHint")} value={moments.query} onChange={(v) => { moments.query = v; changed(); }} width="100%" />
         <Button type="submit" size="sm" id="mfind" label={t("momFind")} isLoading={moments.busy} />
       </form>
+      <div><Button size="sm" id="mshorts" label={t("shOpenDialog")} tooltip={t("shOpenTitle")} onClick={openShorts} /></div>
       <div className="row">
         <CheckboxInput id="mbad" label={t("momExcluded")} value={moments.bad} onChange={(v: boolean) => { moments.bad = v; findMoments(); }} />
         <span className="grow" />

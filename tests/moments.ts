@@ -2,8 +2,9 @@
 // picture, a dark shot, a flat shot, a shot repeated in another file (a duplicate), a tone and a silence; labels by an author; EN/VI search; the
 // catalog follows the file's version (a source replaced in place is not served, then indexed again); cancel leaves no catalog; a second index and a
 // search are fast; insert and timeline jump; the CLI. Run: bun tests/moments.ts [--keep]          (needs ffmpeg on PATH)
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli } from "./harness.ts";
 
 const tmp = makeTmp("moments");
@@ -132,6 +133,248 @@ console.log("a container that starts late");
   const next = readCatalog(P, file) as any;
   check("a change to a catalog that was read reaches neither the next read nor the file", next.faces === onDisk.faces && JSON.stringify(next.pieces[0]) === JSON.stringify(onDisk.pieces[0]),
     { next: next.faces, disk: onDisk.faces, piece: next.pieces[0].face });
+}
+
+console.log("shorts: suggest");
+{
+  const SH = await import("../src/shorts.ts"), { transcriptFile } = await import("../src/catalog.ts");
+  const { writeFileSync, mkdirSync, copyFileSync } = await import("node:fs"), { dirname } = await import("node:path");
+  const Q = join(tmp, "shorts"), QM = join(Q, "media");
+  api.create(Q, { width: 320, height: 180, fps: 12 });
+  /** one spoken sentence per 3 s of tone with 0.8 s of silence after it; "gain" the tone's amplitude, "noise" the amplitude of a constant white noise */
+  const talk = (file: string, n: number, o: { gain?: number; noise?: number; dark?: boolean } = {}) => {
+    const len = n * 3.8 + 0.8, on = Array.from({ length: n }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+    ff("-f", "lavfi", "-i", (o.dark ? "color=c=0x060606:size=320x180:rate=12" : "testsrc2=size=320x180:rate=12") + ":duration=" + len, "-f", "lavfi", "-i",
+      "aevalsrc='" + (o.gain ?? 0.3) + "*sin(2*PI*300*t)*(" + on + ")+" + (o.noise ?? 0) + "*(random(0)*2-1)':s=48000:d=" + len, "-pix_fmt", "yuv420p", "-c:a", "aac", join(QM, file));
+    return len;
+  };
+  /** the saved words of a talk(): sentence i spoken in [0.8+3.8i, 3.8+3.8i], every time moved "shift" s late (what an engine's times do) */
+  const say = (file: string, texts: string[], shift = 0.25) => {
+    const words = texts.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text, start: +(0.8 + i * 3.8 + k * d + shift).toFixed(3), end: +(0.8 + i * 3.8 + (k + 1) * d + shift).toFixed(3) })); });
+    const f = transcriptFile(Q, join(QM, file));
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, JSON.stringify({ language: "en", words, engine: "whisper", model: null }));
+  };
+  const EN = ["Why do plants turn toward light?", "The stem grows faster in shade.", "A hormone collects on that side.", "Cells there stretch and grow longer.",
+    "Seven days of this bends it.", "Farmers use the trick for tomatoes."];
+  const VI = ["hôm nay mình nói về cà phê", "hạt rang đậm có vị đắng hơn", "nước nóng quá làm cháy bột", "bạn nên đợi ba mươi giây", "sau đó rót thật chậm tay", "ly cà phê sẽ thơm hơn"];
+  talk("en.mp4", 6); talk("vi.mp4", 6); talk("quiet.mp4", 6, { gain: 0.006 }); talk("room.mp4", 6, { noise: 0.012 }); talk("loud.mp4", 6, { noise: 0.3 });
+  talk("dark.mp4", 6, { dark: true }); talk("again.mp4", 6); talk("mute.mp4", 2); talk("new.mp4", 2);
+  const files = ["en", "vi", "quiet", "room", "loud", "dark", "again", "mute", "new"];
+  await applyLatest(Q, files.map((id) => ({ op: "import_media", path: join(QM, id + ".mp4"), id })));
+  await api.moments.index(Q, { assets: files.filter((f) => f !== "new") });
+  say("en.mp4", EN); say("vi.mp4", VI); say("quiet.mp4", EN); say("room.mp4", EN); say("loud.mp4", EN); say("dark.mp4", EN);
+  say("again.mp4", [EN[0], EN[1], EN[2], EN[0], EN[1], EN[2]]); say("mute.mp4", []);
+  const sug = (o: Record<string, unknown>) => api.shorts.suggest(Q, { min: 6, max: 12, ...o }) as any;
+  const code = (o: Record<string, unknown>) => { try { sug(o); return "no error"; } catch (e: any) { return e.code; } };
+  /** the tone plays in [0.8+3.8i, 3.8+3.8i]: a cut is inside a pause when no tone is within 60 ms of it */
+  const quietAt = (t: number) => Array.from({ length: 6 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([a, b]) => t < a - 0.06 || t > b + 0.06);
+  const cutsOk = (r: any) => r.candidates.length > 0 && r.candidates.every((c: any) => quietAt(c.start) && quietAt(c.end) && !c.warnings.some((w: string) => /pause/.test(w)));
+  const apart = (r: any) => r.candidates.every((c: any, i: number) => r.candidates.every((d: any, k: number) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3));
+
+  const en = sug({ asset: "en" });
+  check("suggest: ranked candidates that do not overlap, each inside the asked lengths, with its opening words, text and measured reasons", en.candidates.length >= 2 && apart(en)
+    && en.candidates.every((c: any, i: number) => c.rank === i + 1 && c.duration >= 6 && c.duration <= 12 && Math.abs(c.end - c.start - c.duration) < 2e-3 && c.text.startsWith(c.opening) && c.reasons.length > 1) && /heuristic/.test(en.ranking), en);
+  check("  a candidate starts at a sentence start and ends at a sentence end", en.candidates.every((c: any) => EN.some((s) => c.text.startsWith(s)) && /[.?]$/.test(c.text)), en.candidates.map((c: any) => c.text));
+  check("  its cuts lie in measured quiet although every word time is 0.25 s late", cutsOk(en), en.candidates.map((c: any) => [c.start, c.end, c.warnings]));
+  check("  an opening question ranks its stretch first", en.candidates[0].text.startsWith(EN[0]) && en.candidates[0].reasons.some((r: string) => /question/.test(r)), en.candidates[0]);
+  check("  the same input gives the same output", JSON.stringify(sug({ asset: "en" })) === JSON.stringify(en));
+  check("  limit bounds the list", sug({ asset: "en", limit: 1 }).candidates.length === 1);
+  const vi = sug({ asset: "vi" });
+  check("unpunctuated Vietnamese is split into sentences at its measured pauses", cutsOk(vi) && apart(vi) && vi.candidates.every((c: any) => VI.some((s) => c.text.startsWith(s)) && VI.some((s) => c.text.endsWith(s))), vi.candidates);
+  check("a quiet recording: the level comes from the file's own sound, and the cuts stay in its pauses", cutsOk(sug({ asset: "quiet" })), sug({ asset: "quiet" }));
+  check("a recording with room noise: the cuts stay in its pauses", cutsOk(sug({ asset: "room" })), sug({ asset: "room" }));
+  const loud = sug({ asset: "loud" });
+  check("noise as loud as the speech: no pause is measurable and the result says so, on every candidate too", loud.warnings.some((w: string) => /no pause/.test(w))
+    && loud.candidates.every((c: any) => c.warnings.some((w: string) => /start is not in a measured pause/.test(w)) || c.start === 0), loud);
+  const dark = sug({ asset: "dark" });
+  check("a dark picture is a warning, never a reason to drop a stretch, and ranks by it lower", dark.candidates.length === en.candidates.length && dark.candidates.every((c: any) => c.warnings.some((w: string) => /dark/.test(w)))
+    && dark.candidates[0].score < en.candidates[0].score, { dark: dark.candidates[0], en: en.candidates[0] });
+  const s0 = en.candidates[0].signals, sd = dark.candidates[0].signals, sn = loud.candidates[0].signals;
+  check("  the signals say what the reasons and warnings say: the opening, both cuts in a pause, the faults of the picture", s0.opens === "question" && s0.start_in_pause === true && s0.end_in_pause === true && s0.faults.length === 0
+    && sd.faults.some((x: any) => x.name === "dark" && x.share >= 0.2 && x.share <= 1) && sn.end_in_pause === false, [s0, sd, sn]);
+  const again = sug({ asset: "again" });
+  check("the same words said twice appear once", again.candidates.filter((c: any) => c.text.includes(EN[0])).length === 1 && again.candidates.filter((c: any) => c.text.includes(EN[1])).length === 1, again.candidates.map((c: any) => c.text));
+  await applyLatest(Q, [{ op: "annotate_moment", asset: "en", start: 1, end: 2, label: "skip this" }], { author: "Linh" });
+  const labelled = sug({ asset: "en" });
+  check("a candidate lists the labels that overlap it, and they change nothing else", JSON.stringify(labelled.candidates[0].labels) === '[{"start":1,"end":2,"label":"skip this","by":"Linh"}]'
+    && JSON.stringify(labelled.candidates.map((c: any) => ({ ...c, labels: [] }))) === JSON.stringify(en.candidates), labelled.candidates);
+
+  check("refusals: several video assets and none named; not indexed; no transcript; no spoken words", code({}) === "ambiguous_asset" && code({ asset: "new" }) === "not_indexed"
+    && code({ asset: "zz" }) === "not_found" && code({ asset: "mute" }) === "no_speech", [code({}), code({ asset: "new" }), code({ asset: "zz" }), code({ asset: "mute" })]);
+  await api.moments.index(Q, { assets: ["new"] });
+  const none = (() => { try { sug({ asset: "new" }); } catch (e: any) { return e; } })() as any;
+  check("  without a transcript: no_transcript, naming index_moments words=true (nothing is transcribed)", none?.code === "no_transcript" && /words=true/.test(none.hint), none?.toJSON?.());
+  check("  bad ranges are refused, never clamped", [{ min: 0 }, { min: -1 }, { min: 20, max: 10 }, { max: Infinity }, { min: 70, max: undefined }, { limit: 0 }, { limit: 1.5 }, { limit: 1000 }].every((o) => code({ asset: "en", ...o }) === "bad_value"),
+    [{ min: 0 }, { min: -1 }, { min: 20, max: 10 }, { max: Infinity }, { min: 70, max: undefined }, { limit: 0 }, { limit: 1.5 }, { limit: 1000 }].map((o) => code({ asset: "en", ...o })));
+  const one = join(tmp, "one");
+  api.create(one, { width: 320, height: 180, fps: 12 });
+  copyFileSync(join(QM, "en.mp4"), join(one, "media", "en.mp4"));
+  await applyLatest(one, [{ op: "import_media", path: join(one, "media", "en.mp4"), id: "talk" }]);
+  await api.moments.index(one);
+  const f = transcriptFile(one, join(one, "media", "en.mp4"));
+  writeFileSync(f, readFileSync(transcriptFile(Q, join(QM, "en.mp4"))));
+  const only = api.shorts.suggest(one, { min: 6, max: 12 }) as any;
+  check("with one video asset it needs no name", only.asset === "talk" && only.candidates.length >= 2, only);
+  const c = runCli(["-p", one, "shorts", "suggest", "--min", "6", "--max", "12", "--limit", "2"], { author: "cli" });
+  check("CLI shorts suggest returns the same candidates", c.status === 0 && c.json.ok && JSON.stringify(c.json.candidates) === JSON.stringify(only.candidates.slice(0, 2)), c.json ?? c.stderr);
+  check("CLI shorts with an unknown subcommand is a usage error", runCli(["-p", one, "shorts", "cut"], { author: "cli" }).status === 2);
+
+  // two hours of words and levels, ranked without any file
+  const n = 7200 * 3, env = Array.from({ length: 7200 * 16 }, (_, i) => (i % 64 < 52 ? -18 : -80));
+  const words = Array.from({ length: n }, (_, i) => ({ text: "w" + ((i * 7919) % 5003) + (i % 11 === 10 ? "." : ""), start: +((i * 7200) / n).toFixed(3), end: +(((i + 1) * 7200) / n).toFixed(3) }));
+  const at = performance.now(), big = SH.rankStretches({ words, env, duration: 7200, min: 15, max: 60, limit: 10 }), ms = performance.now() - at;
+  check("2 h synthetic transcript ranked in " + ms.toFixed(0) + " ms", big.candidates.length === 10 && ms < 1000, { ms, n: big.candidates.length });
+  // the worst case of the duplicate check: every sentence the same, at the longest length allowed
+  const same = Array.from({ length: n }, (_, i) => ({ text: "w" + (i % 8) + (i % 8 === 7 ? "." : ""), start: words[i].start, end: words[i].end }));
+  const at2 = performance.now(), rep = SH.rankStretches({ words: same, env, duration: 7200, min: 15, max: SH.SUGGEST.longest, limit: 50 }), ms2 = performance.now() - at2;
+  check("2 h of one repeated sentence, at the longest length: one candidate in " + ms2.toFixed(0) + " ms", SH.SUGGEST.longest === 600 && rep.candidates.length === 1 && ms2 < 5000, { ms2, n: rep.candidates.length });
+  // two one-word sentences with a short pause between them and a long one after the second: each break takes the pause at its own words
+  const spoken = [[0.8, 1.3], [1.5, 1.8], [2.8, 4.8]], level = Array.from({ length: 6 * 16 }, (_, i) => (spoken.some(([a, b]) => i / 16 >= a && i / 16 < b) ? -18 : -80));
+  const short = SH.rankStretches({ words: [{ text: "Stop.", start: 0.8, end: 1.3 }, { text: "Go.", start: 1.5, end: 1.8 }, { text: "Wait.", start: 2.8, end: 4.8 }], env: level, duration: 6, min: 0.2, max: 1.2, limit: 10 });
+  const cut = Object.fromEntries(short.candidates.map((c) => [c.text, [c.start, c.end]]));
+  check("short sentences are cut at their own pauses, in order", cut["Stop."]?.[1] >= 1.3 && cut["Stop."][1] <= 1.5 && cut["Go."]?.[0] >= 1.3 && cut["Go."][0] <= 1.5 && cut["Go."][1] >= 1.8 && cut["Go."][1] <= 2.8, cut);
+  const rare = SH.pausesOf(Array.from({ length: 1600 }, (_, i) => (i % 400 >= 200 && i % 400 < 210 ? -80 : -18)), 100);
+  check("a speaker who pauses under 3% of the time still has measured pauses", rare.runs.length === 4 && rare.level !== null, rare);
+  // a very short sentence between two near pauses: the breaks never take them out of order, so no two candidates overlap
+  const spokenAt = [[0.5, 2], [2.1875, 2.25], [2.4375, 4]], ev = Array.from({ length: 5 * 16 }, (_, i) => (spokenAt.some(([a, b]) => i / 16 >= a && i / 16 < b) ? -18 : -80));
+  const tight = SH.rankStretches({ words: [{ text: "One.", start: 0.5, end: 2.3 }, { text: "Two.", start: 2.3, end: 2.35 }, { text: "Three.", start: 2.4, end: 4 }], env: ev, duration: 5, min: 0.05, max: 2.2, limit: 10 });
+  check("cuts of short sentences stay in the order of the words", tight.candidates.length >= 2 && tight.candidates.every((c, i) => c.end > c.start && tight.candidates.every((d, k) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3)), tight.candidates);
+  check("a length over the longest allowed is refused", code({ asset: "en", max: 601 }) === "bad_value");
+}
+
+console.log("shorts: make");
+{
+  const { transcriptFile, catalogFile } = await import("../src/catalog.ts"), { FACE_MODEL, modelFile } = await import("../src/vision.ts");
+  const { writeFileSync, mkdirSync, copyFileSync, rmSync, statSync, chmodSync } = await import("node:fs"), { dirname } = await import("node:path");
+  const { fakePath, writeFake } = await import("./fake-bin.ts");
+  const S = join(tmp, "src make"), SM = join(S, "media"), OUT = join(tmp, "made");
+  api.create(S, { width: 640, height: 360, fps: 24 });
+  /** tone in [0.8+3.8i, 3.8+3.8i], silence between: four sentences */
+  const on = Array.from({ length: 4 }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+  ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=16", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*(" + on + ")':s=48000:d=16", "-pix_fmt", "yuv420p", "-c:a", "aac", join(SM, "talk.mp4"));
+  copyFileSync(join(SM, "talk.mp4"), join(SM, "raw.mp4"));
+  ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:duration=4", "-pix_fmt", "yuv420p", join(SM, "tall.mp4"));
+  await applyLatest(S, ["talk", "raw", "tall"].map((id) => ({ op: "import_media", path: join(SM, id + ".mp4"), id })));
+  await api.moments.index(S, { assets: ["talk", "tall"] });
+  const abs = join(SM, "talk.mp4"), LINES = ["Why do plants turn?", "Stems grow in shade.", "A hormone collects there.", "Farmers use this trick."];
+  const words = LINES.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text, start: +(0.8 + i * 3.8 + k * d).toFixed(3), end: +(0.8 + i * 3.8 + (k + 1) * d).toFixed(3) })); });
+  const tf = transcriptFile(S, abs);
+  mkdirSync(dirname(tf), { recursive: true });
+  writeFileSync(tf, JSON.stringify({ language: "en", words, engine: "whisper", model: null }));
+
+  // a stand-in whisper that records every start: make_shorts must never run it
+  const bin = join(tmp, "asr"), heard = join(tmp, "whisper-ran");
+  writeFake(fakePath(join(bin, "whisper")), "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(heard) + ", 'ran'); process.exit(1);");
+  const was = { PATH: process.env.PATH, UV: process.env.AGENTCUT_UV, MODEL: process.env.AGENTCUT_WHISPER_MODEL };
+  process.env.PATH = bin + delimiter + was.PATH;
+  delete process.env.AGENTCUT_WHISPER_MODEL;
+  process.env.AGENTCUT_UV = join(tmp, "no-uv");
+
+  const bytes = () => [readFileSync(join(S, "project.json"), "utf8"), readFileSync(tf, "utf8"), readFileSync(catalogFile(S, abs), "utf8")].join("\n");
+  const before = bytes();
+  const make = (o: Record<string, unknown>) => api.shorts.make(S, { asset: "talk", out: OUT, picks: [{ start: 0.5, end: 7.9 }], ...o } as any) as Promise<any>;
+  const refused = async (o: Record<string, unknown>) => { try { await make(o); return "no error"; } catch (e: any) { return e.code; } };
+  const entries = (d: string) => (existsSync(d) ? readdirSync(d).sort() : null);
+
+  const bad = [{ picks: [] }, { picks: [{ start: 2, end: 2 }] }, { picks: [{ start: -1, end: 5 }] }, { picks: [{ start: 1, end: 99 }] }, { picks: [{ start: 1, end: 5, at: 1 }] },
+    { picks: [{ start: 1, end: 5 }, { start: 3 }] }, { picks: Array.from({ length: 51 }, () => ({ start: 1, end: 5 })) }, { preset: "nope" }, { captions: "nope" }, { out: "" }, { out: join(S, "inside") }, { out: join(SM, "talk.mp4") }];
+  const codes: string[] = [];
+  for (const o of bad) codes.push(await refused(o));
+  check("make: a bad pick, preset, caption preset or output folder is refused before anything is made", codes.every((c) => c !== "no error" && c !== undefined) && !existsSync(OUT) && !existsSync(join(S, "inside")), codes);
+
+  if (process.platform !== "win32" && process.getuid!() !== 0) {
+    const locked = join(tmp, "read-only");
+    mkdirSync(locked);
+    chmodSync(locked, 0o500);
+    check("  an unwritable folder is refused", (await refused({ out: join(locked, "x") })) === "not_writable" && !readdirSync(locked).length);
+    chmodSync(locked, 0o700);
+  }
+
+  const r = await make({ picks: [{ start: 0.5, end: 7.9, title: "Cây & ánh sáng: phần 1?" }, { start: 8.3, end: 15.2, title: "Cây & ánh sáng: phần 1?" }] });
+  check("make: one ordinary project per pick, named from the title, duplicates numbered", r.shorts.length === 2 && !r.failed.length && r.shorts.map((s: any) => s.title).join("|") === "Cây & ánh sáng: phần 1?|Cây & ánh sáng: phần 1?"
+    && JSON.stringify(entries(OUT)) === JSON.stringify(["Cây & ánh sáng_ phần 1_", "Cây & ánh sáng_ phần 1_ 2"]), { r, on: entries(OUT) });
+  const [a, b] = r.shorts;
+  const open = async (dir: string) => (await api.info(dir, "json")) as any;
+  const ia = await open(a.folder), clipsOf = (i: any, type: string) => i.timeline.tracks.flatMap((t: any) => t.clips).filter((c: any) => c.type === type);
+  const [va] = clipsOf(ia, "video"), [ca] = clipsOf(ia, "captions");
+  check("  1080x1920 at the source's frame rate, revision 0, no validation error, nothing pending", ia.revision === 0 && ia.timeline.settings.width === 1080 && ia.timeline.settings.height === 1920 && ia.timeline.settings.fps === 24
+    && ia.errors === 0 && ia.timeline.name === "Cây & ánh sáng: phần 1?" && !va.pending, ia);
+  check("  one clip playing the used stretch of the source where it is (no copy)", clipsOf(ia, "video").length === 1 && va.in === a.used.start && Math.abs(va.in + va.duration - a.used.end) < 2e-3
+    && ia.timeline.assets[va.asset].path === abs && !readdirSync(join(a.folder, "media")).length, { va, assets: ia.timeline.assets });
+  check("  asked ends already in a pause stay; the report gives asked and used", a.asked.start === 0.5 && a.used.start === 0.5 && a.used.end === 7.9 && !a.warnings.length, a);
+  check("  captions follow the clip, timed inside the short", ca && ca.words.map((w: any) => w.text).join(" ") === LINES.slice(0, 2).join(" ") && Math.abs(ca.start + ca.words[0].start - (0.8 - a.used.start)) < 2e-3
+    && ca.timed_for?.asset === va.asset && a.captions.words === 8 && a.captions.preset === "tiktok", { ca, c: a.captions });
+  check("  without a vision engine a landscape source is fit blur, and the result says why", va.fit === "blur" && a.framing.mode === "blur" && /uv/.test(a.framing.why), a.framing);
+  check("  the saved words and catalog travel with the short, so nothing is transcribed there", readFileSync(transcriptFile(a.folder, abs), "utf8") === readFileSync(tf, "utf8") && existsSync(catalogFile(a.folder, abs)) && !existsSync(heard));
+  const bText = readFileSync(join(b.folder, "project.json"), "utf8");
+  await applyLatest(a.folder, [{ op: "trim_clip", id: va.id, trim_start: 0.5 }]);
+  check("  editing one short leaves the other and the source unchanged", readFileSync(join(b.folder, "project.json"), "utf8") === bText && bytes() === before);
+  const frame = join(tmp, "short.jpg");
+  await api.frame(a.folder, 1, { out: frame });
+  check("  a short previews", statSync(frame).size > 1000);
+
+  const made = entries(OUT);
+  check("make: a name that exists is refused and nothing is created", (await refused({ picks: [{ start: 1, end: 5, title: "new one" }, { start: 1, end: 5, title: "cây & ÁNH sáng: phần 1?" }] })) === "exists" && JSON.stringify(entries(OUT)) === JSON.stringify(made), entries(OUT));
+  const names = await make({ out: join(tmp, "names"), captions: "off", picks: [{ start: 1, end: 5, title: "CON" }, { start: 1, end: 5, title: "..." }, { start: 1, end: 5, title: "ố".repeat(200) }, { start: 1, end: 5, title: " a/b. " }] });
+  const n = names.shorts.map((s: any) => s.folder.slice(join(tmp, "names").length + 1));
+  check("  folder names are safe on every system: a device name, dots, a very long title, separators", n[0] === "_CON" && n[1] === "short 2" && Buffer.byteLength(n[2]) <= 100 && n[2].startsWith("ố") && n[3] === "a_b", { n, failed: names.failed });
+  check("  captions off: none are made and the result says so", names.shorts[0].captions.off === "captions off" && !clipsOf(await open(names.shorts[0].folder), "captions").length, names.shorts[0].captions);
+
+  // ends: moved into the nearest measured pause, by the same cuts suggest_shorts uses
+  const moved = await make({ out: join(tmp, "moved"), picks: [{ start: 0.9, end: 7.3 }, { start: 5.9, end: 9.9 }] });
+  const [m1, m2] = moved.shorts, quietAt = (t: number) => Array.from({ length: 4 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([x, y]) => t <= x || t >= y);
+  check("make: an end near a pause moves into it, and asked and used times are both reported", m1.asked.start === 0.9 && m1.asked.end === 7.3 && m1.used.start < 0.8 && quietAt(m1.used.start) && m1.used.end > 7.6 && quietAt(m1.used.end) && !m1.warnings.length, m1);
+  check("  an end with no pause near it stays as asked, with a warning", m2.used.start === 5.9 && m2.used.end === 9.9 && m2.warnings.filter((w: string) => /may clip a word/.test(w)).length === 2, m2);
+  const raw = await make({ out: join(tmp, "raw"), asset: "raw", picks: [{ start: 0.9, end: 7.3 }] });
+  check("  a source that is not indexed: times as asked, not checked against sound, no captions, each said", raw.shorts[0].used.start === 0.9 && raw.shorts[0].used.end === 7.3 && raw.shorts[0].warnings.some((w: string) => /not checked against sound/.test(w))
+    && /no saved words/.test(raw.shorts[0].captions.off), raw.shorts[0]);
+  const tall = await make({ out: join(tmp, "tall"), asset: "tall", picks: [{ start: 0, end: 3 }] });
+  const vt = clipsOf(await open(tall.shorts[0].folder), "video")[0];
+  check("  a source already in the target shape is left alone", tall.shorts[0].framing.mode === "source" && vt.fit === undefined && !tall.shorts[0].warnings.length, { f: tall.shorts[0], vt });
+
+  // one failing: a folder that appears while the others are made
+  const two = join(tmp, "two");
+  const part = await make({ out: two, picks: [{ start: 1, end: 5, title: "a" }, { start: 1, end: 5, title: "b" }, { start: 1, end: 5, title: "c" }],
+    progress: (d: number) => { if (d === 1) { mkdirSync(join(two, "b")); writeFileSync(join(two, "b", "mine.txt"), "keep"); } } });
+  check("make: one short failing is reported, the others are made, and nothing is overwritten", part.shorts.length === 2 && part.failed.length === 1 && part.failed[0].title === "b" && part.failed[0].error.code === "exists"
+    && JSON.stringify(entries(join(two, "b"))) === '["mine.txt"]' && JSON.stringify(entries(two)) === '["a","b","c"]', { part, on: entries(two) });
+
+  const gone = join(tmp, "gone");
+  const none2 = await make({ out: gone, picks: [{ start: 1, end: 5, title: "a" }], progress: () => mkdirSync(join(gone, "a"), { recursive: true }) }).then(() => null, (e: any) => e);
+  check("  when no short can be made the call fails and lists why", none2?.code === "exists" && none2.details.failed[0].title === "a" && JSON.stringify(entries(gone)) === '["a"]', none2?.toJSON?.() ?? none2);
+
+  const cut = join(tmp, "cancelled"), ctl = new AbortController();
+  let midway = null as string[] | null;
+  const stopped = await make({ out: cut, signal: ctl.signal, picks: [{ start: 1, end: 5, title: "a" }, { start: 1, end: 5, title: "b" }, { start: 1, end: 5, title: "c" }],
+    progress: (d: number) => { if (d > 1 && d < 2 && !ctl.signal.aborted) { midway = entries(cut); ctl.abort(); } } }).then(() => null, (e: any) => e);
+  check("make: cancel keeps what is finished, removes the unfinished folder and lists both", midway?.length === 2 && stopped?.code === "aborted" && stopped.details.shorts.map((s: any) => s.title).join() === "a"
+    && stopped.details.unfinished.join() === "b,c" && JSON.stringify(entries(cut)) === '["a"]', { midway, stopped: stopped?.toJSON?.(), on: entries(cut) });
+  const dead = join(cut, ".b.portable-" + spawnSync(process.execPath, ["-e", "0"]).pid + "-0123456789ab");
+  mkdirSync(dead);
+  await make({ out: cut, picks: [{ start: 1, end: 5, title: "d" }] });
+  check("  the next run removes the hidden folder a killed process left", JSON.stringify(entries(cut)) === '["a","d"]', entries(cut));
+
+  // with a vision engine and the face model: the short follows the subject, computed before it appears
+  writeFake(fakePath(join(tmp, "fake-uv")), "if (process.env.UV_OFFLINE !== '1') { process.stderr.write('uv could reach the network'); process.exit(1); } process.stdout.write(JSON.stringify({ samples: [{ t: 0, x: 0.8, y: 0.5, kind: 'face', score: 0.9 }, { t: 3, x: 0.8, y: 0.5, kind: 'face', score: 0.9 }] }));");
+  process.env.AGENTCUT_UV = fakePath(join(tmp, "fake-uv"));
+  mkdirSync(dirname(modelFile(FACE_MODEL.name)), { recursive: true });
+  writeFileSync(modelFile(FACE_MODEL.name), "stand-in");
+  delete process.env.UV_OFFLINE; // set by the caller or not, make_shorts runs uv offline
+  const f = await make({ out: join(tmp, "follow") });
+  const fi = await open(f.shorts[0].folder), vf = clipsOf(fi, "video")[0];
+  check("make: with the engine and face model the clip follows the subject, finished, with no pending request", f.shorts[0].framing.mode === "follow" && f.shorts[0].framing.subject === "face" && vf.fit === "cover" && vf.keyframes?.focus_x?.every((k: number[]) => k[1] > 0.6) && !vf.pending && fi.errors === 0, { f: f.shorts[0], vf });
+  check("  and prepare in the short has nothing left to do", (await api.prepareStatus(f.shorts[0].folder)).ready === true);
+  writeFake(fakePath(join(tmp, "fake-uv")), "process.stderr.write('no opencv offline'); process.exit(1);");
+  const g = await make({ out: join(tmp, "broken"), picks: [{ start: 1, end: 5 }] });
+  check("  a vision helper that fails leaves the short fit blur, with the reason", g.shorts[0]?.framing.mode === "blur" && /no opencv offline/.test(g.shorts[0].framing.why) && !clipsOf(await open(g.shorts[0].folder), "video")[0].pending, g);
+  rmSync(modelFile(FACE_MODEL.name));
+
+  const cm = runCli(["-p", S, "shorts", "make", "--asset", "talk", "--picks", '[{"start":1,"end":5,"title":"từ CLI"}]', "-o", join(tmp, "cli-out"), "--captions", "clean"], { author: "cli", env: { AGENTCUT_UV: join(tmp, "no-uv") } });
+  check("CLI shorts make prints one result and progress on stderr", cm.status === 0 && cm.json.ok && cm.json.shorts[0].captions.preset === "clean" && /"progress"/.test(cm.stderr), cm.json ?? cm.stderr);
+  check("make never ran the transcription engine, and the source project is byte for byte what it was", !existsSync(heard) && bytes() === before);
+  process.env.PATH = was.PATH;
+  for (const [k, v] of [["AGENTCUT_UV", was.UV], ["AGENTCUT_WHISPER_MODEL", was.MODEL]] as const) if (v === undefined) delete process.env[k]; else process.env[k] = v;
 }
 
 console.log("cli");

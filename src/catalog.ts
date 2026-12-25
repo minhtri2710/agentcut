@@ -55,6 +55,14 @@ export function readWords(root: string, abs: string): { language: string | null;
 }
 
 export const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
+/** what the measures of a picture say makes it unusable, each with the value that says so (find_moments excludes on these, suggest_shorts warns) */
+export function pictureFaults(s: { luma: number; contrast: number; sharp: number }): { reason: "flat" | "dark" | "overexposed" | "blurry"; value: number }[] {
+  const flat = s.contrast < 0.03, out: { reason: "flat" | "dark" | "overexposed" | "blurry"; value: number }[] = [];
+  if (flat) out.push({ reason: "flat", value: s.contrast });
+  if (s.luma < 0.1) out.push({ reason: "dark", value: s.luma }); else if (s.luma > 0.9) out.push({ reason: "overexposed", value: s.luma });
+  if (!flat && s.sharp < 0.05) out.push({ reason: "blurry", value: s.sharp });
+  return out;
+}
 /** the quality 0..1 of a picture sample or piece from its measures (sharp, well exposed, contrasty, not frantic) */
 export const sampleQuality = (s: { sharp: number; luma: number; contrast: number; motion: number }) =>
   0.35 * clamp01((s.sharp - 0.04) / 0.16) + 0.25 * (1 - clamp01(Math.abs(s.luma - 0.45) / 0.45)) + 0.2 * clamp01(s.contrast / 0.15) + 0.2 * (1 - clamp01((s.motion - 0.04) / 0.12));

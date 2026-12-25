@@ -21,6 +21,7 @@ import { fileStamp } from "./file-stamp.ts";
 import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
+import * as SHORTS from "./shorts.ts";
 import * as ING from "./ingest.ts";
 import { makeLimiter, turn } from "./proc.ts";
 import * as PREP from "./prepare.ts";
@@ -856,6 +857,16 @@ export async function importFiles(project: string | undefined, o: { paths: strin
 export const moments = {
   index: (project: string | undefined, o: { assets?: string[]; words?: boolean; subjects?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) => MOM.indexMoments(openProject(project), o),
   find: (project: string | undefined, o: MOM.FindOpts = {}) => MOM.findMoments(openProject(project), o),
+};
+
+/** Shorts from a long video (shorts.ts): suggest ranks candidate stretches of one source asset from what index_moments saved; it changes nothing. */
+export const shorts = {
+  suggest: (project: string | undefined, o: SHORTS.SuggestOpts = {}) => SHORTS.suggestShorts(openProject(project), o),
+  make: async (project: string | undefined, o: SHORTS.MakeOpts) => {
+    const p = openProject(project);
+    await loadCanvas(); // captions are measured with the fonts
+    return { ok: true, project: p.root, ...(await SHORTS.makeShorts(p, { ...o, out: o.out && given(o.out) })) };
+  },
 };
 
 export const cache = {

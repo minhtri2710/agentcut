@@ -263,7 +263,7 @@ export function visionEngine() {
 /** Runs the helper (`root` = helperRoot()) from a fresh private (0700) run dir `helper-runs/vision-<pid>-xxxxxx`, removed afterwards even on failure or abort
  *  (best effort: a cleanup error never replaces the result; a SIGKILL leaves the dir behind, which cache.ts sweepStale removes once its pid is gone). The dir is also the spawn's cwd, and uv gets
  *  --no-config; with every ancestor of the dir owned by this user or root and closed to others, no other folder chooses uv's settings. */
-async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
+async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal, offline = false): Promise<any> {
   const uv = uvCommand();
   const job: Dict = { ...d.job, ...specOf(d.kind).out?.(out) };
   const dir = mkdtempSync(join(root, `vision-${process.pid}-`));
@@ -271,13 +271,13 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
     const script = join(dir, "helper.py");
     createFile(script, VISION_PY, 0o600);
     if (typeof d.job.convert === "string" && lutSha(d.job.convert)) createFile(join(dir, HELPER_LUT), lutText(d.job.convert), 0o600);
-    return await spawnHelper(uv, dir, script, d, job, allowDownload, onFrames, signal);
+    return await spawnHelper(uv, dir, script, d, job, allowDownload, onFrames, signal, offline);
   } finally { await removeTemp(dir); }
 }
 
-function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal): Promise<any> {
+function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal, offline = false): Promise<any> {
   checkHelper(script);
-  const spec = specOf(d.kind), env = { ...process.env, ...ORT_ENV, ...spec.env };
+  const spec = specOf(d.kind), env = { ...process.env, ...ORT_ENV, ...spec.env, ...(offline ? { UV_OFFLINE: "1" } : {}) };
   return new Promise((res, rej) => {
     const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...spec.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
@@ -318,8 +318,8 @@ const baseOf = (d: Derived) => d.root ?? userCache();
 /** Produce d.file unless it is cached. Writes go to a unique temp name + rename, so concurrent computes never tear a file.
  *  A model the job needs that is missing fails with model_not_cached unless `allowDownload`; then it is fetched and verified here
  *  (`downloadModel`): the helper never downloads. The helper dir and uv are checked first, so an unsafe cache or a missing uv
- *  is refused before a download. */
-export async function compute(d: Derived, onFrames?: (n: number) => void, signal?: AbortSignal, allowDownload = false, onBytes?: (model: string, bytes: number, totalBytes: number) => void): Promise<{ cached: boolean }> {
+ *  is refused before a download. offline: uv installs nothing it does not already have (UV_OFFLINE). */
+export async function compute(d: Derived, onFrames?: (n: number) => void, signal?: AbortSignal, allowDownload = false, onBytes?: (model: string, bytes: number, totalBytes: number) => void, offline = false): Promise<{ cached: boolean }> {
   signal?.throwIfAborted();
   if (isReady(d)) return { cached: true };
   const root = helperRoot(); // refused before anything is written, the cache dir included
@@ -331,7 +331,7 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
   const tmp = liveTemp(tmpSibling(d.file, baseOf(d))); // listed until removed: a stems voice temp is still there while the music waits to be committed
   specOf(d.kind).setup?.();
   try {
-    await specOf(d.kind).commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal), signal);
+    await specOf(d.kind).commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal, offline), signal);
   } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }

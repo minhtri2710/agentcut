@@ -89,7 +89,7 @@ Nếu dùng binary thì đổi thành `{ "command": "/path/bin/agentcut", "args"
 
 **Agent chỉ có shell** (Codex CLI, Aider, script…): dùng thẳng CLI. Mỗi lệnh in ra đúng một object JSON. Bắt đầu bằng `agentcut guide`.
 
-MCP server chạy qua stdio, có **38 tool** (bằng với CLI): `guide`, `capabilities`, `ops_reference`, `timeline_schema`, project (`create_project`, `open_project`, `project_info`, `apply_ops`, `validate`, `undo`, `redo`), xem và kiểm tra (`preview_frame`, `contact_sheet`, `scopes`, `review`, `audio_check`, `motion_strip`, `view_image`), xuất (`render`, `render_status`, `cancel_job`, `export_timeline`, `export_captions`), vision (`prepare`, `analyze_subject`, `cache`), phân tích (`probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence`, `measure_loudness`, `transcribe`), giọng và font (`tts`, `list_voices`, `list_fonts`) và feedback (`report_feedback`, `feedback_summary`, `resolve_feedback`). Các tool preview trả về ảnh thật; `render` và `prepare` chạy nền, trả `job_id` để hỏi bằng `render_status`.
+MCP server chạy qua stdio, có **46 tool** (bằng với CLI): `guide`, `capabilities`, `ops_reference`, `timeline_schema`, project (`create_project`, `open_project`, `project_info`, `apply_ops`, `propose_alternatives`, `validate`, `undo`, `redo`, `import_files`, `package_project`), khoảnh khắc và video ngắn (`index_moments`, `find_moments`, `suggest_shorts`, `make_shorts`), xem và kiểm tra (`preview_frame`, `contact_sheet`, `scopes`, `review`, `audio_check`, `motion_strip`, `suggest_layout`, `view_image`), xuất (`render`, `render_status`, `cancel_job`, `export_timeline`, `export_captions`), vision (`prepare`, `analyze_subject`, `cache`), phân tích (`probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence`, `measure_loudness`, `transcribe`), giọng và font (`tts`, `list_voices`, `list_fonts`) và feedback (`report_feedback`, `feedback_summary`, `resolve_feedback`). Các tool preview trả về ảnh thật; `render` và `prepare` chạy nền, trả `job_id` để hỏi bằng `render_status`.
 
 ## Ví dụ: video promo 9:16 chỉ với một lệnh
 
@@ -179,6 +179,7 @@ Cho tới khi `prepare` chạy xong, preview và render video lỗi ngay với m
 | Sửa | `apply FILE\|- [--dry-run]` · `op NAME key=value…` · `add key=value…` · `set ID key=value…` · `rm ID [--ripple]` |
 | Xem | `frame T [--guides]` · `sheet [--every 1\|--times a,b\|--count 12] [--guides]` · `scopes T` |
 | Kiểm tra | `review [--beats music]` · `audio [--spectrogram]` · `motion [--start S --end S]` |
+| Video ngắn | `moments index [--words]` · `shorts suggest [--min S] [--max S]` · `shorts make --picks JSON -o DIR` |
 | Vision | `prepare [--status] [--allow-download]` · `subject F` · `cache [info\|prune]` |
 | Xuất | `render [-o out.mp4…] [--draft] [--codec …] [--subtitles] [--start S --end S]` · `captions -o subs.srt` · `export -o edit.fcpxml\|edit.otio` |
 | Phân tích | `probe F` · `beats F [--full] [--markers]` · `scenes F` · `silence F` · `loudness F` · `transcribe F [--language vi]` |
@@ -188,6 +189,21 @@ Cho tới khi `prepare` chạy xong, preview và render video lỗi ngay với m
 | Feedback | `feedback add\|summary\|list\|resolve` |
 
 Cờ chung: `-p/--project DIR` (hoặc `AGENTCUT_PROJECT`, hoặc thư mục gần nhất có `project.json`), `--pretty`. Chi tiết từng cờ: `agentcut help`.
+
+## Một video dài -> nhiều video ngắn (shorts)
+
+Mỗi đoạn được chọn thành **một dự án riêng**, sửa độc lập. Chạy hoàn toàn offline.
+
+```bash
+agentcut moments index --words                      # một lần: lời, hình, tiếng của video nguồn
+agentcut shorts suggest --min 15 --max 60           # các đoạn trọn câu, kèm nội dung và lý do đo được
+agentcut shorts make --picks '[{"start":12.5,"end":47,"title":"Mở đầu"}]' -o ../shorts   # mỗi đoạn một project
+agentcut ui ../shorts                               # mở, sửa, rồi xuất từng video
+```
+
+Trong `agentcut ui`: Media > Khoảnh khắc > **Tạo video ngắn** (gợi ý, đọc, nghe thử, chọn, sửa tiêu đề và thời gian, tạo, mở).
+
+Giới hạn: xếp hạng là phỏng đoán từ số đo (tốc độ nói, khoảng lặng, chất lượng hình, câu mở đầu), không hiểu nội dung, nên hãy đọc lời của từng đoạn. Thời gian tính theo **tệp nguồn**, không áp dụng chỉnh sửa trên timeline. **Không xuất video nào**: bạn mở từng project rồi render. Khung hình chỉ bám theo chủ thể khi đã có sẵn `uv` và model khuôn mặt, nếu không thì đặt vừa trên nền mờ. Phụ đề lấy từ lời đã lưu. Chi tiết: `agentcut guide shorts`.
 
 ## Làm việc cùng người: `agentcut ui`
 
@@ -278,7 +294,7 @@ src/
   vision.ts      AI vision qua `uv run` (vision-py.ts: helper Python), tải model có sha256 · prepare.ts · cache.ts
   export.ts      FCPXML / OTIO
   fonts.ts       phân giải font + kiểm tra glyph · canvas.ts: nạp Skia lazy
-  api.ts         lớp dùng chung · cli.ts: `agentcut` · mcp.ts: `agentcut-mcp` (38 tool) · jobs.ts: job nền
+  api.ts         lớp dùng chung · cli.ts: `agentcut` · mcp.ts: `agentcut-mcp` (46 tool) · jobs.ts: job nền
   ui.ts          `agentcut ui` (server local) · ui/: trang web (build thành ui/page.gen.ts bằng `bun run ui`; file sinh ra, không nằm trong git) · ui-defines.ts: các bảng của server mà trang dùng
   feedback.ts    ghi chú của agent + tự động ghi nhận + backlog xếp hạng
   docs.ts        nội dung `agentcut guide`; AGENTS.md sinh từ đây bằng `bun run docs`

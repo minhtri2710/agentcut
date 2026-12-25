@@ -681,6 +681,11 @@ export function analysis<R extends Request>(p: Project, r: R): Answers[R["kind"]
   return hit.value as Answers[R["kind"]];
 }
 
+/** Give the op that asks for `r` an answer the caller already has: nothing is computed. */
+export function supply<R extends Request>(p: Project, r: R, value: Answers[R["kind"]]) {
+  p.analyses.set(keyOf(r), { value });
+}
+
 /** Compute `r` into the memo. An abort rejects; a failure that is an EditError is kept for the op to throw. Speech goes to a temp folder
  *  (released by `release`), because the op copies it into media/ itself and every round discards what is staged there. */
 export async function compute(p: Project, r: Request, signal?: AbortSignal) {
