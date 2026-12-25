@@ -94,6 +94,105 @@ async function placedBox(r: Renderer, L: Layer): Promise<Box | null> {
   return u;
 }
 
+/** why a box is not where the app UI leaves room for it (review's text_unsafe) */
+function unsafeOf(b: Box, z: ReturnType<typeof safeZones>): string[] {
+  const out: string[] = [], tol = 1, [tx, ty, tw, th] = z.title;
+  if (b[0] < tx - tol || b[1] < ty - tol || b[0] + b[2] > tx + tw + tol || b[1] + b[3] > ty + th + tol) out.push("outside the title-safe area");
+  for (const [name, ux, uy, uw, uh] of z.ui) if (inter(b, [ux + tol, uy + tol, uw - 2 * tol, uh - 2 * tol]) > 0) out.push("under the " + name);
+  return out;
+}
+
+type Pictures = Map<string, ReturnType<typeof cachedSubject>>;
+/** What is under a text layer: every picture clip below it on a lower track, read from its cached subject analysis at the times review's
+ *  text_over_face reads (each clip's own analysis step over the overlap), so a place clear here is clear there. */
+async function subjectsUnder(tl: Timeline, root: string, L: Layer, pics: Pictures, signal?: AbortSignal) {
+  const ti = tl.tracks.findIndex((tr) => tr.clips.some((c) => c.id === L.c.id));
+  const below = tl.tracks.slice(0, ti).filter((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio").flatMap((tr) => tr.clips)
+    .filter((u) => (u.type === "video" || u.type === "image") && u.enabled !== false && clipStart(u) < L.end && clipEnd(u) > L.start);
+  const unchecked: { id: string; reason: string }[] = [], kinds = new Set<string>(), scores: number[] = [], samples: Sample[] = [];
+  for (const u of below) if (!pics.has(u.id)) pics.set(u.id, await withHashes(() => cachedSubject(root, tl, u), signal));
+  for (const u of below) {
+    const f = pics.get(u.id)!;
+    if ("unchecked" in f) { unchecked.push({ id: u.id, reason: f.unchecked }); continue; }
+    for (let T = Math.max(L.start, clipStart(u)) + f.step / 2; T < Math.min(L.end, clipEnd(u)); T += f.step) {
+      const at: SubjectAt | null = f.at(T), s: Sample = { T, faces: [], points: [] };
+      if (at) {
+        kinds.add(at.kind);
+        if (at.kind === "face") { s.faces.push({ box: at.box, score: at.score }); scores.push(at.score); } else s.points.push(at.point);
+      }
+      samples.push(s);
+    }
+  }
+  return { below, samples, unchecked, kinds, scores };
+}
+
+/** the smallest size of the caption presets: captions are never shrunk under it */
+const SMALLEST_CAPTION = 54;
+/** with no clear place, a step further from the preset must take the face out of this much more of the samples */
+const STEP_WORTH = 0.02;
+/** A place for a captions clip where every page passes review's text_over_face and text_unsafe, one place for the whole clip. The preset's own place
+ *  stays when it passes. Else the clear centre nearest to it; when the box has no room, with fewer words a page, then smaller type. set: what to
+ *  change (absent: nothing). problems: what is still wrong when no place is clear (set is then the least bad place). tl: resolved, assets absolute. */
+export async function clearCaptions(tl: Timeline, root: string, id: string, signal?: AbortSignal) {
+  const W = tl.settings.width, H = tl.settings.height, z = safeZones(W, H), k = reviewScale(W);
+  const clip = tl.tracks.flatMap((tr) => tr.clips).find((c) => c.id === id)!;
+  const words = Number(clip.max_words ?? 3), size = Number(clip.font_size ?? Math.round(0.065 * Math.min(W, H))), small = Math.max(SMALLEST_CAPTION, Math.round(size * 0.75));
+  const half = Math.ceil(words / 2), type = small < size ? { font_size: small } : null;
+  // least change first: the phrase in smaller type, then half the words a page, then one
+  const variants: Record<string, number>[] = [{}, ...(type ? [type] : []), ...(half < words ? [{ max_words: half }, ...(type ? [{ max_words: half, ...type }] : [])] : []),
+    ...(half > 1 ? [{ max_words: 1 }, ...(type ? [{ max_words: 1, ...type }] : [])] : []),
+    ...(small > SMALLEST_CAPTION ? [{ ...(words > 1 && { max_words: 1 }), font_size: SMALLEST_CAPTION }] : [])];
+  const pics: Pictures = new Map();
+  /** the boxes of the clip with these fields: one per page, and the one on screen at each sample with a face */
+  const boxesOf = async (fields: Record<string, unknown>) => {
+    const copy = structuredClone(tl);
+    Object.assign(copy.tracks.flatMap((tr) => tr.clips).find((c) => c.id === id)!, fields);
+    const r = new Renderer(copy, k);
+    try {
+      const L = r.layers.find((x) => x.c.id === id)!, box = async (t: number) => (await r.layoutBox(L, t))?.map((v) => v / r.k) as Box | undefined;
+      const pages: Box[] = [], shown: { box: Box; faces: Box[] }[] = [];
+      for (const [a, b] of L.spans) { const p = await box((a + Math.min(b, L.dur)) / 2); if (p) pages.push(p); }
+      const under = await subjectsUnder(tl, root, L, pics, signal);
+      let faced = 0;
+      for (const s of under.samples) {
+        if (!s.faces.length) continue;
+        faced++;
+        const b = await box(s.T - L.start);
+        if (b) shown.push({ box: b, faces: s.faces.map((f) => f.box) });
+      }
+      return { pages, shown, faced };
+    } finally { await r.close(); }
+  };
+  type Boxes = Awaited<ReturnType<typeof boxesOf>>;
+  const judge = (m: Boxes, place: (b: Box) => Box) => {
+    const unsafe = new Set(m.pages.flatMap((b) => unsafeOf(place(b), z)));
+    const over = m.shown.filter((s) => s.faces.some((f) => overFace(place(s.box), f) > 0)).length;
+    const touch = m.shown.reduce((n, s) => n + Math.max(...s.faces.map((f) => inter(place(s.box), f) / Math.max(1, area(f)))), 0);
+    return { unsafe: [...unsafe], over: m.faced ? over / m.faced : 0, touch: m.faced ? touch / m.faced : 0 };
+  };
+  const problemsOf = (j: ReturnType<typeof judge>) => [...(j.over ? [`over the face in ${Math.max(1, Math.round(j.over * 100))}% of the samples with one`] : []), ...j.unsafe];
+  const cost = (j: ReturnType<typeof judge>) => (j.unsafe.length ? 10 : 0) + j.over;
+
+  const own = await boxesOf({});
+  if (!own.pages.length) return { problems: [] as string[] };
+  const now = judge(own, (b) => b), home = own.pages[0][1] + own.pages[0][3] / 2;
+  if (!cost(now)) return { problems: [] as string[] };
+  let least: { set?: Record<string, unknown>; j: ReturnType<typeof judge>; cost: number } = { j: now, cost: cost(now) };
+  for (const [step, v] of variants.entries()) {
+    signal?.throwIfAborted();
+    const m = await boxesOf({ ...v, y: "50%" });
+    let clear: { y: number; score: number } | null = null;
+    for (let pct = 0; pct <= 100; pct += 0.5) {
+      const y = (pct / 100) * H, j = judge(m, (b) => [b[0], y - b[3] / 2, b[2], b[3]]);
+      // a tenth of the height farther from the preset's place is worth 2.5% less of the face under the text (review lets up to FACE_COVER pass)
+      if (!cost(j)) { const score = Math.abs(y - home) / H + 4 * j.touch; if (!clear || score < clear.score - 1e-9) clear = { y: pct, score }; }
+      else if (cost(j) + step * STEP_WORTH < least.cost - 1e-9) least = { set: { ...v, y: `${pct}%` }, j, cost: cost(j) + step * STEP_WORTH };
+    }
+    if (clear) return { set: { ...v, y: `${clear.y}%` } as Record<string, unknown>, problems: [] as string[] };
+  }
+  return { ...(least.set && { set: least.set }), problems: problemsOf(least.j) };
+}
+
 /** Suggest a place for each text and captions clip on the top-level tracks (or the clips in ids). tl: absolutized and prepared (api drawable). */
 export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
   const W = tl.settings.width, H = tl.settings.height, short = Math.min(W, H), z = safeZones(W, H), k = reviewScale(W);
@@ -109,19 +208,13 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
   const [tx, ty, tw, th] = z.title;
   let top = ty, bottom = ty + th;
   for (const [, ux, uy, uw, uh] of z.ui) if (uw >= W) { if (ux === 0 && uy === 0) top = Math.max(top, uh); if (uy + uh >= H) bottom = Math.min(bottom, uy); }
-  const unsafeOf = (b: Box) => {
-    const out: string[] = [], tol = 1;
-    if (b[0] < tx - tol || b[1] < ty - tol || b[0] + b[2] > tx + tw + tol || b[1] + b[3] > ty + th + tol) out.push("outside the title-safe area");
-    for (const [name, ux, uy, uw, uh] of z.ui) if (inter(b, [ux + tol, uy + tol, uw - 2 * tol, uh - 2 * tol]) > 0) out.push("under the " + name);
-    return out;
-  };
 
   const r0 = new Renderer(structuredClone(tl), k);
   // the same timeline with every text given a y: how wide each box wraps once it has one (a centred box with no y keeps off the side zones; one with a y may not)
   const moved = structuredClone(tl);
   for (const tr of moved.tracks) for (const c of tr.clips) if (TEXTY.has(c.type)) c.y = "50%"; // y sets the centre whatever the position anchors (render center)
   const r1r = new Renderer(moved, k);
-  const pics = new Map<string, ReturnType<typeof cachedSubject>>();
+  const pics: Pictures = new Map();
   let frames: Renderer | null = null;
   const lumas = new Map<string, LumaMap>();
   const lumaAt = async (t: number) => {
@@ -135,8 +228,6 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
     return lumas.get(key)!;
   };
   try {
-    const trackOf = new Map<string, number>();
-    tl.tracks.forEach((tr, i) => { for (const c of tr.clips) trackOf.set(c.id, i); });
     const want = o.ids ? new Set(o.ids) : null;
     const texts = r0.layers.filter((L) => TEXTY.has(L.type));
     if (want) for (const id of want) if (!texts.some((L) => L.c.id === id)) throw new EditError(`'${id}' is not a text or captions clip drawn on a top-level track`, "not_found", "pass the ids of text/captions clips (see the project info); a clip inside a compound is placed in the compound");
@@ -152,26 +243,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
       const anim = Object.keys(c.keyframes ?? {}).filter((x) => x === "x" || x === "y");
       if (anim.length) { row.status = "skipped"; row.reason = `its place is keyframed (${anim.join(", ")}): it follows a path (track_to) and is left as it is`; continue; }
       if (!cur) { row.status = "skipped"; row.reason = "it draws nothing to measure"; continue; }
-      // samples of what is under the text: every picture clip below it on a lower track, read from its cached subject analysis
-      const ti = trackOf.get(id)!, below = tl.tracks.slice(0, ti).filter((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio").flatMap((tr) => tr.clips)
-        .filter((u) => (u.type === "video" || u.type === "image") && u.enabled !== false && clipStart(u) < L.end && clipEnd(u) > L.start);
-      const unchecked: { id: string; reason: string }[] = [], kinds = new Set<string>(), scores: number[] = [];
-      for (const u of below) if (!pics.has(u.id)) pics.set(u.id, await withHashes(() => cachedSubject(root, tl, u), o.signal));
-      for (const u of below) { const f = pics.get(u.id)!; if ("unchecked" in f) unchecked.push({ id: u.id, reason: f.unchecked }); }
-      // the times review's text_over_face reads (each clip's own analysis step over the overlap), so a place clear here is clear there
-      const samples: Sample[] = [];
-      for (const u of below) {
-        const f = pics.get(u.id)!;
-        if ("unchecked" in f) continue;
-        for (let T = Math.max(L.start, clipStart(u)) + f.step / 2; T < Math.min(L.end, clipEnd(u)); T += f.step) {
-          const at: SubjectAt | null = f.at(T), s: Sample = { T, faces: [], points: [] };
-          if (at) {
-            kinds.add(at.kind);
-            if (at.kind === "face") { s.faces.push({ box: at.box, score: at.score }); scores.push(at.score); } else s.points.push(at.point);
-          }
-          samples.push(s);
-        }
-      }
+      const { below, samples, unchecked, kinds, scores } = await subjectsUnder(tl, root, L, pics, o.signal);
       const leg = legibility(c);
       const cuts = "self" in leg && !leg.self ? [L.start + L.dur * 0.2, L.start + L.dur / 2, L.start + L.dur * 0.8].map((t) => Math.min(t, L.end - 1 / (Number(tl.settings.fps) || 30))) : [];
       const maps: LumaMap[] = [];
@@ -191,7 +263,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
         const contrast = "self" in leg ? (leg.self ? leg.ratio : maps.length ? Math.min(...maps.flatMap((m) => m.cells(grow(b, HALO * short)).map((y) => ratio(leg.fill, y)))) : null) : null;
         return {
           over_face: faced ? r3(over / faced) : 0, near_face: faced ? r3(near / faced) : 0, salient: salN ? r3(sal / salN) : 0, contrast: contrast === null ? null : r1(contrast),
-          unsafe: unsafeOf(b), protected: protects.some((p) => p.start < L.end && p.end > L.start && inter(b, p.box) > 0), crowds: others.filter((x) => inter(b, x.box) > 0).map((x) => x.id),
+          unsafe: unsafeOf(b, z), protected: protects.some((p) => p.start < L.end && p.end > L.start && inter(b, p.box) > 0), crowds: others.filter((x) => inter(b, x.box) > 0).map((x) => x.id),
         };
       };
       const problems = (m: Measure) => [

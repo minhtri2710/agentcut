@@ -128,7 +128,7 @@ function preOf(a: VAsset) { // how far before its in-point a read of this video 
   return preRoll(a as Dict as VideoFacts, a.fps);
 }
 /** Subject analysis job for a clip's source range. */
-function subjectJob(p: Project | null, tl: Timeline, c: Clip, fps: number, dir = root(p)) {
+export function subjectJob(p: Project | null, tl: Timeline, c: Clip, fps: number, dir = root(p)) {
   const a = asset(tl, c), { in0, len } = srcRange(c);
   return V.subjectJob(absPath(p, a.path), a.kind === "image" ? { still: true, srcW: a.width, srcH: a.height, group: a.stream_group, root: dir }
     : { start: in0, duration: len, fps, container_start: a.container_start, pre: preOf(a), video_start: a.video_start, srcW: a.width, srcH: a.height, root: dir });

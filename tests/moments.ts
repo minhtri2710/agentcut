@@ -142,9 +142,9 @@ console.log("shorts: suggest");
   const Q = join(tmp, "shorts"), QM = join(Q, "media");
   api.create(Q, { width: 320, height: 180, fps: 12 });
   /** one spoken sentence per 3 s of tone with 0.8 s of silence after it; "gain" the tone's amplitude, "noise" the amplitude of a constant white noise */
-  const talk = (file: string, n: number, o: { gain?: number; noise?: number; dark?: boolean } = {}) => {
+  const talk = (file: string, n: number, o: { gain?: number; noise?: number; dark?: boolean; cuts?: boolean } = {}) => {
     const len = n * 3.8 + 0.8, on = Array.from({ length: n }, (_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
-    ff("-f", "lavfi", "-i", (o.dark ? "color=c=0x060606:size=320x180:rate=12" : "testsrc2=size=320x180:rate=12") + ":duration=" + len, "-f", "lavfi", "-i",
+    ff("-f", "lavfi", "-i", (o.dark ? "color=c=0x060606:size=320x180:rate=12" : "testsrc2=size=320x180:rate=12") + ":duration=" + len + (o.cuts ? ",negate=enable='gte(t,4)*lt(mod(t-4,7.6),3.8)'" : ""), "-f", "lavfi", "-i",
       "aevalsrc='" + (o.gain ?? 0.3) + "*sin(2*PI*300*t)*(" + on + ")+" + (o.noise ?? 0) + "*(random(0)*2-1)':s=48000:d=" + len, "-pix_fmt", "yuv420p", "-c:a", "aac", join(QM, file));
     return len;
   };
@@ -241,6 +241,39 @@ console.log("shorts: suggest");
   const tight = SH.rankStretches({ words: [{ text: "One.", start: 0.5, end: 2.3 }, { text: "Two.", start: 2.3, end: 2.35 }, { text: "Three.", start: 2.4, end: 4 }], env: ev, duration: 5, min: 0.05, max: 2.2, limit: 10 });
   check("cuts of short sentences stay in the order of the words", tight.candidates.length >= 2 && tight.candidates.every((c, i) => c.end > c.start && tight.candidates.every((d, k) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3)), tight.candidates);
   check("a length over the longest allowed is refused", code({ asset: "en", max: 601 }) === "bad_value");
+
+  // a shot change beside an edge: the stretch leaves the other shot out
+  const frame = 1001 / 30000, two = Array.from({ length: 12 * 16 }, (_, i) => (i / 16 >= 1 && i / 16 < 4 || i / 16 >= 6 && i / 16 < 9 ? -18 : -80));
+  const said = [{ text: "One.", start: 1, end: 4 }, { text: "Two.", start: 6, end: 9 }];
+  const ranked = (cuts: [number, number][], min = 2) => SH.rankStretches({ words: said, env: two, duration: 12, min, max: 4, limit: 10, shots: { cuts, frame } }).candidates.sort((a, b) => a.start - b.start);
+  const still = ranked([]), moved = ranked([[4.104, 40], [5.9, 40]]);
+  check("an end with a shot change in the quiet after the last word stops half a frame before it; a start with one before the first word starts just after it",
+    moved.length === 2 && still[0].end > 4.104 && still[1].start < 5.9 && moved[0].end <= 4.104 - frame / 2 && moved[0].end > 4.104 - frame && moved[1].start >= 5.9 && moved[1].start < 5.91
+    && moved.every((c) => !c.warnings.length && c.signals.other_shot.start === null && c.signals.other_shot.end === null), { still, moved });
+  const inSpeech = ranked([[3.9, 40], [6.1, 40]]);
+  check("  a shot change inside the speech moves nothing (no word is clipped) and the candidate says another shot shows",
+    inSpeech.length === 2 && inSpeech[0].end === still[0].end && inSpeech[1].start === still[1].start && inSpeech[0].warnings.some((w) => /before the end: the next shot shows/.test(w))
+    && inSpeech[1].warnings.some((w) => /after the start: the shot before shows first/.test(w)) && inSpeech[0].signals.other_shot.end! > 0, inSpeech);
+  const atLeast = still[0].end - still[0].start - 0.05;
+  check("  the lengths hold for the moved edges", ranked([[4.104, 40]], atLeast).every((c) => c.duration >= atLeast && c.duration <= 4) && ranked([[4.104, 40]], atLeast).length < ranked([], atLeast).length, [atLeast, ranked([], atLeast)]);
+
+  check("  a shot change under half a frame inside an edge draws nothing of the other shot: no warning", JSON.stringify(SH.slivers?.(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame })) === '{"start":null,"end":null}'
+    && JSON.stringify(SH.slivers?.(1, 5, { cuts: [[1.2, 40], [4.8, 40]], frame })) === '{"start":0.2,"end":0.2}', SH.slivers?.(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame }));
+
+  // through the moment catalog of a real file: the picture changes 0.2 s after each sentence
+  talk("shots.mp4", 6, { cuts: true });
+  await applyLatest(Q, [{ op: "import_media", path: join(QM, "shots.mp4"), id: "shots" }]);
+  await api.moments.index(Q, { assets: ["shots"] });
+  say("shots.mp4", EN);
+  // the first frame of each new picture (12 fps)
+  const cutAt = Array.from({ length: 6 }, (_, i) => Math.ceil((4 + i * 3.8) * 12 - 1e-6) / 12), sh = sug({ asset: "shots" });
+  check("suggest: no candidate ends in the next shot of the source", sh.candidates.length >= 2 && sh.candidates.every((c: any) => cutAt.every((t) => !(c.end > t - 1 / 24 + 2e-3 && c.end < t + 0.5) && !(c.start < t && c.start > t - 0.5))), sh.candidates.map((c: any) => [c.start, c.end, c.warnings]));
+  const hadUv = process.env.AGENTCUT_UV;
+  process.env.AGENTCUT_UV = join(tmp, "no-uv");
+  const picked = (await api.shorts.make(Q, { asset: "shots", out: join(tmp, "shot-picks"), captions: "off", picks: [sh.candidates[0], { start: 0.5, end: 4.3 }].map((c: any) => ({ start: c.start, end: c.end })) })) as any;
+  if (hadUv === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = hadUv;
+  check("make: a suggested stretch is made at its own times; an own pick that runs into the next shot keeps them too and says so", picked.shorts.every((s: any) => s.used.start === s.asked.start && s.used.end === s.asked.end)
+    && !picked.shorts[0].warnings.some((w: string) => /changes shot/.test(w)) && picked.shorts[1].warnings.some((w: string) => /before the end: the next shot shows/.test(w)), picked.shorts);
 }
 
 console.log("shorts: make");
@@ -255,8 +288,9 @@ console.log("shorts: make");
   ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=16", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*(" + on + ")':s=48000:d=16", "-pix_fmt", "yuv420p", "-c:a", "aac", join(SM, "talk.mp4"));
   copyFileSync(join(SM, "talk.mp4"), join(SM, "raw.mp4"));
   ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:duration=4", "-pix_fmt", "yuv420p", join(SM, "tall.mp4"));
-  await applyLatest(S, ["talk", "raw", "tall"].map((id) => ({ op: "import_media", path: join(SM, id + ".mp4"), id })));
-  await api.moments.index(S, { assets: ["talk", "tall"] });
+  ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:duration=4", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*between(t,0.8,3.2)':s=48000:d=4", "-pix_fmt", "yuv420p", "-c:a", "aac", join(SM, "upright.mp4"));
+  await applyLatest(S, ["talk", "raw", "tall", "upright"].map((id) => ({ op: "import_media", path: join(SM, id + ".mp4"), id })));
+  await api.moments.index(S, { assets: ["talk", "tall", "upright"] });
   const abs = join(SM, "talk.mp4"), LINES = ["Why do plants turn?", "Stems grow in shade.", "A hormone collects there.", "Farmers use this trick."];
   const words = LINES.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text, start: +(0.8 + i * 3.8 + k * d).toFixed(3), end: +(0.8 + i * 3.8 + (k + 1) * d).toFixed(3) })); });
   const tf = transcriptFile(S, abs);
@@ -292,6 +326,7 @@ console.log("shorts: make");
   }
 
   const r = await make({ picks: [{ start: 0.5, end: 7.9, title: "Cây & ánh sáng: phần 1?" }, { start: 8.3, end: 15.2, title: "Cây & ánh sáng: phần 1?" }] });
+  check("  without the vision engine the captions say that faces were not looked at", /uv|face model/.test(r.shorts[0].captions.unchecked), r.shorts[0].captions);
   check("make: one ordinary project per pick, named from the title, duplicates numbered", r.shorts.length === 2 && !r.failed.length && r.shorts.map((s: any) => s.title).join("|") === "Cây & ánh sáng: phần 1?|Cây & ánh sáng: phần 1?"
     && JSON.stringify(entries(OUT)) === JSON.stringify(["Cây & ánh sáng_ phần 1_", "Cây & ánh sáng_ phần 1_ 2"]), { r, on: entries(OUT) });
   const [a, b] = r.shorts;
@@ -365,6 +400,26 @@ console.log("shorts: make");
   const fi = await open(f.shorts[0].folder), vf = clipsOf(fi, "video")[0];
   check("make: with the engine and face model the clip follows the subject, finished, with no pending request", f.shorts[0].framing.mode === "follow" && f.shorts[0].framing.subject === "face" && vf.fit === "cover" && vf.keyframes?.focus_x?.every((k: number[]) => k[1] > 0.6) && !vf.pending && fi.errors === 0, { f: f.shorts[0], vf });
   check("  and prepare in the short has nothing left to do", (await api.prepareStatus(f.shorts[0].folder)).ready === true);
+  // the captions of a made short keep off the face below and out from under the app UI
+  /** a face at this height of the source (and this tall) all the way through */
+  const faceAt = (y: number, h: number) => writeFake(fakePath(join(tmp, "fake-uv")), "process.stdout.write(JSON.stringify({ samples: Array.from({ length: 97 }, (_, i) => ({ t: i / 6, x: 0.5, y: " + y + ", w: 0.3, h: " + h + ", kind: 'face', score: 0.95 })) }));");
+  const textFindings = async (dir: string) => ((await api.review(dir)) as any).findings.filter((x: any) => x.type === "text_over_face" || x.type === "text_unsafe").map((x: any) => x.message);
+  faceAt(0.7, 0.3);
+  const low = await make({ out: join(tmp, "low-face"), picks: [{ start: 1, end: 5 }] });
+  check("make: captions that would sit on the face are moved to a clear place, and the short passes review", low.shorts[0].captions.place?.y !== undefined && !low.shorts[0].warnings.some((w: string) => /captions/.test(w))
+    && (await textFindings(low.shorts[0].folder)).length === 0, { s: low.shorts[0], f: await textFindings(low.shorts[0].folder) });
+  faceAt(0.3, 0.2);
+  const high = await make({ out: join(tmp, "high-face"), picks: [{ start: 1, end: 5 }] });
+  check("  the preset's own place is kept when it is clear", high.shorts[0].captions.place === undefined && (await textFindings(high.shorts[0].folder)).length === 0, high.shorts[0]);
+  // a source already in the target shape is analysed too
+  const tallTf = transcriptFile(S, join(SM, "upright.mp4"));
+  writeFileSync(tallTf, JSON.stringify({ language: "en", words: words.slice(0, 4), engine: "whisper", model: null }));
+  faceAt(0.7, 0.3);
+  const upright = await make({ asset: "upright", out: join(tmp, "upright"), picks: [{ start: 0, end: 4 }] });
+  check("  captions of a source already in shape keep off its face too", upright.shorts[0].framing.mode === "source" && upright.shorts[0].captions.place?.y !== undefined && (await textFindings(upright.shorts[0].folder)).length === 0, upright.shorts[0]);
+  faceAt(0.5, 1);
+  const full = await make({ out: join(tmp, "full-face"), picks: [{ start: 1, end: 5 }] });
+  check("  with no clear place the short is still made and says so", full.shorts.length === 1 && full.shorts[0].warnings.some((w: string) => /no place keeps the captions clear: over the face/.test(w)), full.shorts[0]);
   writeFake(fakePath(join(tmp, "fake-uv")), "process.stderr.write('no opencv offline'); process.exit(1);");
   const g = await make({ out: join(tmp, "broken"), picks: [{ start: 1, end: 5 }] });
   check("  a vision helper that fails leaves the short fit blur, with the reason", g.shorts[0]?.framing.mode === "blur" && /no opencv offline/.test(g.shorts[0].framing.why) && !clipsOf(await open(g.shorts[0].folder), "video")[0].pending, g);
