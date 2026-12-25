@@ -106,7 +106,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   let importing: JobRecord | null = null; // the running folder import: one at a time
-  let indexing: { record: JobRecord; words: boolean; assets: string | undefined } | null = null; // the running moment index: a request it covers joins it
+  let indexing: { record: JobRecord; words: boolean; subjects: boolean; assets: string | undefined } | null = null; // the running moment index: a request it covers joins it
   let shorting: JobRecord | null = null; // the running make_shorts: one at a time
   const shortFolders = new Set<string>(); // the short projects this editor made: the only ones it opens
   const shortEditors = editorsOf(EDITOR_IDLE_MS, () => rest());
@@ -423,22 +423,22 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   }
 
   /** the moment catalog of the project's media, as a job: one at a time; it measures only files not indexed at their version, at a low priority.
-   *  A request the running one covers joins it; one that asks for more (speech, other assets) is busy. */
+   *  A request the running one covers joins it; one that asks for more (speech, faces, other assets) is busy. */
   function momentsJob(body: Dict) {
     if (body.assets !== undefined && (!Array.isArray(body.assets) || !body.assets.every((x: unknown) => typeof x === "string"))) throw new EditError("assets must be a list of asset ids", "bad_request");
-    const assets = body.assets as string[] | undefined, words = body.words === true;
+    const assets = body.assets as string[] | undefined, words = body.words === true, subjects = body.subjects === true;
     if (indexing) {
-      if ((words && !indexing.words) || (indexing.assets !== undefined && indexing.assets !== assets?.join())) throw new EditError("the media are being indexed", "busy", "wait for it to end, or cancel it in the task center");
+      if ((words && !indexing.words) || (subjects && !indexing.subjects) || (indexing.assets !== undefined && indexing.assets !== assets?.join())) throw new EditError("the media are being indexed", "busy", "wait for it to end, or cancel it in the task center");
       return { ...indexing.record, joined: true };
     }
     let last = 0;
     const managed = runner.start({
       kind: "moments",
-      run: (progress, signal) => api.moments.index(root, { assets, words, subjects: body.subjects === true, signal, progress }),
+      run: (progress, signal) => api.moments.index(root, { assets, words, subjects, signal, progress }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
       onFinally: (j) => { indexing = null; broadcast("job", j); },
     });
-    indexing = { record: managed.record, words, assets: assets?.join() };
+    indexing = { record: managed.record, words, subjects, assets: assets?.join() };
     return managed.record;
   }
 

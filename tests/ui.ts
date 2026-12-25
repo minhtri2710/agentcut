@@ -2682,6 +2682,8 @@ ${passThrough(realBin("ffmpeg"))}`);
     const idx = await post("/api/moments/index", {}), same = await post("/api/moments/index", {}), withWords = await post("/api/moments/index", { words: true, assets: ["held"] });
     check("  an index with words is busy while one without them runs; the same request joins it", idx.status === 200 && same.j.id === idx.j.id && same.j.joined === true
       && withWords.status === 409 && withWords.j.error.code === "busy", { idx: idx.j, same: same.j, withWords: withWords.j });
+    const faces = await post("/api/moments/index", { subjects: true });
+    check("  and one that asks for faces is busy too", faces.status === 409 && faces.j.error.code === "busy", faces.j);
     writeFileSync(release, "");
     await job(idx.j.id);
   } finally { writeFileSync(release, ""); process.env.PATH = PATH; }

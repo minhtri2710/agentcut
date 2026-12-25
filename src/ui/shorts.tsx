@@ -59,7 +59,7 @@ function index() {
   api("/api/moments/index", { words: true, assets: [view.asset] }).then((j) => { view.indexJob = j.id as string; settle(j as Job); changed(); }, failed);
 }
 function make() {
-  const picks = view.rows.filter((r) => r.on).map((r) => ({ start: r.start ?? "", end: r.end ?? "", ...(r.title.trim() ? { title: r.title.trim() } : {}) }));
+  const picks = view.rows.filter((r) => r.on).map((r) => ({ start: r.start ?? "", end: r.end ?? "", title: r.title.trim() || (r.c.opening as string) }));
   view.error = null; view.made = null; view.link = null; changed();
   api("/api/shorts/make", { asset: view.asset, picks, captions: view.captions }).then((j) => {
     view.job = j.id as string; view.progress = 0; view.output = j.output as string; view.command = j.command as string;

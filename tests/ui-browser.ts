@@ -3477,6 +3477,12 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       await js(`window.__opened = []; window.open = function () { var tab = { location: {}, close: function () {} }; window.__opened.push(tab); return tab; }`);
       await js(`document.querySelector("#shmade .shopen").click()`);
       check("    Open takes a new tab to that short's editor", await untilPage("opened", `window.__opened.length === 1 && /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/$/.test(window.__opened[0].location.href)`), await js(`JSON.stringify(window.__opened)`));
+      await js(`document.querySelectorAll("#shlist .shpick input")[0].click(); document.querySelectorAll("#shlist .shpick input")[1].click()`);
+      await untilPage("second chosen", `document.querySelectorAll("#shlist .short.on").length === 1 && document.querySelectorAll("#shlist .short")[1].classList.contains("on")`);
+      const offered = await js(`document.querySelectorAll("#shlist .shtitle input")[1].placeholder`);
+      await click("#shgo");
+      await untilPage("made again", `!!document.querySelector("#shmade .shresult b") && document.querySelector("#shmade .shresult b").textContent !== "Cây xanh"`, 60_000);
+      check("    a title left empty is the one the field offers", offered.length > 0 && await js(`document.querySelector("#shmade .shresult b").textContent`) === offered, [offered, await js(`$("shmade").textContent.slice(0, 200)`)]);
       await shot("shorts-made");
       await viewport(360); await js(`$("shmade").scrollIntoView({ block: "end" })`); await shot("shorts-made-360");
       await viewport(1440);
