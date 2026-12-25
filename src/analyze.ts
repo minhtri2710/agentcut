@@ -199,6 +199,20 @@ export async function silence(path: string, noiseDb = -35, minSilence = 0.4, sig
   return { source: path, noise_db: noiseDb, min_silence: minSilence, silences: sil, speech, duration: dur };
 }
 
+/** The shortest silence that separates two runs for remove_fillers, and how far under the file's integrated loudness its silence level lies: FILLER_UNDER,
+ *  or FILLER_UNDER_NOISY when room noise leaves no pause that deep. Not a fixed level (the softer parts of a quiet recording's words read as pauses), and
+ *  the deeper one first: a quieter take after a loud one in the same file is cut into the same way at the shallower one. */
+const FILLER_PAUSE = 0.08, FILLER_UNDER = 31, FILLER_UNDER_NOISY = 22;
+
+/** The speech runs remove_fillers cuts by (fillers.ts). noiseDb replaces the level taken from the file's loudness; a file too quiet to measure gets
+ *  a level no pause falls under, so nothing is cut from it. */
+export async function fillerRuns(path: string, noiseDb?: number, signal?: AbortSignal) {
+  if (noiseDb !== undefined) return silence(path, noiseDb, FILLER_PAUSE, signal);
+  const loud = Math.round((await loudness(path, signal)).integrated_lufs ?? -70);
+  const deep = await silence(path, loud - FILLER_UNDER, FILLER_PAUSE, signal);
+  return deep.silences.length ? deep : silence(path, loud - FILLER_UNDER_NOISY, FILLER_PAUSE, signal);
+}
+
 /** EBU R128 loudness of a file. A failed spawn leaves the metrics null, so a render that already ended is not failed for it; an abort rejects. */
 export async function loudness(path: string, signal?: AbortSignal) {
   const { stderr } = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
@@ -631,8 +645,9 @@ type Request =
   | { kind: "transcribe"; path: string; language?: string; range?: [number, number] }
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
-  | { kind: "beats"; path: string };
-type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>> };
+  | { kind: "beats"; path: string }
+  | { kind: "filler_runs"; path: string; noiseDb?: number };
+type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>>; filler_runs: Awaited<ReturnType<typeof silence>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
  *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
@@ -676,6 +691,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
     const value = r.kind === "transcribe" ? (r.language === undefined && r.range === undefined ? currentWords(p.root, r.path) : null) ?? await transcribe(r.path, r.language, undefined, r.range, signal)
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
+      : r.kind === "filler_runs" ? await fillerRuns(r.path, r.noiseDb, signal)
       : await cachedBeats(r.path, signal);
     p.analyses.set(key, { value, tmp });
     if (r.kind === "tts" && p.deferSpeech) p.speechEstimated = true;

@@ -133,14 +133,14 @@ Trên CLI, các lệnh đó (và `prepare`) còn cần `--author NAME` hoặc bi
 | Âm thanh | trộn nhiều track, ducking theo role (nhạc -20 dB dưới giọng), fade, transition crossfade cả tiếng của hai clip nó nối khi clip trước kết thúc trong transition, như trên storyline (equal power, như audio crossfade trong FCPXML); clip trước còn chạy tiếp sau transition thì giữ nguyên tiếng, hai tiếng cộng lại, automation volume, speed giữ cao độ, đảo ngược, denoise, EQ (preset hoặc band), compressor, pan, pitch, normalize, `enhance_voice` một lệnh, **tách giọng/nhạc AI** (`separate_audio`, Spleeter 2-stems), track làm bus, chuẩn loudness 2-pass về -14 LUFS |
 | Giọng đọc | `add_voiceover` (TTS từng câu, kèm phụ đề khớp thời gian thật), 3 provider: giọng hệ thống, piper, HTTP tương thích OpenAI |
 | AI vision (tuỳ chọn) | **xoá phông** (`remove_background`, **6 model matte** gồm `rvm_mobilenetv3` ổn định theo khung hình), **auto reframe** theo khuôn mặt (YuNet) hoặc vùng nổi bật, **track_to** (chữ/overlay bám theo vật thể) |
-| Tự động | 5 template, `snap_to_beats`, `remove_silence`, `remove_range`, `add_voiceover`, `add_sequence`, `until_end`, `end_at` |
+| Tự động | 5 template, `snap_to_beats`, `remove_silence`, `remove_range`, `remove_fillers` (cắt "um", "uh", "ờ", "ừm": transcript cho biết từ nào là từ đệm, chỗ cắt lấy theo âm thanh giữa hai khoảng ngắt; hai giới hạn: engine nhận giọng, nhất là Whisper, thường bỏ từ đệm khỏi transcript nên không tìm được, và từ đệm nói liền với từ trước hoặc sau thì được giữ lại và liệt kê trong `left_in`), `add_voiceover`, `add_sequence`, `until_end`, `end_at` |
 | Phân tích | beat/tempo/bar (FFT viết bằng TS), cắt cảnh, khoảng lặng, loudness, transcript, chủ thể (`analyze_subject`) |
 | Tự kiểm tra | contact sheet, preview frame (guides), **scopes** (waveform, vectorscope, histogram + số đo), **review** (lint biên tập có mốc thời gian, gồm chữ che khuôn mặt `text_over_face`), **audio_check** (ảnh waveform + mix + spectrogram, clipping, true peak, khoảng lặng, nhạc chưa duck), **motion_strip** (10 frame liên tiếp mỗi transition) |
 | Xuất file | mp4 H.264 / **HEVC**, mov ProRes 422 / **ProRes 4444 có alpha**, webm VP9 (có alpha), mkv, gif, **chỉ audio** (wav/mp3/m4a/aac/flac), **một frame** png/webp (giữ alpha) · render một đoạn (`--start/--end`) · tự động kiểm tra `qa` sau render |
 | Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác) |
 | Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ) |
 
-Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (43 op).
+Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (50 op).
 
 ## AI vision (tuỳ chọn)
 
