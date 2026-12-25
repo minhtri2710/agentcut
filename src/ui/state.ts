@@ -54,7 +54,7 @@ export const st = {
   flash: null as { id: string; kind: string; track: string; t: number; end: number } | null, // a change the History jumped to, marked on the timeline
   mediaQuery: "",
   mediaKind: "" as "" | "video" | "image" | "audio" | "moments", // the Media tab's type filter (empty: every kind), or its moment search
-  tx: {} as Record<string, { busy?: boolean; words?: { text: string; start: number; end: number }[] }>, // transcripts by asset id and file path
+  tx: {} as Record<string, { busy?: boolean; words?: { text: string; start: number; end: number }[]; speech?: number[][] | null; removing?: boolean }>, // transcripts by asset id and file path; speech: the runs between pauses (null: they could not be read)
   chat: { log: [] as Dict[], busy: false, engine: null as Dict | null, cli: null as string | null, review: false, modeSeq: -1, proposal: null as Dict | null, proposalSeq: -1, answering: false,
     limits: { range: false, clips: [] as string[], tracks: [] as string[] }, // what the next runs may change (sent with each message; the server enforces it)
     point: null as { revision: number; t: number; region: [number, number, number, number] } | null, pointing: false, consent: false }, // the frame a message points at, and the person's consent to share it // the chat panel: the events of this page's view of the conversation, an agent run going on, what CLI drives it

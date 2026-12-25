@@ -991,7 +991,7 @@ op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapC
   });
 
 op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/audio clip: its word transcript says which they are, and each is cut where its sound begins and ends, between two pauses; a video's detached audio is cut the same way. Two limits: speech engines often leave fillers out of a transcript, and those cannot be found; a filler run into the word before or after it is left in and listed in left_in.",
-  { id: "clip id", words: `words to cut instead of the default list (${DEFAULT_FILLERS.join(", ")})`, language: "transcript language, e.g. vi or en (auto)", noise_db: "level counted as a pause, -80 to -20 dB (default: 22 dB under the file's loudness)" }, (p, tl, a) => {
+  { id: "clip id", words: `words to cut instead of the default list (${DEFAULT_FILLERS.join(", ")})`, language: "transcript language, e.g. vi or en (auto)", noise_db: "level counted as a pause, -80 to -20 dB (default: follows the file's loudness)" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_fillers needs a video or audio clip", "bad_type");
     const list = a.words ?? undefined, language = a.language ?? undefined, noiseDb = a.noise_db ?? undefined;

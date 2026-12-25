@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
-import { peaks } from "./analyze.ts";
+import { fillerRuns, peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
@@ -299,6 +299,8 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
+      // the pauses remove_fillers cuts by: the page marks with them what the op will cut (fillers.ts)
+      if (path === "/api/speech-runs") return json(res, 200, { ok: true, speech: await compute(() => speechRuns(body.asset, gone.signal)) });
       if (path === "/api/review") return json(res, 200, { ok: true, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
       if (path === "/api/layout") { // the inspector's Placement: a suggestion for the selected text, applied by the page as one ops batch at its revision
         const r = await compute(() => api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal }));
@@ -459,6 +461,11 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     const a = asset(id);
     const { language, words } = await wordsFor(p, a.abs, signal);
     return { language, words };
+  }
+
+  async function speechRuns(id: unknown, signal: AbortSignal) {
+    if (typeof id !== "string") throw new EditError("speech-runs takes {asset: id}", "bad_request");
+    return (await fillerRuns(asset(id).abs, undefined, signal)).speech;
   }
 
   /** A review-mode run's batch (its MCP server's apply_ops, POST /api/chat/proposal with the run's token): checked as a dry run on the revision the agent read, shown

@@ -1,3 +1,4 @@
+import { planFillerCuts } from "../fillers.ts";
 import { near, packKf, pts } from "./keyframes.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Dict, Op, Track } from "./types.ts";
@@ -111,6 +112,13 @@ export function clipWords(c: Clip, words: { text: string; start: number; end: nu
     const t0 = s + (w.start - cin) / sp, t1 = s + (w.end - cin) / sp;
     return { text: w.text, t0, t1, on: t1 > s + 1e-3 && t0 < s + d - 1e-3 };
   });
+}
+
+/** the words remove_fillers would cut from clip c and those it would hear but leave in (places in words): the op's own rule over the same stretch of the media */
+export function fillerMarks(c: Clip, words: { text: string; start: number; end: number }[], speech: number[][]): { cut: number[]; left: number[] } {
+  const cin = num(c.in || 0), sp = Number(c.speed || 1) || 1;
+  const r = planFillerCuts(words, speech, cin, cin + dur(c) * sp);
+  return { cut: r.removed.map((w) => w.index), left: r.left.map((w) => w.index) };
 }
 
 /** cutting words i..j (in either order) out of clip c: one remove_range of their span, kept inside the clip */
