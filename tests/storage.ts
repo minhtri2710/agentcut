@@ -627,6 +627,39 @@ fonts.fontsKnown();`;
     r.status === 0 && existsSync(join(B, "font-families.json")) && !existsSync(join(A, "font-families.json")), { status: r.status, stderr: r.stderr.slice(-300) });
 }
 
+// ---------------------------------------------------------------- a volume mounted again
+console.log("another device number");
+{ // the system may number a removable or network volume anew each time it is mounted: the files on it have not changed. Stood in for by a process whose stats all say another device
+  const { catalogName, transcriptName } = await import("../src/preview-names.ts");
+  const D = join(tmp, "remount"), dc = join(D, ".agentcut", "cache"), still = join(D, "media", "still.png");
+  api.create(D, { width: 320, height: 180, fps: 24 });
+  ff("-f", "lavfi", "-i", "color=c=red:s=160x90", "-frames:v", "1", still);
+  await applyLatest(D, [{ op: "add_clip", track: "main", src: still, id: "s", duration: 1, fit: "contain" }]); // drawn by the compositor: the black-frame scan keeps a memo of it
+  await api.review(D);
+  mkdirSync(dc, { recursive: true });
+  const saved = [transcriptName(still), catalogName(still)];
+  for (const n of saved) writeFileSync(join(dc, n), "{}");
+  const memos = () => readdirSync(dc).filter((n) => n.startsWith("dark-")).sort(), before = memos(), dev = statSync(still).dev;
+  const preload = join(tmp, "other-device.cjs");
+  writeFileSync(preload, `const fs = require("node:fs");
+for (const name of ["statSync", "lstatSync", "fstatSync"]) {
+  const real = fs[name];
+  fs[name] = (...a) => { const st = real(...a); if (st) st.dev += typeof st.dev === "bigint" ? 1n : 1; return st; };
+}`);
+  const src = (f: string) => JSON.stringify(resolve(import.meta.dir, f));
+  const r = spawnSync(process.execPath, ["--no-install", "--preload", preload, "-e", `const { statSync } = await import("node:fs");
+const api = await import(${src("./author-api.ts")}), { catalogName, transcriptName } = await import(${src("../src/preview-names.ts")});
+const info = await api.cache.info(${JSON.stringify(D)}), dry = await api.cache.prune(${JSON.stringify(D)}, { dryRun: true });
+await api.review(${JSON.stringify(D)});
+console.log(JSON.stringify({ dev: statSync(${JSON.stringify(still)}).dev, names: [transcriptName(${JSON.stringify(still)}), catalogName(${JSON.stringify(still)})], kinds: info.cache.kinds, removes: dry.files }));`], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(r.stderr);
+  const got = JSON.parse(r.stdout);
+  check("a transcript and a moment catalog keep their names under another device number", got.dev !== dev && JSON.stringify(got.names) === JSON.stringify(saved), { dev, got, saved });
+  check("  they stay referenced, and a plain prune would not remove them", got.kinds.words.referenced === 1 && got.kinds.words.stale === 0 && got.kinds.moments.referenced === 1 && got.kinds.moments.stale === 0
+    && !got.removes.some((f: string) => saved.some((n) => f.endsWith(n))), got);
+  check("  the black-frame scan finds its memo again", before.length > 0 && JSON.stringify(memos()) === JSON.stringify(before), { before, after: memos() });
+}
+
 // ---------------------------------------------------------------- CLI
 console.log("CLI");
 const env = { AGENTCUT_CACHE: UC, AGENTCUT_UV: fake };

@@ -275,7 +275,7 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
     try {
       const st = statSync(path, { throwIfNoEntry: false });
       if (!st?.isFile()) return false;
-      files.set(path, [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs]);
+      files.set(path, [st.ino, st.size, st.mtimeMs, st.ctimeMs]);
       return true;
     } catch { return false; }
   };
