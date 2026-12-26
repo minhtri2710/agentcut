@@ -157,7 +157,9 @@ export async function clearCaptions(tl: Timeline, root: string, id: string, { gi
     Object.assign(copy.tracks.flatMap((tr) => tr.clips).find((c) => c.id === id)!, fields);
     const r = new Renderer(copy, k);
     try {
-      const L = r.layers.find((x) => x.c.id === id)!, box = async (t: number) => (await r.layoutBox(L, t))?.map((v) => v / r.k) as Box | undefined;
+      const L = r.layers.find((x) => x.c.id === id);
+      if (!L) return { pages: [], shown: [], faced: 0, all: true }; // not drawn (hidden, disabled): no place to choose
+      const box = async (t: number) => (await r.layoutBox(L, t))?.map((v) => v / r.k) as Box | undefined;
       const pages: Box[] = [], shown: { box: Box; faces: Box[] }[] = [];
       for (const [a, b] of L.spans) { const p = await box((a + Math.min(b, L.dur)) / 2); if (p) pages.push(p); }
       under ??= await subjectsUnder(tl, root, L, pics, signal);
@@ -184,7 +186,7 @@ export async function clearCaptions(tl: Timeline, root: string, id: string, { gi
   const cost = (j: ReturnType<typeof judge>) => (j.unsafe.length ? 10 : 0) + j.over;
 
   const own = await boxesOf({});
-  const unchecked = under!.unchecked;
+  const unchecked = under?.unchecked ?? [];
   if (!own.pages.length) return { problems: [] as string[], unchecked };
   /** what review would say of the clip with these fields, from every sample */
   const verdict = async (fields: Record<string, unknown>, chosen: Boxes) => problemsOf(judge(chosen.all ? chosen : await boxesOf(fields, Infinity), (b) => b));

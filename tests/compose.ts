@@ -235,6 +235,11 @@ console.log("add_captions places itself clear");
   check("with no clear place the result says so", /over the face/.test(full.r.unclear?.join()) && /is not clear/.test(full.r.warnings?.join()), full);
   const blind = await run("c-blind", [video(files.none), add(short)]);
   check("faces that could not be checked are said so, with the next step", blind.r.unchecked?.[0].id === "v1" && /not checked: no cached subject analysis of v1 \(run analyze_subject or auto_reframe\).*suggest_layout ids=\["cap1"\]/.test(blind.r.warnings?.join()), blind);
+  // captions the renderer never draws have no place to choose: the batch still applies, and nothing is said about them
+  for (const [name, ops] of [["c-off", [video(low), add(short, { enabled: false })]], ["c-off-later", [video(low), add(short), { op: "update_clip", id: "cap1", set: { enabled: false } }]]] as const) {
+    const off = await run(name, [...ops]).catch((e) => ({ error: e.message }) as any);
+    check(`${name}: captions that are not drawn are added as they are`, off.c?.enabled === false && off.c.y === undefined && !off.r.place && !off.r.warnings, off);
+  }
   const P = join(tmp, "c-pending");
   api.create(P, { preset: "reels" });
   const pend: any[] = (await applyLatest(P, [video(files.wide), { op: "auto_reframe", id: "v1" }, add(short)])).results;
