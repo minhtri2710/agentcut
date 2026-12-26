@@ -10,6 +10,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { hashOf, withHashes } from "./file-hash.ts";
 import { inputSeek, TIE_BIAS } from "./media.ts";
 import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
+import { type Note, note } from "./notes.ts";
 import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
@@ -382,19 +383,27 @@ export function subjectSamples(d: Derived) {
   if (!res.samples.length) throw new EditError(`subject analysis decoded no frames from ${d.job.path}`, "vision_failed", "check the file and range with probe_media / preview_frame");
   return res.samples;
 }
+const subjectOfSamples = (samples: Sample[]) => {
+  const faces = samples.filter((s) => s.kind === "face"), placed = samples.filter((s) => s.kind === "face" || s.kind === "saliency");
+  const subject = !placed.length ? "none" as const : faces.length === samples.length ? "face" as const : faces.length ? "mixed" as const : "saliency" as const;
+  return { subject, faces, placed };
+};
+/** what to check about what the samples followed */
+export function subjectNotes(samples: Sample[]): Note[] {
+  const { subject, faces, placed } = subjectOfSamples(samples), notes: Note[] = [];
+  if (subject === "saliency") notes.push(note("follow_saliency"));
+  const empty = samples.length - placed.length, salient = placed.length - faces.length;
+  if (subject === "mixed") notes.push(empty ? note(salient === 1 ? "follow_mixed_one_empty" : "follow_mixed_empty", faces.length, samples.length, salient, empty) : note("follow_mixed", faces.length, samples.length));
+  const lowest = Math.min(...faces.map((s) => s.score ?? 1)), most = Math.max(0, ...faces.map((s) => s.faces ?? 1));
+  if (faces.length && lowest < FACE_SURE) notes.push(note("face_unsure", lowest, FACE_SURE));
+  if (most > 1) notes.push(note("many_faces", most));
+  if (subject === "none") notes.push(note("follow_nothing"));
+  return notes;
+}
 /** What the samples followed, for every result that reports a subject: `subject` is face (every sample), saliency (no face), mixed (some of each) or
  *  none (no sample has a position); `warnings` (only when there are any) say in a sentence what to check. */
 export function subjectSummary(samples: Sample[]): { subject: "face" | "saliency" | "mixed" | "none"; warnings?: string[] } {
-  const faces = samples.filter((s) => s.kind === "face"), placed = samples.filter((s) => s.kind === "face" || s.kind === "saliency");
-  const subject = !placed.length ? "none" : faces.length === samples.length ? "face" : faces.length ? "mixed" : "saliency";
-  const warnings: string[] = [];
-  if (subject === "saliency") warnings.push("no face found: followed the most salient region; check the framing with preview_frame and set focus by hand if it is wrong");
-  const empty = samples.length - placed.length, salient = placed.length - faces.length;
-  if (subject === "mixed") warnings.push(`a face was found in ${faces.length} of ${samples.length} samples; ${empty ? `${salient} ${salient === 1 ? "follows" : "follow"} the most salient region and ${empty} found nothing to follow` : "the others follow the most salient region"}`);
-  const lowest = Math.min(...faces.map((s) => s.score ?? 1)), most = Math.max(0, ...faces.map((s) => s.faces ?? 1));
-  if (faces.length && lowest < FACE_SURE) warnings.push(`lowest face confidence ${lowest} (under ${FACE_SURE}): it may not be a face; check with preview_frame`);
-  if (most > 1) warnings.push(`up to ${most} faces in frame: following the largest`);
-  if (subject === "none") warnings.push("nothing to follow was found: the focus stays at the centre");
+  const { subject } = subjectOfSamples(samples), warnings = subjectNotes(samples).map((n) => n.message);
   return warnings.length ? { subject, warnings } : { subject };
 }
 /** Standalone analysis (analyze_subject): computes on a cache miss; a missing face model needs `allowDownload`. */

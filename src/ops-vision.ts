@@ -5,11 +5,15 @@
 import { eachHashed } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, type Timeline, type VideoFacts } from "./model.ts";
+import { type Note, note } from "./notes.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 import { audioSources } from "./audio.ts";
 import { kfValue } from "./anim.ts";
+
+/** the codes behind an auto_reframe result's warnings, for a caller that says them in another language (shorts.ts) */
+export const warningNotes = new WeakMap<string[], Note[]>();
 
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
@@ -154,7 +158,7 @@ function subjectTrack(tl: Timeline, c: Clip, d: V.Derived, within?: [number, num
   const seen = inSpan.filter((i) => Math.max(lo, shots.from[shots.of[i]]) < Math.min(hi, shots.from[shots.of[i] + 1] ?? Infinity));
   const keep = seen.length ? seen : inSpan, samples = keep.map((i) => all[i]);
   const pts = samples.map((s) => ({ t: at(s), x: s.kind === "none" ? undefined : s.x, y: s.kind === "none" ? undefined : s.y }));
-  return { pts, shots: { from: shots.from, of: keep.map((i) => shots.of[i]), at: keep.map((i) => shots.at[i]) }, face_samples: samples.filter((s) => s.kind === "face").length, n: samples.length, ...V.subjectSummary(samples) };
+  return { pts, shots: { from: shots.from, of: keep.map((i) => shots.of[i]), at: keep.map((i) => shots.at[i]) }, face_samples: samples.filter((s) => s.kind === "face").length, n: samples.length, samples, ...V.subjectSummary(samples) };
 }
 
 const PREPARE_HINT = "run prepare (CLI: agentcut prepare --author NAME; MCP: prepare, then render_status) to compute it; preview and render need it";
@@ -208,7 +212,9 @@ export function registerVisionOps(h: OpHelpers) {
       delete kf.focus_x; delete kf.focus_y;
       // a shot where nothing was found is centred; say so when other shots had something to follow
       const shotIds = [...new Set(tr.shots.of)], blind = shotIds.filter((k) => !tr.pts.some((q, i) => tr.shots.of[i] === k && q.x !== undefined)).length;
-      const warnings = [...(tr.warnings ?? []), ...(blind && blind < shotIds.length ? [`nothing to follow was found in ${blind} of ${shotIds.length} shots: ${blind > 1 ? "they are" : "it is"} centred`] : [])];
+      const notes = [...V.subjectNotes(tr.samples), ...(blind && blind < shotIds.length ? [note(blind > 1 ? "shots_blind" : "shot_blind", blind, shotIds.length)] : [])];
+      const warnings = notes.map((n) => n.message);
+      warningNotes.set(warnings, notes);
       const f0 = c.focus ?? [0.5, 0.5], out: Dict = { id: c.id, samples: tr.n, face_samples: tr.face_samples, subject: tr.subject, ...(warnings.length && { warnings }) };
       const axes: [boolean, "x" | "y", 0 | 1][] = [[wantX, "x", 0], [wantY, "y", 1]];
       for (const [want, ax, i] of axes) {

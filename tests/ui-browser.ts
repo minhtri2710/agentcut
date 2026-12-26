@@ -3484,6 +3484,22 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       await shot("shorts-made");
       await viewport(360); await js(`$("shmade").scrollIntoView({ block: "end" })`); await shot("shorts-made-360");
       await viewport(1440);
+      // every sentence the server sends reaches a Vietnamese page in Vietnamese: an own start and end in mid-sentence, far from any pause, carry warnings
+      await lang("vi");
+      await js(`var row = document.querySelector("#shlist .short.on"); __set(row.querySelector(".shstart"), "2.3"); __set(row.querySelector(".shend"), "13.7"); __set(row.querySelector(".shtitle input"), "Giữa câu")`);
+      await click("#shgo");
+      await untilPage("made with warnings", `!!document.querySelector("#shmade .shresult b") && document.querySelector("#shmade .shresult b").textContent === "Giữa câu"`, 60_000);
+      const result = await js(`document.querySelector("#shmade .shresult").textContent`);
+      check("  a made short says its warnings, framing and captions in Vietnamese", result.includes("điểm đầu không nằm trong khoảng lặng đo được và không có khoảng nào") && result.includes("điểm cuối không nằm trong khoảng lặng đo được và không có khoảng nào")
+        && /chưa cài uv|chưa tải model khuôn mặt/.test(result) && !/measured pause|which runs|face model|captions/.test(result), result);
+      for (const w of [1440, 360]) { await viewport(w); await js(`$("shmade").scrollIntoView({ block: "end" })`); await shot(`shorts-warnings-vi-${w}`); }
+      await viewport(1440);
+      const suggestWith = async (min: string, max: string) => { await js(`__set($("shmin"), "${min}"); __set($("shmax"), "${max}")`); await click("#shfind"); };
+      await suggestWith("500", "600");
+      check("  a suggestion's warning is in Vietnamese", await untilPage("no run", `[].some.call(document.querySelectorAll("#shorts .shwarn"), function (n) { return n.textContent.indexOf("không có chuỗi câu trọn vẹn nào dài 500-600 giây") === 0; })`), await js(`$("shorts").textContent.slice(0, 600)`));
+      await suggestWith("10", "3");
+      check("  and so is a refusal", await untilPage("bad lengths", `!!$("sherror") && $("sherror").textContent.indexOf("[bad_value] độ dài tính bằng giây") >= 0 && $("sherror").textContent.indexOf("lengths must be") < 0`), await js(`$("sherror") && $("sherror").textContent`));
+      await lang("en");
     } finally {
       process.env.PATH = was.PATH;
       if (was.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = was.model;

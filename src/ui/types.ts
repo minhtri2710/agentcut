@@ -1,5 +1,6 @@
 // What the page reads from /api/state, /api/ops and the job events. Imports nothing, so it typechecks in the page program (DOM, no node)
 // and in the root program (node, no DOM).
+import type { Note } from "../notes.ts";
 export type Dict = Record<string, any>;
 export type Op = Dict;
 export type Clip = { id: string; type: string; [field: string]: any };
@@ -29,6 +30,7 @@ export type ApiError = {
   hint?: string;
   issues?: { path: string; message: string; hint?: string }[];
   models?: { model: string; approx_mb: number }[];
+  note?: Note;
 };
 export type Download = { model: string; bytes: number; total_bytes: number };
 export type Job = {

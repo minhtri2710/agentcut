@@ -33,6 +33,7 @@ import { safeName } from "./ingest.ts";
 import { fileURLToPath } from "node:url";
 import { DEFINES } from "./ui-defines.ts";
 import { fingerprint } from "./ui-fingerprint.ts";
+import { note } from "./notes.ts";
 
 /** what /media/ and /files/ serve a file as: every render format's own type (src/formats.ts), and the other files the page opens */
 const MIME: Record<string, string> = {
@@ -339,7 +340,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       }
       if (path === "/api/shorts/make") return json(res, 200, { ok: true, ...shortsJob(body) });
       if (path === "/api/shorts/open") {
-        if (typeof body.folder !== "string" || !shortFolders.has(body.folder) || !existsSync(join(body.folder, "project.json"))) throw new EditError("this editor made no short there", "not_found", "open it with agentcut ui <folder>");
+        if (typeof body.folder !== "string" || !shortFolders.has(body.folder) || !existsSync(join(body.folder, "project.json"))) { const why = note("short_not_here"); throw new EditError(why.message, "not_found", "open it with agentcut ui <folder>", undefined, { note: why }); }
         return json(res, 200, { ok: true, url: await shortEditors.open(body.folder) });
       }
       if (path === "/api/moments/find") return json(res, 200, { ok: true, ...api.moments.find(root, { query: str(body.query), tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined, asset: str(body.asset), includeExcluded: body.include_excluded === true, limit: typeof body.limit === "number" ? body.limit : 60 }) });
@@ -446,7 +447,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   function shortsJob(body: Dict) {
     refuseUnknown(Object.keys(body), ["asset", "picks", "captions"], "shorts");
     if (!Array.isArray(body.picks) || !body.picks.length) throw new EditError("choose at least one stretch", "bad_request");
-    if (shorting) throw new EditError("shorts are already being made", "busy", "wait for them, or cancel them in the task center");
+    if (shorting) { const why = note("shorts_busy"); throw new EditError(why.message, "busy", "wait for them, or cancel them in the task center", undefined, { note: why }); }
     const output = newRender("shorts");
     let last = 0;
     const managed = runner.start({

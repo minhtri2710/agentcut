@@ -8,7 +8,8 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Selector } from "@astryxdesign/core/Selector";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { api } from "./api.ts";
-import { t } from "./i18n.ts";
+import type { Note } from "../notes.ts";
+import { getLang, t } from "./i18n.ts";
 import { cancelTask, onJobOf, settle } from "./jobs.ts";
 import { Num, numOf } from "./kit.tsx";
 import { changed, st, useChannel } from "./state.ts";
@@ -18,17 +19,22 @@ import { errText } from "./text.ts";
 import type { ApiError, Dict, Job } from "./types.ts";
 
 interface Row { key: number; on: boolean; title: string; start: number | null; end: number | null; c: Dict }
-/** why it ranks where it does, and what to check, in the page's language: made from the measures, as the English reasons and warnings are */
+/** a sentence the server sent, in the page's language */
+const say = (n: Note) => t(`n_${n.code}`, ...n.args);
+/** server text that has no code: in the Vietnamese page, named as the server's own words */
+const quoted = (text: string) => t("shServerSaid", text);
+/** an error of this panel: its code's sentence in Vietnamese; with no code of its own, the server's words named as such */
+function shErr(e: ApiError): string {
+  if (getLang() === "en" || !e.code) return errText(e);
+  return e.note ? `[${e.code}] ${say(e.note)}` : quoted(errText(e));
+}
+
+/** why it ranks where it does, in the page's language: made from the measures, as the English reasons are */
 function measured(c: Dict) {
-  const s = c.signals as { words_per_second: number; picture_quality: number | null; dead_air: number; opens: "question" | "number" | null; start_in_pause: boolean; end_in_pause: boolean; faults: { name: "dark" | "overexposed" | "flat" | "blurry"; share: number }[]; other_shot: { start: number | null; end: number | null } };
-  const fault = { dark: "shDark", overexposed: "shOver", flat: "shFlat", blurry: "shBlurry" } as const;
-  return {
-    reasons: [t("shSentences", c.sentences as number), t("shPace", s.words_per_second), ...(s.opens ? [t(s.opens === "question" ? "shQuestion" : "shNumber")] : []),
-      ...(s.start_in_pause && s.end_in_pause ? [t("shClean")] : []), ...(s.picture_quality === null ? [] : [t("shQuality", s.picture_quality)]),
-      ...(s.dead_air > 0 ? [t("shDead", Math.round(s.dead_air * 100))] : [])],
-    warnings: [...(s.start_in_pause ? [] : [t("shStartCut")]), ...(s.end_in_pause ? [] : [t("shEndCut")]), ...(s.other_shot.start === null ? [] : [t("shShotStart", s.other_shot.start.toFixed(2))]), ...(s.other_shot.end === null ? [] : [t("shShotEnd", s.other_shot.end.toFixed(2))]),
-      ...s.faults.map((f) => t(fault[f.name], Math.round(f.share * 100)))],
-  };
+  const s = c.signals as { words_per_second: number; picture_quality: number | null; dead_air: number; opens: "question" | "number" | null; start_in_pause: boolean; end_in_pause: boolean };
+  return [t("shSentences", c.sentences as number), t("shPace", s.words_per_second), ...(s.opens ? [t(s.opens === "question" ? "shQuestion" : "shNumber")] : []),
+    ...(s.start_in_pause && s.end_in_pause ? [t("shClean")] : []), ...(s.picture_quality === null ? [] : [t("shQuality", s.picture_quality)]),
+    ...(s.dead_air > 0 ? [t("shDead", Math.round(s.dead_air * 100))] : [])];
 }
 
 interface Made { status: string; output: string; command: string; shorts: Dict[]; failed: Dict[]; unfinished: string[]; error?: ApiError }
@@ -101,7 +107,7 @@ function openShort(folder: string) {
 }
 
 function Candidate({ r, n }: { r: Row; n: number }) {
-  const c = r.c, start = r.start ?? 0, end = r.end ?? 0, asset = encodeURIComponent(view.asset), why = measured(c);
+  const c = r.c, start = r.start ?? 0, end = r.end ?? 0, asset = encodeURIComponent(view.asset), warnings = c.warnings as Note[];
   const set = (x: Partial<Row>) => { Object.assign(r, x); if (view.playing === r.key && (x.start !== undefined || x.end !== undefined)) view.playing = null; changed(); };
   return (
     <fieldset className={"short" + (r.on ? " on" : "")} data-rank={n}>
@@ -113,8 +119,8 @@ function Candidate({ r, n }: { r: Row; n: number }) {
           : <img className="shthumb" src={"/api/thumb/" + asset + "?t=" + (start + Math.min(1, Math.max(0, end - start) / 2)).toFixed(2) + "&placeholder"} alt="" loading="lazy" />}
         <div className="shtext">
           <p className="shwords">{c.text as string}</p>
-          <div className="mut shreasons">{why.reasons.join(" · ")}</div>
-          {why.warnings.length > 0 && <div className="shwarn">{why.warnings.join(" · ")}</div>}
+          <div className="mut shreasons">{measured(c).join(" · ")}</div>
+          {warnings.length > 0 && <div className="shwarn">{warnings.map(say).join(" · ")}</div>}
         </div>
       </div>
       <div className="shfields">
@@ -134,21 +140,21 @@ function Results({ m }: { m: Made }) {
   return (
     <section id="shmade" aria-label={t("shMadeHead")} ref={show}>
       <b role="status">{m.status === "cancelled" ? t("shCancelled", m.shorts.length, m.unfinished.length) : t("shDone", m.shorts.length, m.failed.length)}</b>
-      {m.error && m.status !== "cancelled" && !m.failed.length && <div className="shwarn">{errText(m.error)}</div>}
+      {m.error && m.status !== "cancelled" && !m.failed.length && <div className="shwarn">{shErr(m.error)}</div>}
       <ul>
         {m.shorts.map((s) => {
-          const framing = s.framing as { mode: string; why: string }, captions = s.captions as { words?: number; off?: string; place?: Dict; unchecked?: string }, used = s.used as { start: number; end: number };
+          const framing = s.framing as { mode: string; why: Note }, captions = s.captions as { words?: number; off?: Note; place?: Dict; unchecked?: Note }, used = s.used as { start: number; end: number };
           return (
             <li key={s.folder as string} className="shresult">
               <div className="row"><b>{s.title as string}</b><span className="grow" /><span className="mono mut">{used.start.toFixed(2)}–{used.end.toFixed(2)}</span>
                 <Button size="sm" className="shopen" label={t("shOpen")} isLoading={view.opening === s.folder} onClick={() => openShort(s.folder as string)} /></div>
-              <div className="mut">{[t(FRAMING[framing.mode as keyof typeof FRAMING]) + ": " + framing.why, captions.off ?? t("shCaptioned", captions.words!), ...(captions.place ? [t("shPlaced")] : []), ...(captions.unchecked ? [t("shUnchecked", captions.unchecked)] : [])].join(" · ")}</div>
-              {(s.warnings as string[]).length > 0 && <div className="shwarn">{(s.warnings as string[]).join(" · ")}</div>}
+              <div className="mut">{[t(FRAMING[framing.mode as keyof typeof FRAMING]) + ": " + say(framing.why), captions.off ? say(captions.off) : t("shCaptioned", captions.words!), ...(captions.place ? [t("shPlaced")] : []), ...(captions.unchecked ? [t("shUnchecked", say(captions.unchecked))] : [])].join(" · ")}</div>
+              {(s.warnings as Note[]).length > 0 && <div className="shwarn">{(s.warnings as Note[]).map(say).join(" · ")}</div>}
               {view.link?.folder === s.folder && <a className="shlink" href={view.link!.url} target="_blank" rel="noreferrer">{view.link!.url}</a>}
             </li>
           );
         })}
-        {m.failed.map((f, i) => <li key={"failed" + i} className="shfailed">{(f.title as string) + ": " + errText(f.error as ApiError)}</li>)}
+        {m.failed.map((f, i) => <li key={"failed" + i} className="shfailed">{(f.title as string) + ": " + shErr(f.error as ApiError)}</li>)}
         {m.unfinished.map((title, i) => <li key={"left" + i} className="mut">{t("shNotMade", title)}</li>)}
       </ul>
       {m.shorts.length > 0 && <>
@@ -166,7 +172,7 @@ export function ShortsDialog() {
   const list = videos(), asset = chosenAsset(), n = view.rows.filter((r) => r.on).length;
   const needsIndex = view.error?.code === "not_indexed" || view.error?.code === "no_transcript";
   const indexing = view.indexJob === null ? null : task(view.indexJob);
-  const warnings = (view.found?.warnings ?? []) as string[];
+  const warnings = (view.found?.warnings ?? []) as Note[];
   return (
     <Dialog id="shorts" isOpen={view.open} onOpenChange={(o) => { if (!o) close(); }} purpose="form" width={720} maxHeight="90vh">
       <DialogHeader title={t("shDialog")} onOpenChange={(o) => { if (!o) close(); }} />
@@ -180,11 +186,11 @@ export function ShortsDialog() {
             <Button type="submit" size="sm" id="shfind" variant={view.rows.length ? "secondary" : "primary"} label={t("shSuggest")} isLoading={view.finding} isDisabled={view.indexJob !== null} />
           </form>
         )}
-        {view.error && <div id="sherror" role="alert"><Banner status="error" title={errText(view.error)} collapsible={false} /></div>}
-        {view.skipped && <div className="shwarn" id="shskipped">{view.skipped}</div>}
+        {view.error && <div id="sherror" role="alert"><Banner status="error" title={shErr(view.error)} collapsible={false} /></div>}
+        {view.skipped && <div className="shwarn" id="shskipped">{quoted(view.skipped)}</div>}
         {needsIndex && view.indexJob === null && <div><Button size="sm" id="shindex" label={t("shIndex")} onClick={index} /></div>}
         {view.indexJob !== null && <ProgressBar label={t("momIndexing")} max={1} value={indexing?.progress ?? 0} hasValueLabel />}
-        {warnings.map((w) => <div key={w} className="shwarn">{w}</div>)}
+        {warnings.map((w) => <div key={w.message} className="shwarn">{say(w)}</div>)}
         {view.rows.length > 0 && <>
           <div id="shlist">{view.rows.map((r, i) => <Candidate key={r.key} r={r} n={i + 1} />)}</div>
           <div className="shmake">
