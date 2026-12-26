@@ -157,7 +157,14 @@ def track(j):
     cuts = []
     fr = list(frames(j["path"], s, j["duration"], fps, w, h, container_start=j.get("container_start"), seek=j.get("seek"), cuts=cuts))
     if not fr: raise SystemExit("no frames decoded in the tracking range")
-    i0 = min(len(fr) - 1, max(0, round((j["at"] - s) * fps)))
+    # the box belongs to the shot on screen at 'at' ("shown": a shot change before this source time is on screen there), and only that shot is tracked:
+    # past a change the tracker would go on reporting whatever is at the box's place. FFmpeg's fps filter gives sample i the frames that round to slot i
+    # (halves up), so a change at c is first pictured by sample floor(c * fps + 0.5)
+    k = sum(s + c < j["shown"] for c in cuts)
+    first = lambda c: int(c * fps + 0.5 + 1e-9)
+    lo, hi = first(cuts[k - 1]) if k else 0, min(len(fr), first(cuts[k])) if k < len(cuts) else len(fr)
+    if lo >= hi: raise SystemExit("the shot on screen at 'at' is shorter than one tracking sample: pick another 'at' or a higher fps")
+    i0 = min(hi - 1, max(lo, round((j["at"] - s) * fps)))
     bx, by, bw, bh = j["box"]
     box = (int(round(bx * w)), int(round(by * h)), max(4, int(round(bw * w))), max(4, int(round(bh * h))))
     make = cv2.TrackerKCF_create if j.get("tracker") == "kcf" else cv2.TrackerCSRT_create
@@ -166,16 +173,16 @@ def track(j):
     for step in (1, -1):
         tr = make(); tr.init(fr[i0], box)
         i, last = i0 + step, box
-        while 0 <= i < len(fr):
+        while lo <= i < hi:
             ok, b = tr.update(fr[i])
             if ok: last = tuple(int(v) for v in b)
             res[i] = (last, bool(ok)); i += step
     out = []
-    for i, (b, ok) in enumerate(res):
-        x, y, bw2, bh2 = b
+    for i in range(lo, hi):
+        (x, y, bw2, bh2), ok = res[i]
         out.append({"t": round(s + i / fps, 4), "x": round((x + bw2 / 2) / w, 4), "y": round((y + bh2 / 2) / h, 4),
                     "w": round(bw2 / w, 4), "h": round(bh2 / h, 4), "ok": ok})
-    return {"samples": out, "init_index": i0, "cuts": [round(s + t, 6) for t in cuts]}
+    return {"samples": out, "shot": [round(s + cuts[n], 6) if 0 <= n < len(cuts) else None for n in (k - 1, k)]}
 
 def _rvm(path, w, h):  # Robust Video Matting: the four recurrent states carry over from frame to frame, in reading order
     import numpy as np, onnxruntime as ort

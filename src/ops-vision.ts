@@ -3,7 +3,7 @@
 // never inside apply_ops: an op whose analysis is not cached records its request in clip.pending (remove_background and
 // separate_audio just set their field), and `prepare` (prepare.ts) computes the missing assets and re-runs the pending ops.
 import { eachHashed } from "./file-hash.ts";
-import { coverOffset, fitBox, preRoll } from "./media.ts";
+import { coverOffset, fitBox, preRoll, TIE_BIAS } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, type Timeline, type VideoFacts } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
@@ -252,8 +252,8 @@ export function registerVisionOps(h: OpHelpers) {
       return V.isReady(d) ? { ids: targets.map((x) => x.id), stem: a.stem, file: V.stemFile(d, a.stem) } : { ids: targets.map((x) => x.id), stem: a.stem, ...pendingResult(c.id) };
     });
 
-  h.op("track_to", "Make an overlay/text clip follow an object in a video clip (motion tracking): box [x, y, w, h] in canvas px (or %) around the object at timeline time 'at' is tracked (OpenCV CSRT) through the target's source; writes keyframes x/y on the clip and attaches it to the target. Without box it follows the subject (a YuNet face with a confidence score, else the most salient region) and the result carries subject/warnings as auto_reframe does; that needs the face model, downloaded only by prepare with allow_download=true. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare tracks and writes the keyframes.",
-    { id: "follower clip (text/shape/image/video overlay)", target: "video clip with the object", box: "[x, y, w, h] canvas px or % (top-left + size) at 'at'", at: "timeline seconds where box is drawn (default: follower start)", shift: "[dx, dy] px added to the object centre", tracker: "csrt|kcf", fps: "tracking samples/s (15)", smooth: "sigma seconds (0.15)" },
+  h.op("track_to", "Make an overlay/text clip follow an object in a video clip (motion tracking): box [x, y, w, h] in canvas px (or %) around the object at timeline time 'at' is tracked (OpenCV CSRT) through the target's source; writes keyframes x/y on the clip and attaches it to the target. The box is tracked only through the shot of the source on screen at 'at': across a shot change the object is not searched for again, the follower stays where the tracking started or ended, and the result lists those stretches (untracked: [{start, end}] in timeline seconds, plus a warning). On a freeze frame the follower stays on the box. Without box it follows the subject (a YuNet face with a confidence score, else the most salient region) and the result carries subject/warnings as auto_reframe does; that needs the face model, downloaded only by prepare with allow_download=true. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare tracks and writes the keyframes.",
+    { id: "follower clip (text/shape/image/video overlay)", target: "video clip with the object", box: "[x, y, w, h] canvas px or % (top-left + size) at 'at'", at: "timeline seconds where box is drawn (default: the first time both are on screen)", shift: "[dx, dy] px added to the object centre", tracker: "csrt|kcf", fps: "tracking samples/s (15)", smooth: "sigma seconds (0.15)" },
     (p, tl, a) => {
       resolve(tl);
       const f = get(tl, a.id), t = get(tl, a.target);
@@ -270,7 +270,7 @@ export function registerVisionOps(h: OpHelpers) {
       const req = { ...pick(a, ["box", "at", "shift", "tracker", "fps", "smooth"]), target: t.id };
       // the box maps to source pixels through the target's focus: a pending reframe of the target must land first
       if (t.pending?.auto_reframe) { ready(f, "track_to", req, null); return pendingResult(f.id, { waiting_for: `auto_reframe ${t.id}` }); }
-      let pts: { T: number; u?: number; v?: number }[], shots: V.Shots, lost = 0, followed: Dict = {};
+      let pts: { T: number; u?: number; v?: number }[], shots: V.Shots, lost = 0, extra: Dict = {};
       if (a.box !== undefined) {
         if (!Array.isArray(a.box) || a.box.length !== 4) throw new EditError("box must be [x, y, w, h]", "bad_value", "top-left corner + size in canvas px or %, e.g. [400, 600, 200, 200]");
         const [bx, by, bw, bh] = a.box.map((v: any, i: number) => parseLen(v, i % 2 ? H0 : W0));
@@ -280,16 +280,30 @@ export function registerVisionOps(h: OpHelpers) {
         const sb = [clamp01(u0), clamp01(v0), clamp01(u1) - clamp01(u0), clamp01(v1) - clamp01(v0)];
         if (sb[2] <= 0.002 || sb[3] <= 0.002) throw new EditError("box is outside the visible picture of the target", "out_of_range", "draw the box over the object as seen in preview_frame");
         if (a.tracker && !["csrt", "kcf"].includes(a.tracker)) throw new EditError(`unknown tracker '${a.tracker}'`, "bad_value", "csrt|kcf");
-        const d = V.trackJob(absPath(p, L.a.path), { start: srcAt(s0), duration: (s1 - s0) * speed, at: srcAt(at), box: sb, fps, container_start: L.a.container_start, pre: preOf(L.a), video_start: L.a.video_start, tracker: a.tracker, srcW: L.a.width, srcH: L.a.height, root: root(p) });
-        if (!ready(f, "track_to", req, d)) return pendingResult(f.id);
-        const found = V.readResult(d).samples;
-        pts = found.map((s) => { if (!s.ok) lost++; return { T: ts0 + (s.t - in0) / speed, u: s.ok ? s.x : undefined, v: s.ok ? s.y : undefined }; });
-        shots = clipShots(tl, t, d, found.map((s) => s.t));
+        if (t.freeze) { // one picture for all of the clip: what is in the box stays in it, wherever the target's focus moves that picture
+          clearPending(f, "track_to");
+          const n = Math.max(1, Math.ceil((s1 - s0) * fps));
+          pts = Array.from({ length: n + 1 }, (_, i) => ({ T: s0 + ((s1 - s0) * i) / n, u: sb[0] + sb[2] / 2, v: sb[1] + sb[3] / 2 }));
+          shots = { of: pts.map(() => 0), from: [-Infinity], at: pts.map((q) => q.T - ts0) };
+        } else {
+          // the output frame on screen at 'at' shows a shot change before this source time (shotFrame, inverted)
+          const rate = tl.settings.fps, shown = in0 + (Math.floor((at - ts0) * rate + 1e-6) + 0.5 - TIE_BIAS) * speed / rate;
+          const d = V.trackJob(absPath(p, L.a.path), { start: srcAt(s0), duration: (s1 - s0) * speed, at: srcAt(at), shown, box: sb, fps, container_start: L.a.container_start, pre: preOf(L.a), video_start: L.a.video_start, tracker: a.tracker, srcW: L.a.width, srcH: L.a.height, root: root(p) });
+          if (!ready(f, "track_to", req, d)) return pendingResult(f.id);
+          const res = V.readResult(d), [from, to] = res.shot ?? [null, null];
+          pts = res.samples.map((s) => { if (!s.ok) lost++; return { T: ts0 + (s.t - in0) / speed, u: s.ok ? s.x : undefined, v: s.ok ? s.y : undefined }; });
+          // the tracked shot's time on screen, target-local: its first output frame and the first one after it
+          const first = from === null ? -Infinity : V.shotFrame(from, { in0, speed, rate }) / rate, next = to === null ? Infinity : V.shotFrame(to, { in0, speed, rate }) / rate;
+          shots = { of: pts.map(() => 0), from: [-Infinity], at: pts.map((q) => Math.min(next - 1 / rate, Math.max(first - 0.5 / rate, q.T - ts0))) };
+          const ms = (x: number) => Math.round(x * 1000) / 1000, lo = Math.min(s1, ts0 + first), hi = Math.max(s0, ts0 + next);
+          const untracked = [...(lo > s0 + 1e-6 ? [{ start: ms(s0), end: ms(lo) }] : []), ...(hi < s1 - 1e-6 ? [{ start: ms(hi), end: ms(s1) }] : [])];
+          if (untracked.length) extra = { untracked, warnings: [`not tracked ${untracked.map((u) => `${u.start}-${u.end} s`).join(" and ")}: '${t.id}' shows another shot there, and '${f.id}' stays where the tracking started or ended. To track there, split_clip id=${f.id} where the shot changes and track_to that part with a box in its shot, or remove that part`] };
+        }
       } else {
         const d = subjectJob(p, tl, t, Math.min(fps, 10));
         if (!ready(f, "track_to", req, d)) return pendingResult(f.id);
         const tr = subjectTrack(tl, t, d, [s0 - ts0, s1 - ts0]);
-        followed = { subject: tr.subject, ...(tr.warnings && { warnings: tr.warnings }) };
+        extra = { subject: tr.subject, ...(tr.warnings && { warnings: tr.warnings }) };
         pts = tr.pts.map((q) => ({ T: ts0 + q.t, u: q.x, v: q.y }));
         shots = tr.shots;
         if (!pts.length) throw new EditError("no subject samples in the overlap", "vision_failed", "pass box to track a specific object");
@@ -308,7 +322,7 @@ export function registerVisionOps(h: OpHelpers) {
       f.keyframes = { ...(f.keyframes ?? {}), x: kf(0), y: kf(1) };
       delete f.position;
       if (!f.attach_to) { f.attach_to = t.id; f.offset = round6(fs0 - ts0); delete f.start; }
-      return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: kfs.length, attached_to: f.attach_to, ...followed };
+      return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: kfs.length, attached_to: f.attach_to, ...extra };
     });
 }
 

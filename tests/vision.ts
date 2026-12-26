@@ -65,6 +65,11 @@ else if (job.cmd === "subject" && n === 1) out = { samples: [{ t: 0, x: 0.8, y: 
 else if (job.cmd === "subject") // subject walks 0.1 -> 0.9 with jitter, one outlier and one empty sample
   out = { samples: ts.map((t, i) => i === 3 ? { t, kind: "none", score: 0 }
     : { t, x: i === 6 ? 0.02 : 0.1 + (0.8 * i) / (n - 1) + (i % 2 ? 0.02 : -0.02), y: 0.5, kind: "saliency", score: 0.5 }) };
+else if (job.cmd === "track" && process.env.FAKE_SHOTS) { // FAKE_SHOTS = {cuts: [source s]}: as the helper, only the samples of the shot on screen at job.shown; x names the sample
+  const s = JSON.parse(process.env.FAKE_SHOTS), k = s.cuts.filter((c) => c < job.shown).length;
+  const shot = (i) => s.cuts.filter((c) => i >= Math.floor((c - job.start) * job.fps + 0.5)).length;
+  out = { shot: [s.cuts[k - 1] ?? null, s.cuts[k] ?? null], samples: ts.map((t, i) => ({ t, x: 0.25 + 0.01 * i, y: 0.5, w: job.box[2], h: job.box[3], ok: true })).filter((_, i) => shot(i) === k) };
+}
 else if (job.cmd === "track") // box centre moves linearly from x 0.25 to 0.75 over the range, y fixed 0.5
   out = { samples: ts.map((t, i) => ({ t, x: 0.25 + (0.5 * i) / (n - 1), y: 0.5, w: job.box[2], h: job.box[3], ok: i !== 2 })) };
 else if (job.cmd === "separate") { // stems: voice is silence, music is the source, so a mix shows which stem it read
@@ -281,6 +286,43 @@ check("render follows: end shows the right (blue) side", isColor(px(f1.image, 13
   const tag = await clipOf(S, "tag"), tx = [0, 29, 30, 65].map((j) => A.kfValue(tag.keyframes.x, j / 30));
   // the target is not reframed: canvas x of source x is 540 + (x - 0.5) * 3413.33
   check("shots: track_to follows each shot's subject and jumps with the shot", tx.every((v, i) => near(v, 540 + ([0.3, 0.3, 0.7, 0.7][i] - 0.5) * (1920 * 16 / 9), 2)), { tx, kfs: tag.keyframes.x });
+}
+
+// track_to with a box: only the box's shot is tracked, the result names the rest, and the follower holds where the tracking started and ended
+{
+  const S = join(tmp, "box-shots");
+  api.create(S, { preset: "youtube" });
+  await apply(S, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 4, id: "tv" },
+    { op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: 0, duration: 4, id: "dot" }]);
+  // source cuts at 1 s and 2.5 s; at 15 samples a second the cut at 2.5 s is exactly half a sample step after sample 37, which still pictures the shot before it
+  process.env.FAKE_SHOTS = JSON.stringify({ cuts: [1, 2.5] });
+  const r: any = (await applyPrep(S, [{ op: "track_to", id: "dot", target: "tv", box: [800, 400, 200, 200], at: 2 }]))[0];
+  delete process.env.FAKE_SHOTS;
+  const dot = await clipOf(S, "dot"), x = [0, 29, 30, 45, 74, 75, 119].map((j) => A.kfValue(dot.keyframes.x, j / 30)), at = (i: number) => (0.25 + 0.01 * i) * 1920;
+  check("box shots: the follower holds where the tracking starts before the shot, follows inside it, and holds where it ends after it",
+    near(x[0], at(15), 8) && near(x[1], at(15), 8) && near(x[2], at(15), 8) && near(x[3], at(22.5), 8) && near(x[4], at(37), 8) && near(x[5], at(37), 8) && near(x[6], at(37), 8), { x, kfs: dot.keyframes.x });
+  check("box shots: the result names the stretches that are not tracked and what to do, and no sample of another shot",
+    JSON.stringify(r.untracked) === JSON.stringify([{ start: 0, end: 1 }, { start: 2.5, end: 4 }]) && r.lost === 0 && r.samples === 23 && r.warnings?.length === 1 && /0-1 s and 2\.5-4 s.*split_clip id=dot.*track_to/.test(r.warnings[0]), r);
+  // the warning's advice: split the follower at the shot change and track that part with a box in its shot
+  const part: any = (await apply(S, [{ op: "split_clip", id: "dot", at: 2.5 }]))[0];
+  process.env.FAKE_SHOTS = JSON.stringify({ cuts: [1, 2.5] });
+  const again: any = (await applyPrep(S, [{ op: "track_to", id: part.right, target: "tv", box: [800, 400, 200, 200], at: 3 }]))[0];
+  delete process.env.FAKE_SHOTS;
+  check("box shots: the part split off at the shot change is tracked in its own shot", again.untracked === undefined && again.lost === 0 && again.samples > 0, { part, again });
+  // a freeze frame shows one picture: the follower stays on the box, and nothing is tracked through frames that are never shown
+  const before = nCalls("track");
+  await apply(S, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2, freeze: true, id: "fz" }]);
+  const at0 = (await api.info(S) as any).duration - 2;
+  const z: any = (await applyPrep(S, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: at0, duration: 2, id: "pin" }, { op: "track_to", id: "pin", target: "fz", box: [800, 400, 200, 200], at: at0 + 1 }]))[1];
+  const pin = await clipOf(S, "pin");
+  check("box on a freeze frame: the follower stays on the box and no tracker runs", nCalls("track") === before && !z.pending && pin.keyframes.x.every((k: any) => near(k[1], 900)) && pin.keyframes.y.every((k: any) => near(k[1], 500)), { z, kfs: pin.keyframes });
+  // a focus animation moves the frozen picture: the follower moves with the point in the box
+  const Z = join(tmp, "freeze-pan");
+  api.create(Z, { preset: "reels" });
+  await apply(Z, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2, freeze: true, id: "fz" }, { op: "set_keyframes", id: "fz", prop: "focus_x", keyframes: [[0, 0.4], [2, 0.6]] }]);
+  await applyPrep(Z, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: 0, duration: 2, id: "pin" }, { op: "track_to", id: "pin", target: "fz", box: [440, 860, 200, 200], at: 1 }]);
+  const pan = await clipOf(Z, "pin"), px = [0, 0.5, 1, 1.5, 2].map((t) => A.kfValue(pan.keyframes.x, t)), shift = 0.1 * 1920 * 16 / 9;
+  check("box on a freeze frame with a focus animation: the follower is on the box at 'at' and follows the pan", [540 + shift, 540 + shift / 2, 540, 540 - shift / 2, 540 - shift].every((x, i) => near(px[i], x, 3)), { px, kfs: pan.keyframes });
 }
 
 const ri = (await applyPrep(P, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "auto_reframe", id: "img1" }]))[1];
@@ -822,7 +864,7 @@ console.log("asset record");
   for (const bad of ["30,more", Number.NaN, Infinity, 0, -5]) {
     check(`matteJob refuses fps ${String(bad)}`, code(() => V.matteJob(join(m, "green.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: bad as any, duration: 2, ...base })) === "bad_media");
     check(`subjectJob refuses fps ${String(bad)}`, code(() => V.subjectJob(join(m, "green.mp4"), { start: 0, duration: 2, fps: bad as any, ...base })) === "bad_media");
-    check(`trackJob refuses fps ${String(bad)}`, code(() => V.trackJob(join(m, "green.mp4"), { start: 0, duration: 2, at: 0, box: [0, 0, 0.1, 0.1], fps: bad as any, ...base })) === "bad_media");
+    check(`trackJob refuses fps ${String(bad)}`, code(() => V.trackJob(join(m, "green.mp4"), { start: 0, duration: 2, at: 0, shown: 0, box: [0, 0, 0.1, 0.1], fps: bad as any, ...base })) === "bad_media");
     check(`FrameSource refuses rate ${String(bad)}`, code(() => new FrameSource({ path: join(m, "green.mp4"), kind: "video", ...base, rate: bad as any, fit: "fill", box: [64, 64] })) === "bad_media");
   }
   check("subjectJob refuses a non-numeric start", code(() => V.subjectJob(join(m, "green.mp4"), { start: "1,more" as any, duration: 2, fps: 6, ...base })) === "bad_media");
@@ -1153,6 +1195,34 @@ print(json.dumps({"with": read(cuts=cuts), "without": read(), "cuts": cuts}))
         check("helper: the shot changes of a range are the first frames of the new shots, in seconds from its start; one before the range or after it is left out",
           [[whole, [1.48, 3.32]], [part, [1.32]], [still, []]].every(([got, want]: any) => got.cuts?.length === want.length && got.cuts.every((c: number, i: number) => near(c, want[i])) && JSON.stringify(got.with) === JSON.stringify(got.without)),
           { whole, part, still });
+      }
+
+      { // a box is tracked only through the shot it was drawn in: the real track() against the real ffmpeg; the stub tracker finds its box in every frame it is given
+        const tdriver = join(run, "track.py"), cutFile = join(m, "track-cuts.mp4");
+        // grey 40, 200 and 90, changing at frame 31 (1.033333 s: half a sample step after sample 15 at 15 a second, which already pictures it) and frame 83 (2.767 s) of 30 a second
+        ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=4,format=yuv420p,geq=lum='if(lt(N,31),40,if(lt(N,83),200,90))':cb=128:cr=128", "-c:v", "libx264", "-preset", "veryfast", "-g", "250", cutFile);
+        writeFileSync(tdriver, `import json, sys, types
+sys.path.insert(0, sys.argv[1])
+seen = []
+class T:
+  def init(s, f, b): s.b = b; seen.append(f.b[0])
+  def update(s, f): return True, s.b
+sys.modules["cv2"] = types.SimpleNamespace(TrackerCSRT_create=T, TrackerKCF_create=T)
+g = {"__name__": "helper"}
+exec(compile(open(sys.argv[2]).read().split("\\njob = json.loads(")[0], "helper", "exec"), g)
+r = g["track"](json.loads(sys.argv[3]))
+print(json.dumps({"n": [round(x["t"] * 15) for x in r["samples"]], "ok": all(x["ok"] for x in r["samples"]), "shot": r.get("shot"), "init": seen}))
+`);
+        const p = await api.probe(cutFile);
+        const track = (at: number, shown: number) => {
+          const r = spawnSync("python3", ["-I", "-S", "-B", tdriver, stubs, script, JSON.stringify({ path: cutFile, start: 0, duration: 4, at, shown, box: [0.4, 0.4, 0.2, 0.2], fps: 15, container_start: p.container_start, seek: null, w: 320, h: 180 })], { cwd: run, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: join(run, "home") } });
+          return r.status === 0 ? JSON.parse(r.stdout) : { err: r.stderr.slice(-300) };
+        };
+        // the box drawn in the first, the middle and the last shot; then at 1.015 s, where the picture on screen is still the first shot's
+        const got = [track(0.2, 0.22), track(2, 2.02), track(3.5, 3.52), track(1.03, 1.02)];
+        const want = [[0, 14, null, 1.033333], [15, 41, 1.033333, 2.766667], [42, 59, 2.766667, null], [0, 14, null, 1.033333]] as const, shade = [(v: number) => v < 100, (v: number) => v > 150, (v: number) => v >= 70 && v < 130, (v: number) => v < 100];
+        check("helper: a box is tracked only through the shot it was drawn in (forwards and backwards from 'at'), and starts on a frame of that shot",
+          got.every((r: any, n) => { const [a, b, from, to] = want[n]; return r.ok && r.n?.join() === Array.from({ length: b - a + 1 }, (_, i) => a + i).join() && JSON.stringify(r.shot) === JSON.stringify([from, to]) && r.init.every(shade[n]); }), got);
       }
 
       // stdin closed while a decode and an encode are in flight: the helper stops both ffmpeg children before it exits, so the
@@ -1572,7 +1642,7 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
   await hashFile(rb);
   const jobs = {
     subject: () => V.subjectJob(rb, { fps: 10, duration: 1, container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
-    track: () => V.trackJob(rb, { start: 0, duration: 1, at: 0, box: [0.4, 0.4, 0.2, 0.2], container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
+    track: () => V.trackJob(rb, { start: 0, duration: 1, at: 0, shown: 0, box: [0.4, 0.4, 0.2, 0.2], container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
     matte: () => V.matteJob(rb, { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 10, duration: 1, container_start: 0, srcW: 640, srcH: 360, root: root() }),
   };
   /** compute one job under the failing uv; the run it logged, and the error */
@@ -1691,6 +1761,23 @@ const realRows: [string, () => Promise<[unknown, unknown]>][] = [
     const tk = (await applyPrep(real.Q, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0 }]))[0], end = (await clipOf(real.Q, "shp1")).keyframes.x.at(-1);
     return [tk.lost === 0 && near(end[1], (40 + end[0] * 130 + 40) * 3, 25), { tk, end }];
   }],
+  // two shots of the same moving pattern on two backgrounds: the tracker alone would carry on into the other shot
+  ["real: CSRT stops at a shot change, forwards and backwards from 'at'", async () => {
+    const got: any[] = [];
+    for (const [id, at, lo, hi] of [["ahead", 0.2, 0, 1.5], ["behind", 2.5, 1.5, 3]] as const) {
+      const x = 40 + at * 130 + 40; // the pattern's centre in the source at 'at'
+      await apply(real.Q, [{ op: "add_clip", track: "main", src: join(m, "cut-mover.mp4"), duration: 3, id: `t-${id}` }]);
+      const t0 = (await api.info(real.Q) as any).duration - 3;
+      const r: any = (await applyPrep(real.Q, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: t0, duration: 3, id },
+        { op: "track_to", id, target: `t-${id}`, box: [(x - 40) * 3, 420, 240, 240], at: t0 + at }]))[1];
+      const k = (await clipOf(real.Q, id)).keyframes.x, mine = [lo + 0.1, hi - 0.1].map((T) => [A.kfValue(k, T), (40 + T * 130 + 40) * 3]);
+      // in the other shot the follower holds where the tracking ended (or began)
+      const other = A.kfValue(k, lo ? 0.2 : 2.8), edge = A.kfValue(k, lo ? lo + 0.01 : hi - 0.04);
+      got.push({ ok: r.lost === 0 && r.untracked?.length === 1 && near(r.untracked[0].start - t0, lo ? 0 : 1.5, 1e-3) && near(r.untracked[0].end - t0, lo ? 1.5 : 3, 1e-3)
+        && mine.every(([g, w]) => near(g, w, 30)) && near(other, edge, 30), r, mine, other, edge });
+    }
+    return [got.every((g) => g.ok), got];
+  }],
   ["real: KCF follows the box (within 40 px)", async () => {
     const tk = (await applyPrep(real.K, [{ op: "track_to", id: "shp1", target: "vid1", box: [120, 420, 240, 240], at: 0, tracker: "kcf" }]))[0], end = (await clipOf(real.K, "shp1")).keyframes.x.at(-1);
     return [near(end[1], (40 + end[0] * 130 + 40) * 3, 40), { tk, end }];
@@ -1780,6 +1867,9 @@ if (process.env.AGENTCUT_TEST_VISION === "1") {
   // a rigid object: the pattern's first frame held, moved across (KCF follows the look it learned at the start, and testsrc2's own animation loses it)
   ff("-f", "lavfi", "-i", "color=c=0x203040:s=640x360:r=30:d=3", "-f", "lavfi", "-i", "testsrc2=s=80x80:r=30:d=3",
     "-filter_complex", "[1]trim=end_frame=1,loop=-1:1:0,setpts=N/30/TB[s];[0][s]overlay=x='40+t*130':y=140:shortest=1", "-pix_fmt", "yuv420p", join(m, "mover.mp4"));
+  // the same pattern, on a background that changes at 1.5 s: two shots
+  ff("-f", "lavfi", "-i", "color=c=0x203040:s=640x360:r=30:d=3,drawbox=c=0xd0c0a0:t=fill:enable='gte(t,1.5)'", "-f", "lavfi", "-i", "testsrc2=s=80x80:r=30:d=3",
+    "-filter_complex", "[1]trim=end_frame=1,loop=-1:1:0,setpts=N/30/TB[s];[0][s]overlay=x='40+t*130':y=140:shortest=1", "-pix_fmt", "yuv420p", join(m, "cut-mover.mp4"));
   // a cache of its own: the suite's cache holds 0-byte model seeds the real helper cannot load
   real.mainCache = process.env.AGENTCUT_CACHE!;
   const realCache = join(tmp, "real-cache");
