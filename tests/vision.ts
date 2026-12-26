@@ -857,7 +857,7 @@ console.log("asset record");
   for (const bad of ["30,more", Number.NaN, Infinity, 0, -5]) {
     check(`matteJob refuses fps ${String(bad)}`, code(() => V.matteJob(join(m, "green.mp4"), { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: bad as any, duration: 2, ...base })) === "bad_media");
     check(`subjectJob refuses fps ${String(bad)}`, code(() => V.subjectJob(join(m, "green.mp4"), { start: 0, duration: 2, fps: bad as any, ...base })) === "bad_media");
-    check(`trackJob refuses fps ${String(bad)}`, code(() => V.trackJob(join(m, "green.mp4"), { start: 0, duration: 2, at: 0, box: [0, 0, 0.1, 0.1], fps: bad as any, ...base })) === "bad_media");
+    check(`trackJob refuses fps ${String(bad)}`, code(() => V.trackJob(join(m, "green.mp4"), { start: 0, duration: 2, at: 0, shown: 0, box: [0, 0, 0.1, 0.1], fps: bad as any, ...base })) === "bad_media");
     check(`FrameSource refuses rate ${String(bad)}`, code(() => new FrameSource({ path: join(m, "green.mp4"), kind: "video", ...base, rate: bad as any, fit: "fill", box: [64, 64] })) === "bad_media");
   }
   check("subjectJob refuses a non-numeric start", code(() => V.subjectJob(join(m, "green.mp4"), { start: "1,more" as any, duration: 2, fps: 6, ...base })) === "bad_media");
@@ -1204,7 +1204,7 @@ sys.modules["cv2"] = types.SimpleNamespace(TrackerCSRT_create=T, TrackerKCF_crea
 g = {"__name__": "helper"}
 exec(compile(open(sys.argv[2]).read().split("\\njob = json.loads(")[0], "helper", "exec"), g)
 r = g["track"](json.loads(sys.argv[3]))
-print(json.dumps({"n": [round(x["t"] * 15) for x in r["samples"]], "ok": all(x["ok"] for x in r["samples"]), "shot": r["shot"], "init": seen}))
+print(json.dumps({"n": [round(x["t"] * 15) for x in r["samples"]], "ok": all(x["ok"] for x in r["samples"]), "shot": r.get("shot"), "init": seen}))
 `);
         const p = await api.probe(cutFile);
         const track = (at: number, shown: number) => {
@@ -1635,7 +1635,7 @@ process.stderr.write((process.env.FAKE_PY_ERR ?? "boom") + "\\n"); process.exit(
   await hashFile(rb);
   const jobs = {
     subject: () => V.subjectJob(rb, { fps: 10, duration: 1, container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
-    track: () => V.trackJob(rb, { start: 0, duration: 1, at: 0, box: [0.4, 0.4, 0.2, 0.2], container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
+    track: () => V.trackJob(rb, { start: 0, duration: 1, at: 0, shown: 0, box: [0.4, 0.4, 0.2, 0.2], container_start: 0, pre: 0.25, video_start: 0, srcW: 640, srcH: 360, root: root() }),
     matte: () => V.matteJob(rb, { kind: "video", colorSpace: "unknown", colorPrimaries: "unknown", colorTransfer: "unknown", fps: 10, duration: 1, container_start: 0, srcW: 640, srcH: 360, root: root() }),
   };
   /** compute one job under the failing uv; the run it logged, and the error */
