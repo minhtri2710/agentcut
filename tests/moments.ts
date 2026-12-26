@@ -254,6 +254,13 @@ console.log("shorts: suggest");
   check("  a shot change inside the speech moves nothing (no word is clipped) and the candidate says another shot shows",
     inSpeech.length === 2 && inSpeech[0].end === still[0].end && inSpeech[1].start === still[1].start && inSpeech[0].warnings.some((w) => /before the end: the next shot shows/.test(w))
     && inSpeech[1].warnings.some((w) => /after the start: the shot before shows first/.test(w)) && inSpeech[0].signals.other_shot.end! > 0, inSpeech);
+  // a level is measured over a whole step, so a source that cuts sound and picture together can show the shot change up to a step inside the sound
+  const close = ranked([[3.96, 40], [6.04, 40]]);
+  check("  a shot change within a level step inside the sound takes the edge, and the candidate says the word may lose it: not a cut in a measured pause",
+    close.length === 2 && close[0].end < 3.96 && close[1].start > 6.04 && /before the measured sound stops/.test(close[0].warnings.join()) && /into measured sound/.test(close[1].warnings.join())
+    && close[0].signals.end_in_pause === false && close[1].signals.start_in_pause === false && close.every((c) => !c.reasons.includes("both cuts lie in a measured pause")), close);
+  const exact = ranked([[4, 40], [6, 40]]);
+  check("  a shot change exactly where the sound stops or starts is no warning", exact.length === 2 && exact.every((c) => !c.warnings.length && c.signals.start_in_pause && c.signals.end_in_pause), exact);
   const atLeast = still[0].end - still[0].start - 0.05;
   check("  the lengths hold for the moved edges", ranked([[4.104, 40]], atLeast).every((c) => c.duration >= atLeast && c.duration <= 4) && ranked([[4.104, 40]], atLeast).length < ranked([], atLeast).length, [atLeast, ranked([], atLeast)]);
 
@@ -274,6 +281,16 @@ console.log("shorts: suggest");
   if (hadUv === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = hadUv;
   check("make: a suggested stretch is made at its own times; an own pick that runs into the next shot keeps them too and says so", picked.shorts.every((s: any) => s.used.start === s.asked.start && s.used.end === s.asked.end)
     && !picked.shorts[0].warnings.some((w: string) => /changes shot/.test(w)) && picked.shorts[1].warnings.some((w: string) => /before the end: the next shot shows/.test(w)), picked.shorts);
+
+  // an own pick that ends at a shot change just inside the sound: made at its times, and it says the word may lose its ending
+  const { catalogFile } = await import("../src/catalog.ts"), file = catalogFile(Q, join(QM, "shots.mp4")), cat = JSON.parse(readFileSync(file, "utf8"));
+  const pause = SH.pausesOf(cat.audio.env, cat.duration).runs, shot = pause[1].a - 0.04, onset = pause[1].b + 0.04;
+  writeFileSync(file, JSON.stringify({ ...cat, cuts: [[shot, 40], [onset, 40]] }));
+  process.env.AGENTCUT_UV = join(tmp, "no-uv");
+  const clipped = (await api.shorts.make(Q, { asset: "shots", out: join(tmp, "shot-inside"), captions: "off", picks: [{ start: 0.5, end: shot - 1 / 24 }, { start: onset + 0.001, end: 11.8 }] })) as any;
+  if (hadUv === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = hadUv;
+  check("make: an edge at a shot change just inside the sound stays, and the short says a word may lose it", clipped.shorts.every((s: any) => s.used.start === s.asked.start && s.used.end === s.asked.end)
+    && /before the measured sound stops/.test(clipped.shorts[0].warnings.join()) && /into measured sound/.test(clipped.shorts[1].warnings.join()), clipped.shorts);
 }
 
 console.log("shorts: make");

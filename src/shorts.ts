@@ -69,14 +69,20 @@ export const endCut = (r: Pause, duration: number) => r3(Math.min(inside(r, dura
 export interface Shots { cuts: readonly (readonly [number, number])[]; frame: number }
 
 const floorMs = (t: number) => Math.floor(t * 1000 + 1e-6) / 1000;
-/** A start or end with the shot change beside it left out. sound: where the speech of the stretch starts (start) or stops (end). A shot change between
- *  that and the edge, or within one level bin of the sound (where the source cuts sound and picture together), takes the edge: a start just after it, an
- *  end half a frame before it, so no frame of the other shot is drawn. A shot change further inside the speech is left: moving there would clip a word. */
-export function offShot(which: "start" | "end", t: number, sound: number, o: Shots): number {
+/** A start or end with the shot change beside it left out. sound: where the measured speech of the stretch starts (start) or stops (end). A shot change
+ *  between that and the edge, or within one level step of the sound (a source that cuts sound and picture together: a level is measured over a whole
+ *  step), takes the edge: a start just after it, an end half a frame before it, so no frame of the other shot is drawn. into: the seconds of measured
+ *  sound that shot change lies inside, which a word may lose (null: none). A shot change further inside the speech is left where it is. */
+export function offShot(which: "start" | "end", t: number, sound: number, o: Shots): { t: number; into: number | null } {
   const near = o.cuts.map((c) => c[0]).filter((c) => (which === "start" ? c > t - 0.001 && c <= sound + ENV : c >= sound - ENV && c < t + o.frame / 2));
-  if (!near.length) return t;
-  return which === "start" ? r3(Math.max(...near) + 0.001) : floorMs(Math.min(...near) - o.frame / 2);
+  if (!near.length) return { t, into: null };
+  const c = which === "start" ? Math.max(...near) : Math.min(...near);
+  return { t: which === "start" ? r3(c + 0.001) : floorMs(c - o.frame / 2), into: intoSound(which, c, sound) };
 }
+const intoSound = (which: "start" | "end", shot: number, sound: number) => {
+  const into = which === "start" ? shot - sound : sound - shot;
+  return into > 0.001 ? r3(into) : null;
+};
 
 /** Seconds of another shot seen at the start and at the end of a stretch (null: none within SLIVER). */
 export function slivers(start: number, end: number, o: Shots): { start: number | null; end: number | null } {
@@ -89,7 +95,11 @@ const sliverWarnings = (s: { start: number | null; end: number | null }) => [
   ...(s.start === null ? [] : [`the source changes shot ${s.start.toFixed(2)} s after the start: the shot before shows first`]),
   ...(s.end === null ? [] : [`the source changes shot ${s.end.toFixed(2)} s before the end: the next shot shows`])];
 
-interface Cut { t: number; measured: boolean }
+const intoWarning = (which: "start" | "end", into: number) => which === "start"
+  ? `the start is ${into.toFixed(2)} s into measured sound, to leave out the shot before: the first word may lose its beginning`
+  : `the end is ${into.toFixed(2)} s before the measured sound stops, to leave out the next shot: the last word may lose its ending`;
+
+interface Cut { t: number; measured: boolean; into?: number | null }
 /** words[from..to] with where a stretch would cut before and after them */
 interface Sentence { from: number; to: number; start: Cut; end: Cut }
 
@@ -151,8 +161,8 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
   // each sentence's edges leave out a shot change beside them; lengths and measures are of the moved edges
   for (const x of S) {
     const quiet = (t: number) => p.runs.find((r) => t >= r.a && t <= r.b);
-    x.start = { ...x.start, t: offShot("start", x.start.t, quiet(x.start.t)?.b ?? words[x.from].start, shots) };
-    x.end = { ...x.end, t: offShot("end", x.end.t, quiet(x.end.t)?.a ?? words[x.to].end, shots) };
+    x.start = { ...x.start, ...offShot("start", x.start.t, quiet(x.start.t)?.b ?? words[x.from].start, shots) };
+    x.end = { ...x.end, ...offShot("end", x.end.t, quiet(x.end.t)?.a ?? words[x.to].end, shots) };
   }
 
   const bins = o.env.length, level = p.level ?? p.loud - UNDER;
@@ -214,15 +224,16 @@ export function rankStretches(o: Measures & { min: number; max: number; limit: n
     const said = words.slice(S[c.i].from, S[c.j].to + 1).map((w) => w.text), text = said.join(" "), count = c.j - c.i + 1;
     const reasons = [`${count} whole sentence${count > 1 ? "s" : ""}`, `${c.signals.words_per_second} words per second`,
       ...(opens[c.i] ? [`opens with a ${opens[c.i]}`] : []),
-      ...(c.a.measured && c.b.measured ? ["both cuts lie in a measured pause"] : []),
+      ...(c.a.measured && c.b.measured && !c.a.into && !c.b.into ? ["both cuts lie in a measured pause"] : []),
       ...(c.signals.picture_quality === null ? [] : [`picture quality ${c.signals.picture_quality} of 1`]),
       ...(c.signals.dead_air > 0 ? [`pauses of ${DEAD} s or more: ${Math.round(c.signals.dead_air * 100)}% of it (lowers the rank)`] : [])];
     const warn = [...(c.a.measured ? [] : ["start is not in a measured pause: it may clip a word"]), ...(c.b.measured ? [] : ["end is not in a measured pause: it may clip a word"]),
+      ...(c.a.into ? [intoWarning("start", c.a.into)] : []), ...(c.b.into ? [intoWarning("end", c.b.into)] : []),
       ...sliverWarnings(slivers(c.a.t, c.b.t, shots)),
       ...c.bad.map((x) => `picture ${x.name} in ${Math.round(x.share * 100)}% of it`)];
     return { rank: k + 1, start: c.a.t, end: c.b.t, duration: r3(c.b.t - c.a.t), opening: said.slice(0, OPENING_WORDS).join(" "),
       text: text.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX)}…` : text, sentences: count, score: c.score, reasons, warnings: warn,
-      signals: { ...c.signals, opens: opens[c.i], start_in_pause: c.a.measured, end_in_pause: c.b.measured, other_shot: slivers(c.a.t, c.b.t, shots), faults: c.bad } };
+      signals: { ...c.signals, opens: opens[c.i], start_in_pause: c.a.measured && !c.a.into, end_in_pause: c.b.measured && !c.b.into, other_shot: slivers(c.a.t, c.b.t, shots), faults: c.bad } };
   });
   return { candidates, warnings };
 }
@@ -320,7 +331,10 @@ function settle(asked: Span, pauses: Pauses | string | null, duration: number, s
     if (pauses.runs.some((r) => { const [lo, hi] = inside(r, duration); return t >= lo - 1e-3 && t <= hi + 1e-3; })) return t;
     const shot = shots.cuts.find(([c]) => (which === "start" ? t - c >= 0 && t - c <= 0.002 : c - t >= 0 && c - t <= shots.frame))?.[0];
     if (shot !== undefined) {
-      if (!pauses.runs.some((r) => (which === "start" ? shot >= r.a && shot <= r.b + ENV : shot >= r.a - ENV && shot <= r.b))) warnings.push(`${which} is at a shot change but not in a measured pause: it may clip a word`);
+      const pause = pauses.runs.find((r) => (which === "start" ? shot >= r.a && shot <= r.b + ENV : shot >= r.a - ENV && shot <= r.b));
+      const into = pause && intoSound(which, shot, which === "start" ? pause.b : pause.a);
+      if (!pause) warnings.push(`${which} is at a shot change but not in a measured pause: it may clip a word`);
+      else if (into) warnings.push(intoWarning(which, into));
       return t;
     }
     let best: number | null = null;
