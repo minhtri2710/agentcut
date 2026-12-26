@@ -369,9 +369,9 @@ await row("held", (f) => holds.holdFile(fs.realpathSync(f)));
 await row("rewritten", (f) => { const t = new Date(Date.now() + 60_000); fs.utimesSync(f, t, t); });
 { // a save during the wait makes the timeline use the file
   const u = await run(() => api.undo(d, 1, (api.openProject(d).load()).revision, "a"));
-  const before = await withHashes(() => PREP.referencedFiles(api.openProject(d)));
+  const before = await withHashes(() => PREP.referencedFiles(api.openProject(d)).files);
   await api.redo(d, 1, api.openProject(d).load().revision, "a");
-  const used = [...(await withHashes(() => PREP.referencedFiles(api.openProject(d))))].find((f) => !before.has(f) && f.endsWith(".voice.flac"));
+  const used = [...(await withHashes(() => PREP.referencedFiles(api.openProject(d)).files))].find((f) => !before.has(f) && f.endsWith(".voice.flac"));
   await api.undo(d, 1, api.openProject(d).load().revision, "a");
   res.found = !!used;
   if (used) await row("used", () => api.redo(d, 1, api.openProject(d).load().revision, "a"), {}, plant(used));

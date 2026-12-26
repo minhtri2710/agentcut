@@ -1,6 +1,8 @@
 // `prepare`: compute the derived assets the timeline needs (remove_background mattes, separate_audio stems, auto_reframe / track_to analyses)
 // outside apply_ops, then re-apply the pending vision requests so their keyframes land. Preview/render fail fast with
 // not_prepared until this ran (ops-vision attachPrepared). Results are cached per file hash + params (vision.ts).
+import type { References } from "./cache.ts";
+import { fileStamp } from "./file-stamp.ts";
 import { type Clip, allClips, type Dict, EditError, type Timeline } from "./model.ts";
 import { withHashes } from "./file-hash.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
@@ -16,6 +18,10 @@ const pendingOps = (tl: Timeline) => ORDER.flatMap((op) =>
 /** Derived assets the timeline still lacks (jobs), every one it uses, cached or not (used), plus the pending ops (re-run here so their validation runs on the current edit). */
 export function missingFor(p: Project, tl: Timeline) {
   p.requireValid(tl); // the asset record and the clip values are checked before any job is built
+  return jobsFor(p, tl);
+}
+
+function jobsFor(p: Project, tl: Timeline) {
   const ops = pendingOps(tl);
   const [, analyses] = collectAnalyses(() => {
     try { return applyPendingOps(p, tl, ops); }
@@ -32,14 +38,30 @@ export function missingFor(p: Project, tl: Timeline) {
 }
 
 /** The generated files the current timeline uses (cache.ts "referenced"): mattes, stems and the analyses of pending vision requests, cached or not.
- *  None from the requests when one no longer applies (prepare reports that); an unreadable project fails as its load does. */
-export function referencedFiles(p: Project): Set<string> {
-  const tl = p.load();
-  try { return new Set(missingFor(p, tl).used.flatMap(V.outputFiles)); }
+ *  None from the requests when one no longer applies (prepare reports that); an unreadable project fails as its load does.
+ *  Their names come from the media's content, so a request on a file that cannot be stat'ed names nothing: it is set aside and its kind is unknown. */
+export function referencedFiles(p: Project): References {
+  const tl = structuredClone(p.load()), clips: Clip[] = [...allClips(tl.tracks)];
+  const missing = new Map(Object.entries(p.absolutized(tl).assets).flatMap(([id, a]) => (a.path && fileStamp(a.path) === null ? [[id, a.path] as const] : [])));
+  const away = new Set(clips.filter((c) => c.asset && missing.has(c.asset)).map((c) => c.id)), unknown = new Set<V.Kind>();
+  for (const c of clips) {
+    if (away.has(c.id) && c.enabled !== false) {
+      if (c.remove_background) { unknown.add("matte"); delete c.remove_background; }
+      if (c.stem) { unknown.add("stems"); delete c.stem; }
+    }
+    if (c.pending?.auto_reframe && away.has(c.id)) { unknown.add("subject"); delete c.pending.auto_reframe; }
+    const track = c.pending?.track_to;
+    if (track && away.has(track.target)) { unknown.add(track.box === undefined ? "subject" : "track"); delete c.pending!.track_to; }
+  }
+  const files = (ds: V.Derived[]) => new Set(ds.flatMap(V.outputFiles)), gone = [...new Set(missing.values())];
+  try {
+    p.requireValid(tl, false);
+    return { files: files(jobsFor(p, tl).used), unknown, missing: gone };
+  }
   catch (e) {
     if (!(e instanceof EditError)) throw e;
     const at = p.absolutized(tl);
-    return new Set([...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => V.outputFiles(m.job)));
+    return { files: files([...mattesFor(at, p.root), ...stemsFor(at, p.root)].map((m) => m.job)), unknown, missing: gone };
   }
 }
 

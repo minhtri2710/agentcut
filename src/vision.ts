@@ -134,7 +134,7 @@ export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cach
 
 /** sha256 of the file content, from the memo (file-hash.ts): the job builders are synchronous, so a file not yet hashed throws NeedsHash */
 function fileHash(path: string): string {
-  if (!statSync(path, { throwIfNoEntry: false })) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
+  if (!statSync(path, { throwIfNoEntry: false })) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare");
   return hashOf(path);
 }
 
