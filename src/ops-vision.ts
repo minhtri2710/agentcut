@@ -97,14 +97,20 @@ export function cachedSubject(root: string, tl: Timeline, c: Clip): { at: (T: nu
     return { kind: "face", box: [x0, y0, x1 - x0, y1 - y0], score };
   };
   const step = fps ? 1 / fps : 0.5;
+  // each shot's samples, in time order (plainTarget refuses a reversed clip)
+  const byShot = shots ? shots.from.map((_, k) => samples.filter((_, i) => shots.of[i] === k)) : [samples];
+  const nearest = (xs: typeof samples, T: number) => {
+    let lo = 0, hi = xs.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (xs[mid].T < T) lo = mid + 1; else hi = mid; }
+    return lo && T - xs[lo - 1].T <= xs[lo].T - T ? xs[lo - 1] : xs[lo];
+  };
   return {
     step,
     at: (T) => {
       // a still has one sample for all of the clip; a video the nearest sample of the shot on screen, at most one sample step away
-      const shot = shots?.from.filter((x) => x <= T - s0 + 1e-6).length;
-      const near = shots ? samples.filter((_, i) => shots.of[i] === shot! - 1) : samples;
+      const near = shots ? byShot[shots.from.filter((x) => x <= T - s0 + 1e-6).length - 1] : byShot[0];
       const still = a.kind === "image" || c.freeze;
-      const q = still ? samples[0] : near.reduce((b, x) => (Math.abs(x.T - T) < Math.abs(b.T - T) ? x : b), near[0]);
+      const q = still ? samples[0] : nearest(near, T);
       return q && (still || Math.abs(q.T - T) <= step) ? at(T, q.s) : null;
     },
   };

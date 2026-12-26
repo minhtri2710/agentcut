@@ -110,7 +110,8 @@ async function subjectsUnder(tl: Timeline, root: string, L: Layer, pics: Picture
   const below = tl.tracks.slice(0, ti).filter((tr) => !tr.hidden && (tr.kind ?? "video") !== "audio").flatMap((tr) => tr.clips)
     .filter((u) => (u.type === "video" || u.type === "image") && u.enabled !== false && clipStart(u) < L.end && clipEnd(u) > L.start);
   const unchecked: { id: string; reason: string }[] = [], kinds = new Set<string>(), scores: number[] = [], samples: Sample[] = [];
-  for (const u of below) if (!pics.has(u.id)) pics.set(u.id, await withHashes(() => cachedSubject(root, tl, u), signal));
+  // a pending auto_reframe will move the picture: where its faces are now says nothing about where they will be
+  for (const u of below) if (!pics.has(u.id)) pics.set(u.id, u.pending?.auto_reframe ? { unchecked: `${u.id} has a pending auto_reframe (run prepare)` } : await withHashes(() => cachedSubject(root, tl, u), signal));
   for (const u of below) {
     const f = pics.get(u.id)!;
     if ("unchecked" in f) { unchecked.push({ id: u.id, reason: f.unchecked }); continue; }
@@ -130,21 +131,28 @@ async function subjectsUnder(tl: Timeline, root: string, L: Layer, pics: Picture
 const SMALLEST_CAPTION = 54;
 /** with no clear place, a step further from the preset must take the face out of this much more of the samples */
 const STEP_WORTH = 0.02;
+/** the face samples a place is chosen from (evenly spread over a longer clip, so choosing stays bounded; the chosen place is judged on all of them) */
+const CHOOSE_SAMPLES = 3600;
+/** the fields that say where a caption goes: one the caller gave keeps the whole place as given */
+const PLACE_FIELDS = ["position", "x", "y", "margin", "keyframes"];
 /** A place for a captions clip where every page passes review's text_over_face and text_unsafe, one place for the whole clip. The preset's own place
  *  stays when it passes. Else the clear centre nearest to it; when the box has no room, with fewer words a page, then smaller type. set: what to
- *  change (absent: nothing). problems: what is still wrong when no place is clear (set is then the least bad place). tl: resolved, assets absolute. */
-export async function clearCaptions(tl: Timeline, root: string, id: string, signal?: AbortSignal) {
+ *  change (absent: nothing). problems: what is still wrong when no place is clear (set is then the least bad place). unchecked: the pictures below
+ *  whose faces could not be read, with why. given: the fields the caller chose, which are never changed. tl: resolved, assets absolute. */
+export async function clearCaptions(tl: Timeline, root: string, id: string, { given = new Set<string>(), signal }: { given?: ReadonlySet<string>; signal?: AbortSignal } = {}) {
   const W = tl.settings.width, H = tl.settings.height, z = safeZones(W, H), k = reviewScale(W);
   const clip = tl.tracks.flatMap((tr) => tr.clips).find((c) => c.id === id)!;
   const words = Number(clip.max_words ?? 3), size = Number(clip.font_size ?? Math.round(0.065 * Math.min(W, H))), small = Math.max(SMALLEST_CAPTION, Math.round(size * 0.75));
   const half = Math.ceil(words / 2), type = small < size ? { font_size: small } : null;
   // least change first: the phrase in smaller type, then half the words a page, then one
-  const variants: Record<string, number>[] = [{}, ...(type ? [type] : []), ...(half < words ? [{ max_words: half }, ...(type ? [{ max_words: half, ...type }] : [])] : []),
+  const all: Record<string, number>[] = [{}, ...(type ? [type] : []), ...(half < words ? [{ max_words: half }, ...(type ? [{ max_words: half, ...type }] : [])] : []),
     ...(half > 1 ? [{ max_words: 1 }, ...(type ? [{ max_words: 1, ...type }] : [])] : []),
     ...(small > SMALLEST_CAPTION ? [{ ...(words > 1 && { max_words: 1 }), font_size: SMALLEST_CAPTION }] : [])];
+  const variants = all.filter((v) => !Object.keys(v).some((f) => given.has(f)));
   const pics: Pictures = new Map();
   /** the boxes of the clip with these fields: one per page, and the one on screen at each sample with a face */
-  const boxesOf = async (fields: Record<string, unknown>) => {
+  let under: Awaited<ReturnType<typeof subjectsUnder>> | undefined;
+  const boxesOf = async (fields: Record<string, unknown>, limit = CHOOSE_SAMPLES) => {
     const copy = structuredClone(tl);
     Object.assign(copy.tracks.flatMap((tr) => tr.clips).find((c) => c.id === id)!, fields);
     const r = new Renderer(copy, k);
@@ -152,15 +160,17 @@ export async function clearCaptions(tl: Timeline, root: string, id: string, sign
       const L = r.layers.find((x) => x.c.id === id)!, box = async (t: number) => (await r.layoutBox(L, t))?.map((v) => v / r.k) as Box | undefined;
       const pages: Box[] = [], shown: { box: Box; faces: Box[] }[] = [];
       for (const [a, b] of L.spans) { const p = await box((a + Math.min(b, L.dur)) / 2); if (p) pages.push(p); }
-      const under = await subjectsUnder(tl, root, L, pics, signal);
+      under ??= await subjectsUnder(tl, root, L, pics, signal);
+      const withFace = under.samples.filter((s) => s.faces.length), every = Math.max(1, Math.ceil(withFace.length / limit));
       let faced = 0;
-      for (const s of under.samples) {
-        if (!s.faces.length) continue;
+      for (let n = 0; n < withFace.length; n += every) {
+        const s = withFace[n];
         faced++;
+        signal?.throwIfAborted();
         const b = await box(s.T - L.start);
         if (b) shown.push({ box: b, faces: s.faces.map((f) => f.box) });
       }
-      return { pages, shown, faced };
+      return { pages, shown, faced, all: every === 1 };
     } finally { await r.close(); }
   };
   type Boxes = Awaited<ReturnType<typeof boxesOf>>;
@@ -174,10 +184,17 @@ export async function clearCaptions(tl: Timeline, root: string, id: string, sign
   const cost = (j: ReturnType<typeof judge>) => (j.unsafe.length ? 10 : 0) + j.over;
 
   const own = await boxesOf({});
-  if (!own.pages.length) return { problems: [] as string[] };
+  const unchecked = under!.unchecked;
+  if (!own.pages.length) return { problems: [] as string[], unchecked };
+  /** what review would say of the clip with these fields, from every sample */
+  const verdict = async (fields: Record<string, unknown>, chosen: Boxes) => problemsOf(judge(chosen.all ? chosen : await boxesOf(fields, Infinity), (b) => b));
   const now = judge(own, (b) => b), home = own.pages[0][1] + own.pages[0][3] / 2;
-  if (!cost(now)) return { problems: [] as string[] };
-  let least: { set?: Record<string, unknown>; j: ReturnType<typeof judge>; cost: number } = { j: now, cost: cost(now) };
+  if ([...given].some((f) => PLACE_FIELDS.includes(f))) return { problems: await verdict({}, own), unchecked };
+  if (!cost(now)) {
+    const rest = own.all ? [] : await verdict({}, own);
+    if (!rest.length) return { problems: rest, unchecked };
+  }
+  let least: { set?: Record<string, unknown>; j: ReturnType<typeof judge>; cost: number } = { j: now, cost: cost(now) || Infinity };
   for (const [step, v] of variants.entries()) {
     signal?.throwIfAborted();
     const m = await boxesOf({ ...v, y: "50%" });
@@ -188,9 +205,13 @@ export async function clearCaptions(tl: Timeline, root: string, id: string, sign
       if (!cost(j)) { const score = Math.abs(y - home) / H + 4 * j.touch; if (!clear || score < clear.score - 1e-9) clear = { y: pct, score }; }
       else if (cost(j) + step * STEP_WORTH < least.cost - 1e-9) least = { set: { ...v, y: `${pct}%` }, j, cost: cost(j) + step * STEP_WORTH };
     }
-    if (clear) return { set: { ...v, y: `${clear.y}%` } as Record<string, unknown>, problems: [] as string[] };
+    if (clear) {
+      const set = { ...v, y: `${clear.y}%` } as Record<string, unknown>;
+      return { set, problems: m.all ? [] : await verdict(set, m), unchecked };
+    }
   }
-  return { ...(least.set && { set: least.set }), problems: problemsOf(least.j) };
+  if (!least.set) return { problems: await verdict({}, own), unchecked };
+  return { set: least.set, problems: await verdict(least.set, await boxesOf(least.set)), unchecked };
 }
 
 /** Suggest a place for each text and captions clip on the top-level tracks (or the clips in ids). tl: absolutized and prepared (api drawable). */
