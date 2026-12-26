@@ -2297,6 +2297,16 @@ else ${passThrough(realBin("ffmpeg"))}`);
     await click("#sto-clean");
     check("  Clean up removes the files AgentCut made that nothing uses now, says how much, and leaves media and exports", await untilPage("storage cleaned", `!!$("sto-preview") && $("msg").textContent.indexOf(${JSON.stringify(t("stoCleaned", 9, "").split("9")[0])}) === 0`)
       && !existsSync(stale) && readdirSync(join(dir, "media")).length === mediaBefore && readdirSync(join(dir, "renders")).length === rendersBefore, await js(`[$("msg").textContent, $("storage").textContent]`));
+    // a media file away: Storage says which, in both languages
+    const away = join(dir, "media", readdirSync(join(dir, "media"))[0]);
+    await press("Escape", "Escape", 27); await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
+    renameSync(away, away + ".away");
+    try {
+      await click("#tasksb");
+      const named = await untilPage("missing media named", `!!$("sto-missing") && $("sto-missing").textContent.includes(${JSON.stringify(away)})`);
+      await shot("storage-missing");
+      check("Storage names a media file that is away", named, await js(`$("storage").textContent`));
+    } finally { renameSync(away + ".away", away); }
     await press("Escape", "Escape", 27);
     await untilPage("tasks closed", `!$("taskpanel").checkVisibility()`);
   }

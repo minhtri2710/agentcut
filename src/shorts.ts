@@ -5,7 +5,6 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve as presolve } from "node:path";
 import { currentWords, supply } from "./analyze.ts";
 import { catalogFile, clamp01, pictureFaults, readCatalog, readWords, sampleQuality, transcriptFile, type Samples } from "./catalog.ts";
-import { loadCanvas } from "./canvas.ts";
 import { withHashes } from "./file-hash.ts";
 import { safeName } from "./ingest.ts";
 import { allClips, type Dict, EditError, parseTime, resolve as resolveTimes } from "./model.ts";
@@ -396,7 +395,7 @@ export async function makeShorts(p: Project, o: MakeOpts) {
       for (const [from, to, has] of [[catalogFile(p.root, abs), catalogFile(q.root, abs), !!cat], [transcriptFile(p.root, abs), transcriptFile(q.root, abs), !!words]] as const) {
         if (!has) continue;
         ensureDir(q.root, dirname(to));
-        copyFile(from, to, q.root);
+        await copyFile(from, to, q.root, o.signal);
       }
       let next = q.load();
       const apply = async (ops: Dict[]) => { let results: Dict[]; [next, results] = await applyOps(q, next, ops); return results; };
@@ -424,29 +423,26 @@ export async function makeShorts(p: Project, o: MakeOpts) {
       }
       if (!noWords) {
         supply(q, { kind: "transcribe", path: q.abs(next.assets[id].path), language: undefined, range: undefined }, words!);
-        try {
-          await apply([{ op: "add_captions", transcribe: id, preset: captions }]);
-          const made = [...allClips(next.tracks)].find((c) => c.type === "captions")!;
-          // the preset's place knows nothing of the picture: move the captions off the face below and out from under the app UI
-          let unchecked: Note | undefined;
-          if (framing.mode === "source") {
-            if (follow) unchecked = follow;
-            else {
-              try {
-                const shown = q.absolutized(resolveTimes(next)), under = [...allClips(shown.tracks)].find((c) => c.id === clip)!;
-                await compute(await withHashes(() => subjectJob(null, shown, under, 6, q.root), o.signal), undefined, o.signal, false, undefined, true);
-              } catch (e) {
-                if (!(e instanceof EditError) || o.signal?.aborted) throw e;
-                unchecked = note("check_failed", e.message);
-              }
+        // add_captions places them clear of the face below, from the subject analysis this reads for a source already in shape
+        let unchecked: Note | undefined;
+        if (framing.mode === "source") {
+          if (follow) unchecked = follow;
+          else {
+            try {
+              const shown = q.absolutized(resolveTimes(next)), under = [...allClips(shown.tracks)].find((c) => c.id === clip)!;
+              await compute(await withHashes(() => subjectJob(null, shown, under, 6, q.root), o.signal), undefined, o.signal, false, undefined, true);
+            } catch (e) {
+              if (!(e instanceof EditError) || o.signal?.aborted) throw e;
+              unchecked = note("check_failed", e.message);
             }
-          } else if (framing.mode === "blur") unchecked = framing.why;
-          await loadCanvas();
-          const { clearCaptions } = await import("./compose.ts");
-          const placed = await clearCaptions(q.absolutized(resolveTimes(next)), q.root, made.id, o.signal);
-          if (placed.set) await apply([{ op: "update_clip", id: made.id, set: placed.set }]);
-          if (placed.problems.length) warnings.push(note("captions_unclear", placed.problems.join("; ")));
-          captioned = { preset: captions, words: made.words.length, ...(placed.set && { place: placed.set }), ...(unchecked && { unchecked }) };
+          }
+        } else if (framing.mode === "blur") unchecked = framing.why;
+        try {
+          const [placed] = await apply([{ op: "add_captions", transcribe: id, preset: captions }]);
+          const made = [...allClips(next.tracks)].find((c) => c.type === "captions")!;
+          if (placed.unclear) warnings.push(note("captions_unclear", placed.unclear.join("; ")));
+          if (placed.unchecked) unchecked ??= note("check_failed", placed.unchecked[0].reason);
+          captioned = { preset: captions, words: made.words.length, ...(placed.place && { place: placed.place }), ...(unchecked && { unchecked }) };
         } catch (e) {
           if (!(e instanceof EditError) || e.code !== "no_words") throw e;
           captioned = { off: note("no_word_here") };

@@ -1,7 +1,8 @@
 // Pro trimming/audio ops: detach_audio, j_cut, l_cut, slip_clip, roll_edit, slide_clip (numbers, errors, audio render).
 // Run: bun tests/edit-ops.ts [--keep]          (needs ffmpeg on PATH)
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, clipOf, failures, ff, makeTmp, probeValue, removeTmp } from "./harness.ts";
@@ -2679,6 +2680,33 @@ console.log("object-valued clip fields and effect params are checked by sub-key"
   const both = validate(hand).filter((i: any) => i.level === "error");
   check("  and validate reports it once", both.length === 1 && both[0].path.endsWith("<b>.match_duration") && !!both[0].hint, both);
 }
+console.log("copy: the event loop stays free");
+{
+  const { copyFile, copyFileToFree } = await import("../src/safe-write.ts");
+  const dir = join(tmp, "free-copy");
+  mkdirSync(join(dir, "a"), { recursive: true });
+  const src = join(dir, "a", "clip.bin"), other = join(dir, "clip.bin"), body = randomBytes(8 << 20);
+  writeFileSync(src, body);
+  writeFileSync(other, "another source");
+  const out = join(dir, "out");
+  mkdirSync(out);
+  const to = join(out, "clip.bin"), name = (i: number) => join(out, i ? "clip-" + i + ".bin" : "clip.bin");
+
+  const running = copyFile(src, to, dir), during = existsSync(to);
+  await running;
+  check("copyFile returns to its caller before the file is there, then it is whole", !during && readFileSync(to).equals(body), during);
+  rmSync(to);
+
+  const stop = new AbortController(), reason = new Error("stopped by the caller");
+  const cancelled = Promise.resolve(copyFile(src, to, dir, stop.signal)).then(() => "done", (e) => e);
+  stop.abort(reason);
+  check("a copy cancelled on the way ends with the signal's reason and leaves neither the file nor a temp", (await cancelled) === reason && readdirSync(out).length === 0, readdirSync(out));
+
+  // the name is taken when the content lands: two copies that start together never replace each other
+  const got = await Promise.all([copyFileToFree(src, name, dir), copyFileToFree(other, name, dir)]);
+  check("two copies started together into the same name both keep their own content", new Set(got).size === 2 && readFileSync(got[0]).equals(body) && readFileSync(got[1], "utf8") === "another source" && readdirSync(out).length === 2, [got, readdirSync(out)]);
+}
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

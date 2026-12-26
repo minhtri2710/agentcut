@@ -135,7 +135,7 @@ export const cacheDir = (root?: string) => (root ? join(root, ".agentcut", "cach
 
 /** sha256 of the file content, from the memo (file-hash.ts): the job builders are synchronous, so a file not yet hashed throws NeedsHash */
 function fileHash(path: string): string {
-  if (!statSync(path, { throwIfNoEntry: false })) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare, cache info or cache prune");
+  if (!statSync(path, { throwIfNoEntry: false })) throw new EditError(`media file not found: ${path}`, "not_found", "restore the file, or move its clips to the new path (validate lists the steps), before prepare");
   return hashOf(path);
 }
 
@@ -188,8 +188,9 @@ const specOf = (kind: Kind): KindSpec => KINDS[kind];
 /** The files `d` leaves in the cache (cache.ts counts them as referenced). */
 export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
 export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
-/** `cuts`: the source times of the shot changes in the analysed range (the first frame of each new shot); a still has none */
-export const readResult = (d: Derived): { samples: Sample[]; cuts?: number[] } => JSON.parse(readFileSync(d.file, "utf8"));
+/** `cuts` (subject): the source times of the shot changes in the analysed range (the first frame of each new shot); a still has none.
+ *  `shot` (track): the shot changes that start and end the tracked shot, the only one the samples are of; null = the range does */
+export const readResult = (d: Derived): { samples: Sample[]; cuts?: number[]; shot?: [number | null, number | null] } => JSON.parse(readFileSync(d.file, "utf8"));
 
 /** The run dirs' folder, as named (helperRoot checks it before a run); a run dir is `vision-<pid>-<mkdtemp suffix>` (runPid: its pid, null for any other name). */
 export const helperRuns = () => join(userCache(), "helper-runs");
@@ -413,9 +414,9 @@ export async function analyzeSubject(path: string, o: Parameters<typeof subjectJ
 }
 
 /** OpenCV CSRT/KCF track of a box (fractions of the source frame) given at source time `at`, forwards and backwards. */
-export function trackJob(path: string, o: { start: number; duration: number; at: number; box: number[]; fps?: number; container_start: number; pre: number; video_start: number; tracker?: string; srcW: number; srcH: number; root?: string }) {
+export function trackJob(path: string, o: { start: number; duration: number; at: number; shown: number; box: number[]; fps?: number; container_start: number; pre: number; video_start: number; tracker?: string; srcW: number; srcH: number; root?: string }) {
   const fps = o.fps ?? 15, w = even(Math.min(640, o.srcW)), h = even((w * o.srcH) / o.srcW);
-  const params = { start: o.start, duration: o.duration, at: o.at, box: o.box.map((v) => +v.toFixed(5)), fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h, tracker: o.tracker ?? "csrt" };
+  const params = { start: o.start, duration: o.duration, at: o.at, shown: o.shown, box: o.box.map((v) => +v.toFixed(5)), fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h, tracker: o.tracker ?? "csrt" };
   return derived("track", path, params, o.root, o.duration * fps);
 }
 
@@ -482,10 +483,12 @@ export function smoothPath(ts: number[], vs: (number | undefined)[], sigma: numb
 /** Samples by shot. `of[i]`: the shot sample i pictures; `from[k]`: the clip-local time from which shot k is on screen; `at[i]`: the sample's clip-local
  *  time held inside its shot's time on screen (where a keyframe for it goes). */
 export interface Shots { of: number[]; from: number[]; at: number[] }
+/** The clip's output frame the renderer first shows a new shot on (media.ts TIE_BIAS), for a shot change at source time c. */
+export const shotFrame = (c: number, o: { in0: number; speed: number; rate: number }) => Math.floor(((c - o.in0) / o.speed) * o.rate + 0.5 + TIE_BIAS);
 /** times and cuts in source seconds; fps: the samples' rate; in0/speed: the clip's; rate: the project's frame rate. */
 export function shotsOf(times: number[], cuts: number[], o: { fps: number; in0: number; speed: number; rate: number }): Shots {
-  // the renderer's first frame of each new shot (media.ts TIE_BIAS); shot changes on one output frame count as the last of them
-  const frame = (c: number) => Math.floor(((c - o.in0) / o.speed) * o.rate + 0.5 + TIE_BIAS);
+  // shot changes on one output frame count as the last of them
+  const frame = (c: number) => shotFrame(c, o);
   const seen = cuts.filter((c, i) => i === cuts.length - 1 || frame(cuts[i + 1]) > frame(c));
   // the helper's frame rate filter gives sample i the latest frame less than half a sample step after its time
   const of = times.map((t) => seen.filter((c) => t + 0.5 / o.fps > c + 1e-6).length);

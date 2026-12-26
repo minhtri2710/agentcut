@@ -1,7 +1,7 @@
 // What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
 // made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, transcripts, moment catalogs; previews/: frames, sheets, strips, the
 // UI's Play drafts, library stills and chat frames; the user cache's source proxies, HDR LUTs and analyses made with no project open) and scratch (.agentcut/tmp). "Referenced" = needed by the
-// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away); "stale" =
+// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away; a matte, stem or analysis whose request reads a missing file cannot be told apart from the others of its kind, so those are all kept, whatever size asks); "stale" =
 // a generated file the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the
 // other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; transcripts and catalogs take a new engine run or index) only when a size asks for it; never a file a live reader holds (holds.ts).
 import { createHash } from "node:crypto";
@@ -26,7 +26,7 @@ type Area = "cache" | "previews";
 const LARGE_PROJECT_GB = 5, GB = 1 << 30;
 export const PRUNE_AREAS = ["cache", "previews", "proxies", "shared"] as const;
 /** real: the file's real path (its area's real root + its path below it: areas are never reached through a link), as holds.ts lists held files */
-interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; again?: string; referenced: boolean; stale: boolean }
+interface Entry { area: Area; root: string; path: string; real: string; bytes: number; mtime: number; kind: string; again?: string; referenced: boolean; stale: boolean; unsure: boolean }
 
 /** What the names of generated files are checked against: the timeline as saved, its Plays, and its media files as they are now. A part that cannot be read
  *  is null, and then no name is told stale by it. away: a media file cannot be stat'ed (a drive unplugged, a folder renamed), so what was made from it cannot be matched to it. */
@@ -68,10 +68,11 @@ function files(dir: string): string[] {
 const areaRoot = (p: Project, dir: string) => plainArea(p.root, dir);
 
 /** The generated files the current timeline uses, from their owner (prepare.ts referencedFiles): storage counts and removes files, it does not read the edit. */
-export type Referenced = () => ReadonlySet<string>;
+export interface References { files: ReadonlySet<string>; unknown: ReadonlySet<string>; missing: string[] }
+export type Referenced = () => References;
 
-function entries(p: Project, referenced: Referenced, area?: Area): Entry[] {
-  const ref = area === "previews" ? new Set<string>() : referenced(); // the files the timeline uses are in the cache dir: skip that walk for the automatic preview cap
+function entries(p: Project, referenced: Referenced, area?: Area): { es: Entry[]; missing: string[] } {
+  const ref: References = area === "previews" ? { files: new Set(), unknown: new Set(), missing: [] } : referenced(); // the files the timeline uses are in the cache dir: skip that walk for the automatic preview cap
   const out: Entry[] = [];
   let now: Current | undefined;
   for (const [a, dir] of [["cache", cacheDir(p.root)], ["previews", join(p.root, "previews")]] as const) {
@@ -82,11 +83,17 @@ function entries(p: Project, referenced: Referenced, area?: Area): Entry[] {
       if (!st?.isFile() || inFlight(f)) continue;
       const below = relative(dir, f), at = below.split(sep).join("/"), k = KINDS.find((x) => x.area === a && x.at.test(at))!;
       const asked = k.asked?.(basename(f), (now ??= current(p)));
-      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind: k.kind, again: k.again, referenced: ref.has(f) || (!!k.needed && !!asked), stale: asked === false });
+      const unsure = a === "cache" && ref.unknown.has(k.kind) && !ref.files.has(f); // it may be what a missing file's request made: nothing could make it again now
+      out.push({ area: a, root, path: f, real: join(root, below), bytes: st.size, mtime: st.mtimeMs, kind: k.kind, again: k.again, referenced: unsure || ref.files.has(f) || (!!k.needed && !!asked), stale: asked === false, unsure });
     }
   }
-  return out;
+  return { es: out, missing: ref.missing };
 }
+
+const missingHint = (es: Entry[]) => {
+  const n = es.filter((e) => e.unsure).length;
+  return n ? "media files are missing (missing_media), so which of " + n + " cached files were made from them cannot be told: they are kept. Restore the files, or move their clips to the new path (validate lists the steps)" : "";
+};
 
 const sum = (es: { bytes: number }[]) => ({ files: es.length, mb: +(es.reduce((n, e) => n + e.bytes, 0) / MB).toFixed(2) });
 const days = (ms: number) => +((Date.now() - ms) / 864e5).toFixed(2);
@@ -115,7 +122,7 @@ function sharedInfo(k: keyof typeof SHARED) {
 
 /** What the project and the user cache hold, by owner and kind, and what a cleanup (cache prune with no size) would free now. Reads only. */
 export function cacheInfo(p: Project, referenced: Referenced) {
-  const es = entries(p, referenced), area = (a: string) => es.filter((e) => e.area === a);
+  const { es, missing } = entries(p, referenced), area = (a: string) => es.filter((e) => e.area === a);
   const kinds = (list: Entry[]) => Object.fromEntries([...new Set(list.map((e) => e.kind))].sort().map((k) => {
     const of = list.filter((e) => e.kind === k);
     return [k, { ...sum(of), referenced: of.filter((e) => e.referenced).length, stale: of.filter((e) => e.stale).length }];
@@ -131,6 +138,8 @@ export function cacheInfo(p: Project, referenced: Referenced) {
   const uc = userCache(), runs = deadRuns(), made = es.reduce((n, e) => n + e.bytes, 0), gb = (mb: number) => (mb / 1024).toFixed(1);
   return {
     project: p.root, total: sum(es), reclaimable: sum(reclaim),
+    ...(missing.length ? { missing_media: missing } : {}),
+    ...(es.some((e) => e.unsure) ? { hint: missingHint(es) } : {}),
     ...(made > LARGE_PROJECT_GB * GB ? { warnings: [`this project's generated files (cache and previews) take ${gb(made / MB)} GB, more than ${LARGE_PROJECT_GB} GB: 'agentcut cache prune' (MCP: cache action=prune) frees ${gb(sum(reclaim).mb)} GB now; with --max-mb N (max_mb) it also takes files the timeline still uses`] } : {}),
     cache: { dir: cacheDir(p.root), ...detail("cache") }, previews: { dir: join(p.root, "previews"), max_mb: PREVIEWS_MAX_MB(), ...detail("previews") }, tmp: { dir: tmpDir, ...sum(tmp) },
     /** the person's files: counted, never removed by a cleanup */
@@ -249,13 +258,13 @@ function* pruneShared(all: SharedFile[], dryRun: boolean) {
 }
 
 function* pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; olderThan?: string | number; area?: Area; keep?: string[]; dryRun?: boolean }) {
-  let es: Entry[];
+  let es: Entry[], missing: string[];
   for (;;) {
-    try { es = entries(p, referenced, o.area); break; }
+    try { ({ es, missing } = entries(p, referenced, o.area)); break; }
     catch (x) { if (!(x instanceof NeedsHash)) throw x; yield x; }
   }
   const cutoff = o.olderThan !== undefined ? Date.now() - parseAge(o.olderThan) : Infinity, hold = heldFiles();
-  const eligible = es.filter((e) => e.mtime < cutoff && !o.keep?.includes(e.path))
+  const eligible = es.filter((e) => e.mtime < cutoff && !e.unsure && !o.keep?.includes(e.path))
     .sort((a, b) => Number(a.referenced) - Number(b.referenced) || Number(b.stale) - Number(a.stale) || a.mtime - b.mtime);
   let total = es.reduce((n, e) => n + e.bytes, 0);
   const removed: Entry[] = [], held: Entry[] = [], kept: Entry[] = [];
@@ -265,7 +274,7 @@ function* pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; 
   const changed = (e: Entry) => {
     const now = fileStamp(p.file);
     if (now !== saved) { // a save may use it now
-      try { refd = new Set(entries(p, referenced, o.area).filter((x) => x.referenced).map((x) => x.path)); }
+      try { refd = new Set(entries(p, referenced, o.area).es.filter((x) => x.referenced).map((x) => x.path)); }
       catch (x) { if (!(x instanceof NeedsHash)) throw x; unread = x; return true; }
       saved = now;
     }
@@ -294,10 +303,10 @@ function* pruneEntries(p: Project, referenced: Referenced, o: { maxMb?: number; 
   const hint = [used.some((e) => !e.again) && (o.dryRun ? "referenced files would be removed: prepare makes them again" : "referenced files were removed: run prepare before the next preview/render"),
     again.length && `${o.dryRun ? "files still needed would be removed" : "files still needed were removed"}; to make them again, with their media there - ${again.join("; ")}`,
     kept.length && "the files in held are in use by an open reader (a cached picture, a Play) or a running render: close it or let it end, then prune again",
-    held.length && "the files in in_use are open in another process: close it, then prune again"].filter(Boolean).join("; ");
+    held.length && "the files in in_use are open in another process: close it, then prune again", missingHint(es)].filter(Boolean).join("; ");
   if (!o.dryRun) for (const k of counted.keys()) if (k.startsWith(p.root + "|")) counted.delete(k);
   const result = { ...(o.dryRun ? { dry_run: true } : {}), removed: sum(removed), removed_referenced: removed.filter((e) => e.referenced).length, removed_stale: removed.filter((e) => e.stale).length,
-    files: removed.slice(0, 50).map(rel), held: kept.map(rel), in_use: held.map(rel), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) },
+    files: removed.slice(0, 50).map(rel), held: kept.map(rel), in_use: held.map(rel), left: { files: es.length - removed.length, mb: +(total / MB).toFixed(2) }, ...(missing.length ? { missing_media: missing } : {}),
     ...(hint ? { hint } : {}) };
   return { result, left: total };
 }
@@ -350,7 +359,7 @@ export function capPreviews(p: Project, ...written: string[]) {
     c.bytes += mine.reduce((n, w) => n + (lstatSync(w, { throwIfNoEntry: false })?.size ?? 0), 0);
     if (c.bytes <= max * MB) return;
   }
-  const chosen = pruneEntries(p, () => new Set(), { maxMb: max, area: "previews", keep: written });
+  const chosen = pruneEntries(p, () => ({ files: new Set(), unknown: new Set(), missing: [] }), { maxMb: max, area: "previews", keep: written });
   let step = chosen.next();
   while (!step.done) { const ask = step.value as Ask; step = chosen.next(removeInArea(ask.root, ask.path, 0)); } // one try: an automatic cap does not wait. Previews ask for no hash
   const { left } = step.value;

@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, extname, join, resolve as presolve } from "node:path";
 import * as AN from "./analyze.ts";
 import { hashFile, type HashScope, hashScope, NeedsHash } from "./file-hash.ts";
+import { loadCanvas } from "./canvas.ts";
 import { AUDIO_EXT, probe } from "./media.ts";
 import {
   allClips, ANIMATABLE, type Asset, CLIP_PREFIX, CLIP_TYPES, type Clip, DEFAULT_TRACKS, dropLengthRules, lengthRuled, placeRuled, retarget, SETTINGS_FIELDS, clipDur, clipEnd, clipStart, deepMerge, type Dict, EditError, stretchedSounds, isProtoKey, plainKey, refuseProtoKeys, refuseUnknown, EFFECTS, effectKeys, fieldsFor, findClip, findTrack, linkedAudio, newId, TRACK_FIELDS,
@@ -10,7 +11,7 @@ import {
 } from "./model.ts";
 import { CAPTION_DEFAULT, CAPTION_PRESETS, expandPreset, TEMPLATES } from "./presets.ts";
 import type { Project } from "./project.ts";
-import { copyFile, lexists } from "./safe-write.ts";
+import { copyFileToFree, lexists } from "./safe-write.ts";
 import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
 import { speedIntegral } from "./anim.ts";
@@ -61,10 +62,11 @@ function mediaSource(p: Project, path: string): string {
 async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asset> {
   const info = (await probe(src));
   if (copy) {
-    let dst = join(p.root, "media", basename(src));
+    const name = (i: number) => join(p.root, "media", i ? `${basename(src, extname(src))}-${i}${extname(src)}` : basename(src));
     const copied = (f: string) => lstatSync(f, { throwIfNoEntry: false })?.isFile() === true && sameFile(f, src); // a symlink at the destination is not a copy
-    for (let i = 1; lexists(dst) && !copied(dst); i++) dst = join(p.root, "media", `${basename(src, extname(src))}-${i}${extname(src)}`);
-    if (!copied(dst)) { copyFile(src, dst, p.root); p.stage(dst); }
+    let i = 0;
+    while (lexists(name(i)) && !copied(name(i))) i++;
+    const dst = copied(name(i)) ? name(i) : p.stage(await copyFileToFree(src, name, p.root, p.signal));
     src = dst;
     if (p.copies) p.copies.set(p.rel(dst), (await hashFile(dst, p.signal, true)).sha); // a batch bound to a review: the bytes it copied, not only what the probe says of them
   }
@@ -760,6 +762,11 @@ op("remove_moment", "Remove an asset's moment labels: the one at start (source s
 });
 
 // ---------------------------------------------------------------- captions / voice / beats / templates
+/** Captions this batch added, placed once every op has run (placeCaptions): by then the pictures under them are there. given: the fields the caller
+ *  chose; made: the place fields as add_captions left them, so that a later op of the batch that moves the clip counts as the caller's choice. */
+const captionsToPlace = new WeakMap<Clip, { given: Set<string>; made: string[] }>();
+const CAPTION_PLACE = ["position", "x", "y", "margin", "keyframes", "font_size", "max_words", "max_width"];
+const placeOf = (c: Clip) => CAPTION_PLACE.map((f) => JSON.stringify(c[f]) ?? "");
 /** `cap`: the longest the clip may last (seconds from its start), so that the hold after the last word never outlives the sound.
  *  `timed`: the clips the words were timed for, with absolute timeline starts; the clip records them relative to its own start. */
 async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, timed?: { asset: string; cut: number[][] }) {
@@ -801,6 +808,8 @@ async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, time
   const given = Object.fromEntries(Object.entries(a).filter(([k]) => !["op", "track", "at"].includes(k)));
   const spec = { ...expandPreset("captions", presetName, sample, given), track: a.track ?? "captions", at: a.at ?? 0, type: "captions" };
   const res = (await addClip(p, tl, spec));
+  const [, , clip] = findClip(tl, res.id);
+  captionsToPlace.set(clip, { given: new Set(Object.keys(given).filter((k) => given[k] !== undefined)), made: placeOf(clip) });
   if (timed) {
     resolve(tl);
     const [, , made] = findClip(tl, res.id), s0 = clipStart(made);
@@ -808,17 +817,15 @@ async function addCaptions(p: Project, tl: Timeline, a: Dict, cap?: number, time
   }
   return unmapped.length ? { ...res, unmapped } : res;
 }
-op("add_captions", `Add animated captions from word timings, .srt/.vtt, or by transcribing media (needs whisper). preset: ${Object.keys(CAPTION_PRESETS).map((k) => k === CAPTION_DEFAULT ? `${k} (default)` : k).join(", ")}.`,
+op("add_captions", `Add animated captions from word timings, .srt/.vtt, or by transcribing media (needs whisper). Unless you give position/x/y/margin they are moved clear of the app UI and of faces in cached subject analyses (result: place, unclear, unchecked, warnings; guide captions). preset: ${Object.keys(CAPTION_PRESETS).map((k) => k === CAPTION_DEFAULT ? `${k} (default)` : k).join(", ")}.`,
   { words: "[{text,start,end}]", srt: "path", transcribe: "media path or asset id; where clips on the timeline play that media the words follow them (see GUIDE), else they are media seconds from at", transcribe_range: "[start, end] seconds of the media to transcribe: only the speech; silences are left out, but whisper may invent text over a long music-only stretch and times words early after a music lead-in", language: "for transcribe", preset: "caption preset", track: "captions", at: "start (0); refused with a transcribe of media that plays on the timeline", style: "karaoke|word|reveal|line", "...": "text style overrides" },
   addCaptions);
 
 op("add_voiceover", "Text-to-speech into media/ (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>' for an OpenAI-compatible server; see list_voices (CLI: agentcut voices)), placed on the voice track. captions=true (or a caption preset name) adds timed captions. Each sentence is synthesized separately (one request per sentence for openai; rate applies to each), so captions follow the real sentence timing. piper runs with ORT_DISABLE_TELEMETRY=1.",
   { text: "script", voice: "voice name, optionally provider-prefixed", rate: "words/min", track: "voice", at: "start (default end of voice track)", captions: "bool | preset name | caption fields" }, async (p, tl, a) => {
     const res = AN.analysis(p, { kind: "tts", text: a.text, voice: a.voice, rate: a.rate });
-    let stamp = p.stamp, out = join(p.root, "media", `vo-${stamp}.wav`);
-    while (lexists(out)) out = join(p.root, "media", `vo-${++stamp}.wav`); // a voiceover of this batch may already hold the millisecond
-    p.stage(out);
-    copyFile(res.path, out, p.root);
+    const stamp = p.stamp; // a voiceover of this batch or of another call may already hold the millisecond
+    const out = p.stage(await copyFileToFree(res.path, (i) => join(p.root, "media", `vo-${stamp + i}.wav`), p.root, p.signal));
     const tid = a.track ?? "voice";
     const tr = ensureTrack(tl, tid, "audio");
     if (!tr.role) tr.role = "voice";
@@ -1117,6 +1124,38 @@ function keepPlaced(prior: Timeline, work: Timeline) {
     throw new EditError(`track '${id}' is locked`, "locked", `update_track id=${id} set={locked: false} first`);
 }
 
+/** Move the captions the batch added clear of the faces below (cached subject analyses only: nothing is analysed here) and of the app UI, by the rule
+ *  make_shorts and review share (compose.ts), and say in the op's result what changed and what could not be done. The fields the caller gave stay. */
+async function placeCaptions(p: Project, work: Timeline, results: Dict[]) {
+  const made = work.tracks.flatMap((t) => t.clips).filter((c) => captionsToPlace.has(c));
+  if (!made.length) return;
+  await loadCanvas();
+  const { clearCaptions } = await import("./compose.ts");
+  for (const c of made) {
+    const { given, made: was } = captionsToPlace.get(c)!;
+    CAPTION_PLACE.forEach((f, i) => { if ((JSON.stringify(c[f]) ?? "") !== was[i]) given.add(f); });
+    const result = results.flatMap((r) => [r, r.captions]).find((r) => r?.id === c.id)!;
+    const look = `look with preview_frame, then update_clip id=${c.id} set={y: "..."}`;
+    let placed;
+    try { placed = await clearCaptions(p.absolutized(resolve(structuredClone(work))), p.root, c.id, { given, signal: p.signal }); }
+    catch (e: any) {
+      // a picture that cannot be read leaves the preset's place: the batch itself does not depend on it
+      if (p.signal?.aborted || !(e instanceof EditError || e?.code === "ENOENT")) throw e;
+      result.warnings = [`${c.id} was not placed: ${e.message} (${look})`];
+      continue;
+    }
+    const { set, problems, unchecked } = placed;
+    if (set) { Object.assign(c, set); result.place = set; }
+    const warnings = [
+      ...(problems.length ? [`${c.id} is not clear: ${problems.join("; ")} (${look})`] : []),
+      ...(unchecked.length ? [`faces under ${c.id} were not checked: ${unchecked.map((u) => u.reason).join("; ")}. Then suggest_layout ids=["${c.id}"] proposes a place`] : []),
+    ];
+    if (problems.length) result.unclear = problems;
+    if (unchecked.length) result.unchecked = unchecked;
+    if (warnings.length) result.warnings = warnings;
+  }
+}
+
 /** hashes: an op that needs a file not yet hashed waits for it here and runs again. A vision op, the only kind that asks, changes nothing before it
  *  asks except to set the field it sets again. Without it (applyPendingOps) the NeedsHash goes to the caller. */
 function* opSteps(p: Project, tl: Timeline, ops: Dict[], hashes?: HashScope): Generator<Dict | Promise<any>, [Timeline, Dict[]], any> {
@@ -1156,6 +1195,7 @@ function* opSteps(p: Project, tl: Timeline, ops: Dict[], hashes?: HashScope): Ge
     }
   }
   if (missing.size) throw new AN.NeedsAnalysis([...missing.values()]);
+  if (work.tracks.some((t) => t.clips.some((c) => captionsToPlace.has(c)))) yield placeCaptions(p, work, results);
   resolve(work);
   return [work, results];
 }

@@ -135,7 +135,7 @@ console.log("soft subtitles with Vietnamese text");
 {
   const P = project("subs");
   const words = [["Xin", 0.2, 0.5], ["chào", 0.5, 0.9], ["các bạn.", 0.9, 1.4], ["Đừng", 2, 2.4], ["quên", 2.4, 2.8], ["nhé!", 2.8, 3.3]].map(([text, start, end]) => ({ text, start, end }));
-  await applyLatest(P, [{ op: "add_clip", track: "main", src: video, duration: 4 }, { op: "add_captions", words, preset: "clean" }]);
+  await applyLatest(P, [{ op: "add_clip", track: "main", src: video, duration: 4 }, { op: "add_captions", words, preset: "clean", position: "bottom" }]); // a given place keeps the pages: 54 px type has no room on this canvas
   const want = "1\n00:00:00,200 --> 00:00:02,000\nXin chào các bạn.\n\n2\n00:00:02,000 --> 00:00:03,600\nĐừng quên nhé!\n";
   for (const [ext, codec] of [["mp4", "mov_text"], ["mov", "mov_text"], ["mkv", "subrip"], ["webm", "webvtt"]]) {
     const out = join(tmp, `subs.${ext}`);
