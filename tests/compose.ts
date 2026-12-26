@@ -2,10 +2,11 @@
 // and salient points each file holds), vertical and landscape, long EN/VI text that wraps, a moving subject, a cut with a transition, a protected region,
 // contrast on a half-black half-white picture, a non-human (low-score) face, keyframed text, nothing cached; the batch applies as one undo step, a
 // stale revision is a conflict, a second run moves nothing (stable), review then finds no text_over_face, and the before|after preview is drawn.
+// add_captions and add_voiceover place their own captions by the same rule.
 // Run: bun tests/compose.ts [--keep]          (needs ffmpeg on PATH)
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fakePath, writeFake } from "./fake-bin.ts";
+import { delimiter, join } from "node:path";
+import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, undoLatest } from "./harness.ts";
 
 const tmp = makeTmp("compose");
@@ -15,7 +16,7 @@ const api = await import("./author-api.ts");
 const t0 = performance.now();
 
 // the fake helper: a subject per file, by name. face_mid: a face at the centre; face_top: near the top; moving: a face that walks down
-// (0.45 to 0.75 of its height, 0.2 tall: the band above it stays free); full: a face filling the frame; pet: a low-score face (a non-human face found by a human-face detector); sal: no face, a salient point at the centre
+// (0.45 to 0.75 of its height, 0.2 tall: the band above it stays free); low: a face where captions sit; full: a face filling the frame; pet: a low-score face (a non-human face found by a human-face detector); sal: no face, a salient point at the centre
 const calls = join(tmp, "calls.log");
 writeFake(fakePath(join(tmp, "fake-uv")), `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
@@ -26,7 +27,7 @@ const n = job.fps ? Math.max(2, Math.round((job.duration ?? 4) * job.fps)) : 1;
 const name = basename(job.path);
 const face = (x, y, w, h, score = 0.95) => ({ kind: "face", x, y, w, h, score, faces: 1 });
 const at = (i) => name.startsWith("face_mid") ? face(0.5, 0.5, 0.4, 0.25) : name.startsWith("face_top") ? face(0.5, 0.22, 0.4, 0.2)
-  : name.startsWith("moving") ? face(0.5, 0.45 + (0.3 * i) / Math.max(1, n - 1), 0.4, 0.2) : name.startsWith("full") ? face(0.5, 0.5, 1, 1)
+  : name.startsWith("low") ? face(0.5, 0.7, 0.4, 0.25) : name.startsWith("moving") ? face(0.5, 0.45 + (0.3 * i) / Math.max(1, n - 1), 0.4, 0.2) : name.startsWith("full") ? face(0.5, 0.5, 1, 1)
   : name.startsWith("pet") ? face(0.5, 0.5, 0.4, 0.25, 0.66) : name.startsWith("wide_left") ? face(0.3, 0.5, 0.25, 0.4)
   : name.startsWith("sal") ? { kind: "saliency", x: 0.5, y: 0.5, score: 0.4 } : { kind: "none", score: 0 };
 process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) => ({ t: +((job.start ?? 0) + i / (job.fps ?? 6)).toFixed(4), ...at(i) })) }));
@@ -188,6 +189,76 @@ console.log("left alone");
   check("a text whose place is keyframed (track_to) is skipped, with the reason", row.status === "skipped" && /keyframed/.test(row.reason), row);
   const none = await api.suggestLayout(P, { ids: ["v1"] }).catch((e: any) => e);
   check("  ids that are not text/captions are refused", none.code === "not_found", none.code);
+}
+
+console.log("add_captions places itself clear");
+{
+  // long words: the preset's own place runs under the right-side buttons of a vertical canvas
+  const long = ["extraordinarily", "unbelievable", "responsibilities"].map((text, i) => ({ text, start: i * 0.6, end: i * 0.6 + 0.5 }));
+  const short = ["một", "hai", "ba"].map((text, i) => ({ text, start: i * 0.6, end: i * 0.6 + 0.5 }));
+  const low = clip("low.mp4", "0x204060");
+  /** a new reels project that holds the analysis of each source, as analyze_subject leaves it (files.none has none) */
+  const fresh = async (name: string, ops: any[]) => {
+    const P = join(tmp, name);
+    api.create(P, { preset: "reels" });
+    for (const o of ops) if (o.src && o.src !== files.none) await api.analyze.subject(o.src, 6, false, P);
+    return P;
+  };
+  const bad = async (P: string) => ((await api.review(P, { black: false })) as any).findings.filter((f: any) => f.type === "text_over_face" || f.type === "text_unsafe").map((f: any) => f.message);
+  const captions = async (P: string) => ((await api.info(P, "json")) as any).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "captions");
+  /** add the batch to a new reels project: the add_captions result, the captions clip, what review finds */
+  const run = async (name: string, ops: any[]) => {
+    const P = await fresh(name, ops);
+    const c0 = nCalls(), results: any[] = (await applyLatest(P, ops)).results, ran = nCalls() - c0;
+    return { P, ran, r: results[ops.findIndex((o) => o.op === "add_captions")], c: await captions(P), found: await bad(P) };
+  };
+  const video = (src: string) => ({ op: "add_clip", track: "main", src, duration: 3, id: "v1" });
+  const add = (words: unknown, extra: object = {}) => ({ op: "add_captions", words, ...extra });
+
+  const ui = await run("c-buttons", [add(long)]);
+  check("captions under the app buttons are moved out, and review passes", ui.r.place?.y !== undefined && ui.c.y === ui.r.place.y && ui.found.length === 0 && !ui.r.warnings, ui);
+  const face = await run("c-face", [video(low), add(short)]);
+  check("captions on a face are moved off it from the cached analysis, with no helper run", face.r.place?.y !== undefined && face.found.length === 0 && !face.r.warnings && face.ran === 0, face);
+  const later = await run("c-later", [add(short), video(low)]);
+  check("  also when the picture comes later in the same batch", later.r.place?.y === face.r.place?.y && later.found.length === 0, later);
+  const clear = await run("c-clear", [video(files.top), add(short)]);
+  check("  the preset's own place is kept when it is clear", clear.r.place === undefined && clear.c.y === undefined && !clear.r.warnings, clear);
+
+  const mine = await run("c-mine", [video(low), add(short, { y: "70%" })]);
+  check("a place the caller gave is kept, and the result says what is wrong with it", mine.c.y === "70%" && mine.r.place === undefined && /over the face/.test(mine.r.unclear?.join()) && /is not clear: over the face.*update_clip id=cap1/.test(mine.r.warnings?.join()), mine);
+  const moved = await run("c-moved", [video(low), add(short), { op: "update_clip", id: "cap1", set: { y: "70%" } }]);
+  check("  also a place a later op of the batch gave it", moved.c.y === "70%" && moved.r.place === undefined && moved.r.unclear?.length > 0, moved);
+  const sized = await run("c-sized", [add(long, { font_size: 120, max_words: 3 })]);
+  check("  a size and words per page the caller gave are kept while the place moves", sized.c.font_size === 120 && sized.c.max_words === 3 && !("font_size" in (sized.r.place ?? {})) && !("max_words" in (sized.r.place ?? {})), sized);
+
+  const full = await run("c-full", [video(files.full), add(short)]);
+  check("with no clear place the result says so", /over the face/.test(full.r.unclear?.join()) && /is not clear/.test(full.r.warnings?.join()), full);
+  const blind = await run("c-blind", [video(files.none), add(short)]);
+  check("faces that could not be checked are said so, with the next step", blind.r.unchecked?.[0].id === "v1" && /not checked: no cached subject analysis of v1 \(run analyze_subject or auto_reframe\).*suggest_layout ids=\["cap1"\]/.test(blind.r.warnings?.join()), blind);
+  // captions the renderer never draws have no place to choose: the batch still applies, and nothing is said about them
+  for (const [name, ops] of [["c-off", [video(low), add(short, { enabled: false })]], ["c-off-later", [video(low), add(short), { op: "update_clip", id: "cap1", set: { enabled: false } }]]] as const) {
+    const off = await run(name, [...ops]).catch((e) => ({ error: e.message }) as any);
+    check(`${name}: captions that are not drawn are added as they are`, off.c?.enabled === false && off.c.y === undefined && !off.r.place && !off.r.warnings, off);
+  }
+  const P = join(tmp, "c-pending");
+  api.create(P, { preset: "reels" });
+  const pend: any[] = (await applyLatest(P, [video(files.wide), { op: "auto_reframe", id: "v1" }, add(short)])).results;
+  check("  and so is a picture whose auto_reframe is still pending", pend[1].pending === true && /pending auto_reframe \(run prepare\)/.test(pend[2].warnings?.join()), pend);
+
+  // the same input gives the same place through the CLI
+  const C = await fresh("c-cli", [video(low)]);
+  const cli = runCli(["apply", "-p", C, "--ops", JSON.stringify([video(low), add(short)]), "--revision", "0"], { author: "cli" });
+  check("CLI apply places the same", cli.json?.results?.[1].place?.y === face.r.place?.y && (await captions(C)).y === face.c.y, cli.json ?? cli.stderr);
+
+  // add_voiceover's captions go the same way
+  const bin = join(tmp, "bin"), wav = join(tmp, "reply.wav"), path0 = process.env.PATH;
+  ff("-f", "lavfi", "-i", "sine=f=300:d=2", "-ar", "22050", "-ac", "1", wav);
+  fakeBin(bin, "piper", `${ARGS}fs.readFileSync(0); fs.copyFileSync(${JSON.stringify(wav)}, after("--output_file"));`);
+  writeFileSync(join(tmp, "vi.onnx"), ""); writeFileSync(join(tmp, "vi.onnx.json"), JSON.stringify({ language: { code: "vi_VN" } }));
+  Object.assign(process.env, { PATH: `${bin}${delimiter}${path0}`, AGENTCUT_PIPER_MODEL: join(tmp, "vi.onnx") });
+  const vo = await run("c-voice", [video(low), { op: "add_voiceover", text: "một hai ba", voice: "piper", at: 0, captions: true }]).finally(() => { process.env.PATH = path0; delete process.env.AGENTCUT_PIPER_MODEL; });
+  const vc = await captions(vo.P);
+  check("add_voiceover's captions are placed off the face too", vc.y !== undefined && vo.found.length === 0, vo);
 }
 
 console.log("CLI");
