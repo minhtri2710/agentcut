@@ -218,7 +218,7 @@ export async function stateFrame(project: string | undefined, tl: M.Timeline, t:
 
 /** A whole stretch of a timeline state that is not saved (a version a person auditions), as a preview .mp4 at out (the UI's quick Play rules: a quarter-size
  *  picture, the sound mixed unnormalized), with what the person weighs besides watching: its length, whether it has sound, its loudness and the output QA (size, fps,
- *  length, sound, frozen picture). Nothing of the project is written: the state is drawn from memory and the file goes where out says. */
+ *  length, sound, frozen and flashing picture). Nothing of the project is written: the state is drawn from memory and the file goes where out says. */
 export async function stateRender(project: string | undefined, tl: M.Timeline, o: { out: string; start: number; end: number; signal?: AbortSignal; progress?: (d: number, n: number) => void }) {
   const p = openProject(project);
   o.signal?.throwIfAborted();
