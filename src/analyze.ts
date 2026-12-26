@@ -1,10 +1,12 @@
 // Media analysis: beats (spectral flux + DP tracker, pure TS FFT), scene cuts, silence, loudness, TTS, transcription.
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { splitSentences } from "./captions.ts";
 import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
+import { flashScreen, frameSplitter } from "./flash.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
 import { EditError, suggest } from "./model.ts";
 import { commitWhenFree, createFile, osTemp, removeTemp, tmpSibling } from "./safe-write.ts";
@@ -226,8 +228,11 @@ const FREEZE_MIN = 1;
 /** Seconds the end of a sound may differ from the picture's in a written file: encoder delay and the container's rounding. */
 const AUDIO_SLACK = 0.15;
 
+/** Cells on the long side of the grid the flash screen reads (flash.ts). */
+const FLASH_GRID = 64;
 /** QA of a written video render against what was asked: the streams (picture, size, frame rate, length, sound) and pictures that hold still while a
- *  video clip plays (`moving`: timeline spans of the video clips that play footage; times are the output's plus `offset`, the range start).
+ *  video clip plays (`moving`: timeline spans of the video clips that play footage) and a picture that flashes over the WCAG 2.3.1 limit (flash.ts, a
+ *  screening check of the colour planes: alpha is not composited). Times are the output's plus `offset`, the range start.
  *  One probe and one low-resolution decode of the picture. */
 export async function outputQa(path: string, want: { duration: number; width: number; height: number; fps: number; has_audio: boolean }, moving: { id: string; start: number; end: number }[], offset: number, signal?: AbortSignal) {
   const info = await probe(path), issues: QaIssue[] = [];
@@ -249,13 +254,24 @@ export async function outputQa(path: string, want: { duration: number; width: nu
       else if (end > want.duration + Math.max(AUDIO_SLACK, 2 / want.fps) && len < end - AUDIO_SLACK) issues.push({ type: "audio_long", message: `the sound lasts ${end.toFixed(3)} s but the picture ${want.duration.toFixed(3)} s` });
     }
   }
-  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), ...VIDEO_MAP, "-an", "-sn", "-vf", `scale=160:-2,freezedetect=n=-60dB:d=${FREEZE_MIN}`, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  // one decode, two legs: the freeze detector, and the flash screen's grid on stdout, screened as it arrives (no frame is kept)
+  const side = (n: number) => Math.max(3, Math.round((FLASH_GRID * n) / Math.max(info.width!, info.height!))), gw = side(info.width), gh = side(info.height!);
+  const screen = flashScreen(gw, gh, Number(info.fps)), feed = frameSplitter(gw * gh * 3, screen.push);
+  const sink = new Writable({ write(chunk, _, done) { feed(chunk); done(); } });
+  const matrix = info.color_space === "bt709" ? ":in_color_matrix=bt709" : "";
+  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path),
+    "-filter_complex", `[0:V:0]split[f][g];[f]scale=160:-2,freezedetect=n=-60dB:d=${FREEZE_MIN}[still];[g]scale=${gw}:${gh}:flags=area${matrix},format=rgb24[grid]`,
+    "-map", "[still]", "-f", "null", "-", "-map", "[grid]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"], { signal, maxBuffer: 1 << 28, sink });
   if (r.status !== 0) issues.push({ type: "decode_failed", message: `the file's picture does not decode to its end: ${r.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 300)}` });
   const starts = [...r.stderr.matchAll(/freeze_start: ([\d.]+)/g)].map((m) => +m[1] + offset), ends = [...r.stderr.matchAll(/freeze_end: ([\d.]+)/g)].map((m) => +m[1] + offset);
   starts.forEach((s, i) => {
     const e = ends[i] ?? offset + len, ids = [...new Set(moving.filter((c) => c.start < e - 1e-6 && c.end > s + 1e-6).map((c) => c.id))];
     if (ids.length) issues.push({ type: "frozen_picture", t: +s.toFixed(3), end: +e.toFixed(3), ids, message: `the picture holds still ${s.toFixed(2)}-${e.toFixed(2)} s while ${ids.join(", ")} ${ids.length > 1 ? "play" : "plays"}: still footage, or frames the decode repeated` });
   });
+  for (const f of screen.end()) {
+    const t = f.start + offset, end = f.end + offset;
+    issues.push({ type: "flashing_picture", t: +t.toFixed(3), end: +end.toFixed(3), message: `the picture flashes${f.red ? " (saturated red)" : ""} up to ${f.peak} times a second ${t.toFixed(2)}-${end.toFixed(2)} s; more than 3 can harm photosensitive viewers (WCAG 2.3.1): slow it down, soften it or shorten it` });
+  }
   return { ok: !issues.length, issues };
 }
 
