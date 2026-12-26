@@ -7,7 +7,8 @@
 // A refused path is an EditError "unsafe_path"; there is no fallback to a plain write. Lock and project files are created with a hard
 // link, so a volume without hard links is refused with "unsupported_fs".
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { copyFile as copy, open } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EditError } from "./model.ts";
@@ -355,15 +356,65 @@ export async function writeFileWhenFree(file: string, data: string | Uint8Array,
   await placeWhenFree(tmp, file, () => createFile(tmp, data), signal);
 }
 
-/** Copy `src` to `file` the same way (the content lands under a new name first, then replaces `file`). */
-export function copyFile(src: string, file: string, base?: string) {
-  const tmp = tmpSibling(file, base);
-  place(tmp, file, () => copyFileSync(src, tmp, constants.COPYFILE_EXCL));
+/** Copy the bytes of `src` into the new file `to` with the event loop free: a clone where the volume and the runtime make one, else in chunks,
+ *  which `signal` stops between. A source written while it is read in chunks is refused (conflict). `to` exists only when this returns, unless it
+ *  was there before (EEXIST). */
+export async function copyNew(src: string, to: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  try {
+    await copy(src, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
+  } catch (e: any) {
+    if (e.code === "EEXIST") throw e;
+    await pour(src, to, signal); // no clone here: the copy gives the real error, if there is one
+    return;
+  }
+  if (signal?.aborted) { rmSync(to, { force: true }); throw signal.reason; }
 }
-/** copyFile for a caller that can wait with the event loop free (commitWhenFree). */
-export async function copyFileWhenFree(src: string, file: string, base?: string) {
+
+async function pour(src: string, to: string, signal?: AbortSignal) {
+  const from = await open(src, "r");
+  try {
+    const before = await from.stat({ bigint: true }), out = await open(to, "wx", Number(before.mode) & 0o777);
+    try {
+      try {
+        const buf = Buffer.alloc(1 << 20);
+        for (;;) {
+          signal?.throwIfAborted();
+          const { bytesRead } = await from.read(buf, 0, buf.length, null);
+          if (!bytesRead) break;
+          for (let at = 0; at < bytesRead; ) at += (await out.write(buf, at, bytesRead - at)).bytesWritten;
+        }
+      } finally { await out.close(); }
+      const after = await from.stat({ bigint: true });
+      if (after.size !== before.size || after.mtimeNs !== before.mtimeNs) throw new EditError(`${src} changed while it was copied`, "conflict", "wait until nothing writes the file, then try again");
+    } catch (e) { rmSync(to, { force: true }); throw e; }
+  } finally { await from.close(); }
+}
+
+/** copyNew to a temp name beside `file`, listed for removeLiveTemps while it is written, and then `land` it; nothing is left when either fails. */
+async function copyThen<T>(src: string, file: string, base: string | undefined, signal: AbortSignal | undefined, land: (tmp: string) => T | Promise<T>): Promise<T> {
   const tmp = tmpSibling(file, base);
-  await placeWhenFree(tmp, file, () => copyFileSync(src, tmp, constants.COPYFILE_EXCL));
+  live.add(tmp);
+  try {
+    await copyNew(src, tmp, signal);
+    try { return await land(tmp); } catch (e) { rmSync(tmp, { force: true }); throw e; }
+  } finally { live.delete(tmp); }
+}
+
+/** Copy `src` to `file` as writeFile does (the content lands under a new name first, then replaces `file`), with the event loop free. */
+export async function copyFile(src: string, file: string, base?: string, signal?: AbortSignal) {
+  await copyThen(src, file, base, signal, (tmp) => commitWhenFree(tmp, file, signal));
+}
+
+/** Copy `src` into the first of `name(0)`, `name(1)`, ... at which nothing exists, and return that path. The name is taken when the content
+ *  lands, not before the copy, so two copies running at once never replace each other's file. */
+export async function copyFileToFree(src: string, name: (i: number) => string, base?: string, signal?: AbortSignal) {
+  return copyThen(src, name(0), base, signal, (tmp) => {
+    let i = 0;
+    while (lexists(name(i))) i++;
+    commit(tmp, name(i)); // no await since lexists
+    return name(i);
+  });
 }
 
 /** The link errors of a volume that has no hard links (exFAT, FAT, some network and FUSE mounts), as a named error; null for any other error. */

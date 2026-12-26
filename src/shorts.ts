@@ -382,7 +382,7 @@ export async function makeShorts(p: Project, o: MakeOpts) {
       for (const [from, to, has] of [[catalogFile(p.root, abs), catalogFile(q.root, abs), !!cat], [transcriptFile(p.root, abs), transcriptFile(q.root, abs), !!words]] as const) {
         if (!has) continue;
         ensureDir(q.root, dirname(to));
-        copyFile(from, to, q.root);
+        await copyFile(from, to, q.root, o.signal);
       }
       let next = q.load();
       const apply = async (ops: Dict[]) => { let results: Dict[]; [next, results] = await applyOps(q, next, ops); return results; };

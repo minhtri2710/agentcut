@@ -10,7 +10,7 @@ import {
 } from "./model.ts";
 import { CAPTION_DEFAULT, CAPTION_PRESETS, expandPreset, TEMPLATES } from "./presets.ts";
 import type { Project } from "./project.ts";
-import { copyFile, lexists } from "./safe-write.ts";
+import { copyFileToFree, lexists } from "./safe-write.ts";
 import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
 import { speedIntegral } from "./anim.ts";
@@ -61,10 +61,11 @@ function mediaSource(p: Project, path: string): string {
 async function mediaRecord(p: Project, src: string, copy: boolean): Promise<Asset> {
   const info = (await probe(src));
   if (copy) {
-    let dst = join(p.root, "media", basename(src));
+    const name = (i: number) => join(p.root, "media", i ? `${basename(src, extname(src))}-${i}${extname(src)}` : basename(src));
     const copied = (f: string) => lstatSync(f, { throwIfNoEntry: false })?.isFile() === true && sameFile(f, src); // a symlink at the destination is not a copy
-    for (let i = 1; lexists(dst) && !copied(dst); i++) dst = join(p.root, "media", `${basename(src, extname(src))}-${i}${extname(src)}`);
-    if (!copied(dst)) { copyFile(src, dst, p.root); p.stage(dst); }
+    let i = 0;
+    while (lexists(name(i)) && !copied(name(i))) i++;
+    const dst = copied(name(i)) ? name(i) : p.stage(await copyFileToFree(src, name, p.root, p.signal));
     src = dst;
     if (p.copies) p.copies.set(p.rel(dst), (await hashFile(dst, p.signal, true)).sha); // a batch bound to a review: the bytes it copied, not only what the probe says of them
   }
@@ -815,10 +816,8 @@ op("add_captions", `Add animated captions from word timings, .srt/.vtt, or by tr
 op("add_voiceover", "Text-to-speech into media/ (voice: OS voice e.g. 'Linh' via say/SAPI/espeak, 'piper[:model.onnx]', or 'openai:<voice>' for an OpenAI-compatible server; see list_voices (CLI: agentcut voices)), placed on the voice track. captions=true (or a caption preset name) adds timed captions. Each sentence is synthesized separately (one request per sentence for openai; rate applies to each), so captions follow the real sentence timing. piper runs with ORT_DISABLE_TELEMETRY=1.",
   { text: "script", voice: "voice name, optionally provider-prefixed", rate: "words/min", track: "voice", at: "start (default end of voice track)", captions: "bool | preset name | caption fields" }, async (p, tl, a) => {
     const res = AN.analysis(p, { kind: "tts", text: a.text, voice: a.voice, rate: a.rate });
-    let stamp = p.stamp, out = join(p.root, "media", `vo-${stamp}.wav`);
-    while (lexists(out)) out = join(p.root, "media", `vo-${++stamp}.wav`); // a voiceover of this batch may already hold the millisecond
-    p.stage(out);
-    copyFile(res.path, out, p.root);
+    const stamp = p.stamp; // a voiceover of this batch or of another call may already hold the millisecond
+    const out = p.stage(await copyFileToFree(res.path, (i) => join(p.root, "media", `vo-${stamp + i}.wav`), p.root, p.signal));
     const tid = a.track ?? "voice";
     const tr = ensureTrack(tl, tid, "audio");
     if (!tr.role) tr.role = "voice";
