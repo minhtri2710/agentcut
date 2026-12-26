@@ -1,7 +1,12 @@
 // The page's words in English and Vietnamese. Ids, op names, field names and server messages are not translated.
 // {0}, {1}... are filled in order by t().
+import { NOTES, type NoteCode } from "../notes.ts";
+
+/** the keys of the sentences the server sends by code (notes.ts) */
+const noteKeys = (t: Record<NoteCode, string>) => Object.fromEntries(Object.entries(t).map(([k, v]) => [`n_${k}`, v])) as Record<`n_${NoteCode}`, string>;
 
 const EN = {
+  ...noteKeys(NOTES),
   untitled: "untitled",
   rev: "rev {0} · {1}x{2} @{3}",
   issues: "{0} errors, {1} warnings",
@@ -130,10 +135,8 @@ const EN = {
   shCaptions: "Captions", shCaptionsOff: "No captions", shMake: "Create shorts ({0})", shMadeHead: "Shorts made", shDone: "Made {0}, failed {1}", shCancelled: "Cancelled: {0} finished and kept, {1} not made",
   shNotMade: "Not made: {0}", shCaptioned: "captions: {0} words", shOpen: "Open", shFolder: "Folder", shCommand: "To open them later, run:",
   shSentences: "whole sentences: {0}", shPace: "{0} words per second", shQuestion: "opens with a question", shNumber: "opens with a number", shClean: "both cuts lie in a measured pause",
-  shQuality: "picture quality {0} of 1", shDead: "long pauses: {0}% of it (lowers the rank)", shStartCut: "start is not in a measured pause: it may clip a word", shEndCut: "end is not in a measured pause: it may clip a word",
-  shShotStart: "the source changes shot {0} s after the start: the shot before shows first", shShotEnd: "the source changes shot {0} s before the end: the next shot shows",
-  shPlaced: "captions moved off the face or app buttons", shUnchecked: "faces under the captions were not checked: {0}",
-  shDark: "picture dark in {0}% of it", shOver: "picture overexposed in {0}% of it", shFlat: "picture flat in {0}% of it", shBlurry: "picture blurry in {0}% of it",
+  shQuality: "picture quality {0} of 1", shDead: "long pauses: {0}% of it (lowers the rank)",
+  shPlaced: "captions moved off the face or app buttons", shServerSaid: "{0}", shUnchecked: "faces under the captions were not checked: {0}",
   shFrameSource: "framing as the source", shFrameFollow: "framing follows the subject", shFrameBlur: "fitted over a blurred background",
   placeSuggest: "Suggest placement", placeBusy: "Measuring…", placeKeep: "Keep the pointed box clear", placeApply: "Apply (one undo step)", placeStale: "Changed since: suggest again",
   placePic: "Before and after the suggested placement", place_ok: "Fits", place_move: "Move", place_no_fit: "No better place", place_skipped: "Not placed", grpPlace: "Placement",
@@ -162,7 +165,63 @@ const EN = {
 };
 export type Key = keyof typeof EN;
 
+/** notes.ts in Vietnamese: a sentence with no translation does not compile */
+const VI_NOTES: Record<NoteCode, string> = {
+  no_pause_measurable: "không đo được khoảng lặng nào trong âm thanh này (nhạc, ồn hoặc nói liên tục): điểm cắt theo thời điểm của chữ và có thể cắt mất chữ; hãy nghe từng đoạn",
+  no_run: "không có chuỗi câu trọn vẹn nào dài {0}-{1} giây: hãy đổi độ dài ngắn nhất và dài nhất",
+  start_unmeasured: "điểm đầu không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
+  end_unmeasured: "điểm cuối không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
+  start_into_sound: "điểm đầu lấn {0} giây vào phần đo được là có tiếng, để bỏ cảnh trước đó: chữ đầu tiên có thể mất phần mở đầu",
+  end_into_sound: "điểm cuối dừng sớm {0} giây trước khi hết tiếng, để bỏ cảnh kế tiếp: chữ cuối cùng có thể mất phần đuôi",
+  shot_after_start: "video gốc đổi cảnh {0} giây sau điểm đầu: cảnh trước hiện ra lúc mở",
+  shot_before_end: "video gốc đổi cảnh {0} giây trước điểm cuối: cảnh sau lọt vào",
+  picture_dark: "hình tối trong {0}% đoạn",
+  picture_overexposed: "hình cháy sáng trong {0}% đoạn",
+  picture_flat: "hình thiếu tương phản trong {0}% đoạn",
+  picture_blurry: "hình mờ trong {0}% đoạn",
+  ends_unmovable: "không đo được khoảng lặng nào trong âm thanh này: hai đầu không được dời và có thể cắt mất chữ",
+  ends_unchecked: "hai đầu chưa được đối chiếu với âm thanh vì video nguồn chưa được lập chỉ mục: hãy lập chỉ mục \"{0}\" rồi tạo lại, hoặc nghe lại hai đầu",
+  start_shot_no_pause: "điểm đầu nằm ở chỗ đổi cảnh nhưng không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
+  end_shot_no_pause: "điểm cuối nằm ở chỗ đổi cảnh nhưng không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
+  start_no_pause_near: "điểm đầu không nằm trong khoảng lặng đo được và không có khoảng nào trong vòng {0} giây: có thể cắt mất chữ",
+  end_no_pause_near: "điểm cuối không nằm trong khoảng lặng đo được và không có khoảng nào trong vòng {0} giây: có thể cắt mất chữ",
+  pauses_leave_nothing: "các khoảng lặng gần hai đầu sẽ không để lại gì của đoạn này: giữ nguyên thời gian đã yêu cầu, có thể cắt mất chữ",
+  captions_unclear: "không có chỗ nào giữ phụ đề thoáng khỏi khuôn mặt và nút ứng dụng: hãy xem khung hình rồi dời hoặc đổi kiểu",
+  follow_saliency: "không thấy khuôn mặt: đã bám theo vùng nổi bật nhất; hãy xem khung hình và tự đặt tiêu điểm nếu sai",
+  follow_mixed: "thấy khuôn mặt ở {0} trên {1} mẫu; các mẫu còn lại bám theo vùng nổi bật nhất",
+  follow_mixed_one_empty: "thấy khuôn mặt ở {0} trên {1} mẫu; {2} mẫu bám theo vùng nổi bật nhất và {3} mẫu không thấy gì để bám",
+  follow_mixed_empty: "thấy khuôn mặt ở {0} trên {1} mẫu; {2} mẫu bám theo vùng nổi bật nhất và {3} mẫu không thấy gì để bám",
+  face_unsure: "độ tin cậy khuôn mặt thấp nhất là {0} (dưới {1}): có thể không phải khuôn mặt; hãy xem khung hình",
+  many_faces: "có tới {0} khuôn mặt trong khung: đang bám theo mặt lớn nhất",
+  follow_nothing: "không thấy gì để bám: tiêu điểm giữ ở giữa",
+  shot_blind: "không thấy gì để bám ở {0} trên {1} cảnh: cảnh đó được đặt ở giữa",
+  shots_blind: "không thấy gì để bám ở {0} trên {1} cảnh: các cảnh đó được đặt ở giữa",
+  framing_same: "video nguồn đã đúng tỉ lệ cần",
+  framing_follow: "đã có công cụ nhận diện và model khuôn mặt",
+  no_uv: "chưa cài uv, công cụ chạy phần nhận diện chủ thể",
+  no_face_model: "chưa tải model khuôn mặt (chạy prepare với allow_download=true để tải)",
+  follow_failed: "không bám theo được chủ thể: {0}",
+  check_failed: "{0}",
+  captions_off: "đã tắt phụ đề",
+  source_silent: "video nguồn không có âm thanh",
+  no_saved_words: "chưa có lời đã lưu để làm phụ đề: hãy chép lời và lập chỉ mục video rồi tạo lại, hoặc thêm phụ đề ngay trong video ngắn",
+  no_saved_words_engine: "chưa có lời đã lưu từ công cụ chép lời hiện tại: hãy chép lời và lập chỉ mục video rồi tạo lại, hoặc thêm phụ đề ngay trong video ngắn",
+  no_word_here: "đoạn này không có chữ nào đã lưu",
+  no_video: "dự án chưa có video",
+  asset_file_missing: "thiếu tệp của asset '{0}': {1}",
+  bad_lengths: "độ dài tính bằng giây phải thỏa 0 < ngắn nhất <= dài nhất <= {0}, đang là ngắn nhất {1}, dài nhất {2}",
+  asset_silent: "asset '{0}' không có âm thanh nên không có lời nói để gợi ý",
+  not_indexed: "asset '{0}' chưa được lập chỉ mục theo tệp hiện tại",
+  no_transcript: "asset '{0}' chưa có bản chép lời đã lưu",
+  no_speech: "không nghe được lời nói nào trong asset '{0}'",
+  pick_time: "đoạn chọn {0}: điểm đầu và điểm cuối đều phải là thời gian",
+  pick_outside: "đoạn chọn {0}: {1}-{2} giây không phải một đoạn của video nguồn (0-{3} giây, dài ít nhất {4} giây)",
+  shorts_busy: "đang tạo video ngắn",
+  short_not_here: "trình sửa này không tạo video ngắn nào ở đó",
+};
+
 const VI: Record<Key, string> = {
+  ...noteKeys(VI_NOTES),
   untitled: "chưa đặt tên",
   rev: "rev {0} · {1}x{2} @{3}",
   issues: "{0} lỗi, {1} cảnh báo",
@@ -291,10 +350,8 @@ const VI: Record<Key, string> = {
   shCaptions: "Phụ đề", shCaptionsOff: "Không phụ đề", shMake: "Tạo video ngắn ({0})", shMadeHead: "Video ngắn đã tạo", shDone: "Đã tạo {0}, lỗi {1}", shCancelled: "Đã hủy: giữ {0} video đã xong, {1} video chưa tạo",
   shNotMade: "Chưa tạo: {0}", shCaptioned: "phụ đề: {0} từ", shOpen: "Mở", shFolder: "Thư mục", shCommand: "Để mở lại sau, chạy lệnh:",
   shSentences: "số câu trọn vẹn: {0}", shPace: "{0} từ mỗi giây", shQuestion: "mở đầu bằng câu hỏi", shNumber: "mở đầu bằng con số", shClean: "cả hai điểm cắt nằm trong khoảng lặng đo được",
-  shQuality: "chất lượng hình {0} trên 1", shDead: "khoảng lặng dài: chiếm {0}% (làm giảm thứ hạng)", shStartCut: "điểm đầu không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
-  shShotStart: "video gốc đổi cảnh {0} giây sau điểm đầu: cảnh trước hiện ra lúc mở", shShotEnd: "video gốc đổi cảnh {0} giây trước điểm cuối: cảnh sau lọt vào",
-  shPlaced: "phụ đề đã dời khỏi khuôn mặt hoặc nút ứng dụng", shUnchecked: "chưa kiểm tra khuôn mặt dưới phụ đề: {0}", shEndCut: "điểm cuối không nằm trong khoảng lặng đo được: có thể cắt mất chữ",
-  shDark: "hình tối trong {0}% đoạn", shOver: "hình cháy sáng trong {0}% đoạn", shFlat: "hình thiếu tương phản trong {0}% đoạn", shBlurry: "hình mờ trong {0}% đoạn",
+  shQuality: "chất lượng hình {0} trên 1", shDead: "khoảng lặng dài: chiếm {0}% (làm giảm thứ hạng)",
+  shPlaced: "phụ đề đã dời khỏi khuôn mặt hoặc nút ứng dụng", shServerSaid: "Máy chủ báo (nguyên văn tiếng Anh): {0}", shUnchecked: "chưa kiểm tra khuôn mặt dưới phụ đề: {0}",
   shFrameSource: "giữ khung của nguồn", shFrameFollow: "khung hình bám theo chủ thể", shFrameBlur: "đặt vừa trên nền làm mờ",
   placeSuggest: "Gợi ý vị trí", placeBusy: "Đang đo…", placeKeep: "Chừa trống vùng đã chỉ", placeApply: "Áp dụng (một bước hoàn tác)", placeStale: "Đã thay đổi: gợi ý lại",
   placePic: "Trước và sau vị trí gợi ý", place_ok: "Vừa", place_move: "Di chuyển", place_no_fit: "Không có chỗ tốt hơn", place_skipped: "Không xếp", grpPlace: "Vị trí",

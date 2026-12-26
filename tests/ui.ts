@@ -2674,7 +2674,7 @@ console.log("shorts routes");
   const foreign = [await post("/api/shorts/open", { folder: S }), await post("/api/shorts/open", { folder: dir }), await post("/api/shorts/open", { folder: join(out, "..", "..") }), await post("/api/shorts/open", {})];
   check("    a folder this editor did not make is not_found", foreign.every((r) => r.status === 404), foreign.map((r) => r.j));
   const second = await job((await post("/api/shorts/make", { asset: "talk", picks: [{ start: 8.3, end: 15.2, title: "Hai" }], captions: "off" })).j.id);
-  check("  a later batch is its own folder; captions false makes none", second.status === "done" && second.result.output !== out && second.result.shorts[0].captions.off === "captions off", second);
+  check("  a later batch is its own folder; captions false makes none", second.status === "done" && second.result.output !== out && second.result.shorts[0].captions.off.code === "captions_off", second);
   // a second source whose index is held in ffmpeg, so an index is running while the next requests arrive
   const bin = join(tmp, "shorts-bin"), release = join(tmp, "shorts-release"), more = join(media, "held.mp4");
   copyFileSync(talk, more);

@@ -138,6 +138,8 @@ console.log("a container that starts late");
 console.log("shorts: suggest");
 {
   const SH = await import("../src/shorts.ts"), { transcriptFile } = await import("../src/catalog.ts");
+  /** a warning's readable text, as CLI and MCP show it, matches */
+  const told = (warnings: { message: string }[], re: RegExp) => warnings.some((w) => re.test(w.message));
   const { writeFileSync, mkdirSync, copyFileSync } = await import("node:fs"), { dirname } = await import("node:path");
   const Q = join(tmp, "shorts"), QM = join(Q, "media");
   api.create(Q, { width: 320, height: 180, fps: 12 });
@@ -169,7 +171,7 @@ console.log("shorts: suggest");
   const code = (o: Record<string, unknown>) => { try { sug(o); return "no error"; } catch (e: any) { return e.code; } };
   /** the tone plays in [0.8+3.8i, 3.8+3.8i]: a cut is inside a pause when no tone is within 60 ms of it */
   const quietAt = (t: number) => Array.from({ length: 6 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([a, b]) => t < a - 0.06 || t > b + 0.06);
-  const cutsOk = (r: any) => r.candidates.length > 0 && r.candidates.every((c: any) => quietAt(c.start) && quietAt(c.end) && !c.warnings.some((w: string) => /pause/.test(w)));
+  const cutsOk = (r: any) => r.candidates.length > 0 && r.candidates.every((c: any) => quietAt(c.start) && quietAt(c.end) && !told(c.warnings, /pause/));
   const apart = (r: any) => r.candidates.every((c: any, i: number) => r.candidates.every((d: any, k: number) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3));
 
   const en = sug({ asset: "en" });
@@ -185,10 +187,10 @@ console.log("shorts: suggest");
   check("a quiet recording: the level comes from the file's own sound, and the cuts stay in its pauses", cutsOk(sug({ asset: "quiet" })), sug({ asset: "quiet" }));
   check("a recording with room noise: the cuts stay in its pauses", cutsOk(sug({ asset: "room" })), sug({ asset: "room" }));
   const loud = sug({ asset: "loud" });
-  check("noise as loud as the speech: no pause is measurable and the result says so, on every candidate too", loud.warnings.some((w: string) => /no pause/.test(w))
-    && loud.candidates.every((c: any) => c.warnings.some((w: string) => /start is not in a measured pause/.test(w)) || c.start === 0), loud);
+  check("noise as loud as the speech: no pause is measurable and the result says so, on every candidate too", told(loud.warnings, /no pause/)
+    && loud.candidates.every((c: any) => told(c.warnings, /start is not in a measured pause/) || c.start === 0), loud);
   const dark = sug({ asset: "dark" });
-  check("a dark picture is a warning, never a reason to drop a stretch, and ranks by it lower", dark.candidates.length === en.candidates.length && dark.candidates.every((c: any) => c.warnings.some((w: string) => /dark/.test(w)))
+  check("a dark picture is a warning, never a reason to drop a stretch, and ranks by it lower", dark.candidates.length === en.candidates.length && dark.candidates.every((c: any) => told(c.warnings, /dark/))
     && dark.candidates[0].score < en.candidates[0].score, { dark: dark.candidates[0], en: en.candidates[0] });
   const s0 = en.candidates[0].signals, sd = dark.candidates[0].signals, sn = loud.candidates[0].signals;
   check("  the signals say what the reasons and warnings say: the opening, both cuts in a pause, the faults of the picture", s0.opens === "question" && s0.start_in_pause === true && s0.end_in_pause === true && s0.faults.length === 0
@@ -252,8 +254,15 @@ console.log("shorts: suggest");
     && moved.every((c) => !c.warnings.length && c.signals.other_shot.start === null && c.signals.other_shot.end === null), { still, moved });
   const inSpeech = ranked([[3.9, 40], [6.1, 40]]);
   check("  a shot change inside the speech moves nothing (no word is clipped) and the candidate says another shot shows",
-    inSpeech.length === 2 && inSpeech[0].end === still[0].end && inSpeech[1].start === still[1].start && inSpeech[0].warnings.some((w) => /before the end: the next shot shows/.test(w))
-    && inSpeech[1].warnings.some((w) => /after the start: the shot before shows first/.test(w)) && inSpeech[0].signals.other_shot.end! > 0, inSpeech);
+    inSpeech.length === 2 && inSpeech[0].end === still[0].end && inSpeech[1].start === still[1].start && told(inSpeech[0].warnings, /before the end: the next shot shows/)
+    && told(inSpeech[1].warnings, /after the start: the shot before shows first/) && inSpeech[0].signals.other_shot.end! > 0, inSpeech);
+  // a level is measured over a whole step, so a source that cuts sound and picture together can show the shot change up to a step inside the sound
+  const codes = (w: { code: string }[]) => w.map((x) => x.code).join(), close = ranked([[3.96, 40], [6.04, 40]]);
+  check("  a shot change within a level step inside the sound takes the edge, and the candidate says the word may lose it: not a cut in a measured pause",
+    close.length === 2 && close[0].end < 3.96 && close[1].start > 6.04 && codes(close[0].warnings) === "end_into_sound" && codes(close[1].warnings) === "start_into_sound"
+    && close[0].signals.end_in_pause === false && close[1].signals.start_in_pause === false && close.every((c) => !c.reasons.includes("both cuts lie in a measured pause")), close);
+  const exact = ranked([[4, 40], [6, 40]]);
+  check("  a shot change exactly where the sound stops or starts is no warning", exact.length === 2 && exact.every((c) => !c.warnings.length && c.signals.start_in_pause && c.signals.end_in_pause), exact);
   const atLeast = still[0].end - still[0].start - 0.05;
   check("  the lengths hold for the moved edges", ranked([[4.104, 40]], atLeast).every((c) => c.duration >= atLeast && c.duration <= 4) && ranked([[4.104, 40]], atLeast).length < ranked([], atLeast).length, [atLeast, ranked([], atLeast)]);
 
@@ -273,7 +282,17 @@ console.log("shorts: suggest");
   const picked = (await api.shorts.make(Q, { asset: "shots", out: join(tmp, "shot-picks"), captions: "off", picks: [sh.candidates[0], { start: 0.5, end: 4.3 }].map((c: any) => ({ start: c.start, end: c.end })) })) as any;
   if (hadUv === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = hadUv;
   check("make: a suggested stretch is made at its own times; an own pick that runs into the next shot keeps them too and says so", picked.shorts.every((s: any) => s.used.start === s.asked.start && s.used.end === s.asked.end)
-    && !picked.shorts[0].warnings.some((w: string) => /changes shot/.test(w)) && picked.shorts[1].warnings.some((w: string) => /before the end: the next shot shows/.test(w)), picked.shorts);
+    && !told(picked.shorts[0].warnings, /changes shot/) && told(picked.shorts[1].warnings, /before the end: the next shot shows/), picked.shorts);
+
+  // an own pick that ends at a shot change just inside the sound: made at its times, and it says the word may lose its ending
+  const { catalogFile } = await import("../src/catalog.ts"), file = catalogFile(Q, join(QM, "shots.mp4")), cat = JSON.parse(readFileSync(file, "utf8"));
+  const pause = SH.pausesOf(cat.audio.env, cat.duration).runs, shot = pause[1].a - 0.04, onset = pause[1].b + 0.04;
+  writeFileSync(file, JSON.stringify({ ...cat, cuts: [[shot, 40], [onset, 40]] }));
+  process.env.AGENTCUT_UV = join(tmp, "no-uv");
+  const clipped = (await api.shorts.make(Q, { asset: "shots", out: join(tmp, "shot-inside"), captions: "off", picks: [{ start: 0.5, end: shot - 1 / 24 }, { start: onset + 0.001, end: 11.8 }] })) as any;
+  if (hadUv === undefined) delete process.env.AGENTCUT_UV; else process.env.AGENTCUT_UV = hadUv;
+  check("make: an edge at a shot change just inside the sound stays, and the short says a word may lose it", clipped.shorts.every((s: any) => s.used.start === s.asked.start && s.used.end === s.asked.end)
+    && told(clipped.shorts[0].warnings, /before the measured sound stops/) && told(clipped.shorts[1].warnings, /into measured sound/), clipped.shorts);
 }
 
 console.log("shorts: make");
@@ -326,7 +345,7 @@ console.log("shorts: make");
   }
 
   const r = await make({ picks: [{ start: 0.5, end: 7.9, title: "Cây & ánh sáng: phần 1?" }, { start: 8.3, end: 15.2, title: "Cây & ánh sáng: phần 1?" }] });
-  check("  without the vision engine the captions say that faces were not looked at", /uv|face model/.test(r.shorts[0].captions.unchecked), r.shorts[0].captions);
+  check("  without the vision engine the captions say that faces were not looked at", /uv|face model/.test(r.shorts[0].captions.unchecked.message), r.shorts[0].captions);
   check("make: one ordinary project per pick, named from the title, duplicates numbered", r.shorts.length === 2 && !r.failed.length && r.shorts.map((s: any) => s.title).join("|") === "Cây & ánh sáng: phần 1?|Cây & ánh sáng: phần 1?"
     && JSON.stringify(entries(OUT)) === JSON.stringify(["Cây & ánh sáng_ phần 1_", "Cây & ánh sáng_ phần 1_ 2"]), { r, on: entries(OUT) });
   const [a, b] = r.shorts;
@@ -340,7 +359,7 @@ console.log("shorts: make");
   check("  asked ends already in a pause stay; the report gives asked and used", a.asked.start === 0.5 && a.used.start === 0.5 && a.used.end === 7.9 && !a.warnings.length, a);
   check("  captions follow the clip, timed inside the short", ca && ca.words.map((w: any) => w.text).join(" ") === LINES.slice(0, 2).join(" ") && Math.abs(ca.start + ca.words[0].start - (0.8 - a.used.start)) < 2e-3
     && ca.timed_for?.asset === va.asset && a.captions.words === 8 && a.captions.preset === "tiktok", { ca, c: a.captions });
-  check("  without a vision engine a landscape source is fit blur, and the result says why", va.fit === "blur" && a.framing.mode === "blur" && /uv/.test(a.framing.why), a.framing);
+  check("  without a vision engine a landscape source is fit blur, and the result says why", va.fit === "blur" && a.framing.mode === "blur" && /uv/.test(a.framing.why.message), a.framing);
   check("  the saved words and catalog travel with the short, so nothing is transcribed there", readFileSync(transcriptFile(a.folder, abs), "utf8") === readFileSync(tf, "utf8") && existsSync(catalogFile(a.folder, abs)) && !existsSync(heard));
   const bText = readFileSync(join(b.folder, "project.json"), "utf8");
   await applyLatest(a.folder, [{ op: "trim_clip", id: va.id, trim_start: 0.5 }]);
@@ -354,16 +373,16 @@ console.log("shorts: make");
   const names = await make({ out: join(tmp, "names"), captions: "off", picks: [{ start: 1, end: 5, title: "CON" }, { start: 1, end: 5, title: "..." }, { start: 1, end: 5, title: "ố".repeat(200) }, { start: 1, end: 5, title: " a/b. " }] });
   const n = names.shorts.map((s: any) => s.folder.slice(join(tmp, "names").length + 1));
   check("  folder names are safe on every system: a device name, dots, a very long title, separators", n[0] === "_CON" && n[1] === "short 2" && Buffer.byteLength(n[2]) <= 100 && n[2].startsWith("ố") && n[3] === "a_b", { n, failed: names.failed });
-  check("  captions off: none are made and the result says so", names.shorts[0].captions.off === "captions off" && !clipsOf(await open(names.shorts[0].folder), "captions").length, names.shorts[0].captions);
+  check("  captions off: none are made and the result says so", names.shorts[0].captions.off.code === "captions_off" && !clipsOf(await open(names.shorts[0].folder), "captions").length, names.shorts[0].captions);
 
   // ends: moved into the nearest measured pause, by the same cuts suggest_shorts uses
   const moved = await make({ out: join(tmp, "moved"), picks: [{ start: 0.9, end: 7.3 }, { start: 5.9, end: 9.9 }] });
   const [m1, m2] = moved.shorts, quietAt = (t: number) => Array.from({ length: 4 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([x, y]) => t <= x || t >= y);
   check("make: an end near a pause moves into it, and asked and used times are both reported", m1.asked.start === 0.9 && m1.asked.end === 7.3 && m1.used.start < 0.8 && quietAt(m1.used.start) && m1.used.end > 7.6 && quietAt(m1.used.end) && !m1.warnings.length, m1);
-  check("  an end with no pause near it stays as asked, with a warning", m2.used.start === 5.9 && m2.used.end === 9.9 && m2.warnings.filter((w: string) => /may clip a word/.test(w)).length === 2, m2);
+  check("  an end with no pause near it stays as asked, with a warning", m2.used.start === 5.9 && m2.used.end === 9.9 && m2.warnings.filter((w: any) => /may clip a word/.test(w.message)).length === 2, m2);
   const raw = await make({ out: join(tmp, "raw"), asset: "raw", picks: [{ start: 0.9, end: 7.3 }] });
-  check("  a source that is not indexed: times as asked, not checked against sound, no captions, each said", raw.shorts[0].used.start === 0.9 && raw.shorts[0].used.end === 7.3 && raw.shorts[0].warnings.some((w: string) => /not checked against sound/.test(w))
-    && /no saved words/.test(raw.shorts[0].captions.off), raw.shorts[0]);
+  check("  a source that is not indexed: times as asked, not checked against sound, no captions, each said", raw.shorts[0].used.start === 0.9 && raw.shorts[0].used.end === 7.3 && raw.shorts[0].warnings.some((w: any) => /not checked against sound/.test(w.message))
+    && /no saved words/.test(raw.shorts[0].captions.off.message), raw.shorts[0]);
   const tall = await make({ out: join(tmp, "tall"), asset: "tall", picks: [{ start: 0, end: 3 }] });
   const vt = clipsOf(await open(tall.shorts[0].folder), "video")[0];
   check("  a source already in the target shape is left alone", tall.shorts[0].framing.mode === "source" && vt.fit === undefined && !tall.shorts[0].warnings.length, { f: tall.shorts[0], vt });
@@ -406,7 +425,7 @@ console.log("shorts: make");
   const textFindings = async (dir: string) => ((await api.review(dir)) as any).findings.filter((x: any) => x.type === "text_over_face" || x.type === "text_unsafe").map((x: any) => x.message);
   faceAt(0.7, 0.3);
   const low = await make({ out: join(tmp, "low-face"), picks: [{ start: 1, end: 5 }] });
-  check("make: captions that would sit on the face are moved to a clear place, and the short passes review", low.shorts[0].captions.place?.y !== undefined && !low.shorts[0].warnings.some((w: string) => /captions/.test(w))
+  check("make: captions that would sit on the face are moved to a clear place, and the short passes review", low.shorts[0].captions.place?.y !== undefined && !low.shorts[0].warnings.some((w: any) => /captions/.test(w.message))
     && (await textFindings(low.shorts[0].folder)).length === 0, { s: low.shorts[0], f: await textFindings(low.shorts[0].folder) });
   faceAt(0.3, 0.2);
   const high = await make({ out: join(tmp, "high-face"), picks: [{ start: 1, end: 5 }] });
@@ -419,10 +438,10 @@ console.log("shorts: make");
   check("  captions of a source already in shape keep off its face too", upright.shorts[0].framing.mode === "source" && upright.shorts[0].captions.place?.y !== undefined && (await textFindings(upright.shorts[0].folder)).length === 0, upright.shorts[0]);
   faceAt(0.5, 1);
   const full = await make({ out: join(tmp, "full-face"), picks: [{ start: 1, end: 5 }] });
-  check("  with no clear place the short is still made and says so", full.shorts.length === 1 && full.shorts[0].warnings.some((w: string) => /no place keeps the captions clear: over the face/.test(w)), full.shorts[0]);
+  check("  with no clear place the short is still made and says so", full.shorts.length === 1 && full.shorts[0].warnings.some((w: any) => /no place keeps the captions clear: over the face/.test(w.message)), full.shorts[0]);
   writeFake(fakePath(join(tmp, "fake-uv")), "process.stderr.write('no opencv offline'); process.exit(1);");
   const g = await make({ out: join(tmp, "broken"), picks: [{ start: 1, end: 5 }] });
-  check("  a vision helper that fails leaves the short fit blur, with the reason", g.shorts[0]?.framing.mode === "blur" && /no opencv offline/.test(g.shorts[0].framing.why) && !clipsOf(await open(g.shorts[0].folder), "video")[0].pending, g);
+  check("  a vision helper that fails leaves the short fit blur, with the reason", g.shorts[0]?.framing.mode === "blur" && /no opencv offline/.test(g.shorts[0].framing.why.message) && !clipsOf(await open(g.shorts[0].folder), "video")[0].pending, g);
   rmSync(modelFile(FACE_MODEL.name));
 
   const cm = runCli(["-p", S, "shorts", "make", "--asset", "talk", "--picks", '[{"start":1,"end":5,"title":"từ CLI"}]', "-o", join(tmp, "cli-out"), "--captions", "clean"], { author: "cli", env: { AGENTCUT_UV: join(tmp, "no-uv") } });
