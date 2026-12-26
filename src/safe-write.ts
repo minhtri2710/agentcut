@@ -127,6 +127,8 @@ export function partSibling(file: string, base?: string): string {
 
 /** The pid in a name tmpSibling or partSibling made, or null for any other name. */
 export const partPid = (name: string) => { const m = /\.part-(\d+)-/.exec(name); return m ? Number(m[1]) : null; };
+/** Exactly a name tmpSibling or partSibling makes, for a walk over the person's own files: a name that only holds ".part-<digits>-" is theirs. */
+export const isTempName = (name: string) => /\.part-\d+-(?:[0-9a-f]{8}-)?[0-9a-f]{12}(?:\.[^.]*)?$/.test(name);
 
 const escapeRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Remove the part files a dead process of this machine left beside `file` (SIGKILL, power loss, a second signal that skipped its cleanup). Only the exact

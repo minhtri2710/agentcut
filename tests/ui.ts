@@ -3,7 +3,7 @@
 // Run: bun tests/ui.ts            (needs ffmpeg on PATH)
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, cpSync } from "node:fs";
 import { request } from "node:http";
 import { connect } from "node:net";
 import { gunzipSync } from "node:zlib";
@@ -1964,9 +1964,14 @@ console.log("dashboard");
     ff("-f", "lavfi", "-i", "color=c=blue:size=64x64", "-frames:v", "1", join(home, "alpha", "beside.png"));
     mkdirSync(join(home, "alpha", "renders"), { recursive: true }); writeFileSync(join(home, "alpha", "renders", "old.mp4"), "x");
     await applyLatest(join(home, "alpha"), [{ op: "add_clip", track: "overlay", src: join(home, "alpha", "beside.png"), at: 0, duration: 1 }]);
+    // the person's own file may hold ".part-1-" in its name; only the name a write in flight makes is left out
+    const named = join(home, "alpha", "media", "talk.part-1-final.png"), inFlight = join(home, "alpha", "media", `big.part-${process.pid}-0123456789ab.mp4`);
+    cpSync(join(home, "alpha", "beside.png"), named); writeFileSync(inFlight, "half");
     const dup3 = await jget("/api/duplicate", { ...at, method: "POST", body: { name: "alpha", as: "alpha3" } }), c3 = api.openProject(join(home, "alpha3"));
     check("duplicate copies media beside the timeline, and starts with no renders and a fresh history", dup3.j.ok && existsSync(join(home, "alpha3", "beside.png")) && (await api.info(join(home, "alpha3"), "json")).errors === 0
       && !existsSync(join(home, "alpha3", "renders", "old.mp4")) && api.history(join(home, "alpha3")).undo.length === 0 && c3.load().name === "alpha3", { dup: dup3.j, hist: api.history(join(home, "alpha3")) });
+    check("  it copies a file of the person's whose name looks a little like a temp, and not a write in flight", existsSync(join(home, "alpha3", "media", "talk.part-1-final.png")) && !existsSync(join(home, "alpha3", "media", basename(inFlight))), readdirSync(join(home, "alpha3", "media")));
+    rmSync(inFlight);
     const o1 = await jget("/api/open", { ...at, method: "POST", body: { name: "alpha" } }), o2 = await jget("/api/open", { ...at, method: "POST", body: { name: "alpha" } });
     const ed = o1.j.ok && await jget("/api/state", { port: Number(new URL(o1.j.url).port) });
     check("open starts that project's editor once and answers its URL", o1.j.ok && o2.j.url === o1.j.url && ed && ed.j.project === realpathSync(join(home, "alpha")), { o1: o1.j, state: ed && Object.keys(ed.j) });
