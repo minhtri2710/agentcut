@@ -280,10 +280,11 @@ export function registerVisionOps(h: OpHelpers) {
         const sb = [clamp01(u0), clamp01(v0), clamp01(u1) - clamp01(u0), clamp01(v1) - clamp01(v0)];
         if (sb[2] <= 0.002 || sb[3] <= 0.002) throw new EditError("box is outside the visible picture of the target", "out_of_range", "draw the box over the object as seen in preview_frame");
         if (a.tracker && !["csrt", "kcf"].includes(a.tracker)) throw new EditError(`unknown tracker '${a.tracker}'`, "bad_value", "csrt|kcf");
-        if (t.freeze) { // one picture for all of the clip: what is in the box stays in it
+        if (t.freeze) { // one picture for all of the clip: what is in the box stays in it, wherever the target's focus moves that picture
           clearPending(f, "track_to");
-          pts = [{ T: s0, u: sb[0] + sb[2] / 2, v: sb[1] + sb[3] / 2 }];
-          shots = { of: [0], from: [-Infinity], at: [s0 - ts0] };
+          const n = Math.max(1, Math.ceil((s1 - s0) * fps));
+          pts = Array.from({ length: n + 1 }, (_, i) => ({ T: s0 + ((s1 - s0) * i) / n, u: sb[0] + sb[2] / 2, v: sb[1] + sb[3] / 2 }));
+          shots = { of: pts.map(() => 0), from: [-Infinity], at: pts.map((q) => q.T - ts0) };
         } else {
           // the output frame on screen at 'at' shows a shot change before this source time (shotFrame, inverted)
           const rate = tl.settings.fps, shown = in0 + (Math.floor((at - ts0) * rate + 1e-6) + 0.5 - TIE_BIAS) * speed / rate;

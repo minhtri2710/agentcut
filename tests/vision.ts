@@ -316,6 +316,13 @@ check("render follows: end shows the right (blue) side", isColor(px(f1.image, 13
   const z: any = (await applyPrep(S, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: at0, duration: 2, id: "pin" }, { op: "track_to", id: "pin", target: "fz", box: [800, 400, 200, 200], at: at0 + 1 }]))[1];
   const pin = await clipOf(S, "pin");
   check("box on a freeze frame: the follower stays on the box and no tracker runs", nCalls("track") === before && !z.pending && pin.keyframes.x.every((k: any) => near(k[1], 900)) && pin.keyframes.y.every((k: any) => near(k[1], 500)), { z, kfs: pin.keyframes });
+  // a focus animation moves the frozen picture: the follower moves with the point in the box
+  const Z = join(tmp, "freeze-pan");
+  api.create(Z, { preset: "reels" });
+  await apply(Z, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 2, freeze: true, id: "fz" }, { op: "set_keyframes", id: "fz", prop: "focus_x", keyframes: [[0, 0.4], [2, 0.6]] }]);
+  await applyPrep(Z, [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: 0, duration: 2, id: "pin" }, { op: "track_to", id: "pin", target: "fz", box: [440, 860, 200, 200], at: 1 }]);
+  const pan = await clipOf(Z, "pin"), px = [0, 0.5, 1, 1.5, 2].map((t) => A.kfValue(pan.keyframes.x, t)), shift = 0.1 * 1920 * 16 / 9;
+  check("box on a freeze frame with a focus animation: the follower is on the box at 'at' and follows the pan", [540 + shift, 540 + shift / 2, 540, 540 - shift / 2, 540 - shift].every((x, i) => near(px[i], x, 3)), { px, kfs: pan.keyframes });
 }
 
 const ri = (await applyPrep(P, [{ op: "add_clip", track: "main", src: join(m, "still.png"), duration: 1 }, { op: "auto_reframe", id: "img1" }]))[1];
