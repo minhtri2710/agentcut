@@ -615,13 +615,14 @@ export class Project {
     for (const r of clipFileRefs(t.tracks)) if (!isAbsolute(r.get())) r.set(this.abs(r.get()));
     return t;
   }
-  validate(tl?: Timeline): Issue[] {
+  validate(tl?: Timeline, files = true): Issue[] {
     const t = this.absolutize(resolve(clone(tl ?? this.load())));
-    return validate(t, { exists: (p) => existsSync(p), fontCheck });
+    return validate(t, { ...(files && { exists: (p: string) => existsSync(p) }), fontCheck });
   }
-  /** Throws invalid_timeline when the timeline has validation errors: render, preview and prepare all stop here before any media tool runs. */
-  requireValid(tl: Timeline) {
-    const errs = this.validate(tl).filter((i) => i.level === "error");
+  /** Throws invalid_timeline when the timeline has validation errors: render, preview and prepare all stop here before any media tool runs.
+   *  files false: a file that is not there is no error (cache.ts lists what the edit uses while media is away). */
+  requireValid(tl: Timeline, files = true) {
+    const errs = this.validate(tl, files).filter((i) => i.level === "error");
     if (errs.length) throw new EditError(`timeline has ${errs.length} error(s); first: ${errs[0].path}: ${errs[0].message}`, "invalid_timeline", errs[0].hint ?? "run validate for the full list");
   }
   /** A new file in renders/ no other call has: the name is reserved with an exclusive create (0 bytes), so two calls in the same second

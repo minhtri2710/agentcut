@@ -42,6 +42,7 @@ export function Storage() {
       <div className="ihead">{t("stoTitle")}</div>
       <div className="row mut"><span>{t("stoUser")}</span><span className="grow" /><span className="mono" id="sto-user">{mb({ mb: [u.media, u.renders, u.fonts, u.history].reduce((n, x) => n + x.mb, 0) })} MB</span></div>
       <div className="row mut"><span>{t("stoMade")}</span><span className="grow" /><span className="mono" id="sto-gen">{mb(gen)} MB</span></div>
+      {info.missing_media && <div id="sto-missing">{t("stoMissing", (info.missing_media as string[]).join(", "))}</div>}
       {info.warnings && <div id="sto-large">{t("stoLarge", (gen.mb / 1024).toFixed(1))}</div>}
       <CleanUp id="sto" text={t("stoFree", mb(info.reclaimable))} title={t("stoPreviewTitle")} files={info.reclaimable.files} done={load} />
       <div className="row mut"><span>{t("stoShared")}</span><span className="grow" /><span className="mono" id="sto-shared">{mb(proxies)} / {proxies.max_mb} MB</span></div>

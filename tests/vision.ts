@@ -1849,16 +1849,41 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 0 }));
   const zc = join(Z, ".agentcut", "cache");
   check("a matte reported with no frames is refused (vision_failed) and not cached", zr.code === "vision_failed" && (!existsSync(zc) || readdirSync(zc).every((f) => !f.startsWith("matte-"))), { code: zr.code, files: existsSync(zc) ? readdirSync(zc) : null });
 
-  // cache info / prune on a project whose matte clip lost its media: a named error, not a raw ENOENT
-  const gone = join(tmp, "gone.mp4");
-  cpSync(join(m, "rb.mp4"), gone);
-  const M = join(tmp, "gone-src");
-  api.create(M, { preset: "720p" });
-  await apply(M, [{ op: "add_clip", track: "main", src: gone, duration: 2 }, { op: "remove_background", id: "vid1" }]);
-  rmSync(gone);
-  for (const [what, f] of [["cache info", () => api.cache.info(M)], ["cache prune", () => api.cache.prune(M)]] as const) {
-    let e: any; try { await f(); } catch (x) { e = x; }
-    check(`${what} with a matte clip whose media is missing: not_found naming the file, with a hint`, e?.code === "not_found" && e.message.includes(gone) && !!e.hint, { code: e?.code, message: e?.message });
+  // cache info / prune with a source away: what may come from it is kept, the file is named, the rest follows the usual rule
+  for (const kind of ["matte", "stems", "subject", "track"]) {
+    const gone = join(tmp, `gone-${kind}.mp4`);
+    ff("-f", "lavfi", "-i", "testsrc=s=320x180:r=12:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p", gone);
+    const M = join(tmp, `gone-${kind}`);
+    api.create(M, { preset: "reels" });
+    await apply(M, [{ op: "add_clip", track: "main", src: gone, duration: 2, id: "v1" },
+      ...(kind === "matte" ? [{ op: "remove_background", id: "v1" }] : kind === "stems" ? [{ op: "separate_audio", id: "v1", stem: "voice" }] : kind === "subject" ? [{ op: "auto_reframe", id: "v1" }]
+        : [{ op: "add_clip", track: "overlay", type: "shape", shape: "circle", size: [30, 30], fill: "red", at: 0, duration: 2, id: "dot" }, { op: "track_to", id: "dot", target: "v1", box: [400, 800, 200, 200] }])]);
+    rmSync(gone);
+    const c = join(M, ".agentcut", "cache"), own = `${kind}-${"a".repeat(20)}.bin`, other = `${kind === "matte" ? "stems" : "matte"}-${"b".repeat(20)}.bin`;
+    mkdirSync(c, { recursive: true });
+    for (const f of [own, other]) writeFileSync(join(c, f), "x");
+    const run = async (f: () => Promise<any>) => f().catch((e) => ({ error: e.code, message: e.message }));
+    const info = await run(() => api.cache.info(M));
+    check(`${kind}: cache info with the source away names it and counts what may come from it as referenced`, info.missing_media?.[0] === gone && info.cache?.referenced.files === 1 && info.reclaimable.files === 1 && !!info.hint, info.error ? info : [info.missing_media, info.cache?.referenced, info.reclaimable]);
+    const dry = await run(() => api.cache.prune(M, { dryRun: true, maxMb: 0 }));
+    check(`${kind}: a dry run takes only the unrelated file, even when a size asks for all`, JSON.stringify(dry.files) === JSON.stringify([`.agentcut/cache/${other}`]) && dry.missing_media?.[0] === gone && readdirSync(c).length === 2, dry);
+    const real = await run(() => api.cache.prune(M, { maxMb: 0 }));
+    check(`${kind}: prune removes that file and keeps what may come from the missing one`, real.removed?.files === 1 && JSON.stringify(readdirSync(c)) === JSON.stringify([own]) && !!real.hint, [real, readdirSync(c)]);
+    const needs = await run(() => api.prepare(M));
+    check(`${kind}: prepare still refuses, naming the file`, needs.error === "invalid_timeline" && needs.message.includes(gone), needs);
+  }
+
+  // one file away does not unreference what a pending request made from a file that is there
+  {
+    const gone = join(tmp, "gone-other.mp4"), K = join(tmp, "gone-other");
+    cpSync(join(m, "rb.mp4"), gone);
+    api.create(K, { preset: "reels" });
+    await apply(K, [{ op: "add_clip", track: "main", src: join(m, "rb.mp4"), duration: 4, id: "here" }, { op: "add_clip", track: "main", src: gone, duration: 1 }, { op: "auto_reframe", id: "here" }]);
+    await api.analyze.subject(join(m, "rb.mp4"), 6, false, K);
+    rmSync(gone);
+    const c = join(K, ".agentcut", "cache"), before = readdirSync(c).filter((f) => f.startsWith("subject-"));
+    const r: any = await api.cache.prune(K);
+    check("with one file away, prune keeps the analysis a pending request made from another", before.length === 1 && before.every((f) => existsSync(join(c, f))) && r.missing_media?.[0] === gone, [before, r]);
   }
 
   // an analysis a pending request needs, already computed but not yet applied, is referenced: prune keeps it
