@@ -28,7 +28,7 @@ import { own } from "./own.ts";
 import { makeLimiter, run } from "./proc.ts";
 import { Project, requireRevision, UI_AUTHOR } from "./project.ts";
 import { PROXY_LONG_SIDE, stopProxyBuild } from "./proxy.ts";
-import { copyFileWhenFree, ensureDir, IN_USE_CODES, lexists, linkRefusal, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFileWhenFree } from "./safe-write.ts";
+import { copyFile, ensureDir, IN_USE_CODES, lexists, linkRefusal, isTempName, notWritable, osTemp, removeTemp, scratchDir, whileHeld, writeFileWhenFree } from "./safe-write.ts";
 import { safeName } from "./ingest.ts";
 import { fileURLToPath } from "node:url";
 import { DEFINES } from "./ui-defines.ts";
@@ -981,11 +981,11 @@ function json(res: ServerResponse, status: number, body: unknown) {
 /** Copy real directories and regular files from `src` to `dst`, refusing symlinks (never follows links outside the source project). */
 async function copyProjectTree(src: string, dst: string, base: string, skipRoot?: Set<string>) {
   for (const e of readdirSync(src, { withFileTypes: true })) {
-    if (skipRoot?.has(e.name)) continue;
+    if (skipRoot?.has(e.name) || (e.isFile() && isTempName(e.name))) continue; // a write still running (an import copying)
     const from = join(src, e.name), to = join(dst, e.name);
     if (e.isSymbolicLink()) throw new EditError(`cannot duplicate symlink '${e.name}'`, "unsafe_path", "replace symlinks inside the project with regular files or directories before duplicating");
     if (e.isDirectory()) { ensureDir(base, to); await copyProjectTree(from, to, base); }
-    else if (e.isFile()) await copyFileWhenFree(from, to, base);
+    else if (e.isFile()) await copyFile(from, to, base);
   }
 }
 

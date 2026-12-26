@@ -6,7 +6,6 @@
 // (a cancel, an error) removes its folder; one whose process was killed leaves the hidden folder, which the next copy into that folder removes.
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync } from "node:fs";
-import { copyFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve as presolve, sep } from "node:path";
 import { safeName } from "./ingest.ts";
 import { allClips, clipFileRefs, clone, EditError } from "./model.ts";
@@ -17,7 +16,7 @@ import { mattesFor, stemsFor } from "./ops-vision.ts";
 import { makeLimiter } from "./proc.ts";
 import { Project } from "./project.ts";
 import { alive } from "./reaper.ts";
-import { ensureDir, lexists, outside, removeTemp, writeFileWhenFree } from "./safe-write.ts";
+import { ensureDir, lexists, outside, removeTemp, writeFileWhenFree, copyNew } from "./safe-write.ts";
 import { outputFiles } from "./vision.ts";
 
 export type Omitted = { kind: "asset" | "font" | "srt" | "lut" | "cache" | "fonts_dir"; id?: string; clip?: string; name: string; reason: string };
@@ -190,14 +189,17 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
   await staged(out, async (tmp) => {
     const q = Project.create(tmp, { empty: true });
     const lim = makeLimiter(4);
-    await Promise.all(copies.map((c) => lim(async () => {
+    // every copy has ended before a failure removes the folder under them
+    const ended = await Promise.allSettled(copies.map((c) => lim(async () => {
       o.signal?.throwIfAborted();
       const dest = join(q.root, ...c.to.split("/"));
       ensureDir(q.root, dirname(dest));
-      await copyFile(c.from, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE); // a clone where the volume makes one (APFS, Btrfs): no second copy of the bytes
+      await copyNew(c.from, dest, o.signal);
       done += c.bytes; o.progress?.(done, total);
     })));
     o.signal?.throwIfAborted();
+    const failed = ended.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
     const now = p.load().revision; // the files were read for revision tl0.revision: a project saved meanwhile may have replaced them
     if (now !== tl0.revision) p.checkRevision(tl0.revision, now);
     const rewritten = layout.rewritten();
