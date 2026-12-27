@@ -862,8 +862,8 @@ export async function renderRegion(tl: Timeline, t: number, [x, y, w, h]: [numbe
   const r = new Renderer(tl, 1);
   try {
     const full = await r.frame(t, guides, signal);
-    // an odd canvas side draws one px larger (frameSize), so canvas px map to frame px by k
-    const k = r.k, x0 = Math.round(x * k), y0 = Math.round(y * k), sw = Math.round((x + w) * k) - x0, sh = Math.round((y + h) * k) - y0;
+    // an odd canvas side draws one px larger (frameSize), each side on its own, so each axis maps canvas px by its own frame size
+    const kx = r.W / r.W0, ky = r.H / r.H0, x0 = Math.round(x * kx), y0 = Math.round(y * ky), sw = Math.round((x + w) * kx) - x0, sh = Math.round((y + h) * ky) - y0;
     const zoom = Math.max(1, Math.min(MAX_ZOOM, Math.floor(ZOOM_SIDE / Math.max(sw, sh))));
     const out = createCanvas(sw * zoom, sh * zoom), ctx = out.getContext("2d");
     ctx.imageSmoothingEnabled = false;

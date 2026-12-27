@@ -804,6 +804,14 @@ console.log("preview region");
   check("region with scale is refused: a region is drawn from full-scale pixels", both.ok === false && both.error.code === "bad_value", both);
   const other = cli(["scopes", 1, "--region", "0,0,10,10"], { cwd: R, ok: false });
   check("another command refuses --region", other.ok === false && other.error.code === "usage", other);
+  // an odd canvas side draws one px larger while the other side does not: each axis maps by its own size
+  const O = join(tmp, "region-odd");
+  cli(["init", O, "--width", "1079", "--height", "1920"]);
+  cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "main", type: "color", gradient: { colors: ["#ff0000", "#0000ff"], angle: 180 }, duration: 2 }])], { cwd: O });
+  cli(["frame", 1, "-o", join(tmp, "ofull.png"), "--scale", "1"], { cwd: O });
+  const edge = cli(["frame", 1, "-o", join(tmp, "oedge.png"), "--region", "0,1919,100,1"], { cwd: O });
+  const oa = rgba(join(tmp, "ofull.png")), ob = rgba(join(tmp, "oedge.png"));
+  check("the bottom row of an odd-width canvas is the full frame's bottom row", oa.length === 1080 * 1920 * 4 && ob.length === 800 * 8 * 4 && ob.readUInt32LE(0) === oa.readUInt32LE(1919 * 1080 * 4), [edge, oa.length, ob.length, [...ob.subarray(0, 4)]]);
 }
 
 console.log("schema version");
