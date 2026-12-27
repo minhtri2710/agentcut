@@ -1078,15 +1078,20 @@ try {
       for (let i = 0; i < 3; i++) { await wheel(x, deltaY); await scaled(p0 * factor ** (i + 1)); }
       check(`Ctrl + wheel zooms ${way} around the pointer: the time under it stays under it`, Math.abs(await timeAt(x) - t0) * await pps() < 3, { t0, t1: await timeAt(x) });
     }
-    // three wheel events between two frames, each in its own task as real ones are: one redraw, at the product of their steps
+    // three wheel events between two frames, each in its own task as real ones are: one redraw, at the product of their steps. A busy machine can
+    // draw a frame between two of those tasks, so the page's frame callbacks are held until all three events are out
     const p0 = await pps();
     const widths = await js(`new Promise(function (ok) { var n = ${node("wide1")}, seen = [], o = new MutationObserver(function () { seen.push(n.style.width); });
       o.observe(n, { attributes: true, attributeFilter: ["style"] });
       var next = function () { return new Promise(function (go) { var c = new MessageChannel(); c.port1.onmessage = go; c.port2.postMessage(0); }); };
-      requestAnimationFrame(async function () {
+      var raf = window.requestAnimationFrame, held = [];
+      window.requestAnimationFrame = function (f) { return held.push(f); };
+      (async function () {
         for (var i = 0; i < 3; i++) { $("scroll").dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100, clientX: ${b.mid} })); await next(); await next(); }
+        window.requestAnimationFrame = raf;
+        held.forEach(function (f) { requestAnimationFrame(f); });
         requestAnimationFrame(function () { requestAnimationFrame(function () { o.disconnect(); ok(seen); }); });
-      }); })`) as string[];
+      })(); })`) as string[];
     check("  wheel events of one frame make one redraw, with all their steps", widths.length === 1 && Math.abs(await pps() - p0 * 1.15 ** 3) < 0.01, { widths, p0, p1: await pps() });
 
     // the keyboard's zoom: around the playhead when it is in view, else around the middle of the view
