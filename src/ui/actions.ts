@@ -7,7 +7,7 @@ import { t, type Key } from "./i18n.ts";
 import { reverseFloor, shuttle, startRender, startSheet, stopPlay, togglePlay } from "./jobs.ts";
 import { show } from "./messages.ts";
 import { changed, st, total } from "./state.ts";
-import { fitZoom, splitAtPlayhead, splitOff, zoomBy } from "./timeline.tsx";
+import { alignAtPlayhead, alignOff, fitZoom, splitAtPlayhead, splitOff, zoomBy } from "./timeline.tsx";
 import { clock } from "./view.ts";
 import { fullScreen, step } from "./viewer.tsx";
 
@@ -39,6 +39,7 @@ export const ACTIONS: Action[] = [
   { id: "clear", group: "grpMarks", label: "aClearMarks", off: () => (st.range.a === null && st.range.b === null ? "offNoMarks" : null), run: clearMarks },
   { id: "marker", group: "grpMarks", label: "aMarker", keys: "m", off: noProject, run: () => { ops([{ op: "add_marker", t: at() }], "marker"); } },
   { id: "split", group: "grpEdit", label: "toolSplit", keys: "s", off: () => noProject() ?? splitOff(), run: () => splitAtPlayhead() },
+  { id: "align", group: "grpEdit", label: "toolAlign", off: () => noProject() ?? alignOff(), run: () => alignAtPlayhead() },
   { id: "undo", group: "grpEdit", label: "undo", keys: "mod+z", run: () => hist("undo") },
   { id: "redo", group: "grpEdit", label: "redo", keys: "shift+mod+z", run: () => hist("redo") },
   { id: "zin", group: "grpView", label: "zoomIn", keys: "plus", run: () => zoomBy(1.5) },
