@@ -1,6 +1,7 @@
-// Audio ops: enhance_voice (one-shot voice chain on a clip or a whole track); keep_sound (only chosen source ranges of a clip's own sound stay audible).
-import { AUDIO_FX_KEYS, DENOISE_STRENGTH } from "./audiofx.ts";
-import { type Clip, type Dict, EditError, findClip, findTrack, linkedAudio, parseTime } from "./model.ts";
+// Audio ops: enhance_voice (one-shot voice chain on a clip or a whole track); align_sound (a clip's audible hit on a given moment); keep_sound (only chosen source ranges of a clip's own sound stay audible).
+import { atempo, AUDIO_FX_KEYS, DENOISE_STRENGTH, pitchFilters } from "./audiofx.ts";
+import * as AN from "./analyze.ts";
+import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, findTrack, linkedAudio, parseTime, resolve } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
 
 
@@ -30,6 +31,53 @@ export function registerAudioOps(h: OpHelpers) {
       }
       for (const x of targets) Object.assign(x, chain);
       return { clips: targets.map((x) => x.id), set: chain };
+    });
+
+  h.op("align_sound", "Place an audio clip so that its audible hit (a click, an impact, the loudest point of a whoosh, a first word), not its file start, lands on timeline time `to`: the part the clip plays is measured to 1 ms. It moves the clip (move_clip); peak_db is the hit's level before volume and fades. With several hits the first clear one counts (the others are listed in other_hits); range picks a stretch. A hit asked earlier than its lead trims the head, only if that head is silent. A sound with no clear hit (music bed, steady noise, silence) is refused.",
+    { id: "audio clip id or ref", to: "timeline time of the hit: seconds, '00:02.5', 'end-2'", range: "[start, end] source seconds to take the hit from (default: all the clip plays)" }, async (p, tl, a) => {
+      if (a.id === undefined || a.to === undefined) throw new EditError("align_sound needs id and to", "missing_arg", "e.g. {op:'align_sound', id:'aud1', to: 3.2}");
+      const [tr, , c] = findClip(tl, h.resolveRef(tl, String(a.id)));
+      if (c.type !== "audio") throw new EditError(`align_sound needs an audio clip; '${c.id}' is ${c.type}`, "bad_type", c.type === "video" ? `detach_audio id=${c.id} first, then align the audio clip` : "pick an audio clip");
+      if (tr.magnetic) throw new EditError(`'${c.id}' is on magnetic track '${tr.id}', where starts follow the order`, "magnetic", `move_clip id=${c.id} track=<a non-magnetic audio track> first`);
+      const odd = c.reverse ? "reverse" : c.loop ? "loop" : c.keyframes?.speed ? "keyframes.speed" : c.stem ? "stem" : null;
+      if (odd) throw new EditError(`align_sound cannot measure '${c.id}' with ${odd}: the file is not played as it is`, "unsupported", `update_clip id=${c.id} set={${odd === "keyframes.speed" ? "keyframes" : odd}: null} first`);
+      const to = h.parseAt(tl, a.to);
+      if (!(to >= 0)) throw new EditError(`to must be a time of at least 0, got ${JSON.stringify(a.to)}`, "bad_value");
+      resolve(tl);
+      const speed = Number(c.speed ?? 1) || 1, sr = Number(tl.settings.sample_rate ?? 48000), r6 = (x: number) => +x.toFixed(6), path = p.abs(tl.assets[c.asset].path);
+      let range: [number, number] | undefined;
+      if (a.range !== undefined) {
+        if (!Array.isArray(a.range) || a.range.length !== 2) throw new EditError("range must be [start, end] source seconds", "bad_value");
+        range = [parseTime(a.range[0], "range"), parseTime(a.range[1], "range")];
+        if (!(range[0] >= 0 && range[1] > range[0])) throw new EditError("range: end must be after start, both >= 0", "bad_value");
+      }
+      /** the hits of what the clip plays now, at its own speed and pitch: `at` is seconds from its head, `src` the source second */
+      const measure = () => {
+        const cin = parseTime(c.in ?? 0), pitch = Number(c.pitch ?? tr.pitch ?? 0);
+        const res = AN.analysis(p, { kind: "hits", path, from: r6(cin), to: r6(cin + clipDur(c) * speed), filters: [...atempo(speed), ...(pitch ? [`aresample=${sr}`, "apad=pad_dur=0.1", ...pitchFilters(pitch, sr), `atrim=duration=${clipDur(c)}`] : [])] });
+        return { ...res, hits: res.hits.map((x) => ({ ...x, src: cin + x.at * speed })) };
+      };
+      const res = measure();
+      const found = res.hits.filter((x) => !range || (x.src >= range[0] && x.src < range[1]));
+      if (!found.length) throw new EditError(`'${c.id}' has no clear hit${range ? " in that range" : ""}: nothing rises sharply out of the rest and dies away`, "no_hit", "a music bed, a steady sound or silence has no one moment to place; put it with move_clip at=..., or give range around the sound you mean");
+      let hit = found[0], others = found.slice(1), trimmed = 0;
+      // a time stretch that starts elsewhere moves the transient a little: what is left is measured again, and cut once more if the hit still falls late
+      for (let n = 0; n < 4 && hit.at - to > 1e-3; n++) {
+        const head = hit.at - to;
+        if (trimmed + head > res.audible_from + 1e-3) throw new EditError(`the hit is ${r6(hit.at + trimmed)}s into '${c.id}', and the head that would have to be cut holds sound`, "out_of_range", `the earliest the hit can land without losing sound is ${+(hit.at + trimmed - res.audible_from).toFixed(3)}s; or trim_clip id=${c.id} yourself`);
+        await h.call("trim_clip", p, tl, { id: c.id, trim_start: head });
+        trimmed += head;
+        const again = measure().hits;
+        if (!again.length) throw new EditError(`'${c.id}' has no clear hit once its head is cut`, "no_hit", "ask for a later moment, so the head can stay");
+        const near = (x: number) => again.reduce((b, y) => (Math.abs(y.src - x) < Math.abs(b.src - x) ? y : b));
+        [hit, others] = [near(hit.src), others.map((o) => near(o.src))];
+      }
+      const start = Math.max(0, r6(to - hit.at));
+      await h.call("move_clip", p, tl, { id: c.id, at: start });
+      resolve(tl);
+      const at = clipStart(c);
+      if (Math.abs(at - start) > 1e-3 || hit.at > clipDur(c)) throw new EditError(`'${c.id}' cannot be placed there: its start or length follows another clip`, "computed_duration", `remove end_at or match_duration from ${c.id} first`);
+      return { id: c.id, start: r6(at), hit_at: r6(at + hit.at), lead: r6(hit.at), peak_db: hit.peak_db, trimmed: r6(trimmed), other_hits: others.map((x) => r6(at + x.at)) };
     });
 
   h.op("keep_sound", "Keep only these source ranges of a clip's own sound audible (e.g. the moments find_moments found: a bark, a laugh) and lower the rest: " +

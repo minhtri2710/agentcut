@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import { Slider } from "@astryxdesign/core/Slider";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { Copy, Eye, EyeOff, Film, Lock, LockOpen, Magnet, Music, Scissors, Snowflake, Trash2, Type as TypeIcon, Volume2, VolumeX, ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
+import { Copy, Eye, EyeOff, Film, Lock, LockOpen, Magnet, Music, Scissors, Crosshair, Snowflake, Trash2, Type as TypeIcon, Volume2, VolumeX, ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
 import { ico } from "./kit.tsx";
 import { ops } from "./api.ts";
 import { drag, kfDrag } from "./drag.ts";
@@ -81,7 +81,11 @@ function atPlayhead() {
 export const splitOff = (): Key | null => { const p = atPlayhead(); return !p.c ? "offNoClip" : p.inside ? null : "offNotInside"; };
 export function splitAtPlayhead() { const { c, at } = atPlayhead(); ops([{ op: "split_clip", id: c!.id, at }], "split " + c!.id); }
 
-/** CapCut's edit tools over the timeline, on the selected clip at the playhead: split, delete, duplicate, freeze */
+/** why the selected clip's hit cannot be put on the playhead, or null (the server measures the sound and refuses one without a hit) */
+export const alignOff = (): Key | null => { const { c } = atPlayhead(); return !c ? "offNoClip" : c.type === "audio" ? null : "offNotAudio"; };
+export function alignAtPlayhead() { const { c, at } = atPlayhead(); ops([{ op: "align_sound", id: c!.id, to: at }], "align " + c!.id); }
+
+/** CapCut's edit tools over the timeline, on the selected clip at the playhead: split, delete, duplicate, freeze, align a sound's hit */
 function Tools() {
   useChannel("t"); // split and freeze act at the playhead
   const { c, at, inside, on } = atPlayhead();
@@ -93,6 +97,7 @@ function Tools() {
       {tool("tdel", t("deleteClip"), Trash2, !!c, () => ops([{ op: "remove_clip", id: c!.id }], "remove " + c!.id))}
       {tool("tdup", t("toolDuplicate"), Copy, !!c, () => ops([{ op: "duplicate_clip", id: c!.id }], "duplicate " + c!.id))}
       {tool("tfreeze", t("toolFreeze"), Snowflake, on && c!.type === "video", () => ops([{ op: "freeze_frame", id: c!.id, at }], "freeze " + c!.id))}
+      {tool("talign", t("toolAlign"), Crosshair, c?.type === "audio", alignAtPlayhead)}
     </span>
   );
 }

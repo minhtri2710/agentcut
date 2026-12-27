@@ -3,6 +3,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, re
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { splitSentences } from "./captions.ts";
+import { ENV, HIT_OVER_FLOOR_DB, RISE_WINDOWS, transients } from "./sound.ts";
 import { readWords } from "./catalog.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
@@ -13,6 +14,47 @@ import { commitWhenFree, createFile, osTemp, removeTemp, tmpSibling } from "./sa
 import type { Project } from "./project.ts";
 import { has, run } from "./proc.ts";
 import { httpSpeech, pickProvider, piperSpeech, providerInfo } from "./tts.ts";
+
+/** A hit this far (dB) under the loudest one is not a clear one: a tick of handling before the sound itself. */
+const CLEAR_DB = 12;
+/** a peak over -50 dBFS is audible */
+const AUDIBLE_PEAK = 10 ** (-50 / 20);
+
+/** The audible hits of source seconds [from, to) of a file's sound as `filters` play it (the clip's speed and pitch: a time stretch moves a transient by some ms), for align_sound; times are seconds of that output. A hit is a transient as sound.ts defines one that also stands clear of the
+ *  stretch's floor and dies away again (music beds, steady tones and noise have none); its moment, to 1 ms, is where the peak first comes within 6 dB of the
+ *  transient's own. audible_from: the first moment with anything audible. */
+export async function hits(path: string, from: number, to: number, filters: string[], signal?: AbortSignal) {
+  (await needFfmpeg());
+  const sr = 48000, ms = sr / 1000, win = sr * ENV;
+  // first_pts=0: as the mix reads it (audio.ts), a sound that starts late in its file keeps that lead as silence
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-af", ["aresample=first_pts=0", `atrim=start=${from}:end=${to}`, "asetpts=PTS-STARTPTS", ...filters, `aresample=${sr}`].join(","), "-ac", "2", "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
+  if (r.status !== 0) throw new EditError(`cannot decode audio from ${path}: ${r.stderr.slice(0, 300)}`, "decode_failed");
+  const x = new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length >> 2), frames = x.length >> 1;
+  const peak = new Float32Array(Math.ceil(frames / ms)), env: number[] = [];
+  for (let k = 0; k < Math.ceil(frames / win); k++) {
+    let sum = 0, n = 0;
+    for (let f = k * win; f < Math.min(frames, (k + 1) * win); f++, n++) {
+      const a = x[2 * f], b = x[2 * f + 1], p = Math.max(Math.abs(a), Math.abs(b)), q = Math.floor(f / ms);
+      sum += (a * a + b * b) / 2;
+      if (p > peak[q]) peak[q] = p;
+    }
+    env.push(10 * Math.log10(sum / n + 1e-12));
+  }
+  const floor = [...env].sort((a, b) => a - b)[Math.floor(0.2 * env.length)] ?? -120;
+  // the clip starts from silence: a hit at its very start rises from that
+  const pad = RISE_WINDOWS, found: { at: number; peak_db: number }[] = [];
+  for (const t of transients([...Array<number>(pad).fill(-120), ...env], floor)) {
+    if (!t.fell || t.top - floor < HIT_OVER_FLOOR_DB) continue;
+    const lo = Math.max(0, Math.floor(((t.i - pad - 1) * win) / ms)), hi = Math.min(peak.length, Math.ceil(((t.j + 1 - pad) * win) / ms));
+    let top = 0;
+    for (let k = lo; k < hi; k++) if (peak[k] > top) top = peak[k];
+    let k = lo;
+    while (peak[k] < top / 2) k++;
+    found.push({ at: k / 1000, peak_db: +(20 * Math.log10(top)).toFixed(1) });
+  }
+  const loudest = Math.max(...found.map((h) => h.peak_db)), first = peak.findIndex((p) => p > AUDIBLE_PEAK);
+  return { hits: found.filter((h) => h.peak_db >= loudest - CLEAR_DB), audible_from: first < 0 ? Infinity : first / 1000 };
+}
 
 async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {
   (await needFfmpeg());
@@ -661,8 +703,9 @@ type Request =
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
   | { kind: "beats"; path: string }
-  | { kind: "filler_runs"; path: string };
-type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>>; filler_runs: Awaited<ReturnType<typeof silence>> };
+  | { kind: "filler_runs"; path: string }
+  | { kind: "hits"; path: string; from: number; to: number; filters: string[] };
+type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>>; filler_runs: Awaited<ReturnType<typeof silence>>; hits: Awaited<ReturnType<typeof hits>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
  *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
@@ -712,6 +755,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : r.kind === "filler_runs" ? await fillerRuns(r.path, signal)
+      : r.kind === "hits" ? await hits(r.path, r.from, r.to, r.filters, signal)
       : await cachedBeats(r.path, signal);
     p.analyses.set(key, { value, tmp });
     if (r.kind === "tts" && p.deferSpeech) p.speechEstimated = true;
