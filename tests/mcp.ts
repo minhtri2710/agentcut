@@ -52,6 +52,12 @@ const bad = await call("apply_ops", { revision: ap.json.revision, ops: [{ op: "a
 check("bad batch rejected + hint", !bad.json.ok && bad.json.error.code === "validation_failed", bad.json);
 const fr = await call("preview_frame", { t: 1 });
 check("preview_frame returns image (jpeg)", fr.images.length === 1 && fr.images[0].data.length > 1000 && fr.images[0].mimeType === "image/jpeg");
+const zoomed = await call("preview_frame", { t: 1, region: [0, "50%", 320, "25%"] });
+check("preview_frame region returns that part as an image with its canvas px, size and zoom",
+  zoomed.images.length === 1 && zoomed.images[0].mimeType === "image/jpeg" && JSON.stringify(zoomed.json.region) === "[0,540,320,270]" && zoomed.json.zoom === 3 && zoomed.json.width === 960 && zoomed.json.height === 810, zoomed.json);
+const outside = await call("preview_frame", { t: 1, region: [1900, 0, 100, 100] }), scaled = await call("preview_frame", { t: 1, region: [0, 0, 100, 100], scale: 1 });
+check("preview_frame refuses a region outside the canvas, and a region with a scale",
+  outside.json.error?.code === "bad_value" && !!outside.json.error.hint && scaled.json.error?.code === "bad_value", [outside.json, scaled.json]);
 const lay = await call("suggest_layout", { protect: [{ region: [0, 0, 1, 1] }] }), layBad = await call("suggest_layout", { protect: [{ region: [0, 0, 2, 1] }] });
 check("suggest_layout returns each text's status and reason, and ops without writing (revision unchanged); a region outside the frame is refused",
   lay.json.ok && lay.json.clips.length === 1 && lay.json.clips[0].status === "no_fit" && /protected/.test(lay.json.clips[0].reason) && Array.isArray(lay.json.ops) && lay.json.revision === ap.json.revision

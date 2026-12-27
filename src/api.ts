@@ -400,12 +400,39 @@ export async function frameNote(project: string | undefined, revision: number, t
 /** load what a render needs before the first one is asked for (the UI's quick Play) */
 export async function warmPlay() { await import("./encode.ts"); }
 
-export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; guides?: boolean; signal?: AbortSignal } = {}) {
+/** A preview region [x, y, w, h], each canvas px or "N%" of the canvas side, as whole canvas px; refused, never clamped. */
+function regionPx(v: unknown, st: M.Timeline["settings"]): [number, number, number, number] {
+  const bad = (why: string) => new M.EditError(`region ${why}, got ${JSON.stringify(v)}`, "bad_value", `[x, y, width, height] inside the ${st.width}x${st.height} canvas, in px or percent, e.g. [0, 0, "50%", "25%"]`);
+  if (!Array.isArray(v) || v.length !== 4 || !v.every((n) => (typeof n === "number" ? Number.isFinite(n) : typeof n === "string" && /^\s*-?(\d+\.?\d*|\.\d+)\s*(px|%)?\s*$/.test(n)))) throw bad("must be four lengths [x, y, width, height]");
+  const [x, y, w, h] = v.map((n, i) => M.parseLen(n, i % 2 ? st.height : st.width));
+  if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > st.width + 1e-6 || y + h > st.height + 1e-6) throw bad("must have a size and lie inside the canvas");
+  const x0 = Math.round(x), y0 = Math.round(y), pw = Math.round(x + w) - x0, ph = Math.round(y + h) - y0;
+  if (pw < 1 || ph < 1) throw bad("must hold at least one pixel");
+  return [x0, y0, pw, ph];
+}
+
+export async function frame(project: string | undefined, t: number | string, o: { out?: string; scale?: number; region?: unknown; guides?: boolean; signal?: AbortSignal } = {}) {
   const tt = M.parseTime(t);
+  if (o.region !== undefined) return frameRegion(project, tt, o);
   const out = outPath(openProject(project), o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
   const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out), signal: o.signal });
   await writeOut(openProject(project), out, png, o.signal);
   return { image: out, t: tt, bytes: png.length };
+}
+
+/** frame() of one part of the canvas, drawn from full-scale pixels (render.ts renderRegion). */
+async function frameRegion(project: string | undefined, tt: number, o: { out?: string; scale?: number; region?: unknown; guides?: boolean; signal?: AbortSignal }) {
+  o.signal?.throwIfAborted();
+  const p = openProject(project), tl = p.load();
+  if (o.scale !== undefined) throw new M.EditError("region and scale cannot be combined", "bad_value", "a region is drawn from full-scale pixels and enlarged by itself (zoom in the result): leave scale out");
+  const region = regionPx(o.region, tl.settings);
+  p.requireValid(tl);
+  const at = M.frameTime(tl, tt, "t");
+  const out = outPath(p, o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s-r${region.join("-")}.jpg`);
+  const { renderRegion } = await renderMod();
+  const { data, width, height, zoom } = await renderRegion(await ready(p, tl, o.signal), at, region, stillFmt(out), !!o.guides, o.signal);
+  await writeOut(p, out, data, o.signal);
+  return { image: out, t: tt, bytes: data.length, region, width, height, zoom };
 }
 
 /** Where a top-level clip is placed at clip-local time tl, in project px: the x/y a first position keyframe takes, so adding it moves nothing
