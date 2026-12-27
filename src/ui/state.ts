@@ -68,11 +68,11 @@ export const onChange = (f: () => void) => { redraw = f; };
 export const changed = () => redraw();
 
 // What changes many times a second is drawn by the components that show it, not by the page: the playhead (st.t: a drag, a playing video) and
-// the progress of a job (st.play, st.prep, st.out while it runs), a waveform that arrived, the timeline's drawn range, a divider's drag (layout.ts),
+// the progress of a job (st.play, st.prep, st.out while it runs), a waveform that arrived, the timeline's zoom and drawn range, a divider's drag (layout.ts),
 // the workspace status (status.ts) and the import queue (uploads.ts). A change of either calls its channel; a component reads it through useChannel.
-type Channel = "t" | "jobs" | "waves" | "pan" | "layout" | "status" | "queue" | "frame";
-const subs: Record<Channel, Set<() => void>> = { t: new Set(), jobs: new Set(), waves: new Set(), pan: new Set(), layout: new Set(), status: new Set(), queue: new Set(), frame: new Set() };
-const ver: Record<Channel, number> = { t: 0, jobs: 0, waves: 0, pan: 0, layout: 0, status: 0, queue: 0, frame: 0 };
+type Channel = "t" | "jobs" | "waves" | "zoom" | "pan" | "layout" | "status" | "queue" | "frame";
+const subs: Record<Channel, Set<() => void>> = { t: new Set(), jobs: new Set(), waves: new Set(), zoom: new Set(), pan: new Set(), layout: new Set(), status: new Set(), queue: new Set(), frame: new Set() };
+const ver: Record<Channel, number> = { t: 0, jobs: 0, waves: 0, zoom: 0, pan: 0, layout: 0, status: 0, queue: 0, frame: 0 };
 const ping = (ch: Channel) => { ver[ch]++; subs[ch].forEach((f) => f()); };
 /** st.t changed, and nothing else */
 export const moved = () => ping("t");
@@ -80,6 +80,8 @@ export const moved = () => ping("t");
 export const progressed = () => ping("jobs");
 /** an audio asset's waveform peaks arrived */
 export const wavesLoaded = () => ping("waves");
+/** st.pps changed: the timeline's scale */
+export const zoomed = () => ping("zoom");
 /** the timeline scrolled into another drawn range */
 export const panned = () => ping("pan");
 /** the workspace's arrangement changed (a divider moves) */
