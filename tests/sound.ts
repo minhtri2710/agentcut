@@ -178,6 +178,20 @@ console.log("align_sound: the hit, not the file start, lands on the moment (meas
   const sped = await rendered();
   check("  the same at speed 2: the head is cut and the stretched hit is still at 0.05 s in the mix", one("s2").start === 0 && s2.trimmed > 0.1 && Math.abs(sped[0] - 0.05) < 0.005, { s2, sped });
   await applyLatest(H, [{ op: "remove_clip", id: "s2" }, { op: "update_clip", id: "n", set: { muted: false } }]);
+  // at half speed the estimate `lead - cut` is 10 ms off what is then played: the trimmed clip's own measure decides
+  await applyLatest(H, [{ op: "update_clip", id: "n", set: { muted: true } }, { op: "add_clip", track: "voice", src: b400, at: 2, speed: 0.5, id: "s5" }]);
+  const s5 = (await applyLatest(H, [{ op: "align_sound", id: "s5", to: 0.2 }])).results[0] as any;
+  const slowed = await rendered();
+  check("  at speed 0.5 the cut clip is measured again: the hit is at 0.2 s in the mix", Math.abs(slowed[0] - 0.2) < 0.005 && Math.abs(s5.hit_at - 0.2) < 0.001, { s5, slowed });
+  await applyLatest(H, [{ op: "remove_clip", id: "s5" }]);
+  // a 44.1 kHz file, pitched: measured in the order the mix filters it
+  const low = join(hm, "lead400-44k.wav");
+  ff("-f", "lavfi", "-i", `aevalsrc='${burst(0.4)}':d=1.5:s=44100`, "-c:a", "pcm_s16le", low);
+  await applyLatest(H, [{ op: "add_clip", track: "voice", src: low, at: 2, pitch: 5, id: "p5" }]);
+  await applyLatest(H, [{ op: "align_sound", id: "p5", to: 3 }]);
+  const pitched = await rendered();
+  check("  a pitched 44.1 kHz file: the hit is at 3 s in the mix", Math.abs(pitched[0] - 3) < 0.005, pitched);
+  await applyLatest(H, [{ op: "remove_clip", id: "p5" }, { op: "update_clip", id: "n", set: { muted: false } }]);
   await applyLatest(H, [{ op: "split_clip", id: "n", at: 0.5 }]);
   check("  a later split keeps the source in step", Math.abs(clips().filter((c: any) => c.asset === trimmed.asset).at(-1).in - 0.8) < 0.004, clips());
   await applyLatest(H, [{ op: "add_clip", track: "voice", src: two, at: 2, id: "t" }]);

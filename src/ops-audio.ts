@@ -44,7 +44,7 @@ export function registerAudioOps(h: OpHelpers) {
       const to = h.parseAt(tl, a.to);
       if (!(to >= 0)) throw new EditError(`to must be a time of at least 0, got ${JSON.stringify(a.to)}`, "bad_value");
       resolve(tl);
-      const speed = Number(c.speed ?? 1) || 1, r6 = (x: number) => +x.toFixed(6), path = p.abs(tl.assets[c.asset].path);
+      const speed = Number(c.speed ?? 1) || 1, sr = Number(tl.settings.sample_rate ?? 48000), r6 = (x: number) => +x.toFixed(6), path = p.abs(tl.assets[c.asset].path);
       let range: [number, number] | undefined;
       if (a.range !== undefined) {
         if (!Array.isArray(a.range) || a.range.length !== 2) throw new EditError("range must be [start, end] source seconds", "bad_value");
@@ -54,20 +54,22 @@ export function registerAudioOps(h: OpHelpers) {
       /** the hits of what the clip plays now, at its own speed and pitch: `at` is seconds from its head, `src` the source second */
       const measure = () => {
         const cin = parseTime(c.in ?? 0), pitch = Number(c.pitch ?? tr.pitch ?? 0);
-        const res = AN.analysis(p, { kind: "hits", path, from: r6(cin), to: r6(cin + clipDur(c) * speed), filters: [...atempo(speed), ...(pitch ? pitchFilters(pitch, 48000) : [])] });
+        const res = AN.analysis(p, { kind: "hits", path, from: r6(cin), to: r6(cin + clipDur(c) * speed), filters: [...atempo(speed), ...(pitch ? [`aresample=${sr}`, "apad=pad_dur=0.1", ...pitchFilters(pitch, sr), `atrim=duration=${clipDur(c)}`] : [])] });
         return { ...res, hits: res.hits.map((x) => ({ ...x, src: cin + x.at * speed })) };
       };
       const res = measure();
       const found = res.hits.filter((x) => !range || (x.src >= range[0] && x.src < range[1]));
       if (!found.length) throw new EditError(`'${c.id}' has no clear hit${range ? " in that range" : ""}: nothing rises sharply out of the rest and dies away`, "no_hit", "a music bed, a steady sound or silence has no one moment to place; put it with move_clip at=..., or give range around the sound you mean");
       let hit = found[0], others = found.slice(1), trimmed = 0;
-      if (to - hit.at < -1e-6) {
+      // a time stretch that starts elsewhere moves the transient a little: what is left is measured again, and cut once more if the hit still falls late
+      for (let n = 0; n < 4 && hit.at - to > 1e-3; n++) {
         const head = hit.at - to;
-        if (head > res.audible_from + 1e-3) throw new EditError(`the hit is ${r6(hit.at)}s into '${c.id}', and the head that would have to be cut holds sound`, "out_of_range", `the earliest the hit can land without losing sound is ${+(hit.at - res.audible_from).toFixed(3)}s; or trim_clip id=${c.id} yourself`);
+        if (trimmed + head > res.audible_from + 1e-3) throw new EditError(`the hit is ${r6(hit.at + trimmed)}s into '${c.id}', and the head that would have to be cut holds sound`, "out_of_range", `the earliest the hit can land without losing sound is ${+(hit.at + trimmed - res.audible_from).toFixed(3)}s; or trim_clip id=${c.id} yourself`);
         await h.call("trim_clip", p, tl, { id: c.id, trim_start: head });
-        trimmed = head;
-        // a time stretch that starts elsewhere moves the transient a little: the trimmed clip is measured again
-        const again = measure().hits, near = (x: number) => again.reduce((b, y) => (Math.abs(y.src - x) < Math.abs(b.src - x) ? y : b), { ...hit, at: hit.at - head });
+        trimmed += head;
+        const again = measure().hits;
+        if (!again.length) throw new EditError(`'${c.id}' has no clear hit once its head is cut`, "no_hit", "ask for a later moment, so the head can stay");
+        const near = (x: number) => again.reduce((b, y) => (Math.abs(y.src - x) < Math.abs(b.src - x) ? y : b));
         [hit, others] = [near(hit.src), others.map((o) => near(o.src))];
       }
       const start = Math.max(0, r6(to - hit.at));
