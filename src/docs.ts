@@ -145,6 +145,8 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topic>\` (CLI):
 \`pro-edit\` (J/L-cuts, slip/roll/slide, compounds) · \`audio\` (EQ/compressor/denoise/stems/TTS/beats) · \`captions\` (transcribe/SRT/VTT) · \`color\` (looks/HDR/BT.709/scopes) · \`vision\` (auto_reframe/remove_background/track_to/prepare/cache) · \`shorts\` (one long video -> many short projects) · \`ui\` (human co-editing/revision/author/handoff) · \`vocabulary\` (all preset/effect/mask names) · \`all\`.
 
+Need a few ops or one clip type? Don't read the whole reference: \`ops_reference names=[...]\` or \`search="cut silence"\`, \`timeline_schema type="video"\` (CLI: \`agentcut ops NAME...\` / \`--search "..."\`, \`agentcut schema video\`).
+
 ## Mental model
 - Canvas: settings.width x height @ fps. Presets: ${presetsDoc()}.
 - Tracks are layers: tracks[0] is BOTTOM; later tracks draw ON TOP. Audio tracks are not drawn. A track with locked: true refuses clip changes (code locked); leave it alone unless asked (\`update_track set={locked:false}\`).

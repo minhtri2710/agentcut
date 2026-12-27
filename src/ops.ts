@@ -1225,4 +1225,49 @@ export function applyPendingOps(p: Project, tl: Timeline, ops: Dict[]): [Timelin
   return step.value;
 }
 
-export const opsDoc = () => Object.fromEntries(Object.entries(OPS).map(([k, v]) => [k, { doc: v.doc, args: v.args }]));
+/** the ops a lookup returns in full at most; a search names the rest */
+const FOUND_MAX = 5;
+const FILLER = new Set(["a", "an", "and", "by", "do", "for", "from", "how", "i", "in", "into", "is", "it", "my", "of", "on", "or", "the", "to", "with"]);
+/** everyday words for an op that neither its name, its arguments nor its description say: searched, never printed */
+const ALSO_SAID: Record<string, string> = { add_captions: "subtitles", add_clip: "picture in picture pip", add_transition: "fade dissolve", expand_compound: "ungroup", separate_audio: "isolate vocals" };
+/** a text's words, lower case, each cut to a rough stem, so "removal", "removes" and "remove" are one word, as are "trimming" and "trim" */
+const stems = (text: string) => (text.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((w) => {
+  const s = w.length > 3 ? w.replace(/(?<!s)s$/, "") : w, cut = s.length > 4 ? s.replace(/(ing|ed|al)$/, "") : s;
+  return (cut === s ? s : cut.replace(/([bgmnprt])\1$/, "$1")).replace(/(?<=..[^e])e$/, "");
+});
+/** every op that has a word of `search`, best first: a word counts more in the op's name than in its argument names (or ALSO_SAID), and more there
+ *  than in its description and the arguments' own; a word few ops have counts more than one most have; an op with more of the words comes first */
+function findOps(search: string): string[] {
+  const want = [...new Set(stems(search).filter((w) => !FILLER.has(w)))];
+  if (!want.length) throw new EditError("the search has no words to look for", "bad_arg", "say what the edit should do, e.g. search='cut silence', or leave the lookup out for every op");
+  const ops = Object.entries(OPS).map(([name, v]) => ({ name, at: [new Set(stems(name)), new Set(stems(Object.keys(v.args).join(" ") + " " + (ALSO_SAID[name] ?? ""))), new Set(stems(v.doc + " " + Object.values(v.args).join(" ")))] }));
+  const rarity = new Map(want.map((w) => [w, Math.log(1 + ops.length / Math.max(1, ops.filter((o) => o.at.some((s) => s.has(w))).length))]));
+  return ops.map((o) => {
+    let score = 0, hit = 0;
+    for (const w of want) {
+      const weight = o.at[0].has(w) ? 4 : o.at[1].has(w) ? 2 : o.at[2].has(w) ? 1 : 0;
+      if (weight) { score += weight * rarity.get(w)!; hit++; }
+    }
+    return { name: o.name, score: score * (hit / want.length) };
+  }).filter((o) => o.score > 0).sort((a, b) => b.score - a.score).map((o) => o.name); // equal scores keep the order of OPS
+}
+/** The ops and their arguments: all of them, exactly the ones `names` lists, or the best matches of the words in `search` (`also_matched` names
+ *  the matches past FOUND_MAX). A lookup never answers with nothing. */
+export function opsDoc(o: { names?: string[]; search?: string } = {}): Record<string, unknown> {
+  const entries = (names: string[]) => Object.fromEntries(names.map((n) => [n, { doc: OPS[n].doc, args: OPS[n].args }]));
+  if (o.names && o.search !== undefined) throw new EditError("a lookup takes names or search, not both", "bad_arg", "pass the exact op names you know, or words to find the rest");
+  if (o.names) {
+    if (!o.names.length || o.names.includes("")) throw new EditError("the lookup names no op", "bad_arg", "pass exact op names, or leave the lookup out for every op");
+    const unknown = [...new Set(o.names.filter((n) => !own(OPS, n)))];
+    if (unknown.length) {
+      const near = unknown.map((n) => [n, suggest(n, Object.keys(OPS))]).filter(([, s]) => s).map(([n, s]) => `'${n}': did you mean '${s}'?`);
+      throw new EditError(`unknown op ${unknown.map((n) => `'${n}'`).join(", ")}`, "unknown_op", `${near.length ? near.join(" ") + " " : ""}find an op by words with search, e.g. search='cut silence'; ops: ${Object.keys(OPS).join(", ")}`);
+    }
+    return entries(o.names);
+  }
+  if (o.search === undefined) return entries(Object.keys(OPS));
+  const found = findOps(o.search);
+  if (!found.length) throw new EditError(`no op matches '${o.search}'`, "not_found", "the ops are described in English: use other words, or leave the lookup out for every op");
+  const rest = found.slice(FOUND_MAX);
+  return { ...entries(found.slice(0, FOUND_MAX)), ...(rest.length ? { also_matched: rest } : {}) };
+}

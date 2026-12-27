@@ -791,8 +791,8 @@ export function capabilities() {
     ops: Object.keys(OPS),
   };
 }
-export const schema = () => M.schemaDoc();
-export const opsDoc = () => opsDocs();
+export const schema = (type?: string) => M.schemaDoc(type);
+export const opsDoc = (lookup?: { names?: string[]; search?: string }) => opsDocs(lookup);
 /** start/end: the stretch of the media to transcribe (seconds or mm:ss), like a render range: start defaults to 0, end to the media's end. */
 async function transcribe(p: string, language?: string, model?: string, start?: number | string, end?: number | string, signal?: AbortSignal) {
   const range = start === undefined && end === undefined ? undefined : [start === undefined ? 0 : M.parseTime(start, "start"), end === undefined ? undefined : M.parseTime(end, "end")] as [number, number | undefined];
