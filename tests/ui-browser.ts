@@ -1154,10 +1154,12 @@ try {
       await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: reduced ? "reduce" : "no-preference" }] });
       await js(`$("scroll").scrollLeft = 0`);
       await seekTo(edgeT - 0.5);
+      // the turn's frames are clocked 20 ms apart, so how many positions it passes does not depend on how fast the machine draws
+      await js(`(function () { var raf = window.requestAnimationFrame, at = new WeakMap(); window.__raf = raf; window.requestAnimationFrame = function (f) { if (!at.has(f)) at.set(f, performance.now()); return raf.call(window, function () { var n = at.get(f) + 20; at.set(f, n); f(n); }); }; })(); 1`);
       await js(`document.activeElement.blur(); window.__sl = []; $("scroll").addEventListener("scroll", window.__slf = function () { window.__sl.push($("scroll").scrollLeft); })`);
       await SPACE();
       const turned = await untilPage("view turned", `$("video").style.display !== "none" && $("scroll").scrollLeft > 800 && ${headInView} && ${headAt} < 500`, 120_000);
-      const steps = await js(`$("scroll").removeEventListener("scroll", window.__slf), window.__sl`) as number[];
+      const steps = await js(`window.requestAnimationFrame = window.__raf, $("scroll").removeEventListener("scroll", window.__slf), window.__sl`) as number[];
       return { turned, steps: [...new Set(steps)] };
     };
     const smooth = await followPlay(false);
