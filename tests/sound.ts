@@ -107,6 +107,111 @@ check("ranges outside the clip are not_in_clip; a text clip bad_type", (await ap
 await api.undo(P, 2, api.openProject(P).load().revision);
 check("undo takes both back", a1().keyframes === undefined);
 
+console.log("align_sound: the hit, not the file start, lands on the moment (measured on the rendered mix)");
+{
+  const H = join(tmp, "hit"), hm = join(H, "media");
+  api.create(H, { width: 320, height: 240, fps: 60 });
+  // a hit: a decaying 1 kHz burst that starts `lead` s into its file, over silence
+  const burst = (lead: number, at = "", amp = 0.8) => `if(gte(t,${lead}),${amp}*sin(2*PI*1000*(t-${lead}))*exp(-30*(t-${lead})),0)${at}`;
+  const make = (name: string, expr: string, d = 1.5) => { const f = join(hm, name); ff("-f", "lavfi", "-i", `aevalsrc='${expr}':d=${d}:s=48000`, "-c:a", "pcm_s16le", f); return f; };
+  mkdirSync(hm, { recursive: true });
+  const b0 = make("lead0.wav", burst(0)), b37 = make("lead37.wav", burst(0.037)), b400 = make("lead400.wav", burst(0.4));
+  // two hits: a tick at 0.1 s (26 dB under the second: not a clear one) and clear hits at 0.6 and 1.6 s
+  const two = make("two.wav", `${burst(0.1, "", 0.04)}+${burst(0.6)}+${burst(1.6)}`, 2.5);
+  // a whoosh: noise swelling over 0.6 s to its loudest at 0.6 s, then gone
+  const whoosh = make("whoosh.wav", "(random(0)-0.5)*if(lt(t,0.6),exp(9*(t-0.6)),exp(-40*(t-0.6)))");
+  const flat: [string, string][] = [["a steady tone", make("tone.wav", "0.3*sin(2*PI*440*t)", 3)], ["a steady tone after silence", make("late-tone.wav", "if(gte(t,0.3),0.3*sin(2*PI*440*t),0)", 1.2)],
+    ["steady noise", make("noise.wav", "0.2*(random(1)-0.5)", 3)], ["silence", make("silent.wav", "0", 2)], ["a music bed", make("bed.wav", "0.2*sin(2*PI*220*t)*(0.7+0.3*sin(2*PI*0.5*t))", 4)]];
+  const clips = () => api.openProject(H).load().tracks.flatMap((t: any) => t.clips), one = (id: string) => clips().find((c: any) => c.id === id);
+  /** the onsets of the rendered mix: each first ms at half the peak or more after 100 ms under it */
+  const rendered = async () => {
+    const out = join(tmp, "hit-mix.wav");
+    await api.render(H, { out });
+    const r = spawnSync("ffmpeg", ["-v", "error", "-i", out, "-af", "pan=mono|c0=c0", "-f", "f32le", "-ar", "48000", "-"], { maxBuffer: 1 << 28 });
+    const x = new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length / 4);
+    let peak = 0;
+    for (const v of x) peak = Math.max(peak, Math.abs(v));
+    const at: number[] = [];
+    let last = -1e9;
+    for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) >= peak / 2) { if (i - last > 4800) at.push(i / 48000); last = i; }
+    return at;
+  };
+  await applyLatest(H, [{ op: "update_track", id: "music", set: { duck: 0 } }, { op: "add_clip", track: "main", type: "color", color: "black", duration: 8 }]);
+  const revision = () => api.openProject(H).load().revision;
+  for (const [label, src, clip, want] of [["no lead", b0, {}, 0], ["a 37 ms lead", b37, {}, 0.037], ["a 400 ms lead", b400, {}, 0.4],
+    ["a trimmed clip (in 0.3: the tick and the file start are cut off)", two, { in: 0.3 }, 0.3], ["a clip at speed 2 (the time stretch itself moves the hit, so the lead is near 0.4 / 2, not exactly it)", b400, { speed: 2 }, 0.2]] as const) {
+    await applyLatest(H, [{ op: "add_clip", track: "music", src, at: 1, id: "h1", ...clip }]);
+    const res = (await applyLatest(H, [{ op: "align_sound", id: "h1", to: 3 }])).results[0] as any;
+    const got = await rendered();
+    check(`${label}: the hit is in the mix at 3 s (${got[0]?.toFixed(4)}), lead ${res.lead}, start ${res.start}`,
+      Math.abs(got[0] - 3) < 0.005 && Math.abs(res.lead - want) < ("speed" in clip ? 0.02 : 0.004) && Math.abs(res.start - (3 - res.lead)) < 0.001 && res.hit_at === 3 && res.peak_db < 0 && res.peak_db > -7 && Math.abs(one("h1").start - res.start) < 1e-6, { res, got });
+    await api.undo(H, 1, revision());
+    check(`  one undo step puts it back at 1 s`, one("h1").start === 1);
+    await api.undo(H, 1, revision());
+  }
+  await applyLatest(H, [{ op: "add_clip", track: "music", src: two, at: 0, id: "h2" }]);
+  let res = (await applyLatest(H, [{ op: "align_sound", id: "h2", to: "00:03" }])).results[0] as any;
+  check("with several hits the first clear one counts (the faint tick does not); the others are listed where they now are", Math.abs(res.lead - 0.6) < 0.004 && res.other_hits.length === 1 && Math.abs(res.other_hits[0] - 4) < 0.004, res);
+  res = (await applyLatest(H, [{ op: "align_sound", id: "h2", to: 3, range: [1.2, 2.2] }])).results[0] as any;
+  check("range (source seconds) picks the hit", Math.abs(res.lead - 1.6) < 0.004 && Math.abs(res.start - 1.4) < 0.004, res);
+  res = (await applyLatest(H, [{ op: "align_sound", id: "h2", to: "end-2" }])).results[0] as any;
+  check("to accepts end-2", Math.abs(res.hit_at - 6) < 1e-6, res);
+  await applyLatest(H, [{ op: "remove_clip", id: "h2" }, { op: "add_clip", track: "music", src: whoosh, at: 0, id: "w" }]);
+  res = (await applyLatest(H, [{ op: "align_sound", id: "w", to: 2 }])).results[0] as any;
+  check("a whoosh's hit is where it nears its loudest, not where it starts to swell", res.lead > 0.5 && res.lead <= 0.61, res);
+  await applyLatest(H, [{ op: "remove_clip", id: "w" }]);
+  const code = async (op: Record<string, unknown>) => api.apply(H, [op], { dryRun: true }).then(() => "ok", (e: any) => `${e.code}|${e.hint ?? ""}|${e.message}`);
+  for (const [label, src] of flat) {
+    await applyLatest(H, [{ op: "add_clip", track: "music", src, at: 0, id: "f" }]);
+    const c = await code({ op: "align_sound", id: "f", to: 3 });
+    check(`${label} has no clear hit: refused with a reason`, /no_hit\|.+/.test(c), c);
+    await applyLatest(H, [{ op: "remove_clip", id: "f" }]);
+  }
+  // near 0: the lead is silence, so it is trimmed off instead
+  await applyLatest(H, [{ op: "add_clip", track: "music", src: b400, at: 2, id: "n" }]);
+  res = (await applyLatest(H, [{ op: "align_sound", id: "n", to: 0.1 }])).results[0] as any;
+  const trimmed = one("n"), got = await rendered();
+  check("a hit asked before its lead: the silent head is trimmed (in 0.3, start 0) and the hit is at 0.1 s", trimmed.start === 0 && Math.abs(trimmed.in - 0.3) < 0.004 && Math.abs(trimmed.duration - 1.2) < 0.004 && Math.abs(res.trimmed - 0.3) < 0.004 && Math.abs(got[0] - 0.1) < 0.005, { res, trimmed, got });
+  await applyLatest(H, [{ op: "add_clip", track: "voice", src: b400, at: 2, speed: 2, id: "s2" }]);
+  const s2 = (await applyLatest(H, [{ op: "align_sound", id: "s2", to: 0.05 }])).results[0] as any;
+  await applyLatest(H, [{ op: "update_clip", id: "n", set: { muted: true } }]);
+  const sped = await rendered();
+  check("  the same at speed 2: the head is cut and the stretched hit is still at 0.05 s in the mix", one("s2").start === 0 && s2.trimmed > 0.1 && Math.abs(sped[0] - 0.05) < 0.005, { s2, sped });
+  await applyLatest(H, [{ op: "remove_clip", id: "s2" }, { op: "update_clip", id: "n", set: { muted: false } }]);
+  // at half speed the estimate `lead - cut` is 10 ms off what is then played: the trimmed clip's own measure decides
+  await applyLatest(H, [{ op: "update_clip", id: "n", set: { muted: true } }, { op: "add_clip", track: "voice", src: b400, at: 2, speed: 0.5, id: "s5" }]);
+  const s5 = (await applyLatest(H, [{ op: "align_sound", id: "s5", to: 0.2 }])).results[0] as any;
+  const slowed = await rendered();
+  check("  at speed 0.5 the cut clip is measured again: the hit is at 0.2 s in the mix", Math.abs(slowed[0] - 0.2) < 0.005 && Math.abs(s5.hit_at - 0.2) < 0.001, { s5, slowed });
+  await applyLatest(H, [{ op: "remove_clip", id: "s5" }]);
+  // a 44.1 kHz file, pitched: measured in the order the mix filters it
+  const low = join(hm, "lead400-44k.wav");
+  ff("-f", "lavfi", "-i", `aevalsrc='${burst(0.4)}':d=1.5:s=44100`, "-c:a", "pcm_s16le", low);
+  await applyLatest(H, [{ op: "add_clip", track: "voice", src: low, at: 2, pitch: 5, id: "p5" }]);
+  await applyLatest(H, [{ op: "align_sound", id: "p5", to: 3 }]);
+  const pitched = await rendered();
+  check("  a pitched 44.1 kHz file: the hit is at 3 s in the mix", Math.abs(pitched[0] - 3) < 0.005, pitched);
+  await applyLatest(H, [{ op: "remove_clip", id: "p5" }, { op: "update_clip", id: "n", set: { muted: false } }]);
+  await applyLatest(H, [{ op: "split_clip", id: "n", at: 0.5 }]);
+  check("  a later split keeps the source in step", Math.abs(clips().filter((c: any) => c.asset === trimmed.asset).at(-1).in - 0.8) < 0.004, clips());
+  await applyLatest(H, [{ op: "add_clip", track: "voice", src: two, at: 2, id: "t" }]);
+  const loud = await code({ op: "align_sound", id: "t", to: 0.2 });
+  check("a head with sound in it is not cut off: refused, with the earliest moment in the hint", /^out_of_range\|.*0\.5/.test(loud), loud);
+  // clips the op refuses, each with a hint
+  await applyLatest(H, [{ op: "add_track", id: "mag", kind: "audio", magnetic: true }, { op: "add_clip", track: "mag", src: b400, id: "g" },
+    { op: "add_clip", track: "voice", src: b400, at: 5, reverse: true, id: "rv" }, { op: "add_clip", track: "voice", src: b400, at: 7, loop: true, duration: 3, id: "lp" }]);
+  for (const [id, want] of [["g", "magnetic"], ["rv", "unsupported"], ["lp", "unsupported"], [clips()[0].id, "bad_type"]]) {
+    const c = await code({ op: "align_sound", id, to: 3 });
+    check(`align_sound on '${id}' is ${want} with a hint`, c.startsWith(`${want}|`) && !c.startsWith(`${want}||`), c);
+  }
+  await applyLatest(H, [{ op: "update_track", id: "voice", set: { locked: true } }]);
+  check("a clip on a locked track is refused (locked)", (await code({ op: "align_sound", id: "t", to: 4 })).startsWith("locked|"));
+  await applyLatest(H, [{ op: "update_track", id: "voice", set: { locked: false } }, { op: "add_clip", track: "music", src: b400, attach_to: clips()[0].id, offset: 1, id: "at" }]);
+  await applyLatest(H, [{ op: "align_sound", id: "at", to: 3 }]);
+  check("an attached clip moves by its offset and stays attached", one("at").attach_to === clips()[0].id && Math.abs(one("at").offset - 2.6) < 0.004, one("at"));
+  check("a negative or missing time is refused", !(await code({ op: "align_sound", id: "at", to: -1 })).startsWith("ok") && (await code({ op: "align_sound", id: "at" })).startsWith("missing_arg|"));
+}
+
 console.log("listen");
 const ui = await startUi(P, { port: 0 });
 try {

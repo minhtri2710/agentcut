@@ -264,9 +264,9 @@ export function buildServer() {
   s.registerTool("redo", { description: "Redo N undone batches (steps: a whole number >= 1; fewer are redone when fewer are available: result.requested and result.done say how many). result.redone lists {label, author, movedBy} for each batch: author made the edit, movedBy is your client's name (who redid it).", inputSchema: { steps: z.number().default(1), project: P, revision: REV } }, wrap((a, signal) => api.redo(proj(a.project), a.steps, a.revision, who(), signal)));
 
   s.registerTool("preview_frame", {
-    description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16).",
-    inputSchema: { t: z.number(), project: P, scale: SCALE.default(0.4), guides: z.boolean().default(false) },
-  }, async (a, { signal }) => { try { const r = await api.frame(proj(a.project), a.t, { scale: a.scale, guides: a.guides, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
+    description: "Render ONE frame at time t (seconds) and return it as an image. guides=true overlays safe areas (red = social UI zones on 9:16). region=[x,y,w,h] (canvas px or \"N%\") returns only that part from full-scale pixels, to read small text, edges or logos: enlarged by a whole number (zoom, nearest neighbour, up to 8x); a pixel (i,j) of the image is canvas px (x+i/zoom, y+j/zoom).",
+    inputSchema: { t: z.number(), project: P, scale: SCALE.optional().describe("default 0.4; not with region"), region: z.array(z.union([z.number(), z.string()])).optional(), guides: z.boolean().default(false) },
+  }, async (a, { signal }) => { try { const r = await api.frame(proj(a.project), a.t, { scale: a.scale ?? (a.region ? undefined : 0.4), region: a.region, guides: a.guides, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("scopes", {
     description: "Colour scopes of the frame at t: image (frame | luma waveform / vectorscope | RGB histogram) + stats (luma 0..1 min/p10/avg/p90/max, saturation_avg, cast u/v: 0 = neutral, +u blue, +v red). Use to judge exposure and colour objectively before/after a color grade.",
     inputSchema: { t: z.number(), project: P },
@@ -276,7 +276,7 @@ export function buildServer() {
     inputSchema: z.strictObject({ project: P, times: z.array(TIME).min(1).max(64).optional(), every: z.number().gt(0).optional(), count: z.number().int().min(1).max(64).optional(), cols: z.number().int().optional(), guides: z.boolean().default(false) }),
   }, async (a, { signal }) => { try { const r = await api.sheet(proj(a.project), { times: a.times, every: a.every, count: a.count, cols: a.cols, guides: a.guides, tileWidth: 300, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("audio_check", {
-    description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice. source=<file> inspects a media file instead.",
+    description: "SEE the sound: image of each audible track's waveform + the rendered mix (time ruler, clip boundaries, main-track cuts, markers; spectrogram=true adds one) and findings with times: clipping/overs, true peak, long silences, audio cut off at clip ends without a fade, music not ducked under voice, mono_loss (stereo only: a track or the mix loses 8+ dB when summed to mono, as phones play it; surround is not measured). source=<file> inspects a media file instead.",
     inputSchema: { project: P, source: z.string().optional(), spectrogram: z.boolean().default(false), start: z.number().optional(), end: z.number().optional(), min_silence: z.number().optional() },
   }, async (a, { signal }) => { try { const r = await api.audioCheck(a.source ? undefined : proj(a.project), { source: a.source, spectrogram: a.spectrogram, start: a.start, end: a.end, minSilence: a.min_silence, signal }); return { content: [image(r.image), text({ ok: true, ...r })] }; } catch (e) { return fail(e); } });
   s.registerTool("motion_strip", {

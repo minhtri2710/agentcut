@@ -27,6 +27,32 @@ const MIN_SECTION = 0.5;
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 const pct = (xs: number[], p: number) => { if (!xs.length) return -120; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 
+/** The transients of a level envelope (dBFS per ENV s): a rise of RISE_DB over the lowest level of the RISE_S before it, from window i to window j, its loudest
+ *  window top. fell: the level came down again (false: the file ends first). A sound that starts and stays is the start of a section, not a transient. */
+export function transients(env: number[], floor: number) {
+  const out: { i: number; j: number; top: number; rise: number; fell: boolean }[] = [], back = Math.max(1, Math.round(RISE_S / ENV));
+  for (let i = 1; i < env.length; i++) {
+    if (env[i] < ONSET_DB) continue;
+    const before = Math.min(...env.slice(Math.max(0, i - back), i));
+    if (env[i] - before < RISE_DB) continue;
+    let j = i, top = env[i], fell = false;
+    while (j + 1 < env.length && (j + 1 - i) * ENV < MAX_EVENT) {
+      if (env[j + 1] > top) top = env[j + 1];
+      if (env[j + 1] < top - FALL_DB || env[j + 1] < floor + 3) { fell = true; break; }
+      j++;
+    }
+    // falls back only after MAX_EVENT, or the file ends first after that long
+    if (!fell && (j + 1 < env.length || (j + 1 - i) * ENV >= MAX_EVENT - ENV)) { i = j; continue; }
+    out.push({ i, j, top, rise: top - before, fell });
+    i = j + 1;
+  }
+  return out;
+}
+
+/** A hit stands this far (dB) over the floor of what is measured: steady noise or a held tone does not. */
+export const HIT_OVER_FLOOR_DB = RISE_DB;
+export const RISE_WINDOWS = Math.round(RISE_S / ENV);
+
 export function soundOf(a: Audio, duration: number): Sound {
   // Partial windows and decoder padding affect the tail only, never the clock of earlier samples.
   const step = STEP, de = ENV, end = duration || Infinity, env = a.env.slice(0, Math.ceil(end / de));
@@ -56,24 +82,10 @@ export function soundOf(a: Audio, duration: number): Sound {
     if (l && l.k === k) l.b = r.b; else judged.push({ k, a: r.a, b: r.b });
   }
   const sections = judged.map((r) => ({ start: r3(r.a * step), end: r3(Math.min(end, r.b * step)), kind: r.k, rms_db: r3(pmean(a.rms.slice(r.a, r.b))) }));
-  // transients on the fine level: a rise of RISE_DB over the lowest level of the RISE_S before it
-  const events: SoundEvent[] = [], back = Math.max(1, Math.round(RISE_S / de));
-  for (let i = 1; i < env.length; i++) {
-    if (env[i] < ONSET_DB) continue;
-    const before = Math.min(...env.slice(Math.max(0, i - back), i)), rise = env[i] - before;
-    if (rise < RISE_DB) continue;
-    let j = i, top = env[i], fell = false;
-    while (j + 1 < env.length && (j + 1 - i) * de < MAX_EVENT) {
-      if (env[j + 1] > top) top = env[j + 1];
-      if (env[j + 1] < top - FALL_DB || env[j + 1] < floor + 3) { fell = true; break; }
-      j++;
-    }
-    // a sound that starts and stays (falls back only after MAX_EVENT, or the file ends first) is the start of a section, not a transient
-    if (!fell && j + 1 < env.length) { i = j; continue; }
-    if (!fell && (j + 1 - i) * de >= MAX_EVENT - de) { i = j; continue; }
+  const events: SoundEvent[] = [];
+  for (const { i, j, top, rise } of transients(env, floor)) {
     const peak = Math.max(...a.peak.slice(Math.floor((i * de) / step), Math.floor((j * de) / step) + 1));
-    events.push({ start: r3(i * de), end: r3(Math.min(end, (j + 1) * de)), peak_db: r3(Number.isFinite(peak) ? peak : top), rise_db: r3(top - before), confidence: r3(Math.min(1, (top - before) / (2 * RISE_DB))) });
-    i = j + 1;
+    events.push({ start: r3(i * de), end: r3(Math.min(end, (j + 1) * de)), peak_db: r3(Number.isFinite(peak) ? peak : top), rise_db: r3(rise), confidence: r3(Math.min(1, rise / (2 * RISE_DB))) });
   }
   const clipped: Sound["clipped"] = [];
   for (let q = 0; q < a.native_peak.length && q * step < end; q++) {

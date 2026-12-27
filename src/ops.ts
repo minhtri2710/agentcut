@@ -1086,10 +1086,10 @@ op("replace_timeline", "Replace the whole timeline JSON (validated, undoable). T
 });
 
 // ---------------------------------------------------------------- pro editing ops (separate modules, registered here)
-export interface OpHelpers { op: typeof op; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic; call: (name: string, p: Project, tl: Timeline, a: Dict) => Promise<Dict> }
+export interface OpHelpers { op: typeof op; parseAt: typeof parseAt; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic; call: (name: string, p: Project, tl: Timeline, a: Dict) => Promise<Dict> }
 /** run another op by name on the timeline being edited (an op built from ops: each keeps its own rules) */
 const call = async (name: string, p: Project, tl: Timeline, a: Dict) => OPS[name].fn(p, tl, a);
-const helpers: OpHelpers = { op, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
+const helpers: OpHelpers = { op, parseAt, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
 registerEditOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);

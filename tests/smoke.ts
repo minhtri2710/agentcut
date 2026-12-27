@@ -756,6 +756,64 @@ console.log("cli surface: --start/--end, transcribe, tts");
   check("another numeric flag: sheet --count abc is a usage error", cli(["sheet", "--count", "abc"], { ok: false, cwd: S }).error?.code === "usage");
 }
 
+console.log("preview region");
+{
+  const R = join(tmp, "region-proj");
+  cli(["init", R, "--preset", "square"]);
+  cliLatest(["apply", "--ops", JSON.stringify([
+    { op: "add_clip", track: "main", src: join(m, "a.mp4"), duration: 2 },
+    { op: "add_clip", track: "text", text: "small print 0123", at: 0, duration: 2, font_size: 26, x: 250, y: 260 },
+  ])], { cwd: R });
+  const shot = (name: string, ...flags: string[]) => cli(["frame", 1, "-o", join(tmp, name), ...flags], { cwd: R });
+  const rgba = (f: string) => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { maxBuffer: 1 << 28 }).stdout;
+  /** every pixel of `part` is the full frame's pixel it stands for: (x0 + i / zoom, y0 + j / zoom) */
+  const same = (full: string, part: string, x0: number, y0: number, w: number, h: number, zoom: number) => {
+    const a = rgba(full), b = rgba(part);
+    if (a.length !== 1080 * 1080 * 4 || b.length !== w * zoom * h * zoom * 4) return false;
+    for (let j = 0; j < h * zoom; j++) for (let i = 0; i < w * zoom; i++) {
+      const s = ((y0 + Math.floor(j / zoom)) * 1080 + x0 + Math.floor(i / zoom)) * 4, d = (j * w * zoom + i) * 4;
+      if (a.readUInt32LE(s) !== b.readUInt32LE(d)) return false;
+    }
+    return true;
+  };
+  shot("full.png", "--scale", "1");
+  const part = shot("part.png", "--region", "100,200,300,200");
+  check("frame --region reports the canvas region, the output size and the whole-number zoom",
+    JSON.stringify(part.region) === "[100,200,300,200]" && part.width === 900 && part.height === 600 && part.zoom === 3, part);
+  check("a region's pixels are the full-scale frame's, each repeated zoom x zoom (nothing interpolated)", same(join(tmp, "full.png"), join(tmp, "part.png"), 100, 200, 300, 200, 3));
+  const big = shot("big.png", "--region", "0,0,100%,100%");
+  check("a region too large to enlarge is returned 1:1 and equals the full-scale frame", big.zoom === 1 && big.width === 1080 && same(join(tmp, "full.png"), join(tmp, "big.png"), 0, 0, 1080, 1080, 1), big);
+  const tiny = shot("tiny.png", "--region", "540,540,10,10");
+  check("enlargement stops at 8x", tiny.zoom === 8 && tiny.width === 80 && same(join(tmp, "full.png"), join(tmp, "tiny.png"), 540, 540, 10, 10, 8), tiny);
+  shot("px.png", "--region", "270,270,270,540");
+  const pc = shot("pc.png", "--region", "25%,25%,25%,50%");
+  check("percent and px name the same region", JSON.stringify(pc.region) === "[270,270,270,540]" && readFileSync(join(tmp, "pc.png")).equals(readFileSync(join(tmp, "px.png"))), pc);
+  shot("gfull.png", "--scale", "1", "--guides");
+  shot("gpart.png", "--region", "0,0,200,200", "--guides");
+  check("guides fall where they do on the whole frame", same(join(tmp, "gfull.png"), join(tmp, "gpart.png"), 0, 0, 200, 200, 5) && !readFileSync(join(tmp, "gfull.png")).equals(readFileSync(join(tmp, "full.png"))));
+  const whole = cli(["frame", 1], { cwd: R }), before = readFileSync(whole.image);
+  const jpg = cli(["frame", 1, "--region", "100,200,300,200"], { cwd: R });
+  check("a region's default file is its own: the whole frame's picture at that time is not overwritten", jpg.image !== whole.image && jpg.image.endsWith(".jpg") && readFileSync(whole.image).equals(before), [whole.image, jpg.image]);
+  check("without --region the result has no region fields", JSON.stringify(Object.keys(whole).sort()) === JSON.stringify(["bytes", "image", "ok", "t"]), whole);
+  for (const [label, region] of [["past the right edge", "1000,0,200,100"], ["past the bottom in percent", "0,90%,10%,20%"], ["left of the canvas", "-1,0,10,10"], ["empty", "0,0,0,100"],
+    ["under a pixel", "0,0,0.2,100"], ["three numbers", "0,0,100"], ["not a length", "0,0,10abc,100"]] as const) {
+    const r = cli(["frame", 1, "--region", region], { cwd: R, ok: false });
+    check(`region ${label} is refused with a hint`, r.ok === false && r.error.code === "bad_value" && !!r.error.hint, r);
+  }
+  const both = cli(["frame", 1, "--region", "0,0,10,10", "--scale", "2"], { cwd: R, ok: false });
+  check("region with scale is refused: a region is drawn from full-scale pixels", both.ok === false && both.error.code === "bad_value", both);
+  const other = cli(["scopes", 1, "--region", "0,0,10,10"], { cwd: R, ok: false });
+  check("another command refuses --region", other.ok === false && other.error.code === "usage", other);
+  // an odd canvas side draws one px larger while the other side does not: each axis maps by its own size
+  const O = join(tmp, "region-odd");
+  cli(["init", O, "--width", "1079", "--height", "1920"]);
+  cliLatest(["apply", "--ops", JSON.stringify([{ op: "add_clip", track: "main", type: "color", gradient: { colors: ["#ff0000", "#0000ff"], angle: 180 }, duration: 2 }])], { cwd: O });
+  cli(["frame", 1, "-o", join(tmp, "ofull.png"), "--scale", "1"], { cwd: O });
+  const edge = cli(["frame", 1, "-o", join(tmp, "oedge.png"), "--region", "0,1919,100,1"], { cwd: O });
+  const oa = rgba(join(tmp, "ofull.png")), ob = rgba(join(tmp, "oedge.png"));
+  check("the bottom row of an odd-width canvas is the full frame's bottom row", oa.length === 1080 * 1920 * 4 && ob.length === 800 * 8 * 4 && ob.readUInt32LE(0) === oa.readUInt32LE(1919 * 1080 * 4), [edge, oa.length, ob.length, [...ob.subarray(0, 4)]]);
+}
+
 console.log("schema version");
 {
   const V = JSON.parse(readFileSync(join(T, "project.json"), "utf8")).version;

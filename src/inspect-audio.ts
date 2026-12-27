@@ -1,5 +1,5 @@
 // Audio inspection for agents that can only see stills: one image (time ruler, per-track waveforms, the rendered mix,
-// optional spectrogram, clip boundaries, markers, findings) + numeric findings (clipping/overs, silences, cut-offs, ducking).
+// optional spectrogram, clip boundaries, markers, findings) + numeric findings (clipping/overs, silences, cut-offs, ducking, mono cancellation).
 import { closeSync, openSync, readSync, unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,11 @@ const WIN = 0.02; // analysis window (s)
 const DUCK_MARGIN_DB = 6; // music_not_ducked fires when music power is within this many dB of the voice power
 const DUCK_NEIGHBOURHOOD_S = 0.5; // each side: music_not_ducked compares power over speech windows within +-0.5 s (1 s) of a window
 const HINT_GAP_DB = 12; // the hint aims at the 6 dB threshold plus 6 dB of margin (covers the ~4 dB stem/metric bias seen against LUFS)
+// mono_loss: the power lost by (L+R)/2 against the channels' own mean power. Identical channels lose 0 dB; a sound in one channel only, or two unrelated ones, lose
+// 3 dB by definition, so only anti-phase content loses more. Measured over 73 local recordings and 119 Apple tones: none reaches 8 dB for 0.5 s (a 6 dB
+// threshold flags three widened tones); a channel inverted at half level loses 10 dB, at 0.3 only 6.5 dB.
+const MONO_LOSS_DB = 8, MONO_MIN_S = 0.5, MONO_BLOCK = 12; // MONO_BLOCK: windows each side of the one judged (a 0.5 s block)
+const AUDIBLE = 1e-5; // mean power of -50 dBFS: quieter windows are not judged
 const db = (x: number) => (x > 1e-9 ? 20 * Math.log10(x) : -180);
 const r3 = (x: number) => +x.toFixed(3), r1 = (x: number) => +x.toFixed(1);
 /** the largest value of xs, 0 when empty: a loop, as a spread call overflows Node's stack past ~120000 windows (40 min) */
@@ -28,7 +33,8 @@ function peakOf(xs: Float64Array): number {
 /** stem mixes run at once: each is one ffmpeg graph (plus its clips' measurements) and a stem file, so a few at a time keep CPU busy without multiplying memory and disk */
 const STEM_MIXES = Math.max(1, Math.min(4, availableParallelism() >> 1));
 
-interface Win { rms: Float64Array; peak: Float64Array; dur: number }
+/** mono: the power of (L+R)/2 per window; only for stereo (a surround downmix is not an average of channels) */
+interface Win { rms: Float64Array; peak: Float64Array; dur: number; mono?: Float64Array }
 interface Lane extends Win { id: string; role?: string; clips: Clip[] }
 
 /** 16-bit PCM WAV (what buildAudio / our ffmpeg calls write) -> per-WIN rms (channel mean power) and sample peak (max over channels), linear; read in blocks so no sample array is kept */
@@ -38,7 +44,7 @@ function readWindows(path: string): Win {
     const { offset, bytes, rate: sr, channels: nch } = AN.wavData(fd, path);
     const frames = Math.floor(bytes / (2 * nch)), dur = frames / sr;
     const nw = Math.ceil(dur / WIN), w = Math.max(1, Math.round(WIN * sr)), per = 500; // windows per block
-    const rms = new Float64Array(nw), peak = new Float64Array(nw), buf = Buffer.allocUnsafeSlow(per * w * nch * 2);
+    const rms = new Float64Array(nw), peak = new Float64Array(nw), mono = nch === 2 ? new Float64Array(nw) : undefined, buf = Buffer.allocUnsafeSlow(per * w * nch * 2);
     for (let k0 = 0; k0 < nw; k0 += per) {
       const f0 = k0 * w;
       if (f0 >= frames) break; // the 20 ms window rounds up at some rates (11025 Hz: 221 frames), so the last windows can lie past the data: they stay 0
@@ -49,9 +55,14 @@ function readWindows(path: string): Win {
         const a = (k - k0) * w * nch, e = Math.min(x.length, a + w * nch);
         for (let i = a; i < e; i++) { const v = x[i] / 32768; sum += v * v; cnt++; const av = v < 0 ? -v : v; if (av > pk) pk = av; }
         rms[k] = cnt ? Math.sqrt(sum / cnt) : 0; peak[k] = pk;
+        if (mono) {
+          let ms = 0;
+          for (let i = a; i + 1 < e; i += 2) { const v = (x[i] + x[i + 1]) / 65536; ms += v * v; }
+          mono[k] = cnt ? ms / (cnt / 2) : 0;
+        }
       }
     }
-    return { rms, peak, dur };
+    return { rms, peak, dur, mono };
   } finally { closeSync(fd); }
 }
 
@@ -75,6 +86,35 @@ function runs(n: number, pred: (k: number) => boolean, min = 0, gap = 0): [numbe
     k = e;
   }
   return out.filter(([s, e]) => e - s >= min - 1e-9);
+}
+
+/** the dB a mono sum loses over the audible windows of [a, b); 0 when there are none. A sum that vanishes reads 100 dB. */
+function monoLossDb(w: Win, a: number, b: number) {
+  let e = 0, m = 0;
+  for (let k = Math.max(0, a); k < Math.min(w.rms.length, b); k++) { const p = w.rms[k] ** 2; if (p > AUDIBLE) { e += p; m += w.mono![k]; } }
+  return e ? 10 * Math.log10(e / Math.max(m, e * 1e-10)) : 0;
+}
+
+/** which windows lie where the sound cancels in mono */
+function cancels(w: Win): (k: number) => boolean {
+  return (k) => !!w.mono && (w.rms[k] ?? 0) ** 2 > AUDIBLE && monoLossDb(w, k - MONO_BLOCK, k + MONO_BLOCK + 1) >= MONO_LOSS_DB;
+}
+
+/** mono_loss findings: each track's own stretches, then the mix's stretches that no single track explains (tracks cancelling each other) */
+function monoFindings(lanes: Lane[], mix: Win, source: boolean): Dict[] {
+  const out: Dict[] = [], covered = new Set<number>();
+  const report = (w: Win, s: number, e: number, track: string | undefined, hint: string) =>
+    out.push({ type: "mono_loss", start: r3(s), end: r3(e), loss_db: r1(monoLossDb(w, Math.round(s / WIN), Math.round(e / WIN))), ...(track && { track }), hint });
+  const lead = "much of this disappears on a phone speaker or any mono playback: the channels are out of phase. ";
+  for (const L of lanes) for (const [s, e] of runs(L.rms.length, cancels(L), MONO_MIN_S, 0.3)) {
+    for (let k = Math.round(s / WIN); k < Math.round(e / WIN); k++) covered.add(k);
+    report(L, s, e, L.id, `${lead}update_track ${L.id} set pan=-1 keeps only the left channel, so nothing cancels (it then plays from the left: volume=2 restores its level in mono), or use a mono version of the file`);
+  }
+  const mixed = cancels(mix);
+  for (const [s, e] of runs(mix.rms.length, (k) => !covered.has(k) && mixed(k), MONO_MIN_S, 0.3))
+    report(mix, s, e, undefined, lead + (source ? "use a mono or in-phase version of the file, or set pan=-1 on the clip that plays it (keeps only the left channel)"
+      : "No single track does this: tracks playing here cancel each other. update_track <one of them> set pan=-1 keeps only its left channel; listen to each to find the inverted one"));
+  return out;
 }
 
 async function toWav(src: string, out: string, sr: number, signal?: AbortSignal) {
@@ -183,6 +223,8 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
           hint: `music is ${r1(Math.abs(gap))} dB ${gap < 0 ? "above" : "under"} the voice (want >= ${HINT_GAP_DB} under): duck harder (${fix})` });
       }
     }
+    // 5. sound that cancels when the mix is summed to mono
+    findings.push(...monoFindings(lanes, mw, !!o.source));
     findings.sort((a, b) => (a.start ?? a.t ?? 0) - (b.start ?? b.t ?? 0));
 
     const spec = o.spectrogram ? join(tmp, "spec.png") : null;
@@ -200,7 +242,7 @@ export async function inspectAudio(tl: Timeline | null, o: AudioCheckOpts = {}) 
 }
 
 const COL: Partial<Record<Role, string>> = { voice: "#4fc3f7", dialogue: "#4fc3f7", music: "#ba68c8", sfx: "#ffb74d" };
-const FIND: Record<string, string> = { clipping: "#ff1744", over: "#ff9100", silence: "#9e9e9e", cut_off: "#ff9100", music_not_ducked: "#e040fb" };
+const FIND: Record<string, string> = { clipping: "#ff1744", over: "#ff9100", silence: "#9e9e9e", cut_off: "#ff9100", music_not_ducked: "#e040fb", mono_loss: "#00e5ff" };
 
 async function draw(a: { lanes: Lane[]; mix: Win; findings: Dict[]; markers: Dict[]; cuts: number[];
   t0: number; t1: number; width: number; spec: string | null; mixPath: string; source?: string; signal?: AbortSignal }): Promise<Buffer> {
@@ -250,7 +292,7 @@ async function draw(a: { lanes: Lane[]; mix: Win; findings: Dict[]; markers: Dic
     ctx.fillStyle = "#888"; ctx.fillText(`pk ${r1(db(peakOf(r.w.peak)))} dB`, 6, r.y + 32);
     for (const c of r.clips ?? []) { const x0 = Math.max(G, X(clipStart(c))); if (x0 < Math.min(G + PW, X(clipEnd(c)))) { ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(x0 + 1, r.y + 1, ctx.measureText(c.id).width + 5, 14); ctx.fillStyle = "#ddd"; ctx.fillText(c.id, x0 + 3, r.y + 12); } }
     for (const f of a.findings) { // findings on the lane they belong to
-      const on = f.track === r.id || (r.id === "mix" && ["clipping", "over", "silence"].includes(f.type)) || (f.tracks ?? []).includes(r.id);
+      const on = f.track === r.id || (r.id === "mix" && (["clipping", "over", "silence"].includes(f.type) || (f.type === "mono_loss" && !f.track))) || (f.tracks ?? []).includes(r.id);
       if (!on || !FIND[f.type]) continue;
       ctx.fillStyle = FIND[f.type];
       if (f.t !== undefined) { const x = X(f.t); ctx.beginPath(); ctx.moveTo(x, r.y + r.h); ctx.lineTo(x - 6, r.y + r.h - 12); ctx.lineTo(x, r.y + r.h - 12); ctx.fill(); }

@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "gui
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "only", "min", "max", "picks", "captions"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -32,7 +32,7 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
 Import:      import PATH... [--plan] [--select a,b] [--copy]  (files and folders, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
              files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author)
-Look:        frame T [-o out.jpg|.png] [--scale 0.5] [--guides] · sheet [--every 1|--times a,b|--count 12] [--guides] (default: hook, shots, text and transitions; check tiles and uncovered) · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
+Look:        frame T [-o out.jpg|.png] [--scale 0.5 | --region x,y,w,h] [--guides] (--region: that part of the canvas, px or %, from full-scale pixels) · sheet [--every 1|--times a,b|--count 12] [--guides] (default: hook, shots, text and transitions; check tiles and uncovered) · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
 Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
              layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
              the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
@@ -234,6 +234,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (cmd === "sheet" && pos.length) return emit({ ok: false, error: { code: "usage", message: "sheet takes no positional arguments", hint: "pass --times a,b or -o out.jpg" } }, 2);
   if (bad.length) return emit({ ok: false, error: { code: "usage", message: `unknown flag${bad.length > 1 ? "s" : ""}: ${bad.map((k) => "--" + k).join(" ")}`, hint: "run `agentcut help` for the flags of each command" } }, 2);
   if (missing.length) return emit({ ok: false, error: { code: "usage", message: `${missing.join(" ")} ${missing.length > 1 ? "need" : "needs"} a value`, hint: "write the value right after the flag (--author NAME), or join it with = (--author=NAME; for -o and -p the long forms --output=FILE and --project=DIR); a value that starts with -- needs the = form" } }, 2);
+  if (f.region !== undefined && cmd !== "frame") return emit({ ok: false, error: { code: "usage", message: `${cmd} does not take --region`, hint: "frame T --region x,y,w,h shows one part of a frame" } }, 2);
   if (f.only !== undefined && cmd !== "apply" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `${cmd} does not take --only`, hint: "use apply or op, which take --only" } }, 2);
   if (typeof f.json === "string" && cmd !== "op") return emit({ ok: false, error: { code: "usage", message: `--json takes JSON only after op NAME (op NAME --json '{...}'); for ${cmd} it is a switch, so the JSON after it was not read`, hint: "pass apply its ops with --ops '[...]', as a JSON file, or on stdin with '-'" } }, 2);
   const api = await import("./api.ts");
@@ -265,7 +266,7 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
       }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
-      case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), guides: f.guides, signal }); break;
+      case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), region: f.region === undefined ? undefined : String(f.region).split(","), guides: f.guides, signal }); break;
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
       case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides, signal }); break;
       case "captions": case "export-captions": res = await api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined, signal }); break;
