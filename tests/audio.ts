@@ -531,6 +531,44 @@ console.log("a clip with an in-point > 0 sounds from its own start: the mix keep
     fs.some((f: any) => f.type === "silence" && f.start === 0 && Math.abs(f.end - 3) < 0.05) && fs.some((f: any) => f.type === "cut_off" && f.id === "late" && f.t === 6), fs);
 }
 
+console.log("audio_check: sound that cancels when summed to mono");
+{
+  const stereo = (name: string, pan: string, d = 3, seed = 1) => { const f = join(m, name); ff("-f", "lavfi", "-i", `anoisesrc=color=pink:a=0.3:seed=${seed}:r=48000:d=${d}`, "-af", pan, "-c:a", "pcm_s16le", f); return f; };
+  const inv = stereo("inverted.wav", "pan=stereo|c0=c0|c1=-1*c0"), half = stereo("half-inverted.wav", "pan=stereo|c0=c0|c1=-0.5*c0");
+  const wide = join(m, "wide.wav");
+  ff("-f", "lavfi", "-i", "anoisesrc=color=pink:a=0.3:seed=2:r=48000:d=3", "-f", "lavfi", "-i", "anoisesrc=color=pink:a=0.3:seed=3:r=48000:d=3", "-filter_complex", "amerge=inputs=2", "-c:a", "pcm_s16le", wide);
+  const found = async (project: string | undefined, o: Record<string, unknown> = {}) => ((await api.audioCheck(project, { out: join(tmp, "mono-check.png"), ...o })) as any).findings.filter((f: any) => f.type === "mono_loss");
+  const source = (f: string) => found(undefined, { source: f });
+  const whole = (fs: any[], d = 3) => fs.length === 1 && fs[0].start === 0 && Math.abs(fs[0].end - d) < 0.05 && fs[0].track === undefined && /pan=-1/.test(fs[0].hint);
+  const fi = await source(inv), fh = await source(half);
+  check("an inverted channel is reported for a source file with its time and the dB lost", whole(fi) && fi[0].loss_db >= 60, fi);
+  check("a partly inverted channel (-0.5) loses 10 dB and is reported", whole(fh) && Math.abs(fh[0].loss_db - 10) < 0.3, fh);
+  const quiet: [string, string][] = [["identical channels", stereo("same.wav", "pan=stereo|c0=c0|c1=c0")], ["unrelated channels (wide stereo)", wide],
+    ["a hard-panned sound", stereo("hard.wav", "pan=stereo|c0=c0|c1=0*c0")], ["a mono file", stereo("mono1.wav", "anull")], ["silence", stereo("hush.wav", "pan=stereo|c0=0*c0|c1=0*c0")],
+    ["a 0.2 s anti-phase blip", stereo("blip.wav", "pan=stereo|c0=c0|c1='if(between(t,1,1.2),-1,1)*c0'".replace(/pan=.*/, "aeval=val(0)|val(0)*if(between(t\\,1\\,1.2)\\,-1\\,1):c=stereo"))],
+    ["a surround file (not measured)", stereo("surround.wav", "pan=5.1|FL=c0|FR=-1*c0|FC=0*c0|LFE=0*c0|BL=0*c0|BR=0*c0")]];
+  for (const [label, f] of quiet) { const got = await source(f); check(`no mono_loss for ${label}`, got.length === 0, got); }
+  const project = async (name: string, ops: any[]) => {
+    const P = join(tmp, `mono-${name}`);
+    api.create(P, { width: 320, height: 240, fps: 24 });
+    // no ducking: the two sounds keep their levels against each other
+    await applyLatest(P, [{ op: "update_track", id: "music", set: { duck: 0 } }, { op: "add_clip", track: "main", type: "color", color: "black", duration: 4 }, ...ops]);
+    return P;
+  };
+  const V = await project("voice", [{ op: "add_clip", track: "music", src: wide, at: 0, duration: 3 }, { op: "add_clip", track: "voice", src: inv, at: 1, duration: 2 }]);
+  const fv = await found(V);
+  check("an inverted voice under a wide bed is reported on its track, though the whole mix loses less",
+    fv.length === 1 && fv[0].track === "voice" && Math.abs(fv[0].start - 1) < 0.05 && Math.abs(fv[0].end - 3) < 0.05 && fv[0].loss_db >= 20 && /update_track voice/.test(fv[0].hint), fv);
+  await applyLatest(V, [{ op: "update_track", id: "voice", set: { pan: -1 } }]);
+  const fixed = await found(V);
+  check("the fix the hint names (pan=-1) removes the finding", fixed.length === 0, fixed);
+  // each track is one-sided (3 dB), together they are each other's inverse
+  const X = await project("across", [{ op: "add_clip", track: "music", src: join(m, "hard.wav"), at: 0, duration: 3 },
+    { op: "add_clip", track: "voice", src: stereo("right-neg.wav", "pan=stereo|c0=0*c0|c1=-1*c0"), at: 0, duration: 3 }]);
+  const fx = await found(X);
+  check("two tracks that cancel each other are reported on the mix, with no single track named", whole(fx) && fx[0].loss_db >= 20, fx);
+}
+
 console.log("audio_check on a 45-minute project, with a Node-sized stack (bun's own is larger and hid a spread over 135000 windows)");
 {
   const L = join(tmp, "long-check"), long = join(m, "long45.wav");
