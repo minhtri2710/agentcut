@@ -59,6 +59,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 
   color: `
 ## Colour Management, HDR & Grading
+- Matching two shots: {"op":"match_color","id":"vid2","to":"vid1","region":["40%","20%","20%","30%"],"to_region":[...]} sets color exposure/temperature/tint (other grade fields kept) from what the renderer draws. Without regions it compares whole pictures: an estimate, held to exposure ±1.2, temperature ±0.6, tint ±0.35. Regions must show the same person or object. confidence "low" (a bound reached, or much difference left) means different content: look, and undo if worse. Takes several seconds.
 - Grading (decode-time, video/image, after filters): {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2,"vibrance":0.4,"lift":[0,0,0.05],"gain":[0.05,0,-0.03],"curves":{"master":[[0,0.03],[0.5,0.55],[1,1]]},"hsl":{"blues":{"saturation":-0.3}}}}}
 - Looks: ${looksDoc(" | ")}.
 - Scopes: scopes t (CLI: agentcut scopes 2.5) = waveform + vectorscope + histogram + stats (luma avg ~0.4-0.6, p90 < 0.95 = no clipping; cast u/v ~0 = neutral).
@@ -197,6 +198,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
 {"op":"remove_fillers","id":"vid1"}                                                      cut um/uh/ờ/ừm that stand between pauses (guide captions)
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
+{"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)
 {"op":"set_keyframes","id":"vid3","prop":"speed","keyframes":[[0,1],[1,0.25,"ease_in_out"],[2,3]]}   speed ramp
 {"op":"add_effect","id":"vid1","type":"glitch","start":0,"duration":0.5}                 omit id = whole video
 {"op":"trim_clip","id":"vid1","trim_start":0.5}  {"op":"split_clip","id":"vid1","at":4.2}  {"op":"move_clip","id":"vid3","index":0}

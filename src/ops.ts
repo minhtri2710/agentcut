@@ -21,6 +21,7 @@ import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
+import { registerColorOps } from "./ops-color.ts";
 import { registerDirectionOps } from "./ops-direction.ts";
 import { registerVisionOps } from "./ops-vision.ts";
 import { digestOf } from "./motion.ts";
@@ -1092,6 +1093,7 @@ const helpers: OpHelpers = { op, parseAt, PREFIX, resolveRef, ensureTrack, refus
 registerEditOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
+registerColorOps(helpers);
 registerDirectionOps(helpers);
 registerVisionOps(helpers);
 registerMotionOps(helpers);

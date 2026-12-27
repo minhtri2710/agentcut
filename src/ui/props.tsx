@@ -12,7 +12,7 @@ import { blendsFrom } from "../pair.ts";
 import { PAIR } from "./view.ts";
 import { api, ops } from "./api.ts";
 import { useFieldDraft } from "./field-draft.tsx";
-import { fail } from "./messages.ts";
+import { fail, show } from "./messages.ts";
 import { t, type Key } from "./i18n.ts";
 import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
@@ -235,7 +235,25 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
         {grade("temperature", t("cTemperature"))}
         {grade("tint", t("cTint"))}
       </Group>
+      <Group title="grpMatch"><MatchColor c={c} ro={ro} /></Group>
     </>
+  );
+}
+
+/** match_color from the whole pictures (the inspector has no regions): picking the clip to look like applies it, and the answer says how far to trust it */
+function MatchColor({ c, ro }: { c: Clip; ro: boolean }) {
+  const others = V().tracks.flatMap((tr) => tr.clips).filter((x) => x.id !== c.id && (x.type === "video" || x.type === "image")).map((x) => x.id);
+  const match = (to: string) => {
+    show("ok", t("matchRunning"));
+    ops([{ op: "match_color", id: c.id, to }], "match colour " + c.id).then((r) => {
+      const res = r?.results?.[0];
+      if (res) show(res.confidence === "low" || !res.changed ? "err" : "ok", t(!res.changed ? "matchNone" : res.confidence === "low" ? "matchLow" : "matchEstimate"));
+    });
+  };
+  return (
+    <div className="prop"><label>{t("pMatch")}</label>
+      <div className="pval one"><Selector label={t("pMatch")} isLabelHidden size="sm" hasClear value={null} options={others} isDisabled={ro || !others.length} onChange={(x) => x && match(x)} width="100%" /></div><span />
+    </div>
   );
 }
 
