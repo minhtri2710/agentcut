@@ -1162,6 +1162,43 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
         await untilPage("confirmed", `$("prepare").style.display === "none" && !$("consent").open`, 30_000) && JSON.stringify(await bodies()) === '[{},{},{},{"allow_download":["u2net_human_seg"]}]' && asked.join() === pinned.url, { bodies: await bodies(), asked });
     } finally { release(); rmSync(holdFile, { force: true }); globalThis.fetch = realFetch; Object.assign(pin, pinned); }
   }
+  // Colour tab, "Look like clip": picking the reference applies match_color and the page says how far to trust it
+  console.log("inspector, match colour");
+  {
+    const mDir = join(tmp, "match");
+    api.create(mDir, { preset: "square" });
+    for (const [name, vf] of [["ref", "eq=saturation=0.5"], ["dim", "eq=saturation=0.5:brightness=-0.15"]]) ff("-f", "lavfi", "-i", "smptehdbars=size=320x240:rate=24:duration=2", "-vf", vf, "-pix_fmt", "yuv420p", join(media, `match-${name}.mp4`));
+    await applyLatest(mDir, ["ref", "dim"].map((id) => ({ op: "add_clip", track: "main", src: join(media, `match-${id}.mp4`), id })));
+    const mui = await startUi(mDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (expr: string, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } return false; };
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Page.navigate", { url: mui.url }, sid);
+      const clip = `[].filter.call(document.querySelectorAll(".clip"), function (n) { return n.dataset.id === "dim"; })[0]`;
+      await onUntil(`!!${clip}`);
+      const b = await on(`(function(){var r=${clip}.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: b.x, y: b.y, button: "left", clickCount: 1 }, sid);
+      await onUntil(`!!document.getElementById("itab-color")`);
+      await on(`document.getElementById("itab-color").click()`);
+      const prop = `[].filter.call(document.querySelectorAll(".prop"), function (p) { return p.textContent.indexOf("Look like clip") === 0; })[0]`;
+      await onUntil(`!!${prop}`);
+      await on(`${prop}.querySelector('[role="combobox"], button').click()`);
+      const opt = `[].filter.call(document.querySelectorAll('[role="option"]'), function (o) { return o.getClientRects().length && o.textContent.trim() === "ref"; })[0]`;
+      await onUntil(`!!${opt}`);
+      await on(`${opt}.click()`);
+      const said = await onUntil(`/Colour matched|Low confidence/.test(document.getElementById("msg").textContent)`, 60_000);
+      const set = JSON.parse(readFileSync(join(mDir, "project.json"), "utf8")).tracks[0].clips[1].color;
+      check("picking a clip under Look like clip brightens the dim one and says how far to trust it", said && set?.exposure > 0.1, { set, msg: await on(`document.getElementById("msg").textContent`) });
+    } finally {
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      mui.server.closeAllConnections?.();
+      await new Promise((ok) => mui.server.close(ok));
+    }
+  }
   // a timeline with no duration has no frame: the viewer asks the server for none. A second page, on a project with no clips, counts the /api/frame requests it makes.
   // Once a clip exists the same page must ask, which shows the count works.
   console.log("viewer, empty project");

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { splitSentences } from "./captions.ts";
 import { readWords } from "./catalog.ts";
+import { matchColor, type MatchSide } from "./colormatch.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { flashScreen, frameSplitter } from "./flash.ts";
@@ -661,8 +662,9 @@ type Request =
   | { kind: "tts"; text: string | undefined; voice?: string; rate?: number | null }
   | { kind: "silence"; path: string; noiseDb: number; minSilence: number }
   | { kind: "beats"; path: string }
-  | { kind: "filler_runs"; path: string };
-type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>>; filler_runs: Awaited<ReturnType<typeof silence>> };
+  | { kind: "filler_runs"; path: string }
+  | { kind: "color_match"; clip: MatchSide; ref: MatchSide; start: number[] };
+type Answers = { transcribe: Pick<Awaited<ReturnType<typeof transcribe>>, "words">; tts: Awaited<ReturnType<typeof tts>>; silence: Awaited<ReturnType<typeof silence>>; beats: Awaited<ReturnType<typeof beats>>; filler_runs: Awaited<ReturnType<typeof silence>>; color_match: Awaited<ReturnType<typeof matchColor>> };
 
 /** The one cross-call cache: the beats of an audio file, one entry per path holding the version it was decoded at (fileStamp; a replaced file
  *  replaces its entry, as probeCache does), so snap_to_beats, analyze_beats and review's music beats on one server decode a track once; the BEAT_CACHE_MAX
@@ -712,6 +714,7 @@ export async function compute(p: Project, r: Request, signal?: AbortSignal) {
       : r.kind === "tts" ? await (p.deferSpeech ? estimateSpeech(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, signal) : tts(r.text, join(tmp!, "vo.wav"), r.voice, r.rate, undefined, signal))
       : r.kind === "silence" ? await silence(r.path, r.noiseDb, r.minSilence, signal)
       : r.kind === "filler_runs" ? await fillerRuns(r.path, signal)
+      : r.kind === "color_match" ? await matchColor(r.clip, r.ref, r.start, signal)
       : await cachedBeats(r.path, signal);
     p.analyses.set(key, { value, tmp });
     if (r.kind === "tts" && p.deferSpeech) p.speechEstimated = true;

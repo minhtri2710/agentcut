@@ -1044,5 +1044,62 @@ else {
   check("an easing name that only the prototype chain holds eases linearly", ease("constructor", 0.3) === 0.3, ease("constructor", 0.3));
 }
 if (process.argv.includes("--keep")) console.log("kept", tmp); else await removeTmp(tmp);
+console.log("match_color: exposure, temperature, tint toward a reference (measured on rendered frames)");
+{
+  const M = join(tmp, "match");
+  mkdirSync(M, { recursive: true });
+  const enc = (name: string, src: string, vf: string, d = 2) => { const f = join(M, name); ff("-f", "lavfi", "-i", `${src}${src.includes("=") ? ":" : "="}size=320x180:rate=30:duration=${d}`, "-vf", `${vf},format=yuv420p`, "-c:v", "libx264", "-qp", "10", f); return f; };
+  // a picture as footage is: tones over a wide range, muted colours that vary across it (flat saturated test patterns are not measured well by three fields)
+  const lum = "128+55*sin(X/31)*cos(Y/23)+25*sin((X+2*Y)/17)";
+  const scene = "nullsrc", soft = `format=rgb24,geq=r='${lum}+28*sin(X/47)':g='${lum}+18*cos(Y/31)':b='${lum}-8+26*sin((X+Y)/53)',format=rgb24`;
+  const off = { exposure: -0.6, temperature: 0.35, tint: -0.2 };
+  const ref = enc("ref.mp4", scene, soft), shifted = enc("shifted.mp4", scene, [soft, ...gradeChain(off)].join(","));
+  const other = enc("other.mp4", "smptehdbars", "eq=saturation=0.4:contrast=0.5");
+  const black = enc("black.mp4", "color=c=0x050505", "null"), white = enc("white.mp4", "color=c=white", "null"), grey = enc("grey.mp4", "color=c=0x777777", "noise=alls=8:allf=t,hue=s=0");
+  const Q = join(tmp, "matchproj");
+  api.create(Q, { width: 320, height: 180, fps: 30 });
+  await applyLatest(Q, [ref, shifted, other, black, white, grey].map((src, i) => ({ op: "add_clip", track: "main", src, id: ["ref", "shifted", "other", "black", "white", "grey"][i] })));
+  const clip = (id: string) => api.openProject(Q).load().tracks[0].clips.find((c: any) => c.id === id) as any;
+  const run = async (op: Record<string, unknown>) => (await applyLatest(Q, [{ op: "match_color", ...op }])).results[0] as any;
+  const shown = async (t: number) => meanRgb((await api.frame(Q, t, { out: join(tmp, "match.png") })).image);
+  const apart = (a: number[], b: number[]) => Math.hypot(...a.map((v, i) => v - b[i]));
+  const want = await shown(1), had = await shown(3);
+  await applyLatest(Q, [{ op: "update_clip", id: "shifted", set: { color: { contrast: 1.05, vibrance: 0.1 } } }]);
+  const res = await run({ id: "shifted", to: "ref" }), got = await shown(3);
+  const c0 = clip("shifted").color;
+  check(`known offsets: the rendered frame goes from ${apart(had, want).toFixed(1)} to ${apart(got, want).toFixed(1)} (mean RGB) from the reference`, apart(got, want) < apart(had, want) / 4 && apart(got, want) < 9 && Math.abs(c0.exposure - 0.6) < 0.15 && Math.abs(c0.temperature + 0.5) < 0.2 && Math.abs(c0.tint - 0.3) < 0.45, { want, had, got, res });
+  check("  it reports the difference before and after, and that whole pictures give an estimate", res.changed && res.before.distance > 8 && res.after.distance < res.before.distance / 3 && res.confidence === "estimate" && /estimate/.test(res.warnings[0]), res);
+  check("  exposure, temperature and tint are set; the rest of the grade is kept", clip("shifted").color.exposure > 0.3 && clip("shifted").color.temperature < -0.1 && clip("shifted").color.tint > 0.1 && clip("shifted").color.contrast === 1.05 && clip("shifted").color.vibrance === 0.1, clip("shifted").color);
+  const first = { ...clip("shifted").color }, again = await run({ id: "shifted", to: "ref" });
+  check("  a second run changes nothing", !again.changed && JSON.stringify(clip("shifted").color) === JSON.stringify(first) && /nothing changed/.test(again.warnings.join()), again);
+  await api.undo(Q, 2, api.openProject(Q).load().revision);
+  check("  one undo step takes the match back", clip("shifted").color.exposure === undefined && clip("shifted").color.contrast === 1.05, clip("shifted").color);
+  await applyLatest(Q, [{ op: "update_clip", id: "ref", set: { color: { temperature: 0.5 } } }]);
+  const warmed = await shown(1);
+  await run({ id: "shifted", to: "ref" });
+  check("the reference is matched as it is graded", apart(await shown(3), warmed) < apart(had, warmed) / 3 && apart(await shown(3), warmed) < apart(await shown(3), want), { warmed, got: await shown(3), c: clip("shifted").color });
+  await applyLatest(Q, [{ op: "update_clip", id: "ref", set: { color: null } }]);
+  const reg = await run({ id: "shifted", to: "ref", region: ["0%", "0%", "50%", "100%"], to_region: [0, 0, 160, 180], times: [2.5, 3.5], to_times: [1] });
+  check("regions and times pick what is compared; the confidence says so", reg.confidence === "regions" && !reg.warnings.some((w: string) => /estimate/.test(w)) && reg.after.distance < reg.before.distance / 3, reg);
+  const far = await run({ id: "other", to: "ref" });
+  check("a different scene keeps to the modest range of an estimate, says low confidence, and never measures worse", far.confidence === "low" && Math.abs(far.set.temperature) <= 0.6 && Math.abs(far.set.tint) <= 0.35 && Math.abs(far.set.exposure) <= 1.2 && far.after.distance <= far.before.distance, far);
+  const code = async (op: Record<string, unknown>) => api.apply(Q, [{ op: "match_color", ...op }], { dryRun: true }).then(() => "ok", (e: any) => `${e.code}|${e.hint ?? ""}|${e.message}`);
+  for (const [label, op, why] of [["too dark", { id: "black", to: "ref" }, /dark/], ["a dark reference", { id: "ref", to: "black" }, /'black' is too dark/], ["blown out", { id: "white", to: "ref" }, /clipped|black and white/],
+    ["black and white", { id: "grey", to: "ref" }, /black and white/], ["a tiny region", { id: "shifted", to: "ref", region: [0, 0, 4, 4] }, /too small/]] as const) {
+    const c = await code(op);
+    check(`${label}: refused with the reason`, c.startsWith("unmeasurable|") && why.test(c), c);
+  }
+  await applyLatest(Q, [{ op: "add_clip", track: "text", text: "hi", at: 0, duration: 1, id: "tx" }]);
+  for (const [op, want] of [[{ id: "tx", to: "ref" }, "bad_type"], [{ id: "shifted", to: "tx" }, "bad_type"], [{ id: "ref", to: "ref" }, "bad_value"], [{ id: "shifted", to: "nope" }, "not_found"],
+    [{ id: "shifted" }, "missing_arg"], [{ id: "shifted", to: "ref", region: [0, 0, 400, 10] }, "bad_value"], [{ id: "shifted", to: "ref", times: [0.5] }, "bad_value"], [{ id: "shifted", to: "ref", strength: 1 }, "bad_arg"]] as const) {
+    const c = await code(op);
+    check(`${JSON.stringify(op)} is ${want}`, c.startsWith(`${want}|`), c);
+  }
+  await applyLatest(Q, [{ op: "update_track", id: "main", set: { locked: true } }]);
+  await applyLatest(Q, [{ op: "update_track", id: "main", set: { locked: false } }, { op: "update_clip", id: "shifted", set: { color: null } }, { op: "update_track", id: "main", set: { locked: true } }]);
+  check("a clip on a locked track is refused", (await code({ id: "shifted", to: "other" })).startsWith("locked|"));
+}
+
+
 console.log(failures() ? `\n${failures()} check(s) failed` : "\nall color/tts checks passed");
 process.exit(failures() ? 1 : 0);
