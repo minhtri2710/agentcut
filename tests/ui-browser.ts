@@ -1159,7 +1159,8 @@ try {
       await js(`document.activeElement.blur(); window.__sl = []; $("scroll").addEventListener("scroll", window.__slf = function () { window.__sl.push($("scroll").scrollLeft); })`);
       await SPACE();
       const turned = await untilPage("view turned", `$("video").style.display !== "none" && $("scroll").scrollLeft > 800 && ${headInView} && ${headAt} < 500`, 120_000);
-      const steps = await js(`window.requestAnimationFrame = window.__raf, $("scroll").removeEventListener("scroll", window.__slf), window.__sl`) as number[];
+      // a scroll event arrives at the page's next frame, after the new position can already be read: the record is read two real frames later
+      const steps = await js(`new Promise(function (ok) { window.requestAnimationFrame = window.__raf; requestAnimationFrame(function () { requestAnimationFrame(function () { $("scroll").removeEventListener("scroll", window.__slf); ok(window.__sl); }); }); })`) as number[];
       return { turned, steps: [...new Set(steps)] };
     };
     const smooth = await followPlay(false);
