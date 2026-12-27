@@ -171,6 +171,8 @@ check("timeline_schema reports the version a new project carries", Number.isInte
   check("  one unknown name among known ones refuses the whole lookup and names it", mixed?.code === "unknown_op" && mixed.message.includes("remove_silense") && !mixed.message.includes("trim_clip") && mixed.hint.includes("'remove_silence'"), mixed);
   const empty = [await err("ops_reference", { names: [] }), await err("ops_reference", { names: [""] }), await err("ops_reference", { search: "  " }), await err("ops_reference", { search: "?!" }), await err("ops_reference", { names: ["split_clip"], search: "cut" })];
   check("an empty lookup, or names with search, is bad_arg with a hint", empty.every((e) => e?.code === "bad_arg" && e.hint), empty);
+  const misnamed = [await reply("ops_reference", { name: ["split_clip"] }), await reply("timeline_schema", { types: "audio" })];
+  check("a misnamed lookup argument is refused, not ignored into the whole reference", misnamed.every((r) => typeof r === "string" && /unrecognized/i.test(r)), misnamed.map((r) => JSON.stringify(r).slice(0, 120)));
   const none = await err("ops_reference", { search: "zzzz qqqq" });
   check("words that match no op are not_found, not an empty success", none?.code === "not_found" && !!none.hint, none);
 

@@ -234,11 +234,11 @@ export function buildServer() {
     wrap(() => api.capabilities()));
   s.registerTool("ops_reference", {
     description: "Edit ops accepted by apply_ops, with arguments. All of them is about 28 KB: pass names or search for the ones you need.",
-    inputSchema: { names: z.array(z.string()).optional().describe("exact op names: only these"), search: z.string().optional().describe("words: the best matching ops in full, other matches by name") },
+    inputSchema: z.strictObject({ names: z.array(z.string()).optional().describe("exact op names: only these"), search: z.string().optional().describe("words: the best matching ops in full, other matches by name") }),
   }, wrap((a) => api.opsDoc(a)));
   s.registerTool("timeline_schema", {
     description: "The timeline JSON format (fields per clip type, units, enums).",
-    inputSchema: { type: z.string().optional().describe("a clip type: only what it needs") },
+    inputSchema: z.strictObject({ type: z.string().optional().describe("a clip type: only what it needs") }),
   }, wrap((a) => api.schema(a.type)));
 
   s.registerTool("create_project", {
