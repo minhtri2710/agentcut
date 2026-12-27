@@ -854,6 +854,24 @@ export async function renderFrame(tl: Timeline, t: number, scale: number, fmt: s
   try { return { data: encodeStill(await r.frame(t, guides, signal), fmt), width: r.W, height: r.H }; } finally { await r.close(); }
 }
 
+/** A region is enlarged by a whole number toward this long side, at most MAX_ZOOM times. */
+const ZOOM_SIDE = 1024, MAX_ZOOM = 8;
+
+/** The part [x, y, w, h] (whole canvas px) of the full-scale frame at t, enlarged by nearest neighbour: each frame pixel becomes a zoom x zoom block, so none is invented. */
+export async function renderRegion(tl: Timeline, t: number, [x, y, w, h]: [number, number, number, number], fmt: string, guides = false, signal?: AbortSignal) {
+  const r = new Renderer(tl, 1);
+  try {
+    const full = await r.frame(t, guides, signal);
+    // an odd canvas side draws one px larger (frameSize), each side on its own, so each axis maps canvas px by its own frame size
+    const kx = r.W / r.W0, ky = r.H / r.H0, x0 = Math.round(x * kx), y0 = Math.round(y * ky), sw = Math.round((x + w) * kx) - x0, sh = Math.round((y + h) * ky) - y0;
+    const zoom = Math.max(1, Math.min(MAX_ZOOM, Math.floor(ZOOM_SIDE / Math.max(sw, sh))));
+    const out = createCanvas(sw * zoom, sh * zoom), ctx = out.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(full, x0, y0, sw, sh, 0, 0, out.width, out.height);
+    return { data: encodeStill(out, fmt), width: out.width, height: out.height, zoom };
+  } finally { await r.close(); }
+}
+
 function labelTile(ctx: SKRSContext2D, t: number) {
   const label = `${t.toFixed(2)}s`;
   ctx.font = "600 14px Menlo, Consolas, monospace";
