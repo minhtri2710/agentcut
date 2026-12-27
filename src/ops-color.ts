@@ -35,11 +35,14 @@ function side(p: Project, tl: Timeline, c: Clip, region: unknown, times: unknown
     id: c.id, offsets, ...(region === undefined ? {} : { region: fractions(region, a, c, name === "times" ? "region" : "to_region") }),
     source: {
       path: p.abs(a.path), kind: a.kind, srcW: a.width!, srcH: a.height!, srcFps: a.fps, srcIn: parseTime(c.in ?? 0), segLen: dur * speed, rate: ramp ? a.fps || tl.settings.fps : tl.settings.fps / speed,
-      fit: "contain", box: [0, 0], crop: c.crop, filters: c.filters, color: c.color, loop: !!c.loop, srcDuration: sourceLen(a as never, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
+      fit: "contain", box: [0, 0], crop: c.crop, filters: filtersAt(p, c), color: c.color, loop: !!c.loop, srcDuration: sourceLen(a as never, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
       codec: a.codec, alpha: a.alpha, facts: a as never, streamGroup: a.stream_group,
     },
   };
 }
+
+/** the clip's filters as the renderer gets them: a LUT stored relative to the project is read from there */
+const filtersAt = (p: Project, c: Clip) => c.filters?.map((f: Dict) => (f.type === "lut" ? { ...f, path: p.abs(String(f.path)) } : f));
 
 /** [x, y, w, h] in px of the source picture (after the clip's crop) or "%", as fractions of it */
 function fractions(region: unknown, a: Dict, c: Clip, name: string): number[] {
@@ -65,7 +68,7 @@ export function registerColorOps(h: OpHelpers) {
       if (res.changed) c.color = { ...c.color, ...res.set };
       const regions = a.region !== undefined && a.to_region !== undefined;
       // the three fields close a difference of light; what they leave behind, or have to reach far for, is a difference of content
-      const doubtful = res.changed && (res.at_limit.length > 0 || res.after.distance > DOUBT_DISTANCE);
+      const doubtful = res.at_limit.length > 0 || res.after.distance > DOUBT_DISTANCE; // also when nothing changed: the pictures are still that far apart
       const warnings = [
         ...(regions ? [] : ["estimate: whole pictures were compared, and a different subject or background can mislead it; look at the result, undo if wrong, or give region and to_region on the same person or object"]),
         ...(res.changed ? [] : ["nothing changed: no values of these three fields measure closer to the reference"]),

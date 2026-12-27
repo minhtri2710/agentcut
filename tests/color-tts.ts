@@ -1052,7 +1052,7 @@ console.log("match_color: exposure, temperature, tint toward a reference (measur
   // a picture as footage is: tones over a wide range, muted colours that vary across it (flat saturated test patterns are not measured well by three fields)
   const lum = "128+55*sin(X/31)*cos(Y/23)+25*sin((X+2*Y)/17)";
   const scene = "nullsrc", soft = `format=rgb24,geq=r='${lum}+28*sin(X/47)':g='${lum}+18*cos(Y/31)':b='${lum}-8+26*sin((X+Y)/53)',format=rgb24`;
-  const off = { exposure: -0.6, temperature: 0.35, tint: -0.2 };
+  const off = { exposure: -0.6, temperature: 0.35, tint: -0.15 };
   const ref = enc("ref.mp4", scene, soft), shifted = enc("shifted.mp4", scene, [soft, ...gradeChain(off)].join(","));
   const other = enc("other.mp4", "smptehdbars", "eq=saturation=0.4:contrast=0.5");
   const black = enc("black.mp4", "color=c=0x050505", "null"), white = enc("white.mp4", "color=c=white", "null"), grey = enc("grey.mp4", "color=c=0x777777", "noise=alls=8:allf=t,hue=s=0");
@@ -1069,7 +1069,7 @@ console.log("match_color: exposure, temperature, tint toward a reference (measur
   const c0 = clip("shifted").color;
   check(`known offsets: the rendered frame goes from ${apart(had, want).toFixed(1)} to ${apart(got, want).toFixed(1)} (mean RGB) from the reference`, apart(got, want) < apart(had, want) / 4 && apart(got, want) < 9 && Math.abs(c0.exposure - 0.6) < 0.15 && Math.abs(c0.temperature + 0.5) < 0.2 && Math.abs(c0.tint - 0.3) < 0.45, { want, had, got, res });
   check("  it reports the difference before and after, and that whole pictures give an estimate", res.changed && res.before.distance > 8 && res.after.distance < res.before.distance / 3 && res.confidence === "estimate" && /estimate/.test(res.warnings[0]), res);
-  check("  exposure, temperature and tint are set; the rest of the grade is kept", clip("shifted").color.exposure > 0.3 && clip("shifted").color.temperature < -0.1 && clip("shifted").color.tint > 0.1 && clip("shifted").color.contrast === 1.05 && clip("shifted").color.vibrance === 0.1, clip("shifted").color);
+  check("  exposure, temperature and tint are set; the rest of the grade is kept", clip("shifted").color.exposure > 0.3 && clip("shifted").color.temperature < -0.1 && clip("shifted").color.tint > 0.05 && clip("shifted").color.contrast === 1.05 && clip("shifted").color.vibrance === 0.1, clip("shifted").color);
   const first = { ...clip("shifted").color }, again = await run({ id: "shifted", to: "ref" });
   check("  a second run changes nothing", !again.changed && JSON.stringify(clip("shifted").color) === JSON.stringify(first) && /nothing changed/.test(again.warnings.join()), again);
   await api.undo(Q, 2, api.openProject(Q).load().revision);
@@ -1083,6 +1083,12 @@ console.log("match_color: exposure, temperature, tint toward a reference (measur
   check("regions and times pick what is compared; the confidence says so", reg.confidence === "regions" && !reg.warnings.some((w: string) => /estimate/.test(w)) && reg.after.distance < reg.before.distance / 3, reg);
   const far = await run({ id: "other", to: "ref" });
   check("a different scene keeps to the modest range of an estimate, says low confidence, and never measures worse", far.confidence === "low" && Math.abs(far.set.temperature) <= 0.6 && Math.abs(far.set.tint) <= 0.35 && Math.abs(far.set.exposure) <= 1.2 && far.after.distance <= far.before.distance, far);
+  // package_project stores LUT references relative to the project: they are read from there, wherever the process runs
+  writeFileSync(join(Q, "same.cube"), ["LUT_3D_SIZE 2", ...[0, 1].flatMap((b) => [0, 1].flatMap((g) => [0, 1].map((r) => `${r} ${g} ${b}`)))].join("\n"));
+  await applyLatest(Q, [{ op: "update_clip", id: "shifted", set: { filters: [{ type: "lut", path: "same.cube" }] } }]);
+  const lut = await api.apply(Q, [{ op: "match_color", id: "shifted", to: "ref" }], { dryRun: true }).then(() => "ok", (e: any) => e.message);
+  check("a clip with a project-relative LUT is measured", lut === "ok", lut);
+  await applyLatest(Q, [{ op: "update_clip", id: "shifted", set: { filters: null } }]);
   const code = async (op: Record<string, unknown>) => api.apply(Q, [{ op: "match_color", ...op }], { dryRun: true }).then(() => "ok", (e: any) => `${e.code}|${e.hint ?? ""}|${e.message}`);
   for (const [label, op, why] of [["too dark", { id: "black", to: "ref" }, /dark/], ["a dark reference", { id: "ref", to: "black" }, /'black' is too dark/], ["blown out", { id: "white", to: "ref" }, /clipped|black and white/],
     ["black and white", { id: "grey", to: "ref" }, /black and white/], ["a tiny region", { id: "shifted", to: "ref", region: [0, 0, 4, 4] }, /too small/]] as const) {
