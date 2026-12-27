@@ -1060,6 +1060,140 @@ try {
     await untilPage("long timeline removed", atRev(load().revision));
   }
 
+  console.log("timeline zoom, ruler edge drag, Play follow");
+  {
+    const zoom0 = await js(zoomPps) as number;
+    await zoomTo(80);
+    await js(`document.activeElement.blur(); $("scroll").scrollLeft = 2000`);
+    // wide1 is 120 s from 0, so its drawn width gives the exact scale; a time is read off the ruler's left edge
+    const pps = () => js(`parseFloat(${node("wide1")}.style.width) / 120`) as Promise<number>;
+    const timeAt = async (x: number) => (x - await js(`$("ruler").getBoundingClientRect().left`)) / await pps();
+    const screenOf = async (sec: number) => await js(`$("ruler").getBoundingClientRect().left`) + sec * await pps();
+    const box = () => js(`(function(){var s=$("scroll"),r=s.getBoundingClientRect(),h=$("ruler").getBoundingClientRect();return {left:r.left+156,right:r.left+s.clientWidth,y:h.top+h.height/2,lane:h.bottom+30,mid:r.left+156+(s.clientWidth-156)/2}})()`);
+    let b = await box();
+    const wheel = (x: number, deltaY: number) => page("Input.dispatchMouseEvent", { type: "mouseWheel", x, y: b.lane, deltaX: 0, deltaY, modifiers: 2 });
+    const scaled = (want: number) => untilPage("scale " + want, `Math.abs(parseFloat(${node("wide1")}.style.width) / 120 - ${want}) < 0.01`);
+    for (const [deltaY, factor, way] of [[-100, 1.15, "in"], [100, 1 / 1.15, "out"]] as const) {
+      const x = b.mid + 200, t0 = await timeAt(x), p0 = await pps();
+      for (let i = 0; i < 3; i++) { await wheel(x, deltaY); await scaled(p0 * factor ** (i + 1)); }
+      check(`Ctrl + wheel zooms ${way} around the pointer: the time under it stays under it`, Math.abs(await timeAt(x) - t0) * await pps() < 3, { t0, t1: await timeAt(x) });
+    }
+    // three wheel events between two frames, each in its own task as real ones are: one redraw, at the product of their steps
+    const p0 = await pps();
+    const widths = await js(`new Promise(function (ok) { var n = ${node("wide1")}, seen = [], o = new MutationObserver(function () { seen.push(n.style.width); });
+      o.observe(n, { attributes: true, attributeFilter: ["style"] });
+      var next = function () { return new Promise(function (go) { var c = new MessageChannel(); c.port1.onmessage = go; c.port2.postMessage(0); }); };
+      requestAnimationFrame(async function () {
+        for (var i = 0; i < 3; i++) { $("scroll").dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100, clientX: ${b.mid} })); await next(); await next(); }
+        requestAnimationFrame(function () { requestAnimationFrame(function () { o.disconnect(); ok(seen); }); });
+      }); })`) as string[];
+    check("  wheel events of one frame make one redraw, with all their steps", widths.length === 1 && Math.abs(await pps() - p0 * 1.15 ** 3) < 0.01, { widths, p0, p1: await pps() });
+
+    // the keyboard's zoom: around the playhead when it is in view, else around the middle of the view
+    await zoomTo(80);
+    await js(`document.activeElement.blur(); $("scroll").scrollLeft = 2000`);
+    b = await box();
+    const head = await timeAt(b.left + 300);
+    await seekTo(head);
+    await js(`document.activeElement.blur()`);
+    const lineX = () => js(`(function(){var r=$("ph").getBoundingClientRect();return r.left+r.width/2})()`) as Promise<number>, headX = await lineX();
+    await press("-", "Minus", 189, "-");
+    await scaled(80 / 1.5);
+    check("zoom out by key keeps the playhead where it is on screen", Math.abs(await lineX() - headX) < 3, { headX, now: await lineX() });
+    await js(`$("scroll").scrollLeft = 4000`);
+    const midT = await timeAt(b.mid);
+    await press("=", "Equal", 187, "=");
+    await scaled(80);
+    check("  with the playhead out of view it keeps the middle of the view", Math.abs(await timeAt(b.mid) - midT) * 80 < 3, { midT, now: await timeAt(b.mid) });
+
+    // a ruler drag held by an edge scrolls on with the pointer still, and seeks on; it ends on release and on window blur
+    await js(`$("scroll").scrollLeft = 0`);
+    b = await box();
+    const down = (x: number) => page("Input.dispatchMouseEvent", { type: "mousePressed", x, y: b.y, button: "left", buttons: 1, clickCount: 1 });
+    const to = (x: number) => page("Input.dispatchMouseEvent", { type: "mouseMoved", x, y: b.y, button: "left", buttons: 1 });
+    const up = (x: number) => page("Input.dispatchMouseEvent", { type: "mouseReleased", x, y: b.y, button: "left", clickCount: 1 });
+    const scrollLeft = () => js(`$("scroll").scrollLeft`) as Promise<number>;
+    /** the scroll after a few frames: unchanged when no drag runs on */
+    const settledScroll = async () => { const a = await scrollLeft(); await js(`new Promise(function (ok) { var n = 0; (function f() { if (++n > 6) ok(true); else requestAnimationFrame(f); })(); })`); return [a, await scrollLeft()]; };
+    await js(`(function(){var i=document.createElement("input"); i.id="typing"; i.style.cssText="position:fixed;left:0;top:0;width:1px"; document.body.appendChild(i); i.focus(); window.__left = false; i.onblur = function () { window.__left = true; };})()`);
+    await down(b.right - 200); await to(b.right - 4);
+    const ran = await untilPage("edge scroll", `$("scroll").scrollLeft > 600`);
+    const atEdge = await js(`({ t: parseFloat($("time").textContent), scroll: $("scroll").scrollLeft, selected: getSelection().toString() })`);
+    check("a ruler drag held still by the right edge scrolls on and keeps seeking, selecting no text", ran && atEdge.t > (b.right - b.left + 500) / 80 && atEdge.selected === "", atEdge);
+    check("  the pressed ruler gives the timeline the focus, with no focus ring: a field being typed in is left, and so saves", await js(`window.__left && document.activeElement.id === "scroll" && !$("scroll").matches(":focus-visible")`), await js(`[window.__left, document.activeElement.id, $("scroll").matches(":focus-visible")]`));
+    await js(`$("typing").remove()`);
+    await up(b.right - 4);
+    let [s0, s1] = await settledScroll();
+    const released = await nowT();
+    await to(b.left + 300);
+    check("  the release ends it: no more scrolling, and a move seeks nothing", s0 === s1 && await nowT() === released, { s0, s1, released, now: await nowT() });
+    await down(b.left + 300); await to(b.left + 4);
+    check("  held by the left edge it scrolls back", await untilPage("back to the start", `$("scroll").scrollLeft === 0 && parseFloat($("time").textContent) < 0.1`), await js(`[$("scroll").scrollLeft, $("time").textContent]`));
+    await up(b.left + 4);
+    await down(b.right - 200); await to(b.right - 4);
+    await untilPage("edge scroll", `$("scroll").scrollLeft > 100`);
+    await js(`window.dispatchEvent(new Event("blur"))`);
+    [s0, s1] = await settledScroll();
+    const blurred = await nowT();
+    await to(b.left + 300);
+    check("  the window losing focus ends it too", s0 === s1 && s0 > 0 && await nowT() === blurred, { s0, s1, blurred, now: await nowT() });
+    await up(b.left + 300);
+
+    // Play: the view turns with a playhead that leaves it, and stays where a person scrolled it to
+    const headAt = `($("ph").getBoundingClientRect().left - $("scroll").getBoundingClientRect().left)`;
+    const headInView = `(${headAt} > 156 && ${headAt} < $("scroll").clientWidth)`;
+    await js(`$("scroll").scrollLeft = 40 * 80 - 600`);
+    await seekTo(40);
+    await js(`document.activeElement.blur()`);
+    await press("o", "KeyO", 79, "o");
+    await js(`$("scroll").scrollLeft = 0`);
+    b = await box();
+    const edgeT = await timeAt(b.right);
+    /** Play from half a second before the right edge, recording the scroll positions it goes through; reduced: under prefers-reduced-motion */
+    const followPlay = async (reduced: boolean) => {
+      await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: reduced ? "reduce" : "no-preference" }] });
+      await js(`$("scroll").scrollLeft = 0`);
+      await seekTo(edgeT - 0.5);
+      await js(`document.activeElement.blur(); window.__sl = []; $("scroll").addEventListener("scroll", window.__slf = function () { window.__sl.push($("scroll").scrollLeft); })`);
+      await SPACE();
+      const turned = await untilPage("view turned", `$("video").style.display !== "none" && $("scroll").scrollLeft > 800 && ${headInView} && ${headAt} < 500`, 120_000);
+      const steps = await js(`$("scroll").removeEventListener("scroll", window.__slf), window.__sl`) as number[];
+      return { turned, steps: [...new Set(steps)] };
+    };
+    const smooth = await followPlay(false);
+    check("Play follows a playhead past the right edge: the view turns so it is near the left, moving there in steps", smooth.turned && smooth.steps.length > 2, smooth);
+    // scrolled by hand (real wheel input, which may meet the turn still moving) ahead of the playhead, then behind it: the view stays while the Play goes on
+    for (const [where, deltaX, gone] of [["past", 6000, `${headAt} < 0`], ["before", -20000, `${headAt} > $("scroll").clientWidth`]] as const) {
+      b = await box();
+      await page("Input.dispatchMouseEvent", { type: "mouseWheel", x: b.mid, y: b.lane, deltaX, deltaY: 0 });
+      const scrolled = await untilPage("scrolled by hand", gone);
+      await untilPage("the scroll at rest", `new Promise(function (ok) { var a = $("scroll").scrollLeft, n = 0; (function f() { if (++n > 6) ok($("scroll").scrollLeft === a); else requestAnimationFrame(f); })(); })`);
+      const left = await scrollLeft(), from = await nowT();
+      const went = await untilPage("play goes on", `parseFloat($("time").textContent) > ${from + 1}`);
+      check(`  scrolled by hand ${where} the playhead, the view stays while it plays on`, scrolled && went && await scrollLeft() === left, { left, now: await scrollLeft(), t: await nowT() });
+    }
+    await press("k", "KeyK", 75, "k");
+    await untilPage("stopped", `$("video").style.display === "none"`);
+    // backwards too: J from just inside the left edge turns the view back
+    await js(`$("scroll").scrollLeft = 1600`);
+    b = await box();
+    await seekTo(await timeAt(b.left + 20));
+    await js(`document.activeElement.blur()`);
+    await press("j", "KeyJ", 74, "j");
+    check("  J past the left edge turns the view back, the playhead near the right", await untilPage("turned back", `$("scroll").scrollLeft < 1000 && ${headInView} && ${headAt} > $("scroll").clientWidth / 2`), await js(`[$("scroll").scrollLeft, ${headAt}]`));
+    await press("k", "KeyK", 75, "k");
+    await untilPage("stopped", `$("play").textContent === ${JSON.stringify(t("play"))}`);
+    const jumped = await followPlay(true);
+    check("  under prefers-reduced-motion it jumps there in one step", jumped.turned && jumped.steps.filter((x) => x > 0).length === 1, jumped);
+    await press("k", "KeyK", 75, "k");
+    await untilPage("stopped", `$("video").style.display === "none"`);
+    await page("Emulation.setEmulatedMedia", { features: [] });
+    await reload(); // drops the out mark
+    await untilPage("reloaded", atRev(load().revision));
+    await zoomTo(zoom0);
+    await js(`document.activeElement.blur()`);
+  }
+
   console.log("not_prepared");
   const fake = fakePath(join(tmp, "fake-uv")), holdFile = join(tmp, "helper-hold");
   // the helper starts only once `holdFile` is gone (a row creates it to look at the page while the helper has not reported a frame)

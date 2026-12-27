@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef } from "react";
+import { flushSync } from "react-dom";
 import { Slider } from "@astryxdesign/core/Slider";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { IconButton } from "@astryxdesign/core/IconButton";
@@ -11,7 +12,7 @@ import { getLang, t, type Key, type Lang } from "./i18n.ts";
 import { kfTimes, near, pts } from "./keyframes.ts";
 import { applyLib, LIB_DRAG } from "./library.tsx";
 import { ASSET_DRAG } from "./media.tsx";
-import { $, changed, findClip, LABEL, LANE, MAIN_LANE, openPath, refreshView, S, select, st, total, panned, useChannel, V, wavesLoaded } from "./state.ts";
+import { $, changed, findClip, LABEL, LANE, MAIN_LANE, openPath, refreshView, S, select, st, total, panned, useChannel, V, wavesLoaded, zoomed } from "./state.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, State, Track } from "./types.ts";
 import type { View } from "./view.ts";
@@ -56,16 +57,32 @@ export function focusClip(id: string) {
 // Only the part of the timeline around what its box shows is drawn: one box width each side of it, in steps of half a box, so a scroll draws again
 // once per half box. The selected, picked, focused, dragged and tab-stop clips are drawn wherever they are.
 function drawnRange(): { a: number; b: number } {
-  const sc = document.getElementById("scroll"), w = Math.max(400, sc && sc.clientWidth > 0 ? sc.clientWidth : window.innerWidth), x = sc ? sc.scrollLeft : 0, q = Math.round(w / 2);
+  const sc = document.getElementById("scroll"), w = Math.max(400, sc && sc.clientWidth > 0 ? sc.clientWidth : window.innerWidth), x = zoomScroll ?? (sc ? sc.scrollLeft : 0), q = Math.round(w / 2);
   return { a: Math.max(0, Math.floor((x - w) / q) * q), b: Math.ceil((x + 2 * w) / q) * q };
 }
 let drawn = { a: 0, b: 0 };
+/** the scroll a zoom is about to set, while it draws the new width that scroll needs */
+let zoomScroll: number | null = null;
 function onScroll() { const r = drawnRange(); if (r.a !== drawn.a || r.b !== drawn.b) { drawn = r; panned(); } }
 
 /** the zoom's range in px per second: the low end fits a 20 minute timeline in about 1,200 px */
 const ZMIN = 1, ZMAX = 400;
 const clampZoom = (pps: number) => Math.max(ZMIN, Math.min(ZMAX, pps));
-function setZoom(pps: number) { st.pps = pps; changed(); }
+/** the lanes' width in px at this scale: the timeline and a little after it, and at least what the box shows */
+const laneWidth = (pps: number, shown: number) => Math.max((total() + 5) * pps, 10 * pps, shown);
+/** zoom to pps, keeping the time at `at` (px from the box's left edge) where it is. Without `at`: the playhead when it is in view, else the view's
+ *  middle. Only the timeline draws again. */
+function setZoom(pps: number, at?: number) {
+  if (pps === st.pps) return;
+  const sc = $("scroll"), width = sc.clientWidth, head = LABEL + st.t * st.pps - sc.scrollLeft;
+  const x = at ?? (head >= LABEL && head <= width ? head : (LABEL + width) / 2);
+  const left = Math.max(0, Math.min(((sc.scrollLeft + x - LABEL) / st.pps) * pps + LABEL - x, LABEL + laneWidth(pps, width - LABEL) - width));
+  st.pps = pps;
+  zoomScroll = left;
+  flushSync(zoomed);
+  zoomScroll = null;
+  sc.scrollLeft = left;
+}
 /** zoom in (k > 1) or out, within the range */
 export const zoomBy = (k: number) => setZoom(clampZoom(st.pps * k));
 /** the whole timeline fills the visible lanes, from its start */
@@ -102,20 +119,42 @@ function Tools() {
   );
 }
 
+const EDGE = 32; // px: a ruler drag this close to an end of the visible lanes, or past it, scrolls the timeline
+const TURN_MS = 200; // the view's turn after a playing playhead
+
 /** a press on the ruler puts the playhead there; a click asks for the exact picture once, on release; a drag shows light pictures while it moves.
  *  A move is a drag from the first one that puts the playhead at another time than the press did: Chrome also sends a mousemove where the
- *  pointer rests (after a layout change), and one past the end lands where the press did. */
+ *  pointer rests (after a layout change), and one past the end lands where the press did. A drag held by an end of the view scrolls the timeline,
+ *  faster the further out it is, and the playhead goes with it. The release or the window losing focus ends the drag. */
 function rulerDown(ev: MouseEvent) {
-  const at = (e: MouseEvent, dragging: boolean, picture = true) => { const b = $("ruler").getBoundingClientRect(); seek((e.clientX - b.left) / st.pps, dragging, picture); };
-  at(ev, false, false);
-  const t0 = st.t;
-  let dragging = false;
-  const move = (e: MouseEvent) => {
-    if (!dragging) { at(e, false, false); if (st.t === t0) return; dragging = true; }
-    at(e, true);
+  if (ev.button !== 0) return;
+  const sc = $("scroll");
+  let x = ev.clientX, frame = 0, last = 0, dragging = false;
+  const view = () => { const left = sc.getBoundingClientRect().left; return { a: left + LABEL, b: left + sc.clientWidth }; };
+  const at = (drag: boolean, picture = true) => { const { a, b } = view(); seek((Math.max(a, Math.min(b, x)) - $("ruler").getBoundingClientRect().left) / st.pps, drag, picture); };
+  const past = () => { const { a, b } = view(); return x < a + EDGE ? x - a - EDGE : x > b - EDGE ? x - b + EDGE : 0; };
+  const scroll = (now: number) => {
+    const d = Math.max(-2 * EDGE, Math.min(2 * EDGE, past())), from = sc.scrollLeft;
+    if (d) sc.scrollLeft = from + Math.sign(d) * Math.max(1, (Math.abs(d) * Math.min(32, now - last)) / 50);
+    last = now;
+    frame = sc.scrollLeft === from ? 0 : requestAnimationFrame(scroll);
+    if (frame) at(true);
   };
-  const up = (e: MouseEvent) => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); at(e, false); };
-  document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+  at(false, false);
+  const t0 = st.t;
+  const move = (e: MouseEvent) => {
+    x = e.clientX;
+    if (!dragging) { at(false, false); if (st.t === t0) return; dragging = true; }
+    at(true);
+    if (!frame && past()) { last = performance.now(); frame = requestAnimationFrame(scroll); }
+  };
+  const end = () => {
+    cancelAnimationFrame(frame);
+    document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); window.removeEventListener("blur", blur);
+  };
+  const up = (e: MouseEvent) => { x = e.clientX; end(); at(false); };
+  const blur = () => { end(); seek(st.t); };
+  document.addEventListener("mousemove", move); document.addEventListener("mouseup", up); window.addEventListener("blur", blur);
 }
 
 /** the zone under a press: the trim zones are the painted handles (inside the border) plus the border itself */
@@ -339,31 +378,68 @@ function InOut({ pps }: { pps: number }) {
   return <div id="inout" aria-hidden="true" style={{ left: LABEL + x0 + "px", width: Math.max(0, x1 - x0) + "px" }} data-a={a ?? ""} data-b={b ?? ""} />;
 }
 
-/** the playhead line: redrawn with the playhead alone */
+/** the animation frame of the view's turn after the playhead */
+let turning = 0;
+const stopTurn = () => cancelAnimationFrame(turning);
+/** move the view to this scroll, eased over TURN_MS (at once under reduced motion). Not the browser's smooth scrollTo: that one can swallow a wheel
+ *  turned meanwhile. A scroll by anything else ends the turn. */
+function turnTo(sc: HTMLElement, to: number) {
+  stopTurn();
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { sc.scrollLeft = to; return; }
+  const from = sc.scrollLeft, start = performance.now();
+  let set = from;
+  const step = (now: number) => {
+    if (sc.scrollLeft !== set) return;
+    const k = Math.max(0, Math.min(1, (now - start) / TURN_MS));
+    sc.scrollLeft = from + (to - from) * (1 - (1 - k) ** 3);
+    set = sc.scrollLeft;
+    if (k < 1) turning = requestAnimationFrame(step);
+  };
+  turning = requestAnimationFrame(step);
+}
+
+/** the playhead line: redrawn with the playhead alone. While it plays (either way), the view turns when the playhead's own move takes it out, or when
+ *  the Play starts outside it. Both places are read against the scroll as it is now, so a view scrolled by hand away from the playhead stays. */
 function Playhead({ H }: { H: number }) {
   useChannel("t");
+  const was = useRef<number | null>(null); // the playhead's time at the last draw of this Play
+  useLayoutEffect(() => {
+    if (!st.playing && !st.reverse) { was.current = null; return; }
+    const sc = $("scroll"), view = sc.clientWidth - LABEL, x = st.t * st.pps - sc.scrollLeft;
+    const before = was.current === null ? null : was.current * st.pps - sc.scrollLeft;
+    was.current = st.t;
+    const out = x < 0 || x > view, left = before === null || (before >= 0 && before <= view);
+    if (out && left) turnTo(sc, st.t * st.pps - view * (st.reverse ? 0.9 : 0.1));
+  });
   return <div id="ph" style={{ left: LABEL + st.t * st.pps + "px", height: H + 24 + "px" }} />;
 }
 
 export function Timeline() {
+  useChannel("zoom");
   const scroll = useRef<HTMLDivElement>(null);
   const ae = document.activeElement as HTMLElement | null;
   kept = ae && ae.classList && ae.classList.contains("clip") ? ae.dataset.id ?? null : null;
   useLayoutEffect(syncTabStop);
   useEffect(() => {
     const sc = scroll.current!;
+    // the wheel events of one frame are one zoom, around where the pointer is at the last of them
+    let frame = 0, pps = 0, x = 0;
     const wheel = (e: WheelEvent) => {
+      stopTurn(); // a hand on the timeline wins over a turn after the playhead
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      setZoom(clampZoom(st.pps * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      pps = clampZoom((frame ? pps : st.pps) * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+      x = Math.max(LABEL, e.clientX - sc.getBoundingClientRect().left);
+      frame ||= requestAnimationFrame(() => { frame = 0; setZoom(pps, x); });
     };
     sc.addEventListener("wheel", wheel, { passive: false });
     sc.addEventListener("scroll", onScroll, { passive: true });
+    sc.addEventListener("pointerdown", stopTurn);
     window.addEventListener("resize", onScroll);
-    return () => { sc.removeEventListener("wheel", wheel); sc.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); };
+    return () => { cancelAnimationFrame(frame); stopTurn(); sc.removeEventListener("pointerdown", stopTurn); sc.removeEventListener("wheel", wheel); sc.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); };
   }, []);
   const shown = scroll.current ? scroll.current.clientWidth - LABEL : 0; // the lanes and the ruler fill the box at least
-  const W = Math.max((total() + 5) * st.pps, 10 * st.pps, shown);
+  const W = laneWidth(st.pps, shown);
   return (
     <section id="tl">
       <div id="tbar">
