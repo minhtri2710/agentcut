@@ -6,7 +6,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2 } from "lucide-react";
+import { ArrowLeftRight, AudioLines, Bot, Captions, Clapperboard, Download, Film, History as HistoryIcon, Images, LayoutGrid, LayoutTemplate, ListChecks, Redo2, Sparkles, SwatchBook, Type, Undo2 , Volume2 } from "lucide-react";
 import { hist } from "./history.ts";
 import { getLang, setLang, t, type Key, type Lang } from "./i18n.ts";
 import type { LibraryKind } from "../library-kinds.ts";
@@ -20,6 +20,7 @@ import { ShortsDialog } from "./shorts.tsx";
 import { TemplateDialog } from "./templates.tsx";
 import { MotionDialog } from "./motion.tsx";
 import { Library } from "./library.tsx";
+import { Sounds } from "./sounds.tsx";
 import { Media } from "./media.tsx";
 import { Review } from "./review.tsx";
 import { History } from "./activity.tsx";
@@ -101,6 +102,7 @@ const TABS = [
   { id: "media", label: () => t("media"), icon: Images, body: Media },
   ...(Object.entries(LIB_TABS) as [LibraryKind, (typeof LIB_TABS)[LibraryKind]][]).map(([kind, x]) => ({ id: "lib-" + kind, label: () => t(x.label), icon: x.icon, body: () => <Library only={[kind]} /> })),
   { id: "templates", label: () => t("railTemplates"), icon: LayoutTemplate, body: () => <Library only={[]} templates /> },
+  { id: "sounds", label: () => t("railSounds"), icon: Volume2, body: Sounds },
   { id: "transcript", label: () => t("transcript"), icon: AudioLines, body: Transcript },
   { id: "chat", label: () => t("railAgent"), icon: Bot, body: Chat },
   { id: "review", label: () => t("review"), icon: ListChecks, body: Review },

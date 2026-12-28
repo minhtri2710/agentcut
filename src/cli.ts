@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "all
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -62,6 +62,7 @@ Shorts:      shorts suggest [--asset ID] [--min 15] [--max 60] [--limit 10]  (ra
              shorts make --picks '[{"start":12.5,"end":47,"title":"..."}]' -o DIR [--asset ID] [--preset shorts] [--captions PRESET|off]  (each pick as its own
              new project folder in DIR; renders nothing, the source project is unchanged)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
+Sound FX:    sfx whoosh|riser|pop|hit -o out.wav [--duration S] [--variation N] [--pitch SEMITONES]  (hear one; op add_sound_effect kind=... at=... puts it on the timeline)
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema [TYPE] · ops [NAME... | --search "words"] · capabilities · mcp (start the MCP server on stdio)
              (ops NAME...: only those ops; --search: the best matches in full, the others by name; schema TYPE: one clip type's fields, units and enums)
@@ -368,6 +369,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;
       case "voices": res = await api.voices(f.lang, signal); break;
+      case "sfx": res = await api.soundEffect({ kind: need(pos[0], "KIND", "sfx KIND -o out.wav", { hint: "e.g. agentcut sfx whoosh -o whoosh.wav" }), duration: f.duration, variation: num(f.variation, "--variation"), pitch: num(f.pitch, "--pitch") }, f.output, f.project, signal); break;
       case "fonts": res = await api.fonts(pos[0] ?? ""); break;
       case "schema":
         if (pos.length > 1) return emit({ ok: false, error: { code: "usage", message: `schema takes one clip type, got ${pos.length}`, hint: "agentcut schema [TYPE]" } }, 2);

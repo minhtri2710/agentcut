@@ -3355,6 +3355,53 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       && readFileSync(join(dir, "project.json"), "utf8") === before, await js(`$("msg").textContent`));
     await click("#tab-media");
   }
+  // Sounds: the synthesized effects; Listen plays one without touching the project, Add is one add_sound_effect at the playhead
+  console.log("sounds");
+  {
+    const row = (k: string, sel: string) => `#sounds [data-sfx="${k}"] ${sel}`, length = (k: string) => `document.querySelector('${row(k, "input")}')`;
+    const lang = (l: string) => js(`$("lang").querySelector('[data-value="${l}"]').click()`);
+    await untilPage("the page shows the project as it is", atRev(load().revision));
+    await js(`(function(){ var play = HTMLMediaElement.prototype.play; window.__heard = []; window.__unheard = play; HTMLMediaElement.prototype.play = function () { var a = this, p = play.apply(a, arguments); p.then(function () { window.__heard.push({ src: a.src.slice(0, 5), duration: a.duration }); }); return p; }; })()`);
+    await click("#tab-sounds");
+    check("the Sounds tab lists the four effects, each with a length, Listen and Add", await untilPage("sounds", `document.querySelectorAll("#sounds [data-sfx]").length === 4`)
+      && await js(`[].every.call(document.querySelectorAll("#sounds [data-sfx]"), function (li) { return li.querySelector("input") && li.querySelector(".sfxlisten") && li.querySelector(".sfxadd"); })`));
+    const rev0 = load().revision;
+    await typeIn(length("whoosh"), "0.8");
+    await click(row("whoosh", ".sfxlisten"));
+    check("Listen plays the effect at the length typed and changes nothing", await untilPage("heard", `window.__heard.length === 1`) && await js(`window.__heard[0].src === "blob:" && Math.abs(window.__heard[0].duration - 0.8) < 0.01`) && load().revision === rev0, await js(`window.__heard`));
+    await typeIn(length("whoosh"), "9");
+    await js(`$("msg").className = ""`);
+    await click(row("whoosh", ".sfxlisten"));
+    check("  a length out of range is refused by name", await untilPage("refused", `$("msg").className === "err" && $("msg").textContent.indexOf("0.2 to 2 s") >= 0`), await js(`$("msg").textContent`));
+    await typeIn(length("whoosh"), "0.8");
+    await seekTo(2);
+    await untilPage("seeked", `Math.abs((parseFloat($("ph").style.left) - parseFloat(getComputedStyle($("ruler")).marginLeft)) / ${zoomPps} - 2) < 0.05`);
+    const at = await nowT();
+    await click(row("whoosh", ".sfxadd"));
+    const added = (tl: any) => tl.tracks.find((x: any) => x.id === "sfx")?.clips ?? [];
+    check("Add puts it on the sfx track with its peak on the playhead, in one undo step", await untilFile((tl) => tl.revision === rev0 + 1 && added(tl).length === 1)
+      && Math.abs(added(load())[0].start + 0.44 - at) < 0.002 && Math.abs(added(load())[0].duration - 0.8) < 0.002, { at, clips: added(load()) });
+    await untilPage("added seen", atRev(load().revision));
+    await typeIn(length("whoosh"), "");
+    await shot("sounds-1440-en");
+    await lang("vi");
+    await untilPage("vi", `$("tab-sounds").title === "Âm thanh"`);
+    await shot("sounds-1440-vi");
+    await viewport(360, 768);
+    await js(`$("panel-toggle").getAttribute("aria-expanded") === "true" || $("panel-toggle").click()`);
+    await untilPage("panel", `$("sounds").getClientRects().length > 0`);
+    check("at 360 px every control of the Sounds tab is inside the screen", await js(`[].every.call(document.querySelectorAll("#sounds input, #sounds button"), function (n) { var r = n.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= 360; }) && $("sounds").scrollWidth <= $("sounds").clientWidth + 1`));
+    await shot("sounds-360-vi");
+    await lang("en");
+    await shot("sounds-360-en");
+    await js(`$("panel-toggle").getAttribute("aria-expanded") === "true" && $("panel-toggle").click()`);
+    await viewport(1440);
+    await click("#undo");
+    check("  one undo takes the effect out", await untilFile((tl) => tl.revision === rev0 + 2 && added(tl).length === 0));
+    await untilPage("undo seen", atRev(load().revision));
+    await js(`HTMLMediaElement.prototype.play = window.__unheard`);
+    await click("#tab-media");
+  }
   // Templates: each template's args as a form; Build is one apply_template (one undo step); a missing required arg is refused by name and the dialog stays open
   console.log("templates");
   {

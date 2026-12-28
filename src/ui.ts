@@ -20,6 +20,7 @@ import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { conversionStamp } from "./hdr-lut.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { libraryStill } from "./library.ts";
+import { sfxRequest, sfxWav } from "./sfx.ts";
 import { playSessions } from "./play-session.ts";
 import { chatFrameName } from "./preview-names.ts";
 import { alphaDecoder, MEDIA_EXT, seekArgs } from "./media.ts";
@@ -256,6 +257,12 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (r.status !== 0) throw new EditError(`cannot read the sound: ${r.stderr.trim().split("\n").pop()}`, "decode_failed");
       res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
       return res.end(r.stdout);
+    }
+    if (req.method === "GET" && path === "/api/sfx") { // a sound effect to hear before adding it: made in memory, nothing written
+      const q = (k: string) => url.searchParams.get(k) ?? undefined, num = (k: string) => (q(k) === undefined ? undefined : Number(q(k)));
+      const { kind, duration, variation, pitch } = sfxRequest({ kind: q("kind"), duration: q("duration"), variation: num("variation"), pitch: num("pitch") });
+      res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
+      return res.end(sfxWav(kind, duration, variation, pitch));
     }
     if (req.method === "GET" && path.startsWith("/api/library/")) { // a look, effect, transition or text preset as a still (library.ts)
       const [kind, name, ...rest] = path.slice("/api/library/".length).split("/");

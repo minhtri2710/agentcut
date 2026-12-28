@@ -33,6 +33,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 {"op":"enhance_voice","track":"voice"}             denoise + high-pass + voice EQ + de-ess + compressor + normalize for every clip on the track
 {"op":"enhance_voice","id":"main#0","strength":0.8}  one clip (a video with detached audio enhances its audio clip, or every piece of it)
 {"op":"align_sound","id":"aud1","to":3.2}                  put the clip's audible hit (not its file start) on 3.2 s; returns lead, peak_db, start
+{"op":"add_sound_effect","kind":"riser","at":6,"duration":2}  synthesized whoosh|riser|pop|hit on track sfx, already aligned (no align_sound): whoosh peaks, riser tops out (duration is its build-up), pop and hit start at 'at'; variation 1-99 is another take, pitch -12..12; hear one with agentcut sfx KIND -o a.wav. Whoosh for a scene change, riser before a reveal, pop for a title, one hit for the big moment; most cuts need none
 {"op":"keep_sound","id":"vid1","ranges":[[0.5,1.4]],"outside_db":-18}  only those source ranges of the clip's own sound stay up (volume keyframes; default: rest silent); a voice/dialogue track ducks music only there
 - Sound moments: index_moments measures each file's first audio stream (level, onsets, spectrum, clipping, LUFS); find_moments tags transient/tonal/noise/rhythm/clipped/quiet, a sound event is its own moment with a keep_sound op and sound.speech heard|none heard|unchecked. A detection is never identified: a bark or voice is known only from annotate_moment or a transcript (index_moments words=true, local whisper only).
 {"op":"separate_audio","id":"vid1","stem":"voice"}   only the speech of a clip's sound (stem music: the rest); AI separation (Spleeter 2 stems) computed by prepare, cached, like remove_background (models 2 x 39 MB, allow_download); the stems add up to the source. Both parts: duplicate_clip the audio clip (detach_audio a video first), stem voice on one and music on the other, then lower or duck the music. A video with detached audio sets it on its audio clips; detach/attach move stem with the sound.
@@ -197,6 +198,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"add_sequence","track":"main","items":["/a.jpg","/b.jpg"],"defaults":{"duration":2,"transition":"crossfade","motion":"ken_burns"}}
 {"op":"add_captions","transcribe":"/abs/talk.mp4","preset":"tiktok"}                    or words=[...] / srt="..." (see guide captions)
 {"op":"add_voiceover","text":"Xin chào","voice":"Linh","captions":"tiktok"}             OS / piper / openai:nova (see guide audio)
+{"op":"add_sound_effect","kind":"whoosh","at":4.2}                                        synthesized: whoosh peaks / riser tops out / pop, hit start at 'at'
 {"op":"snap_to_beats","track":"main","beats":"/abs/song.mp3","every":2}                 retime magnetic cuts to beats
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
 {"op":"remove_fillers","id":"vid1"}                                                      cut um/uh/ờ/ừm that stand between pauses (guide captions)
@@ -210,6 +212,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 ## Rules of thumb
 - Hook in the first 1-2 s. Cut on beats. Shots 1-3 s for social. One idea per text card, >= 64 px.
 - 9:16: keep text out of top 10% and bottom 20% (verify with \`guides=true\`). Use \`fit: "blur"\` for landscape footage.
+- Sound effects (add_sound_effect): whoosh on a scene change, riser into a reveal, pop as a title appears, one hit for the big moment. A few per video, not one per cut.
 - Never invent logos/screens/metrics: use only given files; ask if an asset is missing.
 - "Done" requires evidence: a contact sheet or preview frame you looked at + the render result JSON.
 - Project folder must sit on a filesystem supporting hard links (APFS, NTFS, ext4; not exFAT/FAT -> \`unsupported_fs\`). Media may live anywhere. Unwritable folder -> \`not_writable\`.

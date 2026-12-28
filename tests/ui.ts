@@ -689,6 +689,15 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("  an item not in the library, or a longer path, is not_found", [bad, deep].every((r) => r.status === 404 && JSON.parse(r.body.toString()).error.code === "not_found"), [bad.status, deep.status]);
   check("  no scratch project is left in .agentcut/tmp", !readdirSync(join(dir, ".agentcut", "tmp")).some((n) => n.startsWith(`render-${process.pid}-`)));
 }
+// a sound effect to hear: the WAV the op would write for the same fields, made without writing anything
+{
+  const { sfxWav } = await import("../src/sfx.ts");
+  const files = () => readdirSync(join(dir, "media")).join();
+  const was = files(), got = await raw("/api/sfx?kind=pop&duration=0.2&variation=3&pitch=-2");
+  check("/api/sfx: the effect as a WAV, nothing written", got.status === 200 && got.type === "audio/wav" && got.body.equals(sfxWav("pop", 0.2, 3, -2)) && files() === was, { status: got.status, bytes: got.body.length });
+  const bad = await Promise.all(["kind=boom", "kind=pop&duration=9", "kind=pop&variation=x", ""].map(async (q) => { const r = await raw("/api/sfx?" + q); return [r.status, JSON.parse(r.body.toString()).error.code]; }));
+  check("  unknown or out-of-range fields are refused", bad.every(([s, c]) => s !== 200 && (c === "bad_value" || c === "missing_arg")), bad);
+}
 // the transcript panel's words: the engine's words of an asset in media seconds, kept in .agentcut/cache so the engine runs once per file version
 {
   const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), runs = join(tmp, "asr.runs");
