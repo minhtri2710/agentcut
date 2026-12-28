@@ -2,9 +2,10 @@
 // Every sound here is synthesized. Run: bun tests/sounds.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
-import { applyLatest, check, failures, ff, makeTmp, removeTmp, undoLatest } from "./harness.ts";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { delimiter, join, relative } from "node:path";
+import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
+import { applyLatest, check, failures, ff, makeTmp, removeTmp, undoLatest, until } from "./harness.ts";
 
 const tmp = makeTmp("sounds-suite");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated: the folder list - set before importing the API
@@ -150,6 +151,89 @@ const changed = await api.sounds.find({ limit: 100 });
 check("added, changed and removed files are noticed", changed.measured_now === 2 && changed.catalogued === all.catalogued && changed.results.some((r: any) => r.name === "added.wav") && !changed.results.some((r: any) => r.name === "beat loop.wav"), changed);
 await api.sounds.remove(lib);
 check("a removed folder is forgotten", (await api.sounds.find({})).catalogued === 0);
+
+console.log("a scan cut short");
+// ffprobe is the first program a measurement starts: this stand-in logs the file it was started for, and holds it while the gate of that name exists
+const bin = join(tmp, "bin"), probes = join(tmp, "probes.log"), gates = join(tmp, "gates");
+mkdirSync(gates);
+fakeBin(bin, "ffprobe", `const fs = await import("node:fs"), path = await import("node:path");
+const name = path.basename(process.argv.at(-1));
+if (name !== "-version") fs.appendFileSync(${JSON.stringify(probes)}, name + "\\n");
+const gates = [name, "all"].map((g) => path.join(${JSON.stringify(gates)}, g));
+for (let i = 0; i < 6000 && gates.some((g) => fs.existsSync(g)); i++) await new Promise((r) => setTimeout(r, 10));
+${passThrough(realBin("ffprobe"))}`);
+process.env.PATH = bin + delimiter + process.env.PATH;
+const probed = () => (existsSync(probes) ? readFileSync(probes, "utf8").split("\n").filter(Boolean) : []);
+const hold = (name: string) => writeFileSync(join(gates, name), ""), letGo = (name: string) => rmSync(join(gates, name), { force: true });
+const cutLib = join(tmp, "cut-lib"), cutNames = Array.from({ length: 11 }, (_, i) => `a${String(i).padStart(2, "0")}.wav`).concat("z stuck.wav");
+mkdirSync(cutLib);
+for (const n of cutNames) wav(join(cutLib, n), knock(0.5, 0.1));
+/** a fresh catalogue of the folder, nothing measured, and an empty probe log */
+const fresh = async (tag: string) => {
+  process.env.AGENTCUT_CACHE = join(tmp, "cache-" + tag);
+  rmSync(probes, { force: true });
+};
+await api.sounds.add(cutLib);
+const cliFind = (...args: string[]) => {
+  const child = spawn(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), "sounds", "find", ...args], { env: process.env, stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  return { child, done: new Promise<any>((done) => child.on("close", () => done(out ? JSON.parse(out) : null))) };
+};
+
+await fresh("abort");
+hold("z stuck.wav");
+const stop = new AbortController(), cutShort = api.sounds.find({ limit: 100, signal: stop.signal }).then(() => "finished", (e: any) => e.name);
+// four files are measured at once: when the last one starts, at least eight others are done
+check("the scan reaches its last file", await until(() => probed().includes("z stuck.wav"), 60_000));
+stop.abort();
+check("the call is aborted", (await cutShort) === "AbortError", await cutShort);
+letGo("z stuck.wav");
+const resumed: any = await api.sounds.find({ limit: 100 });
+check("after an aborted call the finished files are not measured again", resumed.catalogued === 12 && resumed.measured_now <= 4, { catalogued: resumed.catalogued, measured_now: resumed.measured_now });
+
+await fresh("kill");
+hold("z stuck.wav");
+const killed = cliFind();
+check("the CLI scan reaches its last file", await until(() => probed().includes("z stuck.wav"), 60_000));
+killed.child.kill("SIGKILL");
+await killed.done;
+letGo("z stuck.wav");
+const after: any = await api.sounds.find({ limit: 100 });
+check("after a killed process the finished files are not measured again, and the one it was on is measured", after.catalogued === 12 && after.measured_now >= 1 && after.measured_now <= 4, { catalogued: after.catalogued, measured_now: after.measured_now });
+
+await fresh("two");
+hold("all");
+const two = [cliFind("--limit", "100"), cliFind("--limit", "100")];
+check("two processes are measuring at once", await until(() => probed().length >= 8, 60_000), probed());
+letGo("all");
+const both2 = await Promise.all(two.map((t) => t.done));
+check("two scans at once both answer with every file", both2.every((r) => r?.catalogued === 12 && r.remaining === 0), both2.map((r) => [r?.catalogued, r?.remaining]));
+// only what one of them was still on when the other ran out of files may be measured twice
+check("  and share the measuring", probed().length <= 16, probed());
+check("  and the catalogue holds them all", ((await api.sounds.find({ limit: 100 })) as any).measured_now === 0);
+
+await fresh("parts");
+const part1: any = await api.sounds.find({ query: "a10", budget_ms: 0 });
+check("a search with no time left measures one round, the files its words name first, and says what remains", part1.measured_now === 4 && part1.catalogued === 4 && part1.remaining === 8 && part1.results[0]?.name === "a10.wav" && /call again/.test(part1.hint), part1);
+const none4: any = await api.sounds.find({ query: "elephant", budget_ms: 0 });
+check("  it never says nothing fits while files remain", none4.total === 0 && none4.remaining === 4 && !/nothing fits/.test(none4.hint) && /4 files are not measured yet/.test(none4.hint), none4);
+const last: any = await api.sounds.find({ query: "elephant", budget_ms: 0 });
+check("  and does once all are measured", last.measured_now === 4 && last.remaining === 0 && /nothing fits/.test(last.hint), last);
+
+const heard: any = (await api.sounds.find({ query: "a00" })).results[0];
+wav(join(cutLib, "new.wav"), knock(0.5, 0.1));
+rmSync(probes, { force: true });
+const got = await api.sounds.byId(heard.id);
+check("hearing a catalogued sound measures nothing else first", got.path === heard.path && probed().length === 0, probed());
+rmSync(join(cutLib, "new.wav"));
+
+for (const n of cutNames.slice(0, 6)) writeFileSync(join(cutLib, n), "not a sound");
+await fresh("broken");
+const rounds: any[] = [];
+for (let i = 0; i < 6 && rounds.at(-1)?.remaining !== 0; i++) rounds.push(await api.sounds.find({ limit: 100, budget_ms: 0 }));
+check("files that cannot be measured do not keep the others from their turn", rounds.at(-1).remaining === 0 && rounds.at(-1).catalogued === 6 && rounds.at(-1).failed === 6 && rounds.length === 3, rounds.map((r) => [r.catalogued, r.remaining, r.failed]));
+await api.sounds.remove(cutLib);
 
 chmodSync(locked, 0o600);
 if (!process.argv.includes("--keep")) await removeTmp(tmp);

@@ -65,7 +65,8 @@ Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts
 Sound FX:    sfx whoosh|riser|pop|hit -o out.wav [--duration S] [--variation N] [--pitch SEMITONES]  (hear one; op add_sound_effect kind=... at=... puts it on the timeline)
 Your sounds: sounds [list] · sounds add DIR · sounds remove DIR · sounds find ["words"] [--kind one_shot|loop|music|bed] [--brightness low|mid|high] [--clear-hit]
              [--min-seconds N] [--max-seconds N] [--min-bpm N] [--max-bpm N] [--min-lufs N] [--max-lufs N] [--limit 8]  (your own folders, for every project;
-             measured on this computer, nothing in them is written; op place_sound src=... at=... on_beat=true lands a sound's hit)
+             measured on this computer, nothing in them is written; a find measures for about 20 s: run it again while it says remaining > 0;
+             op place_sound src=... at=... on_beat=true lands a sound's hit)
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema [TYPE] · ops [NAME... | --search "words"] · capabilities · mcp (start the MCP server on stdio)
              (ops NAME...: only those ops; --search: the best matches in full, the others by name; schema TYPE: one clip type's fields, units and enums)

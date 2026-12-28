@@ -1,9 +1,11 @@
 // The person's own sound folders: named once, for every project (the list is kept under AGENTCUT_HOME, it is their choice), and catalogued by
-// measuring each audio file on this machine. The measures are kept in the user cache (they can be made again) under each file's version
-// (file-stamp.ts), so only new and changed files are measured. Nothing in a folder is ever written, renamed or moved. A measure is never an
-// identification: that a file is a whoosh comes only from its name, its subfolder or its tags.
+// measuring each audio file on this machine. The measures are kept in the user cache (they can be made again), one file per sound, under that
+// sound's version (file-stamp.ts) and written as soon as it is measured, so only new and changed files are measured and a call that is cut short
+// loses at most the files it was on. A search stops starting files after SCAN_MS and says how many remain. A claim file keeps two scans off the
+// same sound. Nothing in a folder is ever written, renamed or moved. A measure is never an identification: that a file is a whoosh comes only
+// from its name, its subfolder or its tags.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, join, resolve as presolve, sep } from "node:path";
 import * as AN from "./analyze.ts";
 import { home } from "./feedback.ts";
@@ -14,8 +16,8 @@ import { AUDIO_EXT } from "./media.ts";
 import { EditError } from "./model.ts";
 import { fold, measureSound } from "./moments.ts";
 import { run } from "./proc.ts";
-import { withLock } from "./project.ts";
-import { ensureDir, writeFile, writeFileWhenFree } from "./safe-write.ts";
+import { tryHold, withLock } from "./project.ts";
+import { ensureDir, plainArea, removeInArea, writeFile, writeFileWhenFree } from "./safe-write.ts";
 import { ENV, HIT_MAX, soundOf, type Audio, type Sound } from "./sound.ts";
 import { userCache } from "./user-cache.ts";
 
@@ -31,6 +33,8 @@ const SHORT = 10, ONE_SHOT_MAX = 30;
 /** spectral centroid (Hz, median of the audible windows) under LOW is low, over HIGH high */
 const LOW = 800, HIGH = 3000;
 const VERSION = 1, WORKERS = 4;
+/** a search starts no more files after this long, so that it answers well inside the minute an agent host gives a tool call */
+const SCAN_MS = 20_000;
 
 /** what is measured of one file */
 export interface Facts {
@@ -38,12 +42,14 @@ export interface Facts {
   /** seconds into the file of the moment to place: its clear hit (a transient that stands out and dies away), else its loudest sample */
   hit: number; clear_hit: boolean; tempo_bpm: number | null; beats: number | null; tags: Record<string, string>;
 }
-interface Entry { stamp: string; facts: Facts }
+/** what is kept of one version of a file: its measures, or why they could not be made */
+type Entry = { stamp: string } & ({ facts: Facts; failed?: never } | { facts?: never; failed: string });
 export interface CatalogFile { id: string; path: string; folder: string; name: string; facts: Facts }
-export interface Scan { folders: string[]; files: CatalogFile[]; measured: number; reused: number; removed: number; problems: { path: string; status: "unsupported" | "failed"; reason: string }[] }
+export interface Scan { folders: string[]; files: CatalogFile[]; measured: number; remaining: number; problems: { path: string; status: "unsupported" | "failed"; reason: string }[] }
 
 const listFile = () => join(home(), "sound-folders.json");
-const catalogPath = () => join(userCache(), "sounds", "catalog.json");
+const catalogDir = () => join(userCache(), "sounds");
+const idOf = (path: string) => createHash("sha256").update(path).digest("hex").slice(0, 16);
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 
 export function soundFolders(): string[] {
@@ -91,11 +97,19 @@ export async function removeSoundFolder(path: unknown) {
   });
 }
 
-function readCatalog(): Record<string, Entry> {
+function readEntry(id: string): Entry | null {
   try {
-    const j = JSON.parse(readFileSync(catalogPath(), "utf8"));
-    return j?.version === VERSION && j.files ? j.files : {};
-  } catch { return {}; } // none yet, or damaged: it is measured again
+    const j = JSON.parse(readFileSync(join(catalogDir(), `${id}.json`), "utf8"));
+    return j?.version === VERSION && (j.facts || typeof j.failed === "string") ? j : null;
+  } catch { return null; } // none yet, or damaged: it is measured again
+}
+
+/** Drop the entries of files that are no longer in the folders. */
+function forgetRemoved(ids: Set<string>) {
+  const root = plainArea(userCache(), catalogDir());
+  if (!root) return;
+  for (const name of readdirSync(catalogDir()))
+    if (/^[0-9a-f]{16}\.json$/.test(name) && !ids.has(name.slice(0, 16))) removeInArea(root, join(catalogDir(), name), Date.now());
 }
 
 async function tagsOf(path: string, signal?: AbortSignal) {
@@ -148,45 +162,69 @@ function walkFolders(folders: string[]) {
   return { problems, found };
 }
 
-/** Bring the catalogue up to date: walk every folder as folder import does (symlinks, hidden and unsupported files are reported, too many files
- *  refused), measure the new and changed audio files, forget the removed ones. A file that cannot be measured is reported and tried again next time. */
-export async function scanSounds(o: { signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}): Promise<Scan> {
-  const folders = soundFolders(), old = readCatalog(), next: Record<string, Entry> = {};
+/** Bring the catalogue toward the folders: walk each as folder import does (symlinks, hidden and unsupported files are reported, too many files
+ *  refused), forget the removed files, and measure the new and changed ones, those the words of `first` name ahead of the rest. No file is started
+ *  after budget_ms, save the WORKERS first ones, so that every call gets further. A file that cannot be measured is reported, and tried again
+ *  once every other file has had its turn. */
+export async function scanSounds(o: { signal?: AbortSignal; budget_ms?: number; first?: string[] } = {}): Promise<Scan> {
+  const until = performance.now() + (o.budget_ms ?? SCAN_MS);
+  const folders = soundFolders();
   const { problems, found } = walkFolders(folders);
-  let measured = 0, reused = 0, done = 0;
-  const files = await AN.pool(WORKERS, found.length, async (i): Promise<CatalogFile | null> => {
-    const f = found[i];
-    o.signal?.throwIfAborted();
-    try {
-      const stamp = fileStamp(f.path);
-      if (!stamp) return null; // removed meanwhile
-      const had = old[f.path]?.stamp === stamp ? old[f.path] : null;
-      const facts = had?.facts ?? (await measure(f.path, o.signal));
-      if (had) reused++; else measured++;
-      next[f.path] = { stamp, facts };
-      return { id: createHash("sha256").update(f.path).digest("hex").slice(0, 16), ...f, facts };
-    } catch (e: any) {
-      o.signal?.throwIfAborted();
-      if (e?.code === "missing_dependency") throw e;
-      problems.push({ path: f.path, status: "failed", reason: `cannot measure it: ${e?.message ?? e}`.slice(0, 300) });
-      return null;
-    } finally { o.progress?.(++done, found.length); }
-  });
-  const removed = Object.keys(old).filter((k) => !next[k]).length;
-  if (measured || removed) {
-    ensureDir(userCache(), join(userCache(), "sounds"));
-    await writeFileWhenFree(catalogPath(), JSON.stringify({ version: VERSION, files: next }), userCache(), o.signal);
+  const all = found.map((f) => ({ id: idOf(f.path), ...f }));
+  forgetRemoved(new Set(all.map((f) => f.id)));
+  const files: CatalogFile[] = [], fresh: typeof all = [], failedBefore: typeof all = [], claimed: typeof all = [];
+  let measured = 0, started = 0, remaining = 0;
+  const failed = (path: string, reason: string) => problems.push({ path, status: "failed", reason });
+  for (const f of all) {
+    const stamp = fileStamp(f.path), had = readEntry(f.id);
+    if (!stamp) continue; // removed meanwhile
+    if (had?.stamp !== stamp) fresh.push(f);
+    else if (had.facts) files.push({ ...f, facts: had.facts });
+    else failedBefore.push(f);
   }
-  return { folders, files: files.filter((x): x is CatalogFile => !!x), measured, reused, removed, problems };
+  const named = (f: { name: string }) => Number(!!o.first?.length && o.first.every((t) => fold(f.name).includes(t)));
+  fresh.sort((a, b) => named(b) - named(a));
+  if (fresh.length || failedBefore.length) ensureDir(userCache(), catalogDir());
+
+  const one = async (f: (typeof all)[number], anyway: boolean) => {
+    o.signal?.throwIfAborted();
+    const stamp = fileStamp(f.path);
+    if (!stamp) return;
+    const late = started >= WORKERS && performance.now() >= until;
+    const release = late ? null : tryHold(join(catalogDir(), `${f.id}.claim`));
+    try {
+      const had = readEntry(f.id), now = had?.stamp === stamp ? had : null; // another scan may have done it meanwhile
+      if (now?.facts) { files.push({ ...f, facts: now.facts }); return; }
+      if (late) { if (now) failed(f.path, now.failed!); else remaining++; return; }
+      if (!release && !anyway) { claimed.push(f); return; } // another scan is on it: see again at the end
+      started++;
+      let entry: Entry;
+      try { entry = { stamp, facts: await measure(f.path, o.signal) }; }
+      catch (e: any) {
+        o.signal?.throwIfAborted();
+        if (e?.code === "missing_dependency") throw e;
+        entry = { stamp, failed: `cannot measure it: ${e?.message ?? e}`.slice(0, 300) };
+      }
+      await writeFileWhenFree(join(catalogDir(), `${f.id}.json`), JSON.stringify({ version: VERSION, ...entry }), userCache()); // no signal: what is measured is kept
+      if (entry.facts) { measured++; files.push({ ...f, facts: entry.facts }); }
+      else failed(f.path, entry.failed);
+    } finally { await release?.(); }
+  };
+  const queue = [...fresh, ...failedBefore];
+  await AN.pool(WORKERS, queue.length, (i) => one(queue[i], false));
+  await AN.pool(WORKERS, claimed.length, (i) => one(claimed[i], true));
+  return { folders, files, measured, remaining, problems };
 }
 
 export interface SearchOpts {
   query?: string; kind?: string; brightness?: string; clear_hit?: boolean; min_seconds?: number; max_seconds?: number;
   min_bpm?: number; max_bpm?: number; min_lufs?: number; max_lufs?: number; limit?: number; signal?: AbortSignal;
+  /** how long this call may go on starting files (the editor asks in short turns, to show the progress); SCAN_MS when absent */
+  budget_ms?: number;
 }
 const words = (s: string) => fold(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 
-/** Search the catalogue (brought up to date first) by words of the file name, subfolders and tags, and by measured facts: few ranked results, each
+/** Search the catalogue (brought up to date first, as far as the call's time goes) by words of the file name, subfolders and tags, and by measured facts: few ranked results, each
  *  with why it matched and the op that places it; the counts say what was left out. */
 export async function searchSounds(o: SearchOpts = {}) {
   const limit = o.limit ?? 8;
@@ -195,8 +233,8 @@ export async function searchSounds(o: SearchOpts = {}) {
   if (o.brightness !== undefined && !(BRIGHTNESS as readonly string[]).includes(o.brightness)) throw new EditError(`unknown brightness '${o.brightness}'`, "bad_value", `brightness: ${BRIGHTNESS.join(", ")}`);
   for (const k of ["min_seconds", "max_seconds", "min_bpm", "max_bpm", "min_lufs", "max_lufs"] as const)
     if (o[k] !== undefined && !Number.isFinite(o[k])) throw new EditError(`${k} must be a number`, "bad_value");
-  const scan = await scanSounds({ signal: o.signal });
   const terms = words(o.query ?? "");
+  const scan = await scanSounds({ signal: o.signal, budget_ms: o.budget_ms, first: terms });
   const within = (v: number | null, min?: number, max?: number) => (min === undefined && max === undefined) || (v !== null && v >= (min ?? -Infinity) && v <= (max ?? Infinity));
   const hits: { f: CatalogFile; score: number; why: string[] }[] = [];
   for (const f of scan.files) {
@@ -224,18 +262,21 @@ export async function searchSounds(o: SearchOpts = {}) {
     };
   });
   const count = (s: "unsupported" | "failed") => scan.problems.filter((p) => p.status === s).length;
+  const place = "place_sound takes at (timeline seconds) and on_beat=true to snap to the music's beat; kind, brightness and hit are measurements, not identifications";
+  const hint = !scan.folders.length ? "no sound folder is set: the person adds one in the editor's Sounds tab or with 'agentcut sounds add DIR'"
+    : scan.remaining ? `${scan.remaining} file${scan.remaining > 1 ? "s are" : " is"} not measured yet, so this covers only the ${scan.files.length} that ${scan.files.length === 1 ? "is" : "are"}: call again to measure more (finished ones are kept)${hits.length ? `. ${place}` : ""}`
+    : hits.length ? place
+    : scan.files.length ? "nothing fits: use fewer or other words (they match file names, subfolders and tags only) or loosen the limits; add_sound_effect synthesizes a whoosh, riser, pop or hit"
+    : "the folders hold no audio file that could be measured (see problems)";
   return {
-    folders: scan.folders, catalogued: scan.files.length, total: hits.length, shown: results.length, results,
-    measured_now: scan.measured, unsupported: count("unsupported"), failed: count("failed"), problems: scan.problems.slice(0, 10),
-    ...(!scan.folders.length ? { hint: "no sound folder is set: the person adds one in the editor's Sounds tab or with 'agentcut sounds add DIR'" }
-      : !hits.length ? { hint: scan.files.length ? "nothing fits: use fewer or other words (they match file names, subfolders and tags only) or loosen the limits; add_sound_effect synthesizes a whoosh, riser, pop or hit" : "the folders hold no audio file that could be measured (see problems)" }
-        : { place: "place_sound takes at (timeline seconds) and on_beat=true to snap to the music's beat; kind, brightness and hit are measurements, not identifications" }),
+    folders: scan.folders, catalogued: scan.files.length, remaining: scan.remaining, total: hits.length, shown: results.length, results,
+    measured_now: scan.measured, unsupported: count("unsupported"), failed: count("failed"), problems: scan.problems.slice(0, 10), hint,
   };
 }
 
-/** The catalogued file with this id, still a file inside its folder: what the editor may serve. */
-export async function soundById(id: string) {
-  const f = (await scanSounds()).files.find((x) => x.id === id);
-  if (!f || !realpathSync(f.path).startsWith(f.folder + sep)) throw new EditError("that sound is not in the catalogue", "not_found", "search again");
-  return f;
+/** The catalogued file with this id, still a file inside its folder: what the editor may serve. Measures nothing. */
+export function soundById(id: string): CatalogFile {
+  const f = walkFolders(soundFolders()).found.find((x) => idOf(x.path) === id), facts = f && readEntry(id)?.facts;
+  if (!f || !facts || !realpathSync(f.path).startsWith(f.folder + sep)) throw new EditError("that sound is not in the catalogue", "not_found", "search again");
+  return { id, ...f, facts };
 }

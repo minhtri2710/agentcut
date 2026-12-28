@@ -56,7 +56,7 @@ const clipIn = (tl: any, id: string) => tl.tracks.flatMap((t: any) => t.clips).f
 const cmpId = load().tracks.find((t: any) => t.id === "main").clips[1].id as string;
 
 // ---------------------------------------------------------------- browser
-const ui = await startUi(dir, { port: 0 });
+const ui = await startUi(dir, { port: 0, soundTurnMs: 0 }); // one round of measuring a search, so that a folder of more takes several
 const profile = containOrExit(tmp, "ui-browser");
 console.log("containment profile");
 {
@@ -3437,6 +3437,34 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     await viewport(1440);
     await click("#mysounds .sfxforget");
     check("  forgetting the folder empties the list and leaves its files", await untilPage("forgotten", `document.querySelectorAll("#mysounds [data-sound]").length === 0`) && existsSync(join(own, "nhip nhanh.wav")));
+    // more files than one search measures: the page says how far it got and asks on by itself
+    const big = join(tmp, "many sounds");
+    mkdirSync(big);
+    for (let i = 0; i < 9; i++) copyFileSync(join(own, "Tiếng gõ", "go cua.wav"), join(big, `knock ${i}.wav`));
+    await js(`window.__measuring = []; new MutationObserver(function () { var n = document.querySelector("#mysounds .sfxmeasuring"); if (n && window.__measuring.indexOf(n.textContent) < 0) window.__measuring.push(n.textContent); }).observe($("mysounds"), { subtree: true, childList: true, characterData: true })`);
+    // the last file's probe waits for the gate, so the page stays at its last step while it is looked at
+    const gate = join(tmp, "probe-gate"), probeBin = join(tmp, "probe-bin"), path0 = process.env.PATH;
+    fakeBin(probeBin, "ffprobe", `const fs = await import("node:fs");
+for (let i = 0; i < 6000 && process.argv.at(-1).endsWith("knock 8.wav") && fs.existsSync(${JSON.stringify(gate)}); i++) await new Promise((r) => setTimeout(r, 10));
+${passThrough(realBin("ffprobe"))}`);
+    writeFileSync(gate, "");
+    process.env.PATH = probeBin + delimiter + path0;
+    await typeAt("#sfxfolder", big);
+    await click("#mysounds .sfxname");
+    await untilPage("one left", `(document.querySelector("#mysounds .sfxmeasuring") || {}).textContent === ${JSON.stringify(t("mySoundsMeasuring", 8, 1))}`);
+    await scrolled(); await shot("mysounds-measuring-1440-en");
+    await viewport(360, 768);
+    await js(`$("panel-toggle").getAttribute("aria-expanded") === "true" || $("panel-toggle").click()`);
+    await untilPage("panel", `$("sounds").getClientRects().length > 0`);
+    await scrolled(); await shot("mysounds-measuring-360-en");
+    await js(`$("panel-toggle").getAttribute("aria-expanded") === "true" && $("panel-toggle").click()`);
+    await viewport(1440);
+    rmSync(gate);
+    check("  a folder that takes several searches fills by itself, showing how far it got", await untilPage("all measured", `document.querySelectorAll("#mysounds [data-sound]").length === 9 && !document.querySelector("#mysounds .sfxmeasuring")`)
+      && (await js(`window.__measuring.join(";")`)) === `${t("mySoundsMeasuring", 4, 5)};${t("mySoundsMeasuring", 8, 1)}`, await js(`[window.__measuring, $("mysounds").textContent]`));
+    process.env.PATH = path0;
+    await click("#mysounds .sfxforget");
+    await untilPage("forgotten", `document.querySelectorAll("#mysounds [data-sound]").length === 0`);
     await untilPage("undo seen", atRev(load().revision));
     await js(`HTMLMediaElement.prototype.play = window.__unheard`);
     await click("#tab-media");

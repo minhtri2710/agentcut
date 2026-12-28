@@ -10,16 +10,25 @@ import { changed, st, V } from "./state.ts";
 import type { Dict, Op } from "./types.ts";
 
 /** the tab's fields and the last answer; kept while another tab shows */
-const mine = { folder: "", query: "", folders: [] as string[], answer: null as Dict | null, busy: false, asked: false };
+const mine = { folder: "", query: "", folders: [] as string[], answer: null as Dict | null, busy: false, measuring: false, asked: false };
 
+/** the search asked last: an earlier one stops asking */
+let latest = 0;
+
+/** Search, and while files remain unmeasured ask again: the server measures some more each time, and the list fills as it goes. */
 async function search() {
+  const run = ++latest, query = mine.query;
   mine.asked = mine.busy = true; changed();
   try {
     mine.folders = (await api("/api/sounds/folders")).folders; // listed even when the search fails, so a folder can be forgotten
     mine.answer = null;
-    mine.answer = await api("/api/sounds/find", { query: mine.query, limit: 20 });
+    do {
+      const answer = await api("/api/sounds/find", { query, limit: 20 });
+      if (run !== latest) return;
+      mine.answer = answer; mine.busy = false; mine.measuring = answer.remaining > 0; changed();
+    } while (mine.measuring);
   }
-  finally { mine.busy = false; changed(); }
+  finally { if (run === latest) { mine.busy = mine.measuring = false; changed(); } }
 }
 
 async function folders(path: "add" | "remove", folder: string) {
@@ -66,6 +75,7 @@ export function OwnSounds() {
       )}
       <div className="mut sfxcount" role="status">
         {mine.busy ? t("mySoundsBusy") : a && mine.folders.length ? t("mySoundsCount", a.shown, a.total, a.catalogued) : ""}
+        {mine.measuring && a && <div className="sfxmeasuring">{t("mySoundsMeasuring", a.catalogued, a.remaining)}</div>}
         {!mine.busy && a && a.failed + a.unsupported > 0 && <div title={(a.problems as Dict[]).map((p) => p.path + ": " + p.reason).join("\n")}>{t("mySoundsSkipped", a.failed, a.unsupported)}</div>}
       </div>
       <ul className="sfxlist">
