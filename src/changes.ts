@@ -2,7 +2,7 @@
 // markers and settings. Pure: two saved timelines in, the list out. Times are timeline seconds of the state the clip is in (a removed clip: where it was),
 // so a change can be found on the timeline; a clip inside a compound is placed at its compound, and so are the compound's own tracks (inside).
 import { allClips, clone, EditError, isSpeech, lengthRuled, PAIR, parseTime, placeRuled, resolve, stretchedSounds, transitionOf, type Clip, type Timeline, type Track } from "./model.ts";
-import { enterExitOf } from "./anim.ts";
+import { enterExitOf, speedIntegral } from "./anim.ts";
 import { compressorMemory } from "./audiofx.ts";
 import { clipDur, clipEnd, clipStart } from "./layout.ts";
 import { playsFrom, transitionSpan } from "./pair.ts";
@@ -355,4 +355,64 @@ export function checkOnly(before: Timeline, after: Timeline, only: string[] | un
   const v = onlyViolations(before, after, only);
   if (v.length) throw new EditError(refusal(v), "out_of_scope",
     "this batch may change only the clips listed in only: if the person mentioned the other clip too, add its id to only; else leave it alone, or ask them (settings, existing tracks and markers cannot change while only is given)", undefined, { only });
+}
+
+/** fewest clips, and smallest share of them or of their seconds, that make a deletion large */
+const LARGE_CLIPS = 3, LARGE_SHARE = 0.5;
+/** where a clip sits and how it enters, not what it shows or plays: left out when a clip without media is compared by content */
+const PLACING = new Set(["id", "name", "start", "duration", "attach_to", "offset", "match_duration", "end_offset", "until_end", "end_at", "group", "transition"]);
+
+/** what a clip shows or plays, whatever its id and place: its media file, else its own content. Captions are regenerated whole (other words, other timing), so
+ *  any captions clip stands for another */
+function material(tl: Timeline, c: Clip): string {
+  if (typeof c.asset === "string") return `media ${tl.assets?.[c.asset]?.path ?? c.asset}`;
+  if (c.type === "captions") return "captions";
+  return JSON.stringify(c.type === "text" ? c.text : Object.entries(c).filter(([k]) => !PLACING.has(k)).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+/** the clips that show or play something: a compound's, not the compound */
+const leaves = (tl: Timeline) => [...allClips(tl.tracks)].filter((c) => c.type !== "gap" && c.type !== "compound");
+/** the source seconds a video or audio clip plays */
+function stretch(c: Clip): [number, number] {
+  const from = parseTime(c.in ?? 0), d = clipDur(c);
+  return [from, from + (c.keyframes?.speed ? speedIntegral(c.keyframes.speed, d) : d * (Number(c.speed ?? 1) || 1))];
+}
+
+/** the clips of `before` that are gone from `after`: neither the id (still on the same file, or on an asset the batch relinked) nor the material is anywhere in it. So a clip that was moved, trimmed,
+ *  split, renamed, put in or out of a compound or had its sound detached or reattached is not gone. both timelines resolved */
+function goneClips(before: Timeline, after: Timeline, relinked: Set<string>): Clip[] {
+  const left = leaves(after), ids = new Map(left.map((c) => [c.id, c])), by = new Map<string, Clip[]>();
+  for (const c of left) { const k = material(after, c), list = by.get(k); if (list) list.push(c); else by.set(k, [c]); }
+  return leaves(before).filter((c) => {
+    const same = ids.get(c.id);
+    if (same && same.type === c.type && (c.asset === undefined || (same.asset === c.asset && relinked.has(c.asset as string)) || material(after, same) === material(before, c))) return false;
+    const others = by.get(material(before, c)) ?? [];
+    if (c.type !== "video" && c.type !== "audio") return !others.some((x) => x.type === c.type);
+    const [a0, a1] = stretch(c); // a picture lives on in a video clip; a sound also in the video it was detached from, unless that one is muted
+    return !others.some((x) => {
+      if (x.type !== c.type && !(c.type === "audio" && x.type === "video" && !x.muted)) return false;
+      const [b0, b1] = stretch(x);
+      return Math.min(a1, b1) - Math.max(a0, b0) > 0.05;
+    });
+  });
+}
+
+/** throws large_delete (nothing is saved) when the edit takes a large part of the timeline away: at least LARGE_CLIPS clips that are LARGE_SHARE of the clips or
+ *  of their seconds, counted over all clips and again over those with media, so that many titles cannot hide the loss of the footage under them. relinked: the
+ *  assets the batch points at another file with relink_asset, whose clips stay */
+export function checkLargeDelete(before: Timeline, after: Timeline, relinked: Set<string>) {
+  const ids = new Map(leaves(after).map((c) => [c.id, c]));
+  const moved = (c: Clip) => { const x = ids.get(c.id); return x?.type !== c.type || (c.asset !== undefined && material(after, x) !== material(before, c)); };
+  if (leaves(before).filter(moved).length < LARGE_CLIPS) return; // most batches: no need to resolve either side
+  const was = resolve(clone(before)), gone = goneClips(was, resolve(clone(after)), relinked);
+  if (gone.length < LARGE_CLIPS) return;
+  const seconds = (list: Clip[]) => list.reduce((s, c) => s + clipDur(c), 0), all = leaves(was);
+  for (const media of [false, true]) {
+    const of = media ? all.filter((c) => typeof c.asset === "string") : all, lost = media ? gone.filter((c) => typeof c.asset === "string") : gone;
+    const share = Math.max(lost.length / of.length, seconds(lost) / seconds(of));
+    if (lost.length < LARGE_CLIPS || !(share >= LARGE_SHARE)) continue;
+    const ids = lost.slice(0, 5).map((c) => c.id), kind = media ? "media clips" : "clips", n = +seconds(lost).toFixed(1), total = +seconds(of).toFixed(1);
+    throw new EditError(`batch refused: it would delete ${lost.length} of ${of.length} ${kind}, ${n} of their ${total} s (${Math.round(share * 100)}%): ${ids.join(", ")}${lost.length > ids.length ? `, and ${lost.length - ids.length} more` : ""}; nothing was changed`,
+      "large_delete", "if the person asked for this deletion, resend with allow_large_delete=true (CLI --allow-large-delete) or list every deleted clip in only; else narrow the batch",
+      undefined, { deleted: { clips: lost.length, of: of.length, seconds: n, of_seconds: total, share: +share.toFixed(3), ids } });
+  }
 }

@@ -628,7 +628,7 @@ try {
   await js(`location.reload()`);
   check("a reloaded page shows the project as it is, outside edit included", await untilPage("reloaded", `${atRev(load().revision)} && document.querySelectorAll("#ruler .marker").length === 2`), await js(`[$("rev").textContent, document.querySelectorAll("#ruler .marker").length]`));
 
-  await applyLatest(dir, [{ op: "remove_track", id: "g" }, { op: "clear_markers" }]);
+  await applyLatest(dir, [{ op: "remove_track", id: "g" }, { op: "clear_markers" }], { allowLargeDelete: true });
   await untilPage("gesture clips gone", `!${node("gm")} && document.querySelectorAll("#ruler .marker").length === 0 && ${atRev(load().revision)}`);
   await seekTo(tStart);
 

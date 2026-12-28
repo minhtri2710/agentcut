@@ -3,6 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, clipOf, failures, ff, makeTmp, probeValue, removeTmp } from "./harness.ts";
@@ -2705,6 +2706,83 @@ console.log("copy: the event loop stays free");
   // the name is taken when the content lands: two copies that start together never replace each other
   const got = await Promise.all([copyFileToFree(src, name, dir), copyFileToFree(other, name, dir)]);
   check("two copies started together into the same name both keep their own content", new Set(got).size === 2 && readFileSync(got[0]).equals(body) && readFileSync(got[1], "utf8") === "another source" && readdirSync(out).length === 2, [got, readdirSync(out)]);
+}
+
+// ---------------------------------------------------------------- large deletion guard
+console.log("large deletion");
+{
+  const L = join(tmp, "large"), a = join(m, "a.mp4"), b = join(m, "b.mp4"), talk = join(tmp, "large-talk.mp4");
+  ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=8", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0,1)+between(t,3,4)+between(t,6,7))':s=48000:d=8", "-shortest", "-pix_fmt", "yuv420p", talk);
+  api.create(L, { preset: "square" });
+  const ids = [0, 1, 2, 3, 4, 5].map((i) => `s${i}`);
+  await applyLatest(L, ids.map((id, i) => ({ op: "add_clip", track: "main", src: a, id, in: i, duration: 1 })));
+  const disk = () => readFileSync(join(L, "project.json"), "utf8"), saved = disk();
+  const timeline = async () => structuredClone((await api.info(L, "json")).timeline) as any;
+  /** the error of a dry run of ops (nothing is saved), or "ok" */
+  const dry = (ops: any[], o: { allowLargeDelete?: boolean; only?: string[] } = {}) => api.apply(L, ops, { dryRun: true, ...o }).then(() => "ok", (e: any) => e);
+  const passes = async (what: string, ops: any[]) => { const r = await dry(ops); check(`not a large deletion: ${what}`, r === "ok", r === "ok" ? r : r.toJSON?.() ?? r); };
+  const stopped = async (what: string, ops: any[]) => { const r = await dry(ops); check(`a large deletion: ${what}`, r !== "ok" && r.code === "large_delete", r === "ok" ? r : r.toJSON?.() ?? r); };
+  const removes = (list: string[]) => list.map((id) => ({ op: "remove_clip", id }));
+
+  const r: any = await applyLatest(L, removes(ids.slice(0, 4))).then(() => "applied", (e: any) => e);
+  check("removing 4 of 6 clips is refused: large_delete says what would go, nothing is saved", r !== "applied" && r.code === "large_delete" && r.details?.deleted?.clips === 4 && r.details.deleted.of === 6 && near(r.details.deleted.seconds, 4) && near(r.details.deleted.share, 0.667, 0.01)
+    && r.details.deleted.ids.join() === "s0,s1,s2,s3" && /4 of 6 clips/.test(r.message) && /allow_large_delete/.test(r.hint) && disk() === saved, r === "applied" ? r : r.toJSON());
+  await stopped("remove_track of the whole storyline", [{ op: "remove_track", id: "main" }]);
+  const empty = await timeline();
+  for (const t of empty.tracks) t.clips = [];
+  await stopped("replace_timeline with an empty one", [{ op: "replace_timeline", timeline: empty }]);
+  await stopped("start over with other footage", [...removes(ids), ...ids.map((_, i) => ({ op: "add_clip", track: "main", src: b, in: i, duration: 1 }))]);
+  await passes("one or two clips, under the floor of three", removes(["s0", "s1"]));
+  check("  allowLargeDelete applies it", await dry(removes(ids.slice(0, 4)), { allowLargeDelete: true }) === "ok");
+  check("  so does only naming every deleted clip", await dry(removes(ids.slice(0, 4)), { only: ids.slice(0, 4) }) === "ok");
+  const partly = await dry(removes(ids.slice(0, 4)), { only: ids.slice(0, 3) });
+  check("  only that misses one of them is out_of_scope as before", partly !== "ok" && partly.code === "out_of_scope", partly);
+
+  await passes("moves and splits", [{ op: "move_clip", id: "s0", index: 5 }, { op: "split_clip", id: "s3", at: 2.5 }]);
+  await passes("every clip trimmed", ids.map((id) => ({ op: "trim_clip", id, trim_end: 0.6 })));
+  const renamed = await timeline();
+  for (const [i, c] of renamed.tracks.find((t: any) => t.id === "main").clips.entries()) c.id = `new${i}`;
+  await passes("every clip renamed", [{ op: "replace_timeline", timeline: renamed }]);
+  const elsewhere = await timeline();
+  const key = elsewhere.tracks.find((t: any) => t.id === "main").clips[0].asset;
+  elsewhere.assets[key].path = b;
+  await stopped("replace_timeline that keeps every id and asset id but points them at another file", [{ op: "replace_timeline", timeline: elsewhere }]);
+  await passes("the asset relinked to a file that moved or was replaced", [{ op: "relink_asset", id: key, path: b }]);
+  await passes("rebuilt from the same stretches of the same file", [...removes(ids), ...ids.map((_, i) => ({ op: "add_clip", track: "main", src: a, id: `re${i}`, in: i, duration: 1 }))]);
+  await passes("regrouped into a compound and expanded again", [{ op: "make_compound", ids: ids.slice(0, 4), id: "g" }, { op: "expand_compound", id: "g" }]);
+  await passes("sound detached", ids.map((id) => ({ op: "detach_audio", id })));
+  await applyLatest(L, [{ op: "make_compound", ids: ids.slice(0, 4), id: "g" }]);
+  await stopped("a compound removed counts the clips inside it", removes(["g"]));
+  await applyLatest(L, [{ op: "expand_compound", id: "g" }, ...ids.map((id) => ({ op: "detach_audio", id }))]);
+  const sounds = (await timeline()).tracks.flatMap((t: any) => t.clips).filter((c: any) => c.type === "audio").map((c: any) => c.id);
+  await stopped("the detached sound removed from muted videos", removes(sounds));
+  await passes("the detached sound put back on its videos", ids.map((id) => ({ op: "attach_audio", id })));
+  await applyLatest(L, ids.map((id) => ({ op: "attach_audio", id })));
+
+  const words = (text: string) => text.split(" ").map((w, i) => ({ text: w, start: i * 0.4, end: i * 0.4 + 0.3 }));
+  await applyLatest(L, [0, 1, 2, 3, 4, 5, 6].map((i) => ({ op: "add_captions", track: "text", id: `cc${i}`, words: words("one two"), at: i * 0.8 })));
+  const caps = (await timeline()).tracks.flatMap((t: any) => t.clips).filter((c: any) => c.type === "captions").map((c: any) => c.id);
+  await passes("captions deleted and made again with other words", [...removes(caps), { op: "add_captions", words: words("three four five") }]);
+  await stopped("7 of 13 clips are captions: deleted with nothing in their place", removes(caps));
+  await api.apply(L, removes(caps), { revision: (await api.info(L, "json")).revision, allowLargeDelete: true });
+
+  await applyLatest(L, [{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 0 }]);
+  await passes("remove_silence on a mostly silent talking head", [{ op: "remove_silence", id: "talk", padding: 0 }]);
+  const pieces = (await applyLatest(L, [{ op: "remove_silence", id: "talk", padding: 0 }])).results[0].segments;
+  await stopped("most of the pieces of a split talking head removed", removes([...pieces, "s0", "s1", "s2"]));
+
+  let requests = 0;
+  const tts = createServer((q, s) => { requests++; q.resume(); s.writeHead(500); s.end(); });
+  await new Promise<void>((ok) => tts.listen(0, "127.0.0.1", ok));
+  const url = process.env.AGENTCUT_TTS_URL;
+  process.env.AGENTCUT_TTS_URL = `http://127.0.0.1:${(tts.address() as any).port}/v1`;
+  try {
+    const spoken: any = await applyLatest(L, [...removes(ids), { op: "remove_clip", id: "talk" }, { op: "add_voiceover", text: "Hello there.", voice: "openai:alloy" }]).then(() => "applied", (e: any) => e);
+    check("a refused batch that speaks makes no request to the speech provider", spoken.code === "large_delete" && requests === 0, { code: spoken.code ?? spoken, message: spoken.message, requests });
+  } finally {
+    if (url === undefined) delete process.env.AGENTCUT_TTS_URL; else process.env.AGENTCUT_TTS_URL = url;
+    tts.close();
+  }
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);

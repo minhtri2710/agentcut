@@ -114,6 +114,8 @@ Mọi lệnh ghi vào lịch sử (`apply`, `op`, `add`, `set`, `rm`, `undo`, `r
 
 Trên CLI, các lệnh đó (và `prepare`) còn cần `--author NAME` hoặc biến `AGENTCUT_AUTHOR`; thiếu thì lỗi `missing_author`. Tên tác giả được ghi vào lịch sử (`agentcut history`), để người và agent biết ai đã sửa gì. Qua MCP, author là tên client khai báo khi kết nối.
 
+Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm được một phần lớn timeline: batch làm mất ít nhất 3 clip, chiếm từ một nửa số clip hoặc nửa tổng số giây (tính trên mọi clip, và tính riêng clip có media), bị từ chối với mã `large_delete`, không lưu gì. Clip chỉ bị di chuyển, cắt đôi, trim, đổi tên, gom hay bung compound, tách tiếng thì không tính; `remove_silence`, `remove_fillers` và tạo lại phụ đề vẫn chạy. Khi người dùng thật sự muốn xóa: thêm `allow_large_delete` (CLI `--allow-large-delete`) hoặc liệt kê đủ các clip bị xóa trong `only`. Thao tác của người trong editor, undo/redo và batch người duyệt ở chế độ review không bị chặn.
+
 ## Tính năng so với CapCut / Final Cut
 
 | Nhóm | AgentCut |

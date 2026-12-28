@@ -11,7 +11,7 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
@@ -28,6 +28,8 @@ Edit:        apply FILE|- [--ops JSON] [--dry-run] · op NAME key=value... · ad
              --author NAME (or $AGENTCUT_AUTHOR) is required, --dry-run too, on apply/op/add/set/rm/undo/redo/prepare (not --status)/beats --markers: who made the change, kept in the history
              --only ID,ID (apply/op, optional): the existing clips this batch may change (--only= allows only additions); changing any other clip, settings, an existing
              track or a marker is refused with code out_of_scope and nothing is saved. Clips that only shift or follow the edit, and new clips, are fine
+             a batch that would delete a large part of the timeline (3+ clips making half of the clips or of their seconds) is refused with code large_delete and nothing is saved
+             (--dry-run too): --allow-large-delete (apply/op/rm) or --only naming every deleted clip applies it, when the person asked for that deletion
              --why TEXT (apply/op, optional): one line, up to 500 characters, on why the batch was made; history, undo and redo list it with the entry (apply_direction and apply_template record their own when none is given)
 Import:      import PATH... [--plan] [--select a,b] [--copy]  (files and folders, in one batch:
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
@@ -258,13 +260,13 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.info(P, f.json ? "both" : "summary");
         if (f.text) { console.log(res.summary); return; }
         break;
-      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], revision, author, why: f.why, only: only(), signal }); break; }
-      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), only: only(), signal }); break; }
+      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], allowLargeDelete: f["allow-large-delete"], revision, author, why: f.why, only: only(), signal }); break; }
+      case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), only: only(), allowLargeDelete: f["allow-large-delete"], signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
       case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
       case "rm": { // the hint's route keeps the switches: without keep_attached it would remove the attached clips, without ripple leave the gap
         const sw = { ripple: !!f.ripple, keep_attached: !!f["keep-attached"] };
-        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), signal }); break;
+        res = await api.apply(P, [{ op: "remove_clip", id: need(pos[0], "ID", "rm ID [--ripple] [--keep-attached]", { hint: clipHint("rm ID [--ripple] [--keep-attached]", "remove_clip", sw) }), ...sw }], { author: who(), revision: based(), allowLargeDelete: f["allow-large-delete"], signal }); break;
       }
       case "validate": { const v = await api.validate(P); return emit({ ok: v.valid, ...v }, v.valid ? 0 : 1); }
       case "frame": res = await api.frame(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), region: f.region === undefined ? undefined : String(f.region).split(","), guides: f.guides, signal }); break;

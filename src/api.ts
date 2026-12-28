@@ -32,7 +32,7 @@ import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { cleanWhy } from "./why.ts";
 import { checkAuthor, checkWhy, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
-import { checkOnly, checkScope, parseOnly, requireOnly, diffTimelines, type Scope } from "./changes.ts";
+import { checkLargeDelete, checkOnly, checkScope, parseOnly, requireOnly, diffTimelines, type Scope } from "./changes.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
 
@@ -163,7 +163,7 @@ function issueKey(tl: M.Timeline, ord: Map<M.Clip, number>, i: M.Issue) {
 /** expect: the batch saves only if it gives this very timeline (propose's digest), its media named with propose's stamp and the bytes it copies into media/
  *  the ones reviewed (copies): an approved proposal is the one reviewed. speech: the review heard estimated speech (Project.deferSpeech), so the batch is checked
  *  against the digest once more with estimated speech, and only then applied with the real engine, whose lengths the review could not know. */
-type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; why?: string; signal?: AbortSignal; expect?: Expect; scope?: Scope; only?: string[] } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
+type ApplyOpts = { allowInvalid?: boolean; label?: string; author?: string; why?: string; signal?: AbortSignal; expect?: Expect; scope?: Scope; only?: string[]; allowLargeDelete?: boolean } & ({ dryRun: true; revision?: number } | { dryRun?: false; revision: number | undefined });
 export type Expect = { digest: string; stamp: number; copies: Record<string, string>; speech: boolean };
 const digest = (tl: M.Timeline) => createHash("sha256").update(JSON.stringify(tl)).digest("hex");
 
@@ -173,7 +173,9 @@ const digest = (tl: M.Timeline) => createHash("sha256").update(JSON.stringify(tl
  *  is kept until the call ends, and the batch is re-run from a fresh load, checked against the revision again. A round collects the analyses of every op it reaches,
  *  so the rounds are one per level of analyses that need each other (speech, then the silence scan of that speech), plus the last.
  *  A conflict ends the call and the analysis with it: the resend runs it again. scope: what the chat run may change (changes.ts checkScope); only: the existing clips this batch
- *  may change (changes.ts checkOnly). Both are checked, a dry run too; else out_of_scope. */
+ *  may change (changes.ts checkOnly). Both are checked, a dry run too; else out_of_scope. A batch that deletes a large part of the timeline is refused (large_delete,
+ *  changes.ts checkLargeDelete) unless the call says it is meant: allowLargeDelete, or only, which then names every deleted clip. The person's own edits and
+ *  the batches they approve pass allowLargeDelete. */
 export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict, o: ApplyOpts) {
   o.signal?.throwIfAborted();
   const list = Array.isArray(ops) ? ops : ops && typeof ops === "object" ? ops.ops ?? [ops] : undefined;
@@ -191,7 +193,7 @@ export async function propose(project: string | undefined, ops: M.Dict[], o: { r
   parseOnly(o.only);
   checkAuthor(o.author); checkWhy(o.why); requireRevision(o.revision);
   if (!Array.isArray(ops)) throw new M.EditError("ops must be an array of op objects", "bad_request", "each op is {op: name, ...args}");
-  const r = await rounds(project, ops, { dryRun: true, revision: o.revision, author: o.author, allowInvalid: o.allowInvalid, signal: o.signal, scope: o.scope, only: o.only }, true);
+  const r = await rounds(project, ops, { dryRun: true, revision: o.revision, author: o.author, allowInvalid: o.allowInvalid, signal: o.signal, scope: o.scope, only: o.only, allowLargeDelete: true }, true);
   const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
   return { ...r.result, before: side(r.before), after: side(r.next), ...diffTimelines(r.before, r.next), expect: { digest: digest(r.next), stamp: r.stamp, copies: r.copies, speech: r.result.speech_estimated === true } satisfies Expect,
     states: { before: r.before, next: r.next } };
@@ -287,9 +289,12 @@ function autoWhy(results: M.Dict[]): string | undefined {
 /** A write that pushed its history stack past the cap (MAX_HISTORY entries) deleted the oldest ones: the result says how many, so undo's reach is never cut silently. */
 export const historyDropped = (n: number) => (n ? { history_dropped: n, history_hint: `the history keeps the newest ${MAX_HISTORY} entries of each stack: its ${n} oldest were deleted, so undo or redo cannot reach them` } : {});
 
+const TAKES_CLIPS = new Set(["remove_clip", "remove_track", "remove_asset", "replace_timeline"]);
+
 async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
   const only = parseOnly(o.only);
   let scopeChecked = (!o.scope && !only) || !!o.dryRun;
+  let deleteChecked = !!(o.allowLargeDelete || only || o.dryRun);
   for (;;) {
     o.signal?.throwIfAborted();
     const tl = p.load();
@@ -305,6 +310,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
       checkScope(tl, next, o.scope);
       checkOnly(tl, next, only);
+      if (!only && !o.allowLargeDelete) checkLargeDelete(tl, next, new Set(list.filter((x) => x.op === "relink_asset").map((x) => String(x.id))));
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
       if (added.length && !o.allowInvalid)
@@ -325,7 +331,14 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
       // a batch limited by scope or only that speaks is first checked with estimated speech: a batch out of bounds makes no request to a speech provider (no charge)
-      if (e.reqs.some((r) => r.kind === "tts") && !scopeChecked) { scopeChecked = true; await rounds(p.root, list, { ...o, dryRun: true }); }
+      const speaks = e.reqs.some((r) => r.kind === "tts");
+      if (speaks && !scopeChecked) { scopeChecked = deleteChecked = true; await rounds(p.root, list, { ...o, dryRun: true }); }
+      // a batch with an op that takes clips away is checked for a large deletion before any request too; only that refusal counts here, since an op that needs
+      // the real speech (remove_silence on the new voice) fails on the estimate, and the batch itself is judged after it has spoken
+      if (speaks && !deleteChecked && list.some((x) => TAKES_CLIPS.has(x.op))) {
+        deleteChecked = true;
+        await rounds(p.root, list, { ...o, dryRun: true }).catch((x) => { if (x?.code === "large_delete") throw x; });
+      }
       for (const r of e.reqs) await AN.compute(p, r, o.signal);
     } finally { p.discardStaged(saved); }
   }
