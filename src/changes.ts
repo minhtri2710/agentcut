@@ -377,14 +377,14 @@ function stretch(c: Clip): [number, number] {
   return [from, from + (c.keyframes?.speed ? speedIntegral(c.keyframes.speed, d) : d * (Number(c.speed ?? 1) || 1))];
 }
 
-/** the clips of `before` that are gone from `after`: neither the id (still on the same media) nor the material is anywhere in it. So a clip that was moved, trimmed,
+/** the clips of `before` that are gone from `after`: neither the id (still on the same file, or on an asset the batch relinked) nor the material is anywhere in it. So a clip that was moved, trimmed,
  *  split, renamed, put in or out of a compound or had its sound detached or reattached is not gone. both timelines resolved */
-function goneClips(before: Timeline, after: Timeline): Clip[] {
+function goneClips(before: Timeline, after: Timeline, relinked: Set<string>): Clip[] {
   const left = leaves(after), ids = new Map(left.map((c) => [c.id, c])), by = new Map<string, Clip[]>();
   for (const c of left) { const k = material(after, c), list = by.get(k); if (list) list.push(c); else by.set(k, [c]); }
   return leaves(before).filter((c) => {
     const same = ids.get(c.id);
-    if (same && same.type === c.type && (same.asset === c.asset || material(after, same) === material(before, c))) return false;
+    if (same && same.type === c.type && (c.asset === undefined || (same.asset === c.asset && relinked.has(c.asset as string)) || material(after, same) === material(before, c))) return false;
     const others = by.get(material(before, c)) ?? [];
     if (c.type !== "video" && c.type !== "audio") return !others.some((x) => x.type === c.type);
     const [a0, a1] = stretch(c); // a picture lives on in a video clip; a sound also in the video it was detached from, unless that one is muted
@@ -397,11 +397,13 @@ function goneClips(before: Timeline, after: Timeline): Clip[] {
 }
 
 /** throws large_delete (nothing is saved) when the edit takes a large part of the timeline away: at least LARGE_CLIPS clips that are LARGE_SHARE of the clips or
- *  of their seconds, counted over all clips and again over those with media, so that many titles cannot hide the loss of the footage under them */
-export function checkLargeDelete(before: Timeline, after: Timeline) {
-  const ids = new Map(leaves(after).map((c) => [c.id, c])), moved = (c: Clip) => ids.get(c.id)?.type !== c.type || ids.get(c.id)!.asset !== c.asset;
+ *  of their seconds, counted over all clips and again over those with media, so that many titles cannot hide the loss of the footage under them. relinked: the
+ *  assets the batch points at another file with relink_asset, whose clips stay */
+export function checkLargeDelete(before: Timeline, after: Timeline, relinked: Set<string>) {
+  const ids = new Map(leaves(after).map((c) => [c.id, c]));
+  const moved = (c: Clip) => { const x = ids.get(c.id); return x?.type !== c.type || (c.asset !== undefined && material(after, x) !== material(before, c)); };
   if (leaves(before).filter(moved).length < LARGE_CLIPS) return; // most batches: no need to resolve either side
-  const was = resolve(clone(before)), gone = goneClips(was, resolve(clone(after)));
+  const was = resolve(clone(before)), gone = goneClips(was, resolve(clone(after)), relinked);
   if (gone.length < LARGE_CLIPS) return;
   const seconds = (list: Clip[]) => list.reduce((s, c) => s + clipDur(c), 0), all = leaves(was);
   for (const media of [false, true]) {

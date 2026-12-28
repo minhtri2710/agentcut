@@ -310,7 +310,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       o.signal?.throwIfAborted(); // probing yields: a call cancelled meanwhile saves nothing
       checkScope(tl, next, o.scope);
       checkOnly(tl, next, only);
-      if (!only && !o.allowLargeDelete) checkLargeDelete(tl, next);
+      if (!only && !o.allowLargeDelete) checkLargeDelete(tl, next, new Set(list.filter((x) => x.op === "relink_asset").map((x) => String(x.id))));
       const issues = p.validate(next);
       const nextKey = issueKeyer(next), added = issues.filter((i) => i.level === "error" && !before.has(nextKey(i)));
       if (added.length && !o.allowInvalid)
