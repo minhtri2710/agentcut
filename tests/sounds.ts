@@ -246,7 +246,7 @@ const two = [cliFind("--limit", "100"), cliFind("--limit", "100")];
 check("two processes are measuring at once", await until(() => probed().length >= 8, 60_000), probed());
 letGo("all");
 const both2 = await Promise.all(two.map((t) => t.done));
-check("two scans at once both answer with every file", both2.every((r) => r?.catalogued === 12 && r.remaining === 0), both2.map((r) => [r?.catalogued, r?.remaining]));
+check("two scans at once both answer with every file", both2.every((r) => r?.catalogued === 12 && r.remaining === 0), both2.map((r, i) => (r?.ok ? [r.catalogued, r.remaining] : two[i].said())));
 // only what one of them was still on when the other ran out of files may be measured twice
 check("  and share the measuring", probed().length <= 16, probed());
 check("  and the catalogue holds them all", ((await api.sounds.find({ limit: 100 })) as any).measured_now === 0);

@@ -661,6 +661,35 @@ console.log(JSON.stringify({ dev: statSync(${JSON.stringify(still)}).dev, names:
 }
 
 // ---------------------------------------------------------------- CLI
+console.log("a folder another process makes while it is looked at");
+{
+  // plainArea looks twice (realpath, then the entry itself): what another process puts there between the two is judged as what it is
+  const area = join(tmp, "uc-made"), outside = join(tmp, "made-outside"), script = join(tmp, "made.ts");
+  mkdirSync(area); mkdirSync(outside);
+  writeFileSync(script, `import { createRequire } from "node:module";
+const fs = createRequire(import.meta.url)("node:fs"), real = { ...fs };
+let make;
+const looked = (p) => { try { return real.realpathSync(p); } catch (e) { make?.(String(p)); throw e; } };
+fs.realpathSync = Object.assign(looked, { native: real.realpathSync.native });
+const { plainArea } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/safe-write.ts"))});
+const area = ${JSON.stringify(area)}, outside = ${JSON.stringify(outside)}, res = {};
+for (const [name, put] of [["folder", (d) => real.mkdirSync(d)], ["link", (d) => real.symlinkSync(outside, d, "junction")],
+  ["dangling", (d) => real.symlinkSync(outside + "-gone", d, "junction")]]) {
+  const dir = area + "/" + name;
+  let made = 0;
+  make = (p) => { if (p === dir && !made++) put(dir); };
+  try { res[name] = { made, got: plainArea(area, dir) === real.realpathSync(dir) ? "plain" : "other" }; }
+  catch (e) { res[name] = { got: e.code }; }
+  res[name].made = made;
+}
+console.log(JSON.stringify(res));`);
+  const r = spawnSync(process.execPath, ["--no-install", script], { encoding: "utf8" });
+  let j: any = {};
+  try { j = JSON.parse(r.stdout); } catch { j = { status: r.status, err: r.stderr.slice(-800) }; }
+  check("  a folder made between the two looks is a plain folder", j.folder?.made >= 1 && j.folder.got === "plain", j.folder ?? j);
+  check("  a link put there then is still refused, to a folder or to none", [j.link, j.dangling].every((x) => x?.made >= 1 && x.got === "unsafe_cache_dir"), j);
+}
+
 console.log("CLI");
 const env = { AGENTCUT_CACHE: UC, AGENTCUT_UV: fake };
 const ci = runCli(["cache", "info", "-p", P], { author: undefined, env }).json;
