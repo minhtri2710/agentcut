@@ -136,6 +136,8 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .litem img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:#000;display:block;margin-bottom:4px;outline:1px solid var(--line);transition:outline-color .12s}
 .litem:hover:not(:disabled) img{outline:2px solid var(--accent)}.litem:disabled{opacity:.45;cursor:default}
 .litem span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mut)}
+.sfxshared,.sfxrow{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end}.sfxshared .nfield,.sfxrow .nfield{flex:1 1 72px;min-width:0}
+.sfxshared{padding-top:8px}.sfxlist{list-style:none;margin:0;padding:0}.sfxlist li{border-top:1px solid var(--line);padding:8px 0;margin-top:8px;font-size:12px}.sfxrow{margin-top:6px}
 .tpllist,.dirlist{display:flex;flex-direction:column;padding-top:6px}
 
 /* transcript */

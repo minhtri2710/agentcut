@@ -32,6 +32,7 @@ import { CAPTION_PRESETS, TEMPLATES, TEXT_PRESETS } from "./presets.ts";
 import { cleanWhy } from "./why.ts";
 import { checkAuthor, checkWhy, findProject, MAX_HISTORY, Project, refuseSource, requireRevision, summarize } from "./project.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
+import { sfxLead, sfxRequest, sfxWav } from "./sfx.ts";
 import { checkLargeDelete, checkOnly, checkScope, parseOnly, requireOnly, diffTimelines, type Scope } from "./changes.ts";
 
 export { closeFrameCache, frameCacheSize, frameCacheVideoLayers };
@@ -819,6 +820,17 @@ async function tts(text: string | undefined, out: string | undefined, voice?: st
   const path = presolve(out);
   if (p) refuseSource(p.root, p.load(), path);
   return AN.tts(text, path, voice, rate, p?.root, signal);
+}
+/** A sound effect into a WAV file, to hear it before add_sound_effect puts it on the timeline. The output is judged as tts's is. */
+export async function soundEffect(a: { kind?: unknown; duration?: unknown; variation?: unknown; pitch?: unknown }, out: string | undefined, project?: string, signal?: AbortSignal) {
+  if (!out) throw new M.EditError("sfx needs an output path", "missing_input", "-o out.wav");
+  const { kind, duration, variation, pitch } = sfxRequest(a);
+  let p: Project | null = null;
+  try { p = openProject(project); } catch (e: any) { if (e.code !== "no_project" || project || process.env.AGENTCUT_PROJECT) throw e; }
+  const path = presolve(out);
+  if (p) refuseSource(p.root, p.load(), path);
+  await writeFileWhenFree(path, sfxWav(kind, duration, variation, pitch), p?.root, signal);
+  return { path, kind, duration, variation, pitch, lands_at: sfxLead(kind, duration) };
 }
 /** A beats result cut to its first `max` beats for display, flagged truncated; `count` keeps the analysed number (ops.ts beatsFile refuses a cut list by it).
  *  Each surface picks the size: the CLI prints 64 unless --full (its output is piped to a beats.json), MCP returns max_beats (128 unless given). */

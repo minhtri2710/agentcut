@@ -1229,7 +1229,7 @@ export function applyPendingOps(p: Project, tl: Timeline, ops: Dict[]): [Timelin
 const FOUND_MAX = 5;
 const FILLER = new Set(["a", "an", "and", "by", "do", "for", "from", "how", "i", "in", "into", "is", "it", "my", "of", "on", "or", "the", "to", "with"]);
 /** everyday words for an op that neither its name, its arguments nor its description say: searched, never printed */
-const ALSO_SAID: Record<string, string> = { add_captions: "subtitles", add_clip: "picture in picture pip", add_transition: "fade dissolve", expand_compound: "ungroup", separate_audio: "isolate vocals" };
+const ALSO_SAID: Record<string, string> = { add_captions: "subtitles", add_sound_effect: "sfx swoosh transition sound boom impact", add_clip: "picture in picture pip", add_transition: "fade dissolve", expand_compound: "ungroup", separate_audio: "isolate vocals" };
 /** a text's words, lower case, each cut to a rough stem, so "removal", "removes" and "remove" are one word, as are "trimming" and "trim" */
 const stems = (text: string) => (text.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((w) => {
   const s = w.length > 3 ? w.replace(/(?<!s)s$/, "") : w, cut = s.length > 4 ? s.replace(/(ing|ed|al)$/, "") : s;

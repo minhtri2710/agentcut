@@ -5,7 +5,8 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { delimiter, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep, until } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep, undoLatest, until } from "./harness.ts";
+import type { Dict } from "../src/model.ts";
 
 const tmp = makeTmp("audio-suite");
 process.env.AGENTCUT_HOME = join(tmp, "home"); // isolated feedback store - set before importing the API
@@ -1191,6 +1192,111 @@ console.log("a quick Play's sound is its two lead mixes and one for the rest");
   finally { proto.spawn = start; }
   const mixes = runs.filter((a) => a.some((x) => x.endsWith(".graph.txt"))), wavs = runs.map((a) => a.at(-1)!).filter((x) => x.endsWith(".wav"));
   check("a 40 s quick Play runs its two lead mixes and one for the rest, and writes no mixed audio to disk", mixes.length === 3 && wavs.length === 0, { mixes: mixes.length, wavs: wavs.length });
+}
+
+console.log("sound effects");
+{
+  const { sfxWav, SFX, SFX_KINDS, sfxLead } = await import("../src/sfx.ts");
+  const samplesOf = (wav: Uint8Array) => { const x = new Int16Array(wav.buffer, 44); return { l: Float64Array.from({ length: x.length / 2 }, (_, i) => x[2 * i]), r: Float64Array.from({ length: x.length / 2 }, (_, i) => x[2 * i + 1]) }; };
+  const loudestAt = (x: ArrayLike<number>) => { let top = 0, at = 0; for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > top) { top = Math.abs(x[i]); at = i; } return { s: at / 48000, top }; };
+  const level = (x: Float64Array, a: number, b: number) => { const part = x.subarray(Math.round(a * x.length), Math.round(b * x.length)); return 10 * Math.log10(part.reduce((s, v) => s + v * v, 0) / part.length / 32768 ** 2 + 1e-12); };
+  /** zero crossings per second of the stretch [a, b) of the whole: where its energy sits */
+  const crossings = (x: Float64Array, a: number, b: number) => { const part = x.subarray(Math.round(a * x.length), Math.round(b * x.length)); let n = 0; for (let i = 1; i < part.length; i++) if (part[i - 1] < 0 !== part[i] < 0) n++; return (n * 48000) / part.length; };
+  const shape = SFX_KINDS.flatMap((kind) => [SFX[kind].min, SFX[kind].def, SFX[kind].max].map((duration) => {
+    const wav = sfxWav(kind, duration, 1, 0), { l, r } = samplesOf(wav), mono = l.map((v, i) => (v + r[i]) / 2);
+    const top = Math.max(loudestAt(l).top, loudestAt(r).top), mean = (x: Float64Array) => Math.abs(x.reduce((s, v) => s + v, 0) / x.length);
+    const own = (x: Float64Array) => x.reduce((s, v) => s + v * v, 0), lost = 10 * Math.log10((own(l) + own(r)) / 2 / own(mono));
+    return { kind, duration, samples: l.length, peak_db: 20 * Math.log10(top / 32767), dc: Math.max(mean(l), mean(r)), ends: [l[0], r[0], l.at(-1)!, r.at(-1)!].map(Math.abs), lost };
+  }));
+  check("every kind at its shortest, default and longest length: that many samples, peak at its level (never clipped), no DC, silent first and last samples, under 1 dB lost in mono",
+    shape.every((x) => x.samples === Math.round((x.duration + (x.kind === "riser" ? 0.2 : 0)) * 48000) && Math.abs(x.peak_db - SFX[x.kind].peak_db) < 0.05 && x.dc < 2 && x.ends.every((v) => v <= 1) && x.lost < 1), shape);
+  check("the same arguments give the same bytes; another variation or pitch gives others", SFX_KINDS.every((k) => {
+    const a = Buffer.from(sfxWav(k, SFX[k].def, 1, 0));
+    return a.equals(sfxWav(k, SFX[k].def, 1, 0)) && !a.equals(sfxWav(k, SFX[k].def, 2, 0)) && !a.equals(sfxWav(k, SFX[k].def, 1, 3));
+  }));
+  // one golden per kind: every OS runs this suite, so a runtime whose maths differs by more than the rounding of a 16-bit step shows here
+  const GOLDEN: Record<string, number[]> = {"whoosh":[-10,401,1822,106,-236,-3263,1244,-997],"riser":[96,-105,-194,-156,-9,-159,603,-957],"pop":[-13742,-9393,-4162,-5030,173,1149,-610,-148],"hit":[-7526,8450,3239,-1744,-1450,2833,-1886,96]};
+  const drift = SFX_KINDS.map((k) => { const { l } = samplesOf(sfxWav(k, SFX[k].def, 1, 0)), got = Array.from({ length: 8 }, (_, i) => l[Math.floor(((i + 0.5) * l.length) / 16)]); return { k, got, off: Math.max(...got.map((v, i) => Math.abs(v - (GOLDEN[k]?.[i] ?? 1e9)))) }; });
+  check("the samples are within 2 sixteen-bit steps of the recorded ones", drift.every((d) => d.off <= 2), drift);
+  const of = (kind: "whoosh" | "riser" | "pop" | "hit") => samplesOf(sfxWav(kind, SFX[kind].def, 1, 0)).l;
+  const w = of("whoosh"), sweep = [crossings(w, 0.1, 0.2), crossings(w, 0.5, 0.6), crossings(w, 0.85, 0.95)];
+  check("a whoosh sweeps: its energy moves up to the peak and back down", sweep[1] > 2 * sweep[0] && sweep[1] > 1.5 * sweep[2], sweep);
+  const ri = of("riser").subarray(0, SFX.riser.def * 48000), climb = [0, 1, 2].map((i) => ({ db: level(ri, i / 3, (i + 1) / 3), hz: crossings(ri, i / 3, (i + 1) / 3) }));
+  check("a riser rises: each third is louder and higher than the one before", climb[1].db > climb[0].db + 3 && climb[2].db > climb[1].db + 3 && climb[1].hz > climb[0].hz && climb[2].hz > climb[1].hz, climb);
+  const po = of("pop");
+  check("a pop is short: its second half is 20 dB under its first tenth", level(po, 0.5, 1) < level(po, 0, 0.1) - 20, [level(po, 0, 0.1), level(po, 0.5, 1)]);
+  const h = of("hit"), low = new Float64Array(h.length), k = 1 - Math.exp((-2 * Math.PI * 200) / 48000);
+  for (let i = 0, y = 0; i < h.length; i++) low[i] = y += k * (h[i] - y);
+  check("a hit has a low body: most of its energy is under 200 Hz", level(low, 0, 1) > level(h, 0, 1) - 3, [level(low, 0, 1), level(h, 0, 1)]);
+
+  // on the timeline, measured on the rendered mix
+  const P = join(tmp, "sfx"), media = () => readdirSync(join(P, "media")).sort();
+  api.create(P, { width: 64, height: 64, fps: 10 });
+  await applyLatest(P, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 6 }]);
+  const mixed = async (name: string) => { const out = join(tmp, name); await api.render(P, { out }); return pcmOf(out); };
+  const landed: Dict[] = [];
+  for (const kind of SFX_KINDS) {
+    const r: any = await applyLatest(P, [{ op: "add_sound_effect", kind, at: 3 }]), x = await mixed(`sfx-${kind}.wav`), peak = loudestAt(x);
+    const audible = x.findIndex((v) => Math.abs(v) > 0.003) / 48000;
+    landed.push({ kind, off_ms: (peak.s - 3) * 1000, start: r.results[0].start, audible, after: kind === "riser" ? loudestAt(x.subarray(3.1 * 48000)).top / peak.top : 0 });
+    await undoLatest(P);
+  }
+  check("each kind asked at 3 s is loudest within 10 ms of 3 s in the rendered mix, without align_sound; it starts its lead earlier, and a riser is 20 dB down 0.1 s after",
+    landed.every((x) => Math.abs(x.off_ms) <= 10 && Math.abs(x.start - (3 - sfxLead(x.kind, SFX[x.kind as "pop"].def))) < 1e-6 && x.audible >= x.start - 0.002 && x.after < 0.1), landed);
+  check("  undo takes the clip off again", (await api.info(P, "json")).timeline.tracks.every((t: any) => t.id !== "sfx" || !t.clips.length));
+
+  for (const f of media()) rmSync(join(P, "media", f));
+  const two: any = await applyLatest(P, [{ op: "add_sound_effect", kind: "pop", at: 1 }, { op: "add_sound_effect", kind: "pop", at: 2 }]);
+  const tl = (await api.info(P, "json")).timeline, sfx = tl.tracks.find((t: any) => t.id === "sfx");
+  check("the same request twice uses one file and one asset, on an audio track 'sfx' that does not duck", media().join() === "sfx-pop-120ms-v1.wav" && sfx.kind === "audio" && sfx.role === "sfx" && !sfx.duck
+    && sfx.clips.length === 2 && sfx.clips[0].asset === sfx.clips[1].asset && two.results[0].path === two.results[1].path, { media: media(), sfx });
+  await applyLatest(P, [{ op: "add_sound_effect", kind: "pop", at: 3, variation: 2 }]);
+  check("  another variation is another file", media().join() === "sfx-pop-120ms-v1.wav,sfx-pop-120ms-v2.wav", media());
+  const before = media().join();
+  await applyLatest(P, [{ op: "add_sound_effect", kind: "hit", at: 1 }], { dryRun: true });
+  const refused = await applyLatest(P, [{ op: "add_sound_effect", kind: "hit", at: 1 }, { op: "remove_clip", id: "nope" }]).then(() => "", (e: any) => e.code);
+  check("a dry run or a refused batch leaves no file behind", refused === "not_found" && media().join() === before, { refused, media: media() });
+  writeFileSync(join(P, "media", "sfx-riser-2000ms-v1.wav"), "not ours");
+  const kept: any = await applyLatest(P, [{ op: "add_sound_effect", kind: "riser", at: 4 }]);
+  check("  a file of the same name with other bytes is left as it is", kept.results[0].path === "media/sfx-riser-2000ms-v1-1.wav" && readFileSync(join(P, "media", "sfx-riser-2000ms-v1.wav"), "utf8") === "not ours", kept.results[0]);
+
+  const why = (op: Dict) => applyLatest(P, [{ op: "add_sound_effect", ...op }], { dryRun: true }).then(() => ({ code: "applied" }) as any, (e: any) => ({ code: e.code, hint: e.hint }));
+  const bad = [
+    await why({ at: 1 }), await why({ kind: "boom", at: 1 }), await why({ kind: "pop" }), await why({ kind: "pop", at: 1, duration: 2 }), await why({ kind: "riser", at: 9, duration: 0.1 }),
+    await why({ kind: "pop", at: 1, variation: 0 }), await why({ kind: "pop", at: 1, variation: 1.5 }), await why({ kind: "pop", at: 1, pitch: 13 }), await why({ kind: "pop", at: -1 }), await why({ kind: "pop", at: 1, gain: 2 }),
+    await why({ kind: "pop", at: 1, track: "voice" }), await why({ kind: "pop", at: 1, track: "music" }), await why({ kind: "pop", at: 1, track: "main" }),
+  ].map((x) => x.code);
+  check("missing, unknown and out-of-range values and a speech, music or video track are refused", bad.join() === "missing_arg,bad_value,missing_arg,bad_value,bad_value,bad_value,bad_value,bad_value,bad_value,bad_arg,bad_value,bad_value,bad_value", bad);
+  const early = await why({ kind: "riser", at: 1.5 }), short = await why({ kind: "whoosh", at: 0.05 });
+  check("a time too early for the lead is out_of_range and the hint gives the earliest time and the length that fits; a pop or hit can sit at 0",
+    early.code === "out_of_range" && early.hint.includes("at >= 2") && early.hint.includes("duration <= 1.5") && short.code === "out_of_range" && !short.hint.includes("duration")
+    && (await why({ kind: "hit", at: 0 })).code === "applied" && (await why({ kind: "riser", at: 1.5, duration: 1.5 })).code === "applied", { early, short });
+
+  // beside speech and music: what a voice clip does to the music does not reach the effect
+  const V = join(tmp, "sfx-voice"), tone = join(tmp, "sfx-voice.wav");
+  ff("-f", "lavfi", "-i", "sine=f=300:duration=4", "-af", "volume=0.5", "-ac", "2", "-ar", "48000", tone);
+  api.create(V, { width: 64, height: 64, fps: 10 });
+  await applyLatest(V, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "main", type: "color", color: "#000000", duration: 4 }, { op: "add_clip", track: "voice", src: tone }]);
+  const render = async (name: string) => { await api.render(V, { out: join(tmp, name) }); return pcmOf(join(tmp, name)); };
+  const alone = await render("sfx-voice-a.wav");
+  await applyLatest(V, [{ op: "add_sound_effect", kind: "hit", at: 1 }]);
+  const both = await render("sfx-voice-b.wav"), own = samplesOf(sfxWav("hit", 1, 1, 0));
+  const off = Math.max(...Array.from({ length: 24000 }, (_, i) => Math.abs(both[48000 + i] - alone[48000 + i] - (own.l[i] + own.r[i]) / 65536)));
+  check("under speech the effect is in the mix at its own level", off < 0.002, off);
+
+  const C = join(tmp, "sfx-check");
+  api.create(C, { width: 64, height: 64, fps: 10 });
+  await applyLatest(C, [{ op: "add_clip", track: "main", type: "color", color: "#000000", duration: 8 }, ...SFX_KINDS.map((kind, i) => ({ op: "add_sound_effect", kind, at: 1.5 + 2 * i }))]);
+  const audit: any = await api.audioCheck(C, {});
+  check("audio_check finds no clipping, mono loss or cut-off in the four", !audit.findings.some((f: any) => ["clipping", "over", "mono_loss", "cut_off"].includes(f.type)), audit.findings);
+
+  const cli = (...args: string[]) => JSON.parse(spawnSync(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), ...args], { encoding: "utf8", cwd: tmp }).stdout);
+  const heard = cli("sfx", "riser", "-o", join(tmp, "cli-riser.wav"), "--duration", "1500ms", "--variation", "4", "--pitch", "-2");
+  check("agentcut sfx writes the effect to hear", heard.ok && heard.lands_at === 1.5 && readFileSync(heard.path).equals(sfxWav("riser", 1.5, 4, -2)), heard);
+  const refusedCli = [cli("sfx", "boom", "-o", "x.wav"), cli("sfx", "pop"), cli("sfx", "pop", "-o", join(P, "project.json"), "-p", P)].map((x) => x.error?.code);
+  check("  and refuses an unknown kind, a missing output and a project file as output", refusedCli[0] === "bad_value" && refusedCli[1] === "missing_input" && !!refusedCli[2] && !existsSync(join(tmp, "x.wav")), refusedCli);
+  const found = ["sound effect", "whoosh", "swoosh", "riser"].map((search) => Object.keys(api.opsDoc({ search }))[0]);
+  check("an op search for sound effect, whoosh, swoosh or riser puts add_sound_effect first", found.every((n) => n === "add_sound_effect"), found);
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);

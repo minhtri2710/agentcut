@@ -1,11 +1,41 @@
-// Audio ops: enhance_voice (one-shot voice chain on a clip or a whole track); align_sound (a clip's audible hit on a given moment); keep_sound (only chosen source ranges of a clip's own sound stay audible).
+// Audio ops: add_sound_effect (a synthesized whoosh, riser, pop or hit, landing on a given moment); enhance_voice (one-shot voice chain on a clip or a whole track); align_sound (a clip's audible hit on a given moment); keep_sound (only chosen source ranges of a clip's own sound stay audible).
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { atempo, AUDIO_FX_KEYS, DENOISE_STRENGTH, pitchFilters } from "./audiofx.ts";
 import * as AN from "./analyze.ts";
-import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, findTrack, linkedAudio, parseTime, resolve } from "./model.ts";
+import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, findTrack, isSpeech, linkedAudio, parseTime, resolve } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
-
+import { ensureDir, lexists, writeFile } from "./safe-write.ts";
+import { SFX, sfxLead, sfxLongestBy, sfxRequest, sfxWav } from "./sfx.ts";
 
 export function registerAudioOps(h: OpHelpers) {
+  h.op("add_sound_effect", "Add a sound effect synthesized on this machine (no downloads, no rights to clear) so that it lands on timeline time `at`: a whoosh peaks there (for a cut or transition), a riser tops out there (building up to a reveal for duration seconds, then dying away in 0.2 s), a pop starts there (a title or sticker appears), a low hit starts there (the big moment). No align_sound needed. The clip goes on audio track 'sfx' (made if missing), which plays beside music and speech and is not ducked; volume, fades and trims work as on any audio clip. A whoosh or riser needs room before `at` for its lead: a time too early is refused (out_of_range) with the longest duration that fits. Use few: one per idea, not one per cut.",
+    { kind: Object.entries(SFX).map(([k, v]) => `${k} (${v.min}-${v.max} s, default ${v.def})`).join(" | "), at: "timeline time it lands: seconds, '00:02.5', 'end-2'", duration: "length in seconds; a riser's is its build-up (default per kind)", variation: "1-99: another take of the same effect (1)", pitch: "semitones -12..12 (0): higher is brighter", track: "audio track (sfx)" }, async (p, tl, a) => {
+      const { kind, duration, variation, pitch } = sfxRequest(a);
+      if (a.at === undefined) throw new EditError("add_sound_effect needs at: the time the effect lands", "missing_arg", `e.g. {op:'add_sound_effect', kind:'${kind}', at: 3.2}`);
+      const at = h.parseAt(tl, a.at), lead = sfxLead(kind, duration);
+      if (!(at >= 0)) throw new EditError(`at must be a time of at least 0, got ${JSON.stringify(a.at)}`, "bad_value");
+      if (at < lead - 1e-6) {
+        const fits = Math.floor(sfxLongestBy(kind, at) * 100) / 100;
+        throw new EditError(`a ${duration} s ${kind} lands ${+lead.toFixed(3)} s after it starts, so it cannot land at ${+at.toFixed(3)} s`, "out_of_range",
+          `use at >= ${+lead.toFixed(3)}${fits >= SFX[kind].min ? `, or duration <= ${fits}` : ""}`);
+      }
+      const tr = h.ensureTrack(tl, String(a.track ?? "sfx"), "audio");
+      if (tr.kind !== "audio" || tr.magnetic || isSpeech(tr.role) || tr.role === "music") throw new EditError(`a sound effect cannot go on track '${tr.id}': it needs a non-magnetic audio track that is neither speech nor music`, "bad_value", "leave track out for the sfx track");
+      tr.role ??= "sfx";
+      const wav = sfxWav(kind, duration, variation, pitch);
+      // named by what made it, so the same request finds the same file; a file of that name with other bytes is left alone
+      const media = ensureDir(p.root, join(p.root, "media")), base = `sfx-${kind}-${Math.round(duration * 1000)}ms-v${variation}${pitch ? `-p${pitch}` : ""}`;
+      const name = (i: number) => join(media, `${base}${i ? `-${i}` : ""}.wav`);
+      const same = (f: string) => { const st = lstatSync(f, { throwIfNoEntry: false }); return !!st?.isFile() && st.size === wav.length && readFileSync(f).equals(wav); };
+      let i = 0;
+      while (lexists(name(i)) && !same(name(i))) i++;
+      const file = name(i);
+      if (!same(file)) { writeFile(file, wav, p.root); p.stage(file); }
+      const clip = await h.call("add_clip", p, tl, { track: tr.id, src: file, at: +Math.max(0, at - lead).toFixed(6) });
+      return { clip: clip.id, track: tr.id, kind, start: +Math.max(0, at - lead).toFixed(6), lands_at: +at.toFixed(6), duration, path: p.rel(file) };
+    });
+
   h.op("enhance_voice", "Clean up speech in one step: denoise (noise floor measured per clip) + high-pass 80 Hz + voice-clarity EQ + de-ess + voice compressor, " +
     "and normalize (-16 LUFS) per clip. id: a video/audio clip (a video with detached audio enhances every piece of that audio), or track: every clip on it " +
     "(e.g. track='voice'). Overwrites those fields; tweak them afterwards with update_clip/update_track. strength 0..1 scales the denoise.",
