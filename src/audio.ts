@@ -102,6 +102,8 @@ const MIX_ARGV_BUDGET = 6000;
 const GAIN_FRAME = 256, EVAL_FRAME = `asetnsamples=n=${GAIN_FRAME}:p=0`, REFRAME = "asetnsamples=n=4096:p=0"; // REFRAME: back to decoder-sized frames so amix does not poll its inputs every 256 samples
 /** How finely an eased segment is sampled before it is cut into straight pieces. */
 const EASE_SAMPLES = 2048;
+/** A curve that leaves a key almost straight up moves far between two samples: such a gap is halved down to this many seconds. */
+const EASE_MIN_GAP = 2e-5;
 /** how far a straight piece may be from the curve at gain g: 1% (0.09 dB), at least 0.0005 and at most 0.005 */
 const pieceTolerance = (g: number) => Math.min(0.005, Math.max(0.0005, 0.01 * Math.abs(g)));
 
@@ -113,16 +115,23 @@ function volumePoints(kfs: any[]): [number, number][] {
     const [t0, v0] = pts[i - 1], [t1, v1, e] = pts[i];
     if (e === "hold") out.push([t1, v0]);
     else if (e && e !== "linear" && t1 - t0 > 1e-9 && v0 !== v1) {
-      const at = Array.from({ length: EASE_SAMPLES + 1 }, (_, j) => v0 + (v1 - v0) * ease(e, j / EASE_SAMPLES)), keep: number[] = [];
+      const value = (x: number) => v0 + (v1 - v0) * ease(e, x), xs = [0], at = [v0], keep: number[] = [];
+      // the samples: an even grid, halved wherever the curve leaves the line between two of them
+      const sample = (a: number, va: number, b: number, vb: number) => {
+        const m = (a + b) / 2, vm = value(m);
+        if ((b - a) * (t1 - t0) > EASE_MIN_GAP && Math.abs((va + vb) / 2 - vm) > pieceTolerance(vm)) { sample(a, va, m, vm); sample(m, vm, b, vb); }
+        else { xs.push(b); at.push(vb); }
+      };
+      for (let j = 1; j <= EASE_SAMPLES; j++) sample((j - 1) / EASE_SAMPLES, at[at.length - 1], j / EASE_SAMPLES, value(j / EASE_SAMPLES));
       // split each span at its worst sample until every sample is within the tolerance of its span's line
       const split = (a: number, b: number) => {
         let worst = 1, k = -1;
-        for (let j = a + 1; j < b; j++) { const x = Math.abs(at[a] + ((at[b] - at[a]) * (j - a)) / (b - a) - at[j]) / pieceTolerance(at[j]); if (x > worst) { worst = x; k = j; } }
+        for (let j = a + 1; j < b; j++) { const x = Math.abs(at[a] + ((at[b] - at[a]) * (xs[j] - xs[a])) / (xs[b] - xs[a]) - at[j]) / pieceTolerance(at[j]); if (x > worst) { worst = x; k = j; } }
         if (k < 0) return;
         split(a, k); keep.push(k); split(k, b);
       };
-      split(0, EASE_SAMPLES);
-      for (const j of keep) out.push([+(t0 + ((t1 - t0) * j) / EASE_SAMPLES).toFixed(6), +at[j].toFixed(6)]);
+      split(0, xs.length - 1);
+      for (const j of keep) out.push([+(t0 + (t1 - t0) * xs[j]).toFixed(6), +at[j].toFixed(6)]);
     }
     out.push([t1, v1]);
   }

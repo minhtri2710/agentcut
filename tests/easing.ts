@@ -64,6 +64,10 @@ console.log("volume easing is heard");
 for (const e of ["ease_in", "ease_out", "ease_in_out", "bounce_out", "hold"]) await follows(e, [[0, 0], [3, 1, e]]);
 await follows("a custom curve", [[0, 0], [3, 1, [0.16, 1, 0.3, 1]]]);
 await follows("a steep custom curve", [[0, 1], [3, 0.1, [1, 0, 0, 1]]]);
+{
+  const kfs = [[0, 0], [60, 1, [0, 1, 0, 1]]], out = await mix(await project([bed(60), volume(kfs)])), r = worstGain(out, (t) => kfValue(kfs, t), 0, 2);
+  check(`a curve that leaves a key almost straight up, over 60 s: followed from the first frame (worst ${r.worst.toFixed(4)} at ${r.at.toFixed(3)}s)`, r.worst < GAIN_TOL, r);
+}
 await follows("eased fall with a negative key time", [[-1, 1], [2.5, 0.2, "ease_in"]]);
 {
   const x = [[0, 1], [3, 0.1, "hold"]], out = await mix(await project([bed(4), volume(x)]));
