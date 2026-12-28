@@ -138,6 +138,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .litem span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mut)}
 .sfxshared,.sfxrow{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end}.sfxshared .nfield,.sfxrow .nfield{flex:1 1 72px;min-width:0}
 .sfxshared{padding-top:8px}.sfxlist{list-style:none;margin:0;padding:0}.sfxlist li{border-top:1px solid var(--line);padding:8px 0;margin-top:8px;font-size:12px}.sfxrow{margin-top:6px}
+.sfxgrow{flex:1 1 140px;min-width:0}.sfxfolder span{flex:1;min-width:0;overflow-wrap:anywhere}#mysounds{border-top:1px solid var(--line);margin-top:12px;padding-top:8px}#mysounds li b{overflow-wrap:anywhere}
 .tpllist,.dirlist{display:flex;flex-direction:column;padding-top:6px}
 
 /* transcript */

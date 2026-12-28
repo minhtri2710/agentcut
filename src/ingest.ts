@@ -59,21 +59,9 @@ async function markDuplicates(items: PlanItem[], assets: { id: string; abs: stri
   }
 }
 
-/** The plan for local paths: each file named, each folder walked (symlinked folders are not followed; hidden files and other files are listed as unsupported). */
-export async function planLocal(p: Project, paths: string[], signal?: AbortSignal): Promise<Plan> {
-  if (!Array.isArray(paths) || !paths.length || paths.some((x) => typeof x !== "string" || !x.trim())) throw new EditError("paths must be a non-empty list of file or folder paths", "bad_value");
-  const items: PlanItem[] = [], assets = projectMedia(p), seenSrc = new Set<string>();
-  /** named: a path given on its own, which the probe judges; a file found by walking a folder is taken by its extension */
-  const add = (abs: string, name: string, bytes: number, named = false) => {
-    if (seenSrc.has(abs)) return;
-    seenSrc.add(abs);
-    if (items.length >= PLAN_MAX_FILES) throw new EditError(`more than ${PLAN_MAX_FILES} files under ${paths.join(", ")}`, "too_large", "import a smaller folder, or the subfolders one at a time");
-    const base = basename(abs);
-    if (base.startsWith(".")) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: "a hidden file" });
-    if (!named && !extOk(base)) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: why(base) });
-    const had = assets.find((a) => sameFile(a.abs, abs));
-    items.push(had ? { source: abs, name, bytes, status: "in_project", asset: had.id, reason: `already imported as asset ${had.id}` } : { source: abs, name, bytes, status: "new" });
-  };
+/** Walk local paths: each file named is given to add (named: true), each folder is walked (symlinked folders are not followed, a link out of the
+ *  folder is not taken, at most PLAN_MAX_DEPTH deep); what is skipped or cannot be listed goes to items with why. */
+export function walkPaths(paths: string[], items: PlanItem[], add: (abs: string, name: string, bytes: number, named?: boolean) => void) {
   /** a link found while walking leads out of the folder that was asked for: why it is not imported (a file only reached through a link is not a file of that folder) */
   const leaves = (f: string, top: string): string | null => {
     try { const r = relative(realpathSync(top), realpathSync(f)); return r === ".." || r.startsWith(".." + sep) || isAbsolute(r) ? "a link to a file outside the folder: name that file itself to import it" : null; }
@@ -106,6 +94,24 @@ export async function planLocal(p: Project, paths: string[], signal?: AbortSigna
     if (st.isDirectory()) walk(abs, abs, 0);
     else add(abs, basename(abs), st.size, true);
   }
+}
+
+/** The plan for local paths: each file named, each folder walked (symlinked folders are not followed; hidden files and other files are listed as unsupported). */
+export async function planLocal(p: Project, paths: string[], signal?: AbortSignal): Promise<Plan> {
+  if (!Array.isArray(paths) || !paths.length || paths.some((x) => typeof x !== "string" || !x.trim())) throw new EditError("paths must be a non-empty list of file or folder paths", "bad_value");
+  const items: PlanItem[] = [], assets = projectMedia(p), seenSrc = new Set<string>();
+  /** named: a path given on its own, which the probe judges; a file found by walking a folder is taken by its extension */
+  const add = (abs: string, name: string, bytes: number, named = false) => {
+    if (seenSrc.has(abs)) return;
+    seenSrc.add(abs);
+    if (items.length >= PLAN_MAX_FILES) throw new EditError(`more than ${PLAN_MAX_FILES} files under ${paths.join(", ")}`, "too_large", "import a smaller folder, or the subfolders one at a time");
+    const base = basename(abs);
+    if (base.startsWith(".")) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: "a hidden file" });
+    if (!named && !extOk(base)) return void items.push({ source: abs, name, bytes, status: "unsupported", reason: why(base) });
+    const had = assets.find((a) => sameFile(a.abs, abs));
+    items.push(had ? { source: abs, name, bytes, status: "in_project", asset: had.id, reason: `already imported as asset ${had.id}` } : { source: abs, name, bytes, status: "new" });
+  };
+  walkPaths(paths, items, add);
   await markDuplicates(items, assets, signal);
   return { items, counts: counts(items) };
 }

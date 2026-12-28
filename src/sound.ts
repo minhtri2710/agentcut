@@ -53,6 +53,9 @@ export function transients(env: number[], floor: number) {
 export const HIT_OVER_FLOOR_DB = RISE_DB;
 export const RISE_WINDOWS = Math.round(RISE_S / ENV);
 
+/** above this length (s) a file's hit is not looked for: a song has no one moment to place */
+export const HIT_MAX = 60;
+
 export function soundOf(a: Audio, duration: number): Sound {
   // Partial windows and decoder padding affect the tail only, never the clock of earlier samples.
   const step = STEP, de = ENV, end = duration || Infinity, env = a.env.slice(0, Math.ceil(end / de));
