@@ -58,6 +58,8 @@ const MAX_ALTS = 4, PROPOSAL_SCALE = 0.25;
 const SERVED_DIRS = ["renders", "previews"]; // besides project assets, only outputs are served
 /** what a file dropped on the page may be: the media import_media takes */
 const UPLOAD_EXT = new Set([...MEDIA_EXT, ".json"]);
+/** how long one search of the person's sounds goes on measuring before the page is told how far it got */
+const SOUND_TURN_MS = 3_000;
 const THUMB_CONCURRENCY = 4;
 const THUMB_TIMEOUT_MS = 30_000;
 const THUMB_PLACEHOLDER = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#23252a"/><path d="M48 62l22-23 12 12 12-8 18 19z" fill="#535963"/></svg>';
@@ -98,7 +100,7 @@ function untilExit(remove: () => void) {
 }
 
 /** idle: stop once unused for `ms`; `stopped` is told before the server closes, so its owner never hands out a closing editor */
-export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number; idle?: { ms: number; stopped: () => void } } = {}) {
+export async function startUi(project: string | undefined, o: { port?: number; chatSetupMs?: number; soundTurnMs?: number; idle?: { ms: number; stopped: () => void } } = {}) {
   if (o.port !== undefined && !(Number.isInteger(o.port) && o.port >= 0 && o.port <= 65535)) throw new EditError(`port must be a whole number from 0 to 65535, got ${JSON.stringify(o.port)}`, "bad_value", "e.g. 4810; 0 picks a free port");
   const p = api.openProject(project);
   const { PAGE, ASSETS } = await loadPage();
@@ -264,6 +266,14 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
       return res.end(sfxWav(kind, duration, variation, pitch));
     }
+    if (req.method === "GET" && path === "/api/sounds/audio") { // one of the person's catalogued sounds to hear, by id: no path is taken from the request
+      const f = await api.sounds.byId(url.searchParams.get("id") ?? ""), gone = new AbortController();
+      res.once("close", () => gone.abort());
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", "-t", "60", ...inp(f.path), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"], { binary: true, maxBuffer: 1 << 26, signal: gone.signal });
+      if (r.status !== 0) throw new EditError(`cannot read the sound: ${r.stderr.trim().split("\n").pop()}`, "decode_failed");
+      res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
+      return res.end(r.stdout);
+    }
     if (req.method === "GET" && path.startsWith("/api/library/")) { // a look, effect, transition or text preset as a still (library.ts)
       const [kind, name, ...rest] = path.slice("/api/library/".length).split("/");
       if (rest.length) throw new EditError(`no library item ${path}`, "not_found");
@@ -351,6 +361,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
         return json(res, 200, { ok: true, url: await shortEditors.open(body.folder) });
       }
       if (path === "/api/moments/find") return json(res, 200, { ok: true, ...api.moments.find(root, { query: str(body.query), tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined, asset: str(body.asset), includeExcluded: body.include_excluded === true, limit: typeof body.limit === "number" ? body.limit : 60 }) });
+      if (path === "/api/sounds/folders") return json(res, 200, { ok: true, ...api.sounds.folders() });
+      if (path === "/api/sounds/add") return json(res, 200, { ok: true, ...(await api.sounds.add(body.path)) });
+      if (path === "/api/sounds/remove") return json(res, 200, { ok: true, ...(await api.sounds.remove(body.path)) });
+      if (path === "/api/sounds/find") {
+        refuseUnknown(Object.keys(body), ["query", "kind", "limit"], "sounds/find");
+        return json(res, 200, { ok: true, ...(await api.sounds.find({ query: str(body.query), kind: str(body.kind), limit: body.limit, signal: gone.signal, budget_ms: o.soundTurnMs ?? SOUND_TURN_MS })) });
+      }
       if (path === "/api/storage/clean") return json(res, 200, { ok: true, ...(await api.cache.prune(root, { area: body.area === undefined ? undefined : String(body.area), dryRun: body.dry_run === true })) }); // generated files nothing uses now (area shared: the user cache's LUTs and analyses); never user data or a held file
     }
     json(res, 404, { ok: false, error: { code: "not_found", message: `${req.method} ${path}` } });

@@ -11,11 +11,11 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview", "clear-hit"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch", "brightness", "min-seconds", "max-seconds", "min-bpm", "max-bpm", "min-lufs", "max-lufs"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -63,6 +63,10 @@ Shorts:      shorts suggest [--asset ID] [--min 15] [--max 60] [--limit 10]  (ra
              new project folder in DIR; renders nothing, the source project is unchanged)
 Voice/fonts: tts "text" -o out.wav [--voice Linh] · voices [--lang vi] · fonts [query]
 Sound FX:    sfx whoosh|riser|pop|hit -o out.wav [--duration S] [--variation N] [--pitch SEMITONES]  (hear one; op add_sound_effect kind=... at=... puts it on the timeline)
+Your sounds: sounds [list] · sounds add DIR · sounds remove DIR · sounds find ["words"] [--kind one_shot|loop|music|bed] [--brightness low|mid|high] [--clear-hit]
+             [--min-seconds N] [--max-seconds N] [--min-bpm N] [--max-bpm N] [--min-lufs N] [--max-lufs N] [--limit 8]  (your own folders, for every project;
+             measured on this computer, nothing in them is written; a find measures for about 20 s: run it again while it says remaining > 0;
+             op place_sound src=... at=... on_beat=true lands a sound's hit)
 Watch:       ui [DIR] [--port 4810]  (local web UI on 127.0.0.1: timeline, viewer, inspector, live sync with agent edits; a folder with no project: a dashboard of the projects in it)
 Reference:   guide · schema [TYPE] · ops [NAME... | --search "words"] · capabilities · mcp (start the MCP server on stdio)
              (ops NAME...: only those ops; --search: the best matches in full, the others by name; schema TYPE: one clip type's fields, units and enums)
@@ -365,6 +369,15 @@ export async function main(argv = process.argv.slice(2)) {
         if (sub === "info") res = await api.cache.info(P, signal);
         else if (sub === "prune") res = await api.cache.prune(P, { maxMb: num(f["max-mb"], "--max-mb"), olderThan: f["older-than"], area: f.area, dryRun: f["dry-run"], signal });
         else return emit({ ok: false, error: { code: "usage", message: `unknown cache command '${sub}'`, hint: "cache info | cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]" } }, 2);
+        break;
+      }
+      case "sounds": {
+        const sub = pos.shift() ?? "list", dir = () => need(pos[0], "DIR", `sounds ${sub} DIR`);
+        if (sub === "add") res = await api.sounds.add(dir());
+        else if (sub === "remove") res = await api.sounds.remove(dir());
+        else if (sub === "list") res = api.sounds.folders();
+        else if (sub === "find") res = await api.sounds.find({ query: pos.join(" ") || undefined, kind: f.kind, brightness: f.brightness, clear_hit: f["clear-hit"], min_seconds: num(f["min-seconds"], "--min-seconds"), max_seconds: num(f["max-seconds"], "--max-seconds"), min_bpm: num(f["min-bpm"], "--min-bpm"), max_bpm: num(f["max-bpm"], "--max-bpm"), min_lufs: num(f["min-lufs"], "--min-lufs"), max_lufs: num(f["max-lufs"], "--max-lufs"), limit: num(f.limit, "--limit"), signal });
+        else return emit({ ok: false, error: { code: "usage", message: `unknown sounds command '${sub}'`, hint: "sounds [list] | sounds add DIR | sounds remove DIR | sounds find [words] [--kind one_shot|loop|music|bed] [--max-seconds N] [--limit N]" } }, 2);
         break;
       }
       case "tts": res = await api.analyze.tts(pos[0], f.output, f.voice, num(f.rate, "--rate"), f.project, signal); break;

@@ -8,6 +8,7 @@ import { t } from "./i18n.ts";
 import { ico, Num } from "./kit.tsx";
 import { fail } from "./messages.ts";
 import { changed, st, V } from "./state.ts";
+import { OwnSounds } from "./soundbank.tsx";
 
 /** what the fields hold, as typed: empty is the op's own default */
 const typed = { duration: {} as Partial<Record<SfxKind, string>>, variation: "", pitch: "" };
@@ -50,6 +51,7 @@ export function Sounds() {
           </li>
         ))}
       </ul>
+      <OwnSounds />
     </div>
   );
 }

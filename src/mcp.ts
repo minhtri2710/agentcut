@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as api from "./api.ts";
+import { BRIGHTNESS, SOUND_KINDS } from "./soundbank.ts";
 import { PRUNE_AREAS } from "./cache.ts";
 import { parseScope, type Scope, scopeText } from "./changes.ts";
 import { GUIDE_TOPIC_NAMES, guideText } from "./docs.ts";
@@ -131,6 +132,8 @@ const TOOL_POLICY: Record<string, Policy> = {
   probe_media: { effect: "read" }, analyze_beats: { effect: "read" }, analyze_scenes: { effect: "read" }, analyze_silence: { effect: "read" }, measure_loudness: { effect: "read" },
   transcribe: { effect: "read" }, analyze_subject: { effect: "read", review: (a) => !!a.allow_download }, // the face model download is the person's
   list_fonts: { effect: "read" }, list_voices: { effect: "read" },
+  // naming a folder opens its files to every project's sessions: the person's to do, and never a chat locked to one project
+  find_sounds: { effect: "read" }, sound_folders: { effect: "write", review: true, unlocked: true },
   report_feedback: { effect: "read" }, feedback_summary: { effect: "read" }, resolve_feedback: { effect: "read" },
 };
 for (const [name, p] of Object.entries(TOOL_POLICY))
@@ -373,6 +376,14 @@ export function buildServer() {
     description: "Search the moment catalog (index_moments first). query words match moment labels (annotate_moment), transcript words, file names and measured tags (EN or VI: face/mặt, static/tĩnh, moving, fast/nhanh, dark/tối, bright/sáng, sharp/nét, blurry/mờ, quiet/yên lặng, loud, speech/lời nói, duplicate, annotated, and of the sound: transient/tiếng động, tonal, noise/tiếng ồn, rhythm/nhịp, clipped/vỡ tiếng); there is no visual or sound concept model, so a thing nobody labelled or said (an animal, an action, a bark) matches nothing: label it with annotate_moment. A detected sound onset is a moment of kind 'sound' (confidence from its rise), never identified as a source; sound.speech is heard, none heard or unchecked (no transcript: never assume no speech). Each result: asset, source start/end, quality 0..1, confidence, tags, exclusions (dark, overexposed, flat, blurry, duplicate, short: left out unless include_excluded or asked for by tag), the measured signals and sound, provenance, where the timeline already shows it (on_timeline), the add_clip op that inserts it and, for sound on the timeline, a keep_sound op that keeps only that sound on that clip.",
     inputSchema: { project: P, query: z.string().optional(), tags: z.array(z.string()).optional(), asset: z.string().optional(), min_quality: z.number().min(0).max(1).optional(), include_excluded: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(20) },
   }, wrap((a) => api.moments.find(proj(a.project), { query: a.query, tags: a.tags, asset: a.asset, minQuality: a.min_quality, includeExcluded: a.include_excluded, limit: a.limit })));
+  s.registerTool("find_sounds", {
+    description: "Search the person's own sound effects and music (their sound folders, the same for every project). query words match file names, subfolder names and the files' tags, accents optional; there is no sound recognition, so a file is a 'whoosh' only if it is named or tagged so. Filters use measurements: kind (one_shot, loop, music, bed), brightness (low, mid, high), clear_hit, length, tempo, loudness. New and changed files are measured by the search itself, those the query names first, for about 20 s: while remaining > 0 the answer covers only the measured ones, so call again (finished measurements are kept, a cancelled or timed-out call loses only the files it was on). Each result: path, why it matched, seconds, lufs, kind, brightness, tempo_bpm, hit {at, clear} and the op that places it (place_sound: its hit lands on a time or, with on_beat, on the music's beat; music and beds: add_clip on the music track). total and shown say what was cut. With no folder set or nothing fitting, hint says so: use add_sound_effect for a synthesized whoosh, riser, pop or hit.",
+    inputSchema: z.strictObject({ query: z.string().optional(), kind: z.enum(SOUND_KINDS).optional(), brightness: z.enum(BRIGHTNESS).optional(), clear_hit: z.boolean().optional(), min_seconds: z.number().optional(), max_seconds: z.number().optional(), min_bpm: z.number().optional(), max_bpm: z.number().optional(), min_lufs: z.number().optional(), max_lufs: z.number().optional(), limit: z.number().int().min(1).max(100).default(8) }),
+  }, wrap((a, signal) => api.sounds.find({ ...a, signal })));
+  s.registerTool("sound_folders", {
+    description: "Name or forget a folder of the person's own sounds (kept for every project; nothing in it is ever written or moved). Only when the person gave that folder. find_sounds lists the folders.",
+    inputSchema: z.strictObject({ action: z.enum(["add", "remove"]), path: z.string() }),
+  }, wrap((a) => (a.action === "add" ? api.sounds.add(a.path) : api.sounds.remove(a.path))));
   s.registerTool("suggest_shorts", {
     description: "Ranked, non-overlapping candidate stretches of ONE source video asset that could stand alone as shorts, from what index_moments words=true saved (nothing is analysed, transcribed or changed). Each: start/end in source seconds, duration, opening, text, the measured reasons, the signals they come from (words_per_second, speech_db, dead_air, picture_quality, opens, start_in_pause, end_in_pause, faults), warnings ({code, args, message}: a cut not in a measured pause or inside the sound, a dark or blurry picture) and the annotate_moment labels that overlap it. Sentences end at punctuation or a long pause; cuts lie in measured quiet. The ranking is heuristic and does not judge meaning: read the text, and choose your own stretches when they are better. It works on the source file, not on timeline edits. asset may be left out when the project has one video.",
     inputSchema: z.strictObject({ project: P, asset: z.string().optional(), min_length: z.number().optional(), max_length: z.number().optional(), limit: z.number().optional() }),

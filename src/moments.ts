@@ -136,6 +136,13 @@ async function scan(abs: string, a: Asset, hw: boolean, lut: string | null, sign
   return { ok: true as const, size: [w, h] as [number, number], samples: s, cuts, audio };
 }
 
+/** The measured sound of an audio file's first stream (the one decode the catalog makes), for a file that is no project's asset (soundbank.ts). */
+export async function measureSound(abs: string, signal?: AbortSignal): Promise<Audio> {
+  const r = await scan(abs, { kind: "audio", path: abs }, false, null, signal);
+  if (!r.ok || !r.audio) throw new EditError(`cannot read the sound of ${abs}${r.ok ? "" : `: ${r.error}`}`, "decode_failed");
+  return r.audio;
+}
+
 /** shots (cuts closer than MIN_SHOT to the previous boundary are dropped), each cut into pieces of at most MAX_PIECE seconds, with their measures */
 function piecesOf(duration: number, s: Samples, cuts: [number, number][], audio: Catalog["audio"], still: boolean): Piece[] {
   const at = (k: number) => Math.min(Math.max(0, k), Math.max(0, s.luma.length - 1));

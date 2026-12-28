@@ -231,6 +231,13 @@ export function tryLock<T>(file: string, fn: () => T): T {
   finally { void release(file, t.token, 0); }
 }
 
+/** The lock `file` for work that waits (a locked section must not): its release, or null while another holds it (a dead holder's lock is reclaimed
+ *  and taken). */
+export function tryHold(file: string): (() => Promise<void>) | null {
+  const t = newTries();
+  return tryAcquire(file, t) || tryAcquire(file, t) ? () => release(file, t.token, 0) : null;
+}
+
 /** lock file -> a lock this process could not remove at release: its token, and the background retry for it (one per file) */
 const leftover = new Map<string, { token: string; retry?: ReturnType<typeof setInterval> }>();
 /** Remove the lock `file` if it still holds `token`. Never throws: the call it guarded has run, and its result or its own error stands. On Windows

@@ -23,6 +23,7 @@ import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
 import * as SHORTS from "./shorts.ts";
 import * as ING from "./ingest.ts";
+import * as BANK from "./soundbank.ts";
 import { makeLimiter, turn } from "./proc.ts";
 import * as PREP from "./prepare.ts";
 import { analyzeSubject, modelCached, visionEngine } from "./vision.ts";
@@ -841,6 +842,9 @@ export async function soundEffect(a: { kind?: unknown; duration?: unknown; varia
 export function cutBeats<T extends { beats: number[] }>(r: T, max: number): T & { truncated?: true } {
   return r.beats.length > max ? { ...r, beats: r.beats.slice(0, max), truncated: true } : r;
 }
+/** The person's own sound folders (soundbank.ts): the list is theirs, for every project; find searches the measured catalogue. */
+export const sounds = { folders: () => ({ folders: BANK.soundFolders() }), add: async (path: unknown) => ({ folders: await BANK.addSoundFolder(path) }), remove: async (path: unknown) => ({ folders: await BANK.removeSoundFolder(path) }), find: BANK.searchSounds, byId: BANK.soundById };
+
 export const analyze = { beats: (p: string, signal?: AbortSignal) => AN.cachedBeats(presolve(p), signal), scenes: (p: string, th?: number, signal?: AbortSignal) => AN.scenes(presolve(p), th, signal), silence: (p: string, n?: number, m?: number, signal?: AbortSignal) => AN.silence(presolve(p), n, m, signal), loudness: async (p: string, signal?: AbortSignal) => { (await needFfmpeg()); return AN.loudness(presolve(p), signal); }, transcribe, tts,
   subject: async (p: string, fps?: number, allowDownload?: boolean, project?: string, signal?: AbortSignal) => { const f = presolve(p), a = (await probeMedia(f)); if (a.kind !== "video" && a.kind !== "image") throw new M.EditError(`${p} is not a video or image`, "bad_media"); return analyzeSubject(f, { still: a.kind === "image", fps, duration: a.duration, container_start: a.container_start, pre: a.kind === "image" ? undefined : preRoll(a, a.fps), video_start: a.video_start, srcW: a.width, srcH: a.height, group: a.stream_group, root: project === undefined ? undefined : openProject(project).root }, allowDownload, signal); } };
 

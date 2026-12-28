@@ -54,7 +54,9 @@ export async function hits(path: string, from: number, to: number, filters: stri
     found.push({ at: k / 1000, peak_db: +(20 * Math.log10(top)).toFixed(1) });
   }
   const loudest = Math.max(...found.map((h) => h.peak_db)), first = peak.findIndex((p) => p > AUDIBLE_PEAK);
-  return { hits: found.filter((h) => h.peak_db >= loudest - CLEAR_DB), audible_from: first < 0 ? Infinity : first / 1000 };
+  let top = 0;
+  for (let k = 1; k < peak.length; k++) if (peak[k] > peak[top]) top = k;
+  return { hits: found.filter((h) => h.peak_db >= loudest - CLEAR_DB), audible_from: first < 0 ? Infinity : first / 1000, loudest: top / 1000 };
 }
 
 async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {

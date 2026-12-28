@@ -698,6 +698,22 @@ ${passThrough(realBin("ffmpeg"))}`);
   const bad = await Promise.all(["kind=boom", "kind=pop&duration=9", "kind=pop&variation=x", ""].map(async (q) => { const r = await raw("/api/sfx?" + q); return [r.status, JSON.parse(r.body.toString()).error.code]; }));
   check("  unknown or out-of-range fields are refused", bad.every(([s, c]) => s !== 200 && (c === "bad_value" || c === "missing_arg")), bad);
 }
+// the person's own sound folders: only catalogued files are served, by id, and the folders are only read
+{
+  const lib = join(tmp, "own-sounds"), secret = join(tmp, "not-catalogued.wav");
+  mkdirSync(lib, { recursive: true });
+  ff("-f", "lavfi", "-i", "sine=f=500:duration=0.5", join(lib, "beep.wav"));
+  ff("-f", "lavfi", "-i", "sine=f=500:duration=0.5", secret);
+  const added = await jget("/api/sounds/add", { method: "POST", body: { path: lib } }), found = await jget("/api/sounds/find", { method: "POST", body: { query: "beep" } });
+  const one = found.j.results?.[0], heard = await raw("/api/sounds/audio?id=" + one?.id);
+  check("/api/sounds: a folder is named, searched and a result heard by id", added.status === 200 && found.j.total === 1 && heard.status === 200 && heard.type === "audio/wav" && heard.body.length > 40000, { added: added.j, found: found.j, status: heard.status });
+  const refused = await Promise.all(["id=" + encodeURIComponent(secret), "id=../not-catalogued.wav", "path=" + encodeURIComponent(secret), ""].map(async (q) => { const r = await raw("/api/sounds/audio?" + q); return [r.status, JSON.parse(r.body.toString()).error.code]; }));
+  const climbed = (await raw("/api/sounds/audio/%2e%2e/%2e%2e/etc/passwd")).status;
+  check("  no path is taken from a request, and a traversal is refused", refused.every(([s]) => s === 404) && (climbed === 403 || climbed === 404), { refused, climbed });
+  const other = await raw("/api/sounds/add", { method: "POST", body: { path: lib }, origin: "http://evil.example" });
+  check("  another origin cannot name a folder", other.status === 403, other.status);
+  await jget("/api/sounds/remove", { method: "POST", body: { path: lib } });
+}
 // the transcript panel's words: the engine's words of an asset in media seconds, kept in .agentcut/cache so the engine runs once per file version
 {
   const bin = join(tmp, "asr-bin"), model = join(tmp, "asr.bin"), runs = join(tmp, "asr.runs");

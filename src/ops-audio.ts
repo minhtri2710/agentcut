@@ -3,12 +3,57 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atempo, AUDIO_FX_KEYS, DENOISE_STRENGTH, pitchFilters } from "./audiofx.ts";
 import * as AN from "./analyze.ts";
-import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, findTrack, isSpeech, linkedAudio, parseTime, resolve } from "./model.ts";
+import { beatsOnTimeline, musicClips } from "./layout.ts";
+import { HIT_MAX } from "./sound.ts";
+import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, findTrack, isSpeech, linkedAudio, parseTime, resolve, type Timeline } from "./model.ts";
+import type { Project } from "./project.ts";
 import type { OpHelpers } from "./ops.ts";
 import { ensureDir, lexists, writeFile } from "./safe-write.ts";
 import { SFX, sfxLead, sfxLongestBy, sfxRequest, sfxWav } from "./sfx.ts";
 
 export function registerAudioOps(h: OpHelpers) {
+  /** the audio track a placed sound goes on ('sfx' unless named, made if missing): beside music and speech, never one of them */
+  const effectTrack = (tl: Timeline, id: unknown) => {
+    const tr = h.ensureTrack(tl, String(id ?? "sfx"), "audio");
+    if (tr.kind !== "audio" || tr.magnetic || isSpeech(tr.role) || tr.role === "music") throw new EditError(`a sound effect cannot go on track '${tr.id}': it needs a non-magnetic audio track that is neither speech nor music`, "bad_value", "leave track out for the sfx track");
+    tr.role ??= "sfx";
+    return tr;
+  };
+
+  /** the music beat on the timeline nearest to t, at most a second away */
+  const beatNear = (p: Project, tl: Timeline, t: number) => {
+    resolve(tl);
+    const beats = musicClips(tl).flatMap((c) => {
+      if (c.reverse || c.loop || c.keyframes?.speed) throw new EditError(`on_beat cannot follow '${c.id}': it is reversed, looped or speed-ramped`, "unsupported", "pass at without on_beat");
+      return beatsOnTimeline(c, AN.analysis(p, { kind: "beats", path: p.abs(tl.assets[c.asset].path) }).beats);
+    });
+    if (!beats.length) throw new EditError("on_beat needs music with beats on a track with role music", "no_beats", "add the music first, or pass at without on_beat");
+    const near = beats.reduce((b, x) => (Math.abs(x - t) < Math.abs(b - t) ? x : b));
+    if (Math.abs(near - t) > 1) throw new EditError(`no beat of the music is within 1 s of ${+t.toFixed(3)} s; the nearest is at ${+near.toFixed(3)} s`, "out_of_range", "pass a time the music plays at, or leave on_beat out");
+    return near;
+  };
+
+  h.op("place_sound", "Put a short sound file (one of the person's sound folders: find_sounds; or any audio file) on timeline time `at` so that its audible hit, not its file start, lands there; a sound with no clear hit lands by its loudest sample (the result says which). on_beat=true: it lands on the beat of the timeline's music nearest to `at`. The clip goes on audio track 'sfx' (made if missing), beside music and speech, not ducked. The file is used where it is (package_project copies it). A music track or bed is not placed this way: add_clip track=music until_end=true.",
+    { src: "audio file path", at: "timeline time of the hit: seconds, '00:02.5', 'end-2'", on_beat: "bool: snap at to the nearest music beat", track: "audio track (sfx)", volume: "linear gain (1)" }, async (p, tl, a) => {
+      if (a.src === undefined || a.at === undefined) throw new EditError("place_sound needs src and at", "missing_arg", "e.g. {op:'place_sound', src:'/path/pop.wav', at: 3.2}");
+      const asked = h.parseAt(tl, a.at);
+      if (!(asked >= 0)) throw new EditError(`at must be a time of at least 0, got ${JSON.stringify(a.at)}`, "bad_value");
+      const to = a.on_beat ? beatNear(p, tl, asked) : asked;
+      const tr = effectTrack(tl, a.track);
+      const clip = await h.call("add_clip", p, tl, { track: tr.id, src: String(a.src), at: 0, ...(a.volume === undefined ? {} : { volume: a.volume }) });
+      const [, , c] = findClip(tl, clip.id), asset = tl.assets[c.asset];
+      if (c.type !== "audio") throw new EditError(`place_sound needs an audio file; ${a.src} is ${c.type}`, "bad_type");
+      if (Number(asset.duration) > HIT_MAX) throw new EditError(`${a.src} is ${asset.duration} s long: a song or bed has no one moment to place`, "bad_value", "add_clip track=music src=... until_end=true");
+      const res = AN.analysis(p, { kind: "hits", path: p.abs(asset.path), from: 0, to: HIT_MAX, filters: [] });
+      const clear = res.hits.length ? res.hits.reduce((b, x) => (x.peak_db > b.peak_db ? x : b)) : null, hit = clear?.at ?? res.loudest;
+      const head = Math.max(0, hit - to);
+      if (head > res.audible_from + 1e-3) throw new EditError(`the hit is ${+hit.toFixed(3)} s into the file, so it cannot land at ${+to.toFixed(3)} s without cutting sound off its start`, "out_of_range", `use at >= ${+(hit - res.audible_from).toFixed(3)}`);
+      const start = +Math.max(0, to - hit).toFixed(6);
+      if (head > 1e-6) await h.call("trim_clip", p, tl, { id: c.id, trim_start: +head.toFixed(6) });
+      await h.call("move_clip", p, tl, { id: c.id, at: start });
+      return { clip: c.id, track: tr.id, asset: c.asset, start, lands_at: +to.toFixed(6), ...(a.on_beat ? { asked: +asked.toFixed(6) } : {}), hit: clear ? "clear" : "loudest", lead: +hit.toFixed(6), trimmed: +head.toFixed(6) };
+    });
+
   h.op("add_sound_effect", "Add a sound effect synthesized on this machine (no downloads, no rights to clear) so that it lands on timeline time `at`: a whoosh peaks there (for a cut or transition), a riser tops out there (building up to a reveal for duration seconds, then dying away in 0.2 s), a pop starts there (a title or sticker appears), a low hit starts there (the big moment). No align_sound needed. The clip goes on audio track 'sfx' (made if missing), which plays beside music and speech and is not ducked; volume, fades and trims work as on any audio clip. A whoosh or riser needs room before `at` for its lead: a time too early is refused (out_of_range) with the longest duration that fits. Use few: one per idea, not one per cut.",
     { kind: Object.entries(SFX).map(([k, v]) => `${k} (${v.min}-${v.max} s, default ${v.def})`).join(" | "), at: "timeline time it lands: seconds, '00:02.5', 'end-2'", duration: "length in seconds; a riser's is its build-up (default per kind)", variation: "1-99: another take of the same effect (1)", pitch: "semitones -12..12 (0): higher is brighter", track: "audio track (sfx)" }, async (p, tl, a) => {
       const { kind, duration, variation, pitch } = sfxRequest(a);
@@ -20,9 +65,7 @@ export function registerAudioOps(h: OpHelpers) {
         throw new EditError(`a ${duration} s ${kind} lands ${+lead.toFixed(3)} s after it starts, so it cannot land at ${+at.toFixed(3)} s`, "out_of_range",
           `use at >= ${+lead.toFixed(3)}${fits >= SFX[kind].min ? `, or duration <= ${fits}` : ""}`);
       }
-      const tr = h.ensureTrack(tl, String(a.track ?? "sfx"), "audio");
-      if (tr.kind !== "audio" || tr.magnetic || isSpeech(tr.role) || tr.role === "music") throw new EditError(`a sound effect cannot go on track '${tr.id}': it needs a non-magnetic audio track that is neither speech nor music`, "bad_value", "leave track out for the sfx track");
-      tr.role ??= "sfx";
+      const tr = effectTrack(tl, a.track);
       const wav = sfxWav(kind, duration, variation, pitch);
       // named by what made it, so the same request finds the same file; a file of that name with other bytes is left alone
       const media = ensureDir(p.root, join(p.root, "media")), base = `sfx-${kind}-${Math.round(duration * 1000)}ms-v${variation}${pitch ? `-p${pitch}` : ""}`;
