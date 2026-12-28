@@ -461,6 +461,24 @@ console.log("motion blur: off by default; on, only what the edit moves is blurre
   await applyLatest(compound, [{ op: "expand_compound", id: "group" }]);
   check("  expand_compound hands the setting to the clips", groupOn.equals(await draw(compound, 0.2)) && clip(await tl(compound), "box").motion_blur === true);
 
+  const whirl = await project("mb_whirl", [{ op: "set_settings", background: "#00000000" }, rect({ size: [60, 1400], keyframes: { rotation: [[0, 0], [0.1, 720]] } })]);
+  await on(whirl, false);
+  const at = 390 / 7200; // the arc crosses upright between the shutter's ends and its middle
+  const turned = await average(whirl, at - H, at + H);
+  await on(whirl);
+  const whirled = await draw(whirl, at);
+  const lost = whirled.filter((v, i) => i % 4 === 3 && v === 0 && turned[i] > 8).length;
+  check("a fast spin keeps the ends of its arc", lost < 50, { lost }); 
+
+  const flung = await project("mb_flung", [rect({ keyframes: { x: [[0, -200000], [0.2, 200000]] } })]);
+  await on(flung);
+  const F = new Project(flung), far = new Renderer(F.absolutized(resolve(F.load())), SCALE);
+  try {
+    await far.frame(0.1);
+    const sizes = (far as any).blurCanvases.map((c: any) => [c.width, c.height]);
+    check("a clip thrown far across the screen is blurred on a picture no larger than the frame and its reach", sizes.length > 0 && sizes.every(([w, h]: number[]) => w <= far.W + 2 * far.H && h <= 3 * far.H), { sizes, W: far.W, H: far.H });
+  } finally { await far.close(); }
+
   const caps = await project("mb_caps", [{ op: "add_captions", words: [{ text: "Nhanh", start: 0, end: 1 }], preset: "bold_pop", style: "word", font_size: 220, id: "cap", at: 0, duration: 1, keyframes: { x: [[0, 100], [0.2, 980]] } }]);
   const rows = (px: Buffer) => { const w = 540; let n = 0; for (let y = 0; y < px.length / 4 / w; y++) for (let x = 0; x < w; x++) if (px[(y * w + x) * 4] > 100) { n++; break; } return n; };
   const c = await sharpAndBlurred(caps, 0.012);

@@ -678,7 +678,7 @@ export class Renderer {
     const poses = Array.from({ length: n }, (_, i) => place(at(i))), matrices = poses.map(matrix), pose = poses[0];
     if (matrices.some((m) => !(MB.area(m) > 1e-8))) return null;
     const steps = MB.passes(matrices);
-    return { L, fr, state, pose, travel, steps, swept: path.flatMap((m) => corners.map(([x, y]) => MB.moved(m, x, y))) };
+    return { L, fr, state, pose, travel, steps, swept: matrices.flatMap((m) => corners.map(([x, y]) => MB.moved(m, x, y))) };
   }
 
   /** Whether two neighbours in draw order move as one picture (the two sides of a push): blurred apart, what is under them would show between them. */
@@ -709,8 +709,8 @@ export class Renderer {
       travel = Math.max(travel, d);
       for (const [x, y] of swept) { X0 = Math.min(X0, x); Y0 = Math.min(Y0, y); X1 = Math.max(X1, x); Y1 = Math.max(Y1, y); }
     }
-    // no more than what can move into the frame
-    const reach = Math.ceil(travel + pad);
+    // no more than what can move into the frame, and never more than a frame's length beyond it (a clip thrown further leaves only a faint trail there)
+    const reach = Math.min(Math.ceil(travel + pad), Math.max(this.W, this.H));
     X0 = Math.floor(Math.max(X0 - pad, -reach)); Y0 = Math.floor(Math.max(Y0 - pad, -reach)); X1 = Math.ceil(Math.min(X1 + pad, this.W + reach)); Y1 = Math.ceil(Math.min(Y1 + pad, this.H + reach));
     const w = X1 - X0, h = Y1 - Y0;
     if (!(w > 0 && h > 0)) return;
