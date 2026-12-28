@@ -160,7 +160,7 @@ console.log("beats: a cut never holds a shot past the end of its file");
   const op = join(tmp, "overproj"), om = join(op, "media");
   api.create(op, { preset: "reels" });
   for (const n of ["o1", "o2", "o3"]) ff("-f", "lavfi", "-i", "testsrc2=" + S + ":duration=0.8", "-pix_fmt", "yuv420p", join(om, n + ".mp4")); // each file holds 0.8 s
-  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,1))':s=44100:d=30", "-ac", "2", join(om, "slow.wav")); // a beat every 1 s: a cut on each would hold a 0.8 s file for 1 s
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.95))':s=44100:d=30", "-ac", "2", join(om, "slow.wav")); // a beat every 0.95 s, two of them inside the 2 s cut: a cut on each would hold a 0.8 s file past its end
   await applyLatest(op, [...["o1", "o2", "o3"].map((n) => ({ op: "import_media", path: join(om, n + ".mp4"), id: n })), { op: "import_media", path: join(om, "slow.wav"), id: "slow" }]);
   await applyLatest(op, ["o1", "o2", "o3"].map((a, i) => ({ op: "add_clip", track: "main", asset: a, in: 0, duration: 0.8, id: "q" + (i + 1) })));
   await applyLatest(op, [{ op: "add_clip", track: "music", asset: "slow", at: 0, until_end: true, id: "bed" }]);
@@ -291,14 +291,14 @@ console.log("detached sound stays in step with the shots through every layout th
   await applyLatest(p1, [{ op: "add_clip", track: "main", asset: "v", until_end: true, id: "v2" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 3, id: "bed" }, { op: "detach_audio", id: "v2" }]);
   await applyLatest(p1, [{ op: "apply_direction", name: "playful" }]);
   { const t = await state(p1);
-    check("an until_end shot with detached sound after a cut shot with detached sound: the cut ends with the 3 s bed, the shot and its sound stretch to it together", near(await total(p1), 3) && near(one(t, "v2").duration, 2.022) && near(soundOf(t, "v2")?.duration, 2.022),
+    check("an until_end shot with detached sound after a cut shot with detached sound: the cut ends with the 3 s bed, the shot and its sound stretch to it together", near(await total(p1), 3) && near(one(t, "v2").duration, 1.999) && near(soundOf(t, "v2")?.duration, 1.999),
       { total: await total(p1), v2: one(t, "v2"), sound: soundOf(t, "v2") }); }
 
   const p2 = await proj("sound-overrun-false");
   await v1Sound(p2, 5);
   await applyLatest(p2, [{ op: "add_clip", track: "main", asset: "w", until_end: true, id: "v2" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 3, id: "bed" }]);
   const r2 = await applyLatest(p2, [{ op: "apply_direction", name: "playful" }]);
-  check("  the old length of a cut shot's sound does not hold the until_end shot after it past its 2.5 s file: the cut snaps", /^cuts on every 1 beat/.test(r2.results[0].beats) && near(one(await state(p2), "v2").duration, 2.022), r2.results[0].beats);
+  check("  the old length of a cut shot's sound does not hold the until_end shot after it past its 2.5 s file: the cut snaps", /^cuts on every 1 beat/.test(r2.results[0].beats) && near(one(await state(p2), "v2").duration, 1.999), r2.results[0].beats);
 
   const p3 = await proj("sound-overrun-missed");
   const a3 = await v1Sound(p3, 1);
@@ -320,11 +320,21 @@ console.log("detached sound stays in step with the shots through every layout th
   const p5 = await proj("sound-origin");
   const a5 = await v1Sound(p5, 5.1);
   await applyLatest(p5, [{ op: "add_clip", track: "main", asset: "v", match_duration: a5, id: "v2" }, { op: "add_clip", track: "main", asset: "v", in: 2, duration: 1.55, id: "v3" },
-    { op: "add_clip", track: "main", asset: "v", in: 4, duration: 1.55, id: "v4" }, { op: "add_clip", track: "music", asset: "m", at: 0, duration: 15, id: "bed" }]);
+    { op: "add_clip", track: "main", asset: "v", in: 4, duration: 1.55, id: "v4" }, { op: "add_clip", track: "music", asset: "m", in: 0.1, at: 0, duration: 15, id: "bed" }]); // in 0.1: the beat after v3's start is longer away than its transition
   const r5 = await applyLatest(p5, [{ op: "apply_direction", name: "playful", ids: ["v1", "v3"] }]);
   // the cut into v3 follows v2, a computed length the direction did not choose; the cut the run places, into v4, is on the beat
   const v4at = one(await state(p5), "v4").start, off5 = ((await api.review(p5, { black: false, beats: "music" })) as any).findings.filter((f: any) => f.type === "cut_off_beat" && Math.abs(f.t - v4at) < 1e-3);
   check("  a later run snaps from where its first shot starts once the sound before it is trimmed: it snaps, and the cut it places is on the beat", /^cuts on every/.test(r5.results[0].beats) && off5.length === 0, { beats: r5.results[0].beats, v4: v4at, off: off5 });
+
+// a later run that starts on the frame a little before its beat does not count that beat a second time
+  const p7 = await proj("sound-frame");
+  ff("-f", "lavfi", "-i", "aevalsrc='sin(2*PI*60*t)*exp(-25*mod(t,0.51))':s=44100:d=30", "-ac", "2", join(p7, "media", "slow.wav"));
+  await applyLatest(p7, [{ op: "import_media", path: join(p7, "media", "slow.wav"), id: "slow" }, ...[["v1", 0, 5], ["v2", 1, 0.69], ["v3", 2, 1.55], ["v4", 4, 1.55]].map(([id, at, d]) => ({ op: "add_clip", track: "main", asset: "v", in: at, duration: d, id })),
+    { op: "add_clip", track: "music", asset: "slow", at: 0, duration: 15, id: "bed" }]);
+  const r7 = await applyLatest(p7, [{ op: "apply_direction", name: "playful", ids: ["v1", "v3"] }]), t7 = await state(p7);
+  const beats7: number[] = (await api.analyze.beats(join(p7, "media", "slow.wav"))).beats, v3start = one(t7, "v3").start, v4start = one(t7, "v4").start;
+  const after = beats7.find((b) => b > v3start - 1e-6 && b - v3start < 1 / 60);
+  check("  a run that starts on the frame just before a beat snaps, and its cut shows on the frame nearest to a beat", after !== undefined && /^cuts on every 1 beat/.test(r7.results[0].beats) && beats7.some((b) => Math.round(b * 30) === Math.ceil(v4start * 30 - 1e-6)), { beats: r7.results[0].beats, v3: v3start, v4: v4start, after, near: beats7.slice(0, 8) });
 
   const p6 = await proj("sound-overlay");
   await applyLatest(p6, [{ op: "add_clip", track: "main", asset: "v", duration: 5, id: "v1" }, { op: "add_clip", track: "overlay", asset: "v", attach_to: "v1", match_duration: true, id: "ov1" }, { op: "detach_audio", id: "ov1" }]);

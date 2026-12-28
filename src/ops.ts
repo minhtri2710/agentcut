@@ -16,7 +16,7 @@ import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
 import { speedIntegral } from "./anim.ts";
 import { DEFAULT_FILLERS, fillerKey, planFillerCuts } from "./fillers.ts";
-import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS } from "./pair.ts";
+import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
@@ -877,6 +877,7 @@ function beatList(p: Project, tl: Timeline, b: unknown): number[] {
 }
 
 const MIN_SPAN = 0.05; // a clip between two beats lasts more than this
+const floor6 = (x: number) => Math.floor(x * 1e6 + 1e-3) / 1e6; // the 1e-3 (a nanosecond) takes back float noise below a whole microsecond
 
 /** every and offset count beats: a whole number of at least `lo` (a number as text is refused too); absent or null is the default */
 function wholeNumber(v: unknown, name: string, d: number, lo: number): number {
@@ -885,7 +886,7 @@ function wholeNumber(v: unknown, name: string, d: number, lo: number): number {
   return v;
 }
 
-op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats: list | beats.json | audio path | asset id. from: retime only that clip and the ones after it, counting beat time from its start (music added at that clip's start). Clips with a computed length (match_duration) are kept as they are (kept_computed).",
+op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat: its first new picture is the frame nearest to the beat, at most half a frame off (a typed list too). beats: list | beats.json | audio path | asset id. from: retime only that clip and the ones after it, counting beat time from its start (music added at that clip's start). Clips with a computed length (match_duration) are kept as they are (kept_computed).",
   { track: "main", beats: "required", every: "cut every N beats (1)", offset: "first beat index (0)", from: "first clip to retime: id or track#n (the first)", to: "last clip whose start is snapped: id or track#n (the last); the clips after it keep their lengths" }, (p, tl, a) => {
     const tr = findTrack(tl, a.track ?? "main");
     if (!tr.magnetic) throw new EditError("snap_to_beats works on magnetic tracks", "magnetic");
@@ -905,14 +906,22 @@ op("snap_to_beats", "Retime a magnetic track so every cut lands on a beat. beats
     starts.forEach((t, i) => { if (i && t - starts[i - 1] <= MIN_SPAN && !computedDuration(clips[i - 1])) throw new EditError(`the cut at ${t} s is ${+(t - starts[i - 1]).toFixed(6)} s after ${starts[i - 1]} s: a clip needs more than ${MIN_SPAN} s`, "bad_beats", rise); });
     resolve(tl);
     const origin = clips.length ? clipStart(clips[0]) : 0; // beat time 0
-    const changed: Clip[] = [], kept: string[] = [];
-    clips.forEach((c, i) => {
-      if (i + 1 >= starts.length) return;
-      if (computedDuration(c)) { kept.push(c.id); return; } // its length is computed; retiming it would be overwritten
-      const nxt = clips[i + 1];
-      const td = transitionOf(nxt)?.duration ?? 0;
-      c.duration = round6(starts[i + 1] - starts[i] + td); delete c.until_end; changed.push(c);
+    // A clip is on screen from the first frame at or after its start, so a cut goes on the frame nearest to its beat: that frame's time, rounded down, as a
+    // microsecond above it would show one frame late. Each cut is placed from its own beat, so no error builds up along the track.
+    const fps = Number(tl.settings.fps), frames = starts.map((t) => Math.round((origin + t) * fps)), at = frames.map((f, i) => (i ? floor6(f / fps) : origin));
+    at.forEach((t, i) => {
+      if (!i || computedDuration(clips[i - 1]) || round6(t - at[i - 1]) > MIN_SPAN) return;
+      const n = frames[i] - frames[i - 1];
+      throw new EditError(`the cuts at ${starts[i - 1]} s and ${starts[i]} s ${n ? `are ${n} frame${n > 1 ? "s" : ""} apart` : "fall on the same frame"} at ${fps} fps: a clip needs more than ${MIN_SPAN} s`, "bad_beats", rise);
     });
+    const changed: Clip[] = [], kept: string[] = [];
+    // from the last to the first: a transition overlaps no more than the clip it goes into lasts, so each length needs the next one's
+    for (let i = at.length - 2; i >= 0; i--) {
+      const c = clips[i], nxt = clips[i + 1];
+      if (computedDuration(c)) { kept.unshift(c.id); continue; } // its length is computed; retiming it would be overwritten
+      const over = transitionSpan(transitionOf(nxt)?.duration ?? 0, nxt.until_end ? Infinity : clipDur(nxt), Infinity);
+      c.duration = floor6(at[i + 1] - at[i] + over); delete c.until_end; changed.unshift(c);
+    }
     resolve(tl);
     if (clips.length && Math.abs(clipStart(clips[0]) - origin) > 1e-6) // a transition into it is capped by its length: a new length moves its start, and every beat after it
       throw new EditError(`retiming '${clips[0].id}' moves its start from ${round6(origin)} s to ${round6(clipStart(clips[0]))} s: the transition into it is longer than it can overlap`, "bad_beats", `shorten or remove that transition (update_clip id=${clips[0].id} set={transition: null}), or snap from another clip`);
