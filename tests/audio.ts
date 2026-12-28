@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { delimiter, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
-import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, sleep, undoLatest, until } from "./harness.ts";
+import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, settled, sleep, undoLatest, until } from "./harness.ts";
 import type { Dict } from "../src/model.ts";
 
 const tmp = makeTmp("audio-suite");
@@ -610,7 +610,7 @@ console.log("the mix leaves the event loop free and an abort stops its ffmpeg");
     const abortRun = async (name: string, key: string, start: (signal: AbortSignal) => Promise<unknown>, tool?: { name: string; other?: number }, ends?: (r: any) => unknown) => {
       const ac = new AbortController();
       if (tool) {
-        rmSync(fakePath(join(bin, "ffmpeg")), { force: true }); stallTool(tool.name, key, tool.other ?? 0);
+        await settled(() => rmSync(fakePath(join(bin, "ffmpeg")), { force: true })); stallTool(tool.name, key, tool.other ?? 0);
         // a presented platform's lookup wants the name without .exe: on Windows an empty file of that name answers it, the start finds <name>.exe
         if (process.platform === "win32") writeFileSync(join(bin, tool.name), "");
       } else standIn(key);
