@@ -423,7 +423,7 @@ export function buildServer() {
     async (a) => { try { return { content: [image(viewable(a.path))] }; } catch (e) { return fail(e); } });
 
   s.registerTool("probe_media", { description: "Duration, size, fps, audio, alpha of a media file (video/image/audio/Lottie).", inputSchema: { path: z.string() } }, wrap((a) => api.probe(a.path)));
-  s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
+  s.registerTool("analyze_beats", { description: "Tempo, beat times and bar starts of a music file (use with snap_to_beats). A beat time is where the sound is heard to attack (halfway up a soft one).", inputSchema: { path: z.string(), max_beats: z.number().int().default(128) } },
     wrap(async (a, signal) => api.cutBeats(await api.analyze.beats(a.path, signal), a.max_beats)));
   s.registerTool("analyze_scenes", { description: "Shot boundaries of a video: cut times + shot list.", inputSchema: { path: z.string(), threshold: z.number().optional() } }, wrap((a, signal) => api.analyze.scenes(a.path, a.threshold, signal)));
   s.registerTool("analyze_silence", { description: "Silent and speech ranges (see op remove_silence).", inputSchema: { path: z.string(), noise_db: z.number().optional(), min_silence: z.number().optional() } }, wrap((a, signal) => api.analyze.silence(a.path, a.noise_db, a.min_silence, signal)));

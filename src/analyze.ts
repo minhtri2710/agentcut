@@ -116,6 +116,29 @@ function fft(re: Float64Array, im: Float64Array) {
   }
 }
 
+/** When the sound at frame time `t` is heard to attack: the first sample at which the level has risen half way from what came just before
+ *  to the peak it reaches (the point hits() takes too: half amplitude, so halfway up a soft attack). A frame only says roughly where: its flux
+ *  peaks while the attack is still in the late part of the window, by an amount that depends on the sound. Levels are peaks of ~1 ms blocks; the
+ *  steepest rise near `t` is taken, so of two attacks within ~0.1 s the louder one. null when nothing rises by a quarter of what it reaches:
+ *  there is no attack of its own to time. Holds for attacks up to ~60 ms; a slower swell is reported late. */
+function attackNear(y: Float32Array, sr: number, t: number, floor: number): number | null {
+  const n = Math.round(sr / 1000), PRE = 20, POST = 40;
+  // no frame is centred before half a window, so a beat that near the start of the file is looked for from 0
+  const from = t < 0.1 ? 0 : Math.floor(((t - 0.04) * sr) / n), to = Math.ceil(((t + 0.08) * sr) / n), base = Math.max(0, from - PRE);
+  const level = new Float64Array(to + POST - base);
+  for (let i = base * n; i < Math.min(y.length, (to + POST) * n); i++) { const k = Math.floor(i / n) - base, v = Math.abs(y[i]); if (v > level[k]) level[k] = v; }
+  const top = (a: number, b: number) => { let m = 0; for (let k = Math.max(0, a - base); k < b - base; k++) if (level[k] > m) m = level[k]; return m; };
+  let at = from, before = 0, after = 0;
+  for (let k = from; k < to; k++) {
+    const b = top(k - PRE, k), a = top(k, k + POST);
+    if (a - b > after - before) { at = k; before = b; after = a; }
+  }
+  if (after < floor || after - before < after / 4) return null;
+  const half = before + (after - before) / 2;
+  for (let i = at * n; i < y.length; i++) if (Math.abs(y[i]) >= half) return i / sr;
+  return null;
+}
+
 export async function beats(path: string, signal?: AbortSignal, minBpm = 60, maxBpm = 200) {
   const sr = 22050, hop = 512, nfft = 2048;
   const y = await decodeMono(path, sr, signal);
@@ -188,19 +211,35 @@ export async function beats(path: string, signal?: AbortSignal, minBpm = 60, max
   const bt: number[] = [];
   while (i >= 0) { bt.push(i); i = back[i]; }
   bt.reverse();
-  // sub-frame refinement + window-centre time
-  const times: number[] = [], strength: number[] = [];
+  // sub-frame refinement; a frame's time is its window centre, which finds the attack below
+  let times: number[] = [];
+  const strength: number[] = [];
   for (const b of bt) {
     let j = b;
     for (let x = Math.max(1, b - 2); x <= Math.min(nfr - 2, b + 2); x++) if (onset[x] > onset[j]) j = x;
     const y0 = onset[j - 1] ?? onset[j], y1 = onset[j], y2 = onset[j + 1] ?? onset[j];
     const den = y0 - 2 * y1 + y2;
     const frac = Math.abs(den) > 1e-9 ? Math.max(-0.5, Math.min(0.5, (0.5 * (y0 - y2)) / den)) : 0;
-    times.push(+(((j + frac) * hop + nfft / 2) / sr).toFixed(3));
+    times.push(((j + frac) * hop + nfft / 2) / sr);
     strength.push(onset[j]);
   }
   const med = [...strength].sort((a, b) => a - b)[Math.floor(strength.length / 2)] ?? 0;
   while (times.length && strength[0] < 0.1 * med) { times.shift(); strength.shift(); }
+  // the frames chose the beats; each one's time is then read from the samples. A beat with no attack of its own (the pulse kept through a gap)
+  // is spaced evenly between the timed ones around it when those are that many beats apart; else (before the first, after the last, or where
+  // the tracker changed phase) it moves as the timed ones did
+  let loudest = 0;
+  for (let k = 0; k < y.length; k++) if (Math.abs(y[k]) > loudest) loudest = Math.abs(y[k]);
+  const attacks = times.map((t) => attackNear(y, sr, t, loudest / 100));
+  const moved = attacks.flatMap((a, k) => (a === null ? [] : [a - times[k]])).sort((a, b) => a - b), usual = moved[moved.length >> 1] ?? 0;
+  const timed = attacks.flatMap((a, k) => (a === null ? [] : [k])), beat = (period * hop) / sr;
+  times = times.map((t, k) => {
+    const a = timed.findLast((j) => j <= k), b = timed.find((j) => j >= k);
+    if (a === k) return +attacks[k]!.toFixed(3);
+    if (a === undefined || b === undefined) return +(t + usual).toFixed(3);
+    const step = (attacks[b]! - attacks[a]!) / (b - a);
+    return +(Math.abs(step - beat) < beat / 10 ? attacks[a]! + step * (k - a) : t + usual).toFixed(3);
+  });
   let tempo = (60 * fps) / period;
   if (times.length >= 4) {
     const d = times.slice(1).map((t, k) => t - times[k]).sort((a, b) => a - b);
