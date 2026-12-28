@@ -88,6 +88,22 @@ console.log("a cut inside an eased segment");
   check(`a compound cut inside the segment plays the same curve (worst ${c.worst.toFixed(4)})`, c.worst < GAIN_TOL, c);
 }
 
+console.log("a video's sound detached and attached again");
+{
+  const toneVideo = join(tmp, "tone.mp4");
+  ff("-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=4", "-i", tone, "-t", "4", "-c:v", "libx264", "-c:a", "aac", toneVideo);
+  const kfs = [[0, 0], [3, 1, [0.16, 1, 0.3, 1]]], clip = { op: "add_clip", track: "main", src: toneVideo };
+  const plain = await mix(await project([clip]));
+  const dir = await project([clip, { op: "set_keyframes", id: "vid1", prop: "volume", keyframes: kfs }]);
+  for (const [op, label] of [["detach_audio", "detached"], ["attach_audio", "attached again"]]) {
+    await applyLatest(dir, [{ op, id: "vid1" }]);
+    const out = await mix(dir);
+    let worst = 0;
+    for (const t of [0.2, 0.5, 1, 1.7, 2.6, 3.5]) { const a = Math.floor((t * SR) / FRAME) * FRAME; worst = Math.max(worst, Math.abs(rmsOf(out, a, a + FRAME) / rmsOf(plain, a, a + FRAME) - kfValue(kfs, a / SR))); }
+    check(`${label}: the sound still follows the curve (worst ${worst.toFixed(4)})`, worst < 0.02, worst);
+  }
+}
+
 console.log("many eased keys");
 {
   const kfs = Array.from({ length: 200 }, (_, i) => [i * 0.25, i % 2 ? 1 : 0.2, i % 4 < 2 ? "ease_in_out" : "bounce_out"]);
