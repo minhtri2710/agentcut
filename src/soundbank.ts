@@ -42,8 +42,9 @@ export interface Facts {
   /** seconds into the file of the moment to place: its clear hit (a transient that stands out and dies away), else its loudest sample */
   hit: number; clear_hit: boolean; tempo_bpm: number | null; beats: number | null; tags: Record<string, string>;
 }
-/** what is kept of one version of a file: its measures, or why they could not be made */
-type Entry = { stamp: string } & ({ facts: Facts; failed?: never } | { facts?: never; failed: string });
+/** what is kept of one version of a file: its path, and its measures or why they could not be made */
+type Measured = { stamp: string } & ({ facts: Facts; failed?: never } | { facts?: never; failed: string });
+type Entry = { path: string } & Measured;
 export interface CatalogFile { id: string; path: string; folder: string; name: string; facts: Facts }
 export interface Scan { folders: string[]; files: CatalogFile[]; measured: number; remaining: number; problems: { path: string; status: "unsupported" | "failed"; reason: string }[] }
 
@@ -100,16 +101,20 @@ export async function removeSoundFolder(path: unknown) {
 function readEntry(id: string): Entry | null {
   try {
     const j = JSON.parse(readFileSync(join(catalogDir(), `${id}.json`), "utf8"));
-    return j?.version === VERSION && (j.facts || typeof j.failed === "string") ? j : null;
+    return j?.version === VERSION && typeof j.path === "string" && (j.facts || typeof j.failed === "string") ? j : null;
   } catch { return null; } // none yet, or damaged: it is measured again
 }
 
-/** Drop the entries of files that are no longer in the folders. */
-function forgetRemoved(ids: Set<string>) {
+/** Drop the entries of files that are no longer in the folders. Under a folder that could not be listed (`unlisted`: a disk unplugged, a share
+ *  offline) nothing is known to be gone, so those entries stay. */
+function forgetRemoved(ids: Set<string>, unlisted: string[]) {
   const root = plainArea(userCache(), catalogDir());
   if (!root) return;
-  for (const name of readdirSync(catalogDir()))
-    if (/^[0-9a-f]{16}\.json$/.test(name) && !ids.has(name.slice(0, 16))) removeInArea(root, join(catalogDir(), name), Date.now());
+  for (const name of readdirSync(catalogDir())) {
+    if (!/^[0-9a-f]{16}\.json$/.test(name) || ids.has(name.slice(0, 16))) continue;
+    const path = unlisted.length ? readEntry(name.slice(0, 16))?.path : undefined;
+    if (!path || !unlisted.some((d) => path.startsWith(join(d, sep)))) removeInArea(root, join(catalogDir(), name), Date.now());
+  }
 }
 
 async function tagsOf(path: string, signal?: AbortSignal) {
@@ -149,7 +154,10 @@ async function measure(path: string, signal?: AbortSignal): Promise<Facts> {
 function walkFolders(folders: string[]) {
   const problems: Scan["problems"] = [], found: { path: string; folder: string; name: string }[] = [];
   for (const folder of folders) {
-    if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) { problems.push({ path: folder, status: "failed", reason: "the folder is not there" }); continue; }
+    let there = false, reason = "the folder is not there";
+    try { there = !!statSync(folder, { throwIfNoEntry: false })?.isDirectory(); }
+    catch (e: any) { reason = `cannot list the folder: ${e?.code ?? e?.message}`; }
+    if (!there) { problems.push({ path: folder, status: "failed", reason }); continue; }
     const items: PlanItem[] = [];
     walkPaths([folder], items, (path, name, bytes) => {
       if (found.length + items.length >= PLAN_MAX_FILES) throw new EditError(`more than ${PLAN_MAX_FILES} files in the sound folders`, "too_large", "name a smaller folder, or the subfolders you use");
@@ -159,7 +167,9 @@ function walkFolders(folders: string[]) {
     });
     for (const i of items) problems.push({ path: i.source, status: i.status === "failed" ? "failed" : "unsupported", reason: i.reason! });
   }
-  return { problems, found };
+  // the only failures of a walk are folders that could not be listed: first, so that a short list of problems still names them
+  problems.sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"));
+  return { problems, found, unlisted: problems.filter((p) => p.status === "failed").map((p) => p.path) };
 }
 
 /** Bring the catalogue toward the folders: walk each as folder import does (symlinks, hidden and unsupported files are reported, too many files
@@ -169,9 +179,9 @@ function walkFolders(folders: string[]) {
 export async function scanSounds(o: { signal?: AbortSignal; budget_ms?: number; first?: string[] } = {}): Promise<Scan> {
   const until = performance.now() + (o.budget_ms ?? SCAN_MS);
   const folders = soundFolders();
-  const { problems, found } = walkFolders(folders);
+  const { problems, found, unlisted } = walkFolders(folders);
   const all = found.map((f) => ({ id: idOf(f.path), ...f }));
-  forgetRemoved(new Set(all.map((f) => f.id)));
+  forgetRemoved(new Set(all.map((f) => f.id)), unlisted);
   const files: CatalogFile[] = [], fresh: typeof all = [], failedBefore: typeof all = [], claimed: typeof all = [];
   let measured = 0, started = 0, remaining = 0;
   const failed = (path: string, reason: string) => problems.push({ path, status: "failed", reason });
@@ -198,14 +208,14 @@ export async function scanSounds(o: { signal?: AbortSignal; budget_ms?: number; 
       if (late) { if (now) failed(f.path, now.failed!); else remaining++; return; }
       if (!release && !anyway) { claimed.push(f); return; } // another scan is on it: see again at the end
       started++;
-      let entry: Entry;
+      let entry: Measured;
       try { entry = { stamp, facts: await measure(f.path, o.signal) }; }
       catch (e: any) {
         o.signal?.throwIfAborted();
         if (e?.code === "missing_dependency") throw e;
         entry = { stamp, failed: `cannot measure it: ${e?.message ?? e}`.slice(0, 300) };
       }
-      await writeFileWhenFree(join(catalogDir(), `${f.id}.json`), JSON.stringify({ version: VERSION, ...entry }), userCache()); // no signal: what is measured is kept
+      await writeFileWhenFree(join(catalogDir(), `${f.id}.json`), JSON.stringify({ version: VERSION, path: f.path, ...entry }), userCache()); // no signal: what is measured is kept
       if (entry.facts) { measured++; files.push({ ...f, facts: entry.facts }); }
       else failed(f.path, entry.failed);
     } finally { await release?.(); }

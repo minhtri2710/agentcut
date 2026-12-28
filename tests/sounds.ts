@@ -2,7 +2,7 @@
 // Every sound here is synthesized. Run: bun tests/sounds.ts [--keep]          (needs ffmpeg on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join, relative } from "node:path";
 import { fakeBin, passThrough, realBin } from "./fake-bin.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, undoLatest, until } from "./harness.ts";
@@ -152,6 +152,44 @@ check("added, changed and removed files are noticed", changed.measured_now === 2
 await api.sounds.remove(lib);
 check("a removed folder is forgotten", (await api.sounds.find({})).catalogued === 0);
 
+console.log("a folder that is away");
+// a sound library on an external disk or a share: not there, or not listable, is not the same as emptied
+const disk = join(tmp, "disk"), away = join(disk, "sfx"), chaff = join(tmp, "notes-only");
+mkdirSync(join(away, "sub"), { recursive: true });
+mkdirSync(chaff);
+for (let i = 0; i < 11; i++) writeFileSync(join(chaff, `${i}.txt`), "");
+for (const n of ["one.wav", "two.wav", join("sub", "three.wav")]) wav(join(away, n), knock(0.5, 0.1));
+await api.sounds.add(chaff); // its many unsupported files come first in the list
+await api.sounds.add(away);
+const kept = () => readdirSync(join(process.env.AGENTCUT_CACHE!, "sounds")).filter((n) => n.endsWith(".json")).length;
+const found = () => api.sounds.find({ limit: 100 }) as Promise<any>;
+check("its sounds are measured", (await found()).measured_now === 3 && kept() === 3, kept());
+/** away by `go`, searched, brought back by `back`, searched again */
+const roundTrip = async (go: () => void, back: () => void) => {
+  go();
+  let gone: any;
+  try { gone = await found().catch((e: any) => ({ error: e.code ?? e.message })); } finally { back(); }
+  return { gone, held: kept(), again: await found() };
+};
+const unplugged = await roundTrip(() => renameSync(away, away + ".away"), () => renameSync(away + ".away", away));
+check("a folder that is not there is said to be missing, among the first problems", unplugged.gone.catalogued === 0 && unplugged.gone.problems?.some((p: any) => p.path.endsWith("sfx") && /not there/.test(p.reason)), unplugged.gone);
+check("  and its measures are kept and used again when it is back", unplugged.held === 3 && unplugged.again.catalogued === 3 && unplugged.again.measured_now === 0, { held: unplugged.held, measured_now: unplugged.again.measured_now });
+// a mode that this account or file system ignores leaves the folder listable: then there is nothing to lose
+for (const [what, dir, left] of [["a folder that cannot be reached", disk, 0], ["a subfolder that cannot be listed", join(away, "sub"), 2]] as const) {
+  let locks = false;
+  const r = await roundTrip(() => { chmodSync(dir, 0); try { readdirSync(dir); } catch { locks = true; } }, () => chmodSync(dir, 0o755));
+  check(`${what} is reported and its measures kept`, r.held === 3 && r.again.measured_now === 0 && r.again.catalogued === 3
+    && (!locks || (r.gone.catalogued === left && r.gone.problems?.some((p: any) => /cannot list the folder/.test(p.reason)))), { locks, ...r });
+}
+const emptied = await roundTrip(() => { rmSync(join(away, "one.wav")); renameSync(join(away, "sub"), join(tmp, "sub-gone")); }, () => {});
+check("files and subfolders removed from a folder that is there are forgotten", emptied.held === 1, emptied.held);
+const listed = api.sounds.folders().folders.find((f: string) => f.endsWith("sfx"))!;
+renameSync(away, away + ".away");
+await api.sounds.remove(listed);
+await found();
+check("a folder taken off the list is forgotten, there or not", kept() === 0, kept());
+await api.sounds.remove(chaff);
+
 console.log("a scan cut short");
 // ffprobe is the first program a measurement starts: this stand-in logs the file it was started for, and holds it while the gate of that name exists
 const bin = join(tmp, "bin"), probes = join(tmp, "probes.log"), gates = join(tmp, "gates");
@@ -176,9 +214,9 @@ const fresh = async (tag: string) => {
 await api.sounds.add(cutLib);
 const cliFind = (...args: string[]) => {
   const child = spawn(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), "sounds", "find", ...args], { env: process.env, stdio: ["ignore", "pipe", "inherit"] });
-  let out = "";
+  let out = "", code: number | null = null;
   child.stdout.on("data", (d) => (out += d));
-  return { child, done: new Promise<any>((done) => child.on("close", () => done(out ? JSON.parse(out) : null))) };
+  return { child, said: () => ({ code, out: out.slice(0, 600) }), done: new Promise<any>((done) => child.on("close", (c) => { code = c; done(out ? JSON.parse(out) : null); })) };
 };
 
 await fresh("abort");
