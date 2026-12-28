@@ -162,8 +162,9 @@ export function registerDirectionOps(h: OpHelpers) {
           for (const run of runs) {
             sound.sync(false);
             const origin = clipStart(run[0]), next = main.clips[main.clips.indexOf(run[run.length - 1]) + 1];
-            // snap_to_beats counts the first beat it is given as the start of the run: the beat at or after the run's start, or (a run that starts later in the cut) the start itself
-            const rel = tb.map((t) => t - origin).filter((t) => t >= -1e-6);
+            // snap_to_beats counts the first beat it is given as the start of the run: the beat at or after the run's start, or (a run that starts later in the cut) the start itself.
+            // A cut is on the frame nearest to its beat, so that start may be half a frame before the beat it stands for
+            const rel = tb.map((t) => t - origin).filter((t) => (origin > 1e-6 ? t > 0.5 / Number(tl.settings.fps) + 1e-6 : t >= -1e-6));
             if (origin > 1e-6) rel.unshift(0);
             let snap: Dict;
             try { snap = await h.call("snap_to_beats", p, tl, { track: main.id, beats: rel, every, from: run[0].id, to: (next ?? run[run.length - 1]).id }); } catch (e) { if (!(e instanceof EditError)) throw e; failed = e.message; break; }

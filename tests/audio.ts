@@ -807,6 +807,60 @@ console.log("beats: each time is where the sound is heard to attack");
   await measure("clicks with two beats left out", 120, 0.5, 48000, 0, () => [[0, click]], () => 0, [9, 10]);
 }
 
+console.log("beats: a cut on a beat shows its first new picture on the frame nearest to the beat");
+{
+  const { applyOps } = await import("../src/ops.ts");
+  const { newTimeline } = await import("../src/model.ts");
+  const { Renderer } = await import("../src/render.ts");
+  const RED = "#ff0000", BLUE = "#0000ff";
+  /** color clips of the given lengths, red and blue in turn (every cut changes the picture), with an optional transition into each but the first */
+  const reel = async (fps: number, lengths: number[], transition?: number) => (await applyOps(null as any, newTimeline(64, 36, fps), lengths.map((duration, i) =>
+    ({ op: "add_clip", track: "main", type: "color", color: i % 2 ? BLUE : RED, duration, ...(i && transition ? { transition: { type: "crossfade", duration: transition } } : {}) }))))[0];
+  const snap = async (tl: any, a: Dict) => (await applyOps(null as any, tl, [{ op: "snap_to_beats", track: "main", ...a }]))[0] as any;
+  const clipsOf = (tl: any) => tl.tracks.find((t: any) => t.id === "main").clips as any[];
+  /** frame i shows time i / fps, and a clip is on it from the first frame at or after its start */
+  const firstFrame = (start: number, fps: number) => Math.ceil((start - 1e-9) * fps);
+  /** the cuts (indices from 'from') whose clip does not start on the frame nearest to its beat */
+  const missed = (tl: any, fps: number, beats: number[], from = 1) => beats.flatMap((beat, j) => {
+    const c = clipsOf(tl)[from + j], got = firstFrame(c.start, fps), want = Math.round(beat * fps);
+    return got === want ? [] : [{ id: c.id, beat: +beat.toFixed(6), start: c.start, got, want }];
+  });
+  // irregular beats, so that they fall on every part of a frame
+  const track = Array.from({ length: 201 }, (_, j) => j && +(j * 0.4137 + ((j * 7) % 11) / 1000).toFixed(6));
+  for (const fps of [24, 25, 29.97, 30, 60]) {
+    const long = await snap(await reel(fps, Array(201).fill(1)), { beats: track });
+    const cuts = track.slice(1);
+    const off = missed(long, fps, cuts);
+    check(`${fps} fps: 200 cuts each start on the frame nearest to their beat, with no error building up`, off.length === 0, { off: off.length, first: off.slice(0, 3), last: off.at(-1) });
+    // the rendered picture, not only the start: the frame before still shows the old clip, the beat's frame the new one
+    const R = new Renderer(structuredClone(long), 1), px = async (i: number) => { const cv = await R.frame(i / fps), d = cv.getContext("2d").getImageData(32, 18, 1, 1).data; return d[0] > 127 ? RED : d[2] > 127 ? BLUE : "?"; };
+    const wrong: unknown[] = [];
+    for (const [j, beat] of cuts.entries()) {
+      const k = Math.round(beat * fps), now = (j + 1) % 2 ? BLUE : RED, before = await px(k - 1), at = await px(k);
+      if (before === now || at !== now) wrong.push({ cut: j + 1, beat, frame: k, before, at });
+    }
+    check(`  and in the rendered frames the first new picture of every cut is that frame`, wrong.length === 0, { wrong: wrong.length, first: wrong.slice(0, 3) });
+
+    // a run that starts later in the cut, off the frame grid: its beats are counted from there
+    const rel = [0, 0.5049, 1.0151, 1.52, 2.0333];
+    const late = await snap(await reel(fps, [1.0137, 1, 1, 1, 1, 1]), { beats: rel, from: "main#1" }), origin = clipsOf(late)[1].start;
+    const lateOff = missed(late, fps, rel.slice(1).map((t) => origin + t), 2);
+    check("  a run that starts later, off the frame grid, lands each cut on the frame nearest to its beat", origin === 1.0137 && lateOff.length === 0, { origin, off: lateOff });
+
+    const fades = [0.7001, 1.2603, 1.8205, 2.3807];
+    const faded = await snap(await reel(fps, Array(6).fill(2), 0.25), { beats: [0, ...fades] });
+    check("  with a transition into each clip the incoming clip starts on the frame nearest to its beat", missed(faded, fps, fades).length === 0, missed(faded, fps, fades));
+    // beats closer than the transitions are long: the overlap is capped by the clips' lengths, and the cuts still land
+    const tight = [0.4013, 0.8026, 1.2039, 1.6052];
+    const capped = await snap(await reel(fps, Array(5).fill(2), 0.6), { beats: [0, ...tight] });
+    check("  and so does it when the beats are closer than the transition is long", missed(capped, fps, tight).length === 0, missed(capped, fps, tight));
+  }
+  const refusal = async (fps: number, beats: number[]) => snap(await reel(fps, [1, 1, 1, 1]), { beats }).then(() => "accepted", (e: any) => `${e.code}: ${e.message} | ${e.hint}`);
+  const one = await refusal(10, [0, 1.06, 1.12, 2]), short = await refusal(30, [0, 1.017, 1.068, 2]), apart = await refusal(30, [0, 1.017, 1.085, 2]);
+  check("two beats that fall on one frame are refused, naming the frame", /^bad_beats: .*1.06 s.*same frame.*10 fps.*| .*every/.test(one), one);
+  check("  as are two that leave a clip of one frame, 0.05 s or less; two that leave more are taken", /^bad_beats: .*1 frame.*0.05 s.*| .*every/.test(short) && apart === "accepted", { short, apart });
+}
+
 console.log("beats: one decode per file version across analyze_beats, review and snap_to_beats");
 {
   const song = join(tmp, "beats-shared.wav"), decodes = join(tmp, "beats-decodes.log"), bbin = join(tmp, "beatsbin"), realPath = process.env.PATH!;
