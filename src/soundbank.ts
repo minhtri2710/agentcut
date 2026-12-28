@@ -14,7 +14,8 @@ import { AUDIO_EXT } from "./media.ts";
 import { EditError } from "./model.ts";
 import { fold, measureSound } from "./moments.ts";
 import { run } from "./proc.ts";
-import { ensureDir, writeFileWhenFree } from "./safe-write.ts";
+import { withLock } from "./project.ts";
+import { ensureDir, writeFile, writeFileWhenFree } from "./safe-write.ts";
 import { ENV, HIT_MAX, soundOf, type Audio, type Sound } from "./sound.ts";
 import { userCache } from "./user-cache.ts";
 
@@ -54,10 +55,14 @@ export function soundFolders(): string[] {
   return j.folders;
 }
 
-async function saveFolders(folders: string[]) {
+/** Change the list: read, change and write as one step across processes, so that no one's folder is lost. */
+function editFolders(change: (folders: string[]) => string[]) {
   ensureDir(home(), home());
-  await writeFileWhenFree(listFile(), JSON.stringify({ folders }, null, 2), home());
-  return folders;
+  return withLock(join(home(), "sound-folders.lock"), () => {
+    const folders = soundFolders(), next = change(folders);
+    if (next !== folders) writeFile(listFile(), JSON.stringify({ folders: next }, null, 2), home());
+    return next;
+  });
 }
 
 const absFolder = (path: unknown) => {
@@ -68,18 +73,22 @@ const absFolder = (path: unknown) => {
 export async function addSoundFolder(path: unknown) {
   const abs = absFolder(path);
   if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) throw new EditError(`not a folder: ${path}`, "not_found", "give an existing folder, absolute or relative to the current directory");
-  const real = realpathSync(abs), folders = soundFolders();
-  const inside = folders.find((f) => f === real || real.startsWith(f + sep) || f.startsWith(real + sep));
-  if (inside && inside !== real) throw new EditError(`${real} and the sound folder ${inside} hold each other`, "bad_value", `remove ${inside} first`);
-  if (inside) return folders;
-  walkFolders([...folders, real]); // too many files: refused now, not by every later search
-  return saveFolders([...folders, real]);
+  const real = realpathSync(abs);
+  return editFolders((folders) => {
+    const inside = folders.find((f) => f === real || real.startsWith(f + sep) || f.startsWith(real + sep));
+    if (inside && inside !== real) throw new EditError(`${real} and the sound folder ${inside} hold each other`, "bad_value", `remove ${inside} first`);
+    if (inside) return folders;
+    walkFolders([...folders, real]); // too many files: refused now, not by every later search
+    return [...folders, real];
+  });
 }
 
 export async function removeSoundFolder(path: unknown) {
-  const abs = absFolder(path), folders = soundFolders(), real = existsSync(abs) ? realpathSync(abs) : abs;
-  if (!folders.includes(real)) throw new EditError(`${path} is not one of the sound folders`, "not_found", folders.length ? `they are: ${folders.join(", ")}` : "none is set");
-  return saveFolders(folders.filter((f) => f !== real));
+  const abs = absFolder(path), real = existsSync(abs) ? realpathSync(abs) : abs;
+  return editFolders((folders) => {
+    if (!folders.includes(real)) throw new EditError(`${path} is not one of the sound folders`, "not_found", folders.length ? `they are: ${folders.join(", ")}` : "none is set");
+    return folders.filter((f) => f !== real);
+  });
 }
 
 function readCatalog(): Record<string, Entry> {

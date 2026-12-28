@@ -1,6 +1,6 @@
 // The person's own sound folders (soundbank.ts): measured facts, reuse, search, placement on a music beat, and that nothing in a folder is written.
 // Every sound here is synthesized. Run: bun tests/sounds.ts [--keep]          (needs ffmpeg on PATH)
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -74,6 +74,12 @@ mkdirSync(many);
 for (let i = 0; i < 2001; i++) writeFileSync(join(many, `${i}.txt`), "");
 const tooMany = await api.sounds.add(many).then(() => "added", (e: any) => e.code);
 check("a folder with more files than folder import takes is refused when named, and the list stays usable", tooMany === "too_large" && api.sounds.folders().folders.length === 1, { tooMany, folders: api.sounds.folders().folders });
+
+const together = Array.from({ length: 6 }, (_, i) => join(tmp, "together-" + i));
+for (const d of together) { mkdirSync(d); for (let i = 0; i < 200; i++) writeFileSync(join(d, i + ".txt"), ""); }
+const ran = await Promise.all(together.map((d) => new Promise((done) => spawn(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), "sounds", "add", d], { env: process.env, stdio: "ignore" }).on("close", done))));
+check("folders added by several processes at once are all kept", ran.every((code) => code === 0) && api.sounds.folders().folders.length === 7, { ran, folders: api.sounds.folders().folders });
+for (const d of together) await api.sounds.remove(d);
 
 console.log("catalogue");
 const all = await api.sounds.find({ limit: 100 });
