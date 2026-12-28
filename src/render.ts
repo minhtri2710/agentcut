@@ -290,8 +290,9 @@ export class Layer {
       return [Math.round(coverOffset(fx, s.w, vw)), Math.round(coverOffset(fy, s.h, vh))];
     };
     if (span) {
-      const [a, b] = span, from = corner(a), to = corner(b), n = MB.instants(Math.hypot(to[0] - from[0], to[1] - from[1]) / this.q);
-      if (n > 1) return this.pannedOver(buf, s, Array.from({ length: n }, (_, i) => corner(a + (b - a) * (i + 0.5) / n)));
+      const [a, b] = span, [p, q, r] = [a, (a + b) / 2, b].map(corner); // by way of the middle: a pan may turn back
+      const n = MB.instants((Math.hypot(q[0] - p[0], q[1] - p[1]) + Math.hypot(r[0] - q[0], r[1] - q[1])) / this.q);
+      if (n > 1) return this.pannedOver(buf, s, MB.inOrder(Array.from({ length: n }, (_, i) => corner(a + (b - a) * (i + 0.5) / n)), (at) => at));
     }
     const [x0, y0] = corner(tl);
     const out = (this.panBuf ??= Buffer.alloc(vw * vh * 4)); // consumed before the next frame of this layer
@@ -305,8 +306,7 @@ export class Layer {
     const xs = at.map((p) => p[0]), ys = at.map((p) => p[1]), x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0 + vw, h = Math.max(...ys) - y0 + vh;
     const part = createCanvas(w, h);
     part.getContext("2d").drawImage(toCanvas(buf, s.w, s.h), x0, y0, w, h, 0, 0, w, h);
-    const steps: MB.Matrix[] = [];
-    for (let k = 1; k < at.length; k *= 2) steps.push([1, 0, 0, 1, fx - at[k][0], fy - at[k][1]]);
+    const steps = MB.passes(at.map(([x, y]) => [1, 0, 0, 1, fx - x, fy - y]));
     const all = MB.average(part, createCanvas(w, h), w, h, 0, 0, steps);
     const out = createCanvas(vw, vh);
     out.getContext("2d").drawImage(all, fx - x0, fy - y0, vw, vh, 0, 0, vw, vh);
@@ -651,6 +651,9 @@ export class Renderer {
     const breaks = [...L.jumps];
     // an outgoing clip that plays on past a transition goes back to its own place as the transition ends
     for (const N of L.next) { const tn = this.trans(N); if (tn) breaks.push({ at: N.start + tn[1] - L.start, after: false }); }
+    // on the hold curve its own transition shows it at its place only once it is over
+    const own = this.trans(L);
+    if (own?.[2] === "hold") breaks.push({ at: own[1], after: false });
     return MB.shutterSpan(t - L.start, this.shutter, Math.max(0, this.plays[0] - L.start), Math.min(L.dur, this.plays[1] - L.start), breaks);
   }
 
@@ -666,16 +669,16 @@ export class Renderer {
     const w = (fr.under ? fr.under.w : fr.w) / 2, h = (fr.under ? fr.under.h : fr.h) / 2;
     const corners: [number, number][] = [[-w, -h], [w, -h], [-w, h], [w, h]];
     const path = [a, (a + b) / 2, b].map((at) => matrix(place(at)));
-    let travel = 0;
-    for (const [x, y] of corners) {
-      const [p, q, r] = path.map((m) => MB.moved(m, x, y));
-      travel = Math.max(travel, Math.hypot(q[0] - p[0], q[1] - p[1]) + Math.hypot(r[0] - q[0], r[1] - q[1]));
+    let travel = 0, leading = corners[0];
+    for (const corner of corners) {
+      const [p, q, r] = path.map((m) => MB.moved(m, ...corner)), d = Math.hypot(q[0] - p[0], q[1] - p[1]) + Math.hypot(r[0] - q[0], r[1] - q[1]);
+      if (d > travel) { travel = d; leading = corner; }
     }
     const n = MB.instants(travel);
     if (n === 1) return null;
     // draw at the end where the picture is larger and move from there, so a clip growing from nothing is only ever shrunk
     const back = MB.area(path[0]) < MB.area(path[2]), at = (i: number) => a + (b - a) * ((back ? n - 1 - i : i) + 0.5) / n;
-    const poses = Array.from({ length: n }, (_, i) => place(at(i))), matrices = poses.map(matrix), pose = poses[0];
+    const poses = MB.inOrder(Array.from({ length: n }, (_, i) => place(at(i))), (p) => MB.moved(matrix(p), ...leading)), matrices = poses.map(matrix), pose = poses[0];
     if (matrices.some((m) => !(MB.area(m) > 1e-8))) return null;
     const steps = MB.passes(matrices);
     return { L, fr, state, pose, travel, steps, swept: matrices.flatMap((m) => corners.map(([x, y]) => MB.moved(m, x, y))) };

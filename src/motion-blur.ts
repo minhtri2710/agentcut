@@ -65,6 +65,24 @@ export function movementBetween(from: Matrix, to: Matrix): Matrix {
   return [to[0] * a + to[2] * b, to[1] * a + to[3] * b, to[0] * c + to[2] * d, to[1] * c + to[3] * d, to[0] * e + to[2] * f + to[4], to[1] * e + to[3] * f + to[5]];
 }
 
+/** The instants in an order the passes can fit, given where a point of the picture is at each: along a path that turns back, steps in time cancel
+ *  each other, so those instants are taken by their place along the path. The average over them does not depend on their order. */
+export function inOrder<T>(items: T[], point: (item: T) => [number, number]): T[] {
+  const p = items.map(point), step = (i: number) => [p[i + 1][0] - p[i][0], p[i + 1][1] - p[i][1]];
+  let turns = false, last = [0, 0];
+  for (let i = 0; i + 1 < p.length && !turns; i++) {
+    const [x, y] = step(i);
+    if (Math.hypot(x, y) < 1e-6) continue; // the two sides of a peak sit at one place
+    turns = x * last[0] + y * last[1] < 0;
+    last = [x, y];
+  }
+  if (!turns) return items;
+  const from = (q: [number, number], o: [number, number]) => Math.hypot(q[0] - o[0], q[1] - o[1]);
+  const farthest = (o: [number, number]) => p.reduce((best, q) => (from(q, o) > from(best, o) ? q : best), o);
+  const u = farthest(p[0]), v = farthest(u), along = (i: number) => p[i][0] * (v[0] - u[0]) + p[i][1] * (v[1] - u[1]);
+  return items.map((item, i) => ({ item, at: along(i) })).sort((a, b) => a.at - b.at).map((x) => x.item);
+}
+
 /** The movement of each pass of average() over the instants drawn at `at` (a power of two of them): the k-th pass stands for going 2^k instants further,
  *  so it is the mean of those movements. Exact for a steady slide, turn or growth; a curving path is fitted. */
 export function passes(at: Matrix[]): Matrix[] {

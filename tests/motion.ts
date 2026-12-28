@@ -446,6 +446,15 @@ console.log("motion blur: off by default; on, only what the edit moves is blurre
   check("the two sides of a push blur as one picture: a blurred edge between them, no dark seam", reds.every((v) => v >= 250) && blues.some((v) => v > 20 && v < 235), { darkest: Math.min(...reds) });
   await matches("a focus pan blurs the picture inside its box", await project("mb_pan", [{ op: "add_clip", track: "main", src: photo, duration: 1, id: "p", fit: "cover", keyframes: { focus_x: [[0, 0], [0.2, 1]] } }]), 0.1);
 
+  const snap = await project("mb_snap", [
+    { op: "add_clip", track: "main", type: "color", color: "#ffffff", duration: 1, id: "a" },
+    { op: "add_clip", track: "main", type: "color", color: "#ffff00", duration: 1, id: "b", transition: { type: "push_left", duration: 0.4, ease: "hold" } },
+  ]);
+  for (const t of [1 - 1 / 120, 1, 1 + 1 / 120]) await same("no smear across a hold transition at " + t.toFixed(4) + " s", snap, t);
+  await matches("a focus pan that turns back within the shutter", await project("mb_turn", [{ op: "add_clip", track: "main", src: photo, duration: 1, id: "p", fit: "cover", keyframes: { focus_x: [[0.09, 0.2], [0.1, 0.7], [0.11, 0.2]] } }]), 0.1);
+
+  await matches("a layer that turns back within the shutter", await project("mb_bounce", [rect({ keyframes: { x: [[0.09, 300], [0.1, 700], [0.11, 300]] } })]), 0.1);
+
   const clear = await project("mb_alpha", [{ op: "set_settings", background: "#00000000" }, rect(slide)]);
   await matches("on a transparent background the edges stay transparent in part", clear, 0.2);
 
