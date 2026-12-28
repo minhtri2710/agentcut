@@ -2,7 +2,7 @@
 import { parseKfs, speedIntegral } from "./anim.ts";
 import { audioFxIssues } from "./audiofx.ts";
 import { COLOR_SPACES, colourIssue, GRADE_FIELDS, gradeIssues, LOOKS, NO_MATRIX } from "./color.ts";
-import { ease } from "./ease.ts";
+import { type Easing, easeRange, EASING_SPELLING, easingIssue } from "./ease.ts";
 import { type ClipRef, clipDur, clipStart, computedDuration, lengthTarget, PAIR, playedCut, refOf, REF_FIELDS, sameCut } from "./layout.ts";
 import { playsFrom } from "./pair.ts";
 import { own } from "./own.ts";
@@ -10,10 +10,10 @@ import { type Dict, EditError, parseTime } from "./parse.ts";
 import { timeValue } from "./time-parse.ts";
 import {
   allClips, ANIMATABLE, ASSET_FIELDS, ASSET_KINDS, ASSET_NUMBERS, BLENDS, CAPTION_STYLES, type Clip, CLIP_RANGES, CLIP_TYPES,
-  EASINGS, EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
+  EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
-  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES,
+  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES, VOLUME_MAX,
 } from "./schema.ts";
 
 /** per clip-reference field: [message for a missing target, its hint, message for the clip itself, its hint] */
@@ -188,25 +188,19 @@ interface Flow { gain: number; captions: boolean; w0: number; w1: number; sink?:
 const ROOT: Flow = { gain: 1, captions: true, w0: 0, w1: Infinity };
 const DEAD: Flow = { gain: 0, captions: false, w0: 0, w1: 0 };
 
-const easeRange = new Map<string, [number, number]>();
-function rangeOf(e: string): [number, number] {
-  let r = easeRange.get(e);
-  if (!r) {
-    r = [Infinity, -Infinity];
-    for (let j = 0; j <= 20000; j++) { const v = ease(e, j / 20000); r = [Math.min(r[0], v), Math.max(r[1], v)]; }
-    easeRange.set(e, r);
-  }
-  return r;
-}
+/** picture properties with a limit: only a custom curve is held to it (a named one that overshoots them draws as it always has) */
+const CUSTOM_LIMITS: Record<string, readonly [number, number]> = { opacity: [0, 1], scale: [0, Infinity], focus_x: [0, 1], focus_y: [0, 1], blur: [0, Infinity] };
 
-function overshootIssues(kfs: any[], path: string, issues: Issue[]) {
+/** an easing that passes its keys may not take `what` outside [lo, hi]; `names`: the named curves held to it besides every custom one */
+function overshootIssues(kfs: any[], path: string, issues: Issue[], what: string, lo: number, hi: number, names: readonly string[] = OVERSHOOT) {
   const pts = parseKfs([...kfs]);
-  const mid = (SPEED_MIN + SPEED_MAX) / 2;
   for (let i = 1; i < pts.length; i++) {
     const [t0, v0] = pts[i - 1], [t1, v1, e] = pts[i];
-    if (!OVERSHOOT.includes(e as string) || t1 - t0 <= 1e-9) continue;
-    const worst = rangeOf(e!).map((m) => v0 + (v1 - v0) * m).reduce((a, b) => (Math.abs(b - mid) > Math.abs(a - mid) ? b : a));
-    if (!(worst >= SPEED_MIN && worst <= SPEED_MAX)) issues.push({ level: "error", path, message: `easing '${e}' between t=${t0} and t=${t1} takes the speed to ${+worst.toFixed(3)}, outside ${SPEED_MIN}..${SPEED_MAX}`, hint: "use ease_out or ease_in_out, or keep the keyframe values away from the limits" });
+    const custom = Array.isArray(e);
+    if (!(custom || names.includes(e as string)) || t1 - t0 <= 1e-9) continue;
+    const out = easeRange(e as Easing).map((m) => v0 + (v1 - v0) * m).find((x) => !(x >= lo - 1e-9 && x <= hi + 1e-9));
+    if (out !== undefined) issues.push({ level: "error", path, message: `easing ${custom ? `[${e}]` : `'${e}'`} between t=${t0} and t=${t1} takes the ${what} to ${+out.toFixed(3)}, ${hi === Infinity ? `below ${lo}` : `outside ${lo}..${hi}`}`,
+      hint: `${custom ? "keep y1 and y2 within 0..1" : "use ease_out or ease_in_out"}, or keep the keyframe values away from the limits` });
   }
 }
 
@@ -345,7 +339,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           const kk = Array.isArray(k) ? k : k && typeof k === "object" ? [k.t ?? 0, k.v ?? k.value, k.ease] : null;
           if (!kk || kk.length < 2 || kk.length > 3 || kk[1] === undefined || !Number.isFinite(timeValue(kk[0])) || !Number.isFinite(Number(kk[1]))
             || (!Array.isArray(k) && Object.keys(k).some((key) => !KEYFRAME_KEYS.includes(key)))) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `bad keyframe ${JSON.stringify(k)}; use [t, value] or [t, value, 'ease_out']` });
-          else if (kk[2] && !EASINGS.includes(kk[2])) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `unknown easing '${kk[2]}'`, hint: `easings: ${EASINGS.join(", ")}` });
+          else if (kk[2] !== undefined && kk[2] !== null && kk[2] !== "" && easingIssue(kk[2])) issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: easingIssue(kk[2])!, hint: EASING_SPELLING });
           else if (prop === "speed") {
             const v = Number(kk[1]);
             if (!(v >= SPEED_MIN && v <= SPEED_MAX)) issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `speed keyframe ${JSON.stringify(kk[1])} must be ${SPEED_MIN}..${SPEED_MAX}` });
@@ -353,13 +347,16 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
             issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `${prop} keyframe ${JSON.stringify(kk[1])} must be ${keyframeRange(prop)[1]}` });
         }
         const parsed = issues.length === n0;
+        if (prop === "volume" && parsed) overshootIssues(kfs as any[], `${p}.keyframes.volume`, issues, "volume", 0, VOLUME_MAX);
+        const limit = own(CUSTOM_LIMITS, prop);
+        if (limit && parsed) overshootIssues(kfs as any[], `${p}.keyframes.${prop}`, issues, prop, limit[0], limit[1], []);
         if (prop === "speed") {
           if (isRetimed(c)) issues.push({ level: "error", path: `${p}.speed`, message: `'${c.id}' has speed ${c.speed} and a speed ramp; the ramp sets the speed and \`speed\` would be ignored`, hint: "a ramp sets the speed; remove `speed` or the ramp" });
           const la = linkedAudio(tl, c).map(([, x]) => x.id);
           if (la.length) issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `video '${c.id}' has a speed ramp and detached audio '${la.join("', '")}', which plays at constant speed and drifts from the picture`,
             hint: la.length > 1 ? `no op joins the ${la.length} audio pieces: ${la.map((id) => `remove_clip id=${id}`).join(", ")} to drop that audio and its processing, then update_clip id=${c.id} muted=false so the video's own sound (which follows the ramp) plays`
               : `attach_audio id=${c.id} puts the sound back on the video with its processing, and the video's own sound follows the ramp; if attach_audio refuses because the audio no longer lines up, make the field it names match the video's, or remove_clip id=${la[0]} to drop that audio and its processing` });
-          if (parsed) overshootIssues(kfs as any[], `${p}.keyframes.speed`, issues);
+          if (parsed) overshootIssues(kfs as any[], `${p}.keyframes.speed`, issues, "speed", SPEED_MIN, SPEED_MAX);
           const ra = own(assets, c.asset) && assets[c.asset];
           if (parsed && ra && c.type === "video" && typeof ra.duration === "number" && ra.duration > 0 && !c.loop && !c.freeze) pastEnd(issues, p, c.asset, sourceLen(ra, c.type), parseTime(c.in ?? 0) + speedIntegral(kfs as any[], dur), "the last frame is held", canLoop(assets, c));
         }

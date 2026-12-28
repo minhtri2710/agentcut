@@ -4,6 +4,7 @@ import { availableParallelism } from "node:os";
 import type { Writable } from "node:stream";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
+import { ease } from "./ease.ts";
 import { inp } from "./ffinput.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
@@ -99,8 +100,46 @@ const MASTER_TP = -1.5;
 /** The command line a mix may grow to with extra inputs of a file it already reads (see buildAudio's feeds); one input per distinct file is always opened. */
 const MIX_ARGV_BUDGET = 6000;
 const GAIN_FRAME = 256, EVAL_FRAME = `asetnsamples=n=${GAIN_FRAME}:p=0`, REFRAME = "asetnsamples=n=4096:p=0"; // REFRAME: back to decoder-sized frames so amix does not poll its inputs every 256 samples
+/** How finely an eased segment is sampled before it is cut into straight pieces. */
+const EASE_SAMPLES = 2048;
+/** A curve that leaves a key almost straight up moves far between two samples: such a gap is halved down to this many seconds. */
+const EASE_MIN_GAP = 2e-5;
+/** how far a straight piece may be from the curve at gain g: 1% (0.09 dB), at least 0.0005 and at most 0.005 */
+const pieceTolerance = (g: number) => Math.min(0.005, Math.max(0.0005, 0.01 * Math.abs(g)));
+
+/** A volume envelope as straight pieces: the keyframes, plus the points an eased segment needs for the lines to stay within pieceTolerance of ease().
+ *  A linear segment adds none; hold is an exact step. */
+function volumePoints(kfs: any[]): [number, number][] {
+  const pts = parseKfs(kfs), out: [number, number][] = [[pts[0][0], pts[0][1]]];
+  for (let i = 1; i < pts.length; i++) {
+    const [t0, v0] = pts[i - 1], [t1, v1, e] = pts[i];
+    if (e === "hold") out.push([t1, v0]);
+    else if (e && e !== "linear" && t1 - t0 > 1e-9 && v0 !== v1) {
+      const value = (x: number) => v0 + (v1 - v0) * ease(e, x), xs = [0], at = [v0], keep: number[] = [];
+      // the samples: an even grid, halved wherever the curve leaves the line between two of them
+      const sample = (a: number, va: number, b: number, vb: number) => {
+        const m = (a + b) / 2, vm = value(m);
+        if ((b - a) * (t1 - t0) > EASE_MIN_GAP && Math.abs((va + vb) / 2 - vm) > pieceTolerance(vm)) { sample(a, va, m, vm); sample(m, vm, b, vb); }
+        else { xs.push(b); at.push(vb); }
+      };
+      for (let j = 1; j <= EASE_SAMPLES; j++) sample((j - 1) / EASE_SAMPLES, at[at.length - 1], j / EASE_SAMPLES, value(j / EASE_SAMPLES));
+      // split each span at its worst sample until every sample is within the tolerance of its span's line
+      const split = (a: number, b: number) => {
+        let worst = 1, k = -1;
+        for (let j = a + 1; j < b; j++) { const x = Math.abs(at[a] + ((at[b] - at[a]) * (xs[j] - xs[a])) / (xs[b] - xs[a]) - at[j]) / pieceTolerance(at[j]); if (x > worst) { worst = x; k = j; } }
+        if (k < 0) return;
+        split(a, k); keep.push(k); split(k, b);
+      };
+      split(0, xs.length - 1);
+      for (const j of keep) out.push([+(t0 + (t1 - t0) * xs[j]).toFixed(6), +at[j].toFixed(6)]);
+    }
+    out.push([t1, v1]);
+  }
+  return out;
+}
+
 export function kfExpr(kfs: any[], v = "t"): string {
-  const pts = parseKfs(kfs), tail = `${pts[pts.length - 1][1]}`;
+  const pts = volumePoints(kfs), tail = `${pts[pts.length - 1][1]}`;
   // first segment i with v < t[i+1] (times are sorted, so that test is monotone in i): binary search keeps the nesting at ~log2(N), as ffmpeg rejects expressions nested ~100 deep
   const seg = (lo: number, hi: number): string => {
     if (lo === hi) return tail;
@@ -211,12 +250,12 @@ export function voiceSpans(tl: Timeline): [number, number][] {
   for (const { track: tr, clip: c } of flatClips(tl.tracks)) {
     if (!isSpeech(tr.role) || (c.type !== "audio" && c.type !== "video")) continue;
     const s = parseTime(c.start ?? 0), d = parseTime(c.duration);
-    for (const [a, b] of c.keyframes?.volume ? audible(parseKfs(c.keyframes.volume), d) : [[0, d]]) out.push([s + a, s + b]);
+    for (const [a, b] of c.keyframes?.volume ? audible(volumePoints(c.keyframes.volume), d) : [[0, d]]) out.push([s + a, s + b]);
   }
   return out;
 }
 /** the parts of [0, d] where a piecewise-linear gain is above silence */
-function audible(pts: [number, number, ...unknown[]][], d: number): [number, number][] {
+function audible(pts: [number, number][], d: number): [number, number][] {
   const EPS = 1e-3, out: [number, number][] = [], add = (a: number, b: number) => { a = Math.max(0, a); b = Math.min(d, b); if (b <= a) return; const l = out.at(-1); if (l && a <= l[1] + 1e-9) l[1] = Math.max(l[1], b); else out.push([a, b]); };
   if (pts[0][1] > EPS) add(0, pts[0][0]);
   for (let i = 0; i + 1 < pts.length; i++) {

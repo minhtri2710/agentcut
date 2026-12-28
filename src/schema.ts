@@ -2,7 +2,7 @@
 // Leaf-adjacent: imports only own.ts, parse.ts, color.ts, audiofx.ts, ease.ts, clip-types.ts (no layout, validate, or anim).
 import { AUDIO_FX_DOC, PER_CLIP_KEYS } from "./audiofx.ts";
 import { COLOR_SPACES, GRADE_FIELDS, LOOKS, NO_MATRIX } from "./color.ts";
-import { EASE } from "./ease.ts";
+import { EASE, EASING_SPELLING, easingIssue } from "./ease.ts";
 import { own } from "./own.ts";
 import { CLIP_PREFIX, CLIP_TYPES, TEXTY, VISUAL_TYPES } from "./clip-types.ts";
 import type { FieldSection } from "./field-sections.ts";
@@ -81,7 +81,8 @@ export function revealIssues(r: unknown): { path: string; message: string; hint?
   const out: { path: string; message: string; hint?: string }[] = [], o = r as Record<string, unknown>;
   for (const k of Object.keys(o)) if (!["unit", "stagger", "duration", "ease", "rise"].includes(k)) out.push({ path: `.${k}`, message: `unknown reveal field '${k}'`, hint: "unit, stagger, duration, ease, rise" });
   if (o.unit !== undefined && !(REVEAL_UNITS as readonly unknown[]).includes(o.unit)) out.push({ path: ".unit", message: "reveal unit must be grapheme or word" });
-  if (o.ease !== undefined && !(typeof o.ease === "string" && Object.hasOwn(EASE, o.ease))) out.push({ path: ".ease", message: "unknown reveal ease", hint: `options: ${Object.keys(EASE).join(", ")}` });
+  const bad = o.ease === undefined ? null : easingIssue(o.ease);
+  if (bad) out.push({ path: ".ease", message: `reveal ${bad}`, hint: EASING_SPELLING });
   for (const k of ["stagger", "duration", "rise"] as const) {
     const v = o[k], [lo, hi] = REVEAL_LIMITS[k];
     if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi)) out.push({ path: `.${k}`, message: `reveal ${k} must be a number from ${lo} to ${hi}` });
@@ -98,7 +99,7 @@ export type Mask = (typeof MASKS)[number];
 export type Sub =
   | { is: "number" | "time"; min?: number; max?: number; above?: number; below?: number }
   | { is: "enum"; of: readonly string[] }
-  | { is: "boolean" | "string" | "color" | "colors" };
+  | { is: "boolean" | "string" | "color" | "colors" | "easing" };
 export type SubTable = Record<string, Sub>;
 const ANY: Sub = { is: "number" }, NONNEG: Sub = { is: "number", min: 0 }, UNIT: Sub = { is: "number", min: 0, max: 1 }, COLOUR: Sub = { is: "color" }, WHEN: Sub = { is: "time" };
 /** One source of truth per effect: its doc and the parameters it reads besides type, start and duration, so add_effect and validate refuse a misspelled one. */
@@ -131,7 +132,7 @@ export const effectKeys = (type: string) => Object.keys(effectTable(type));
 export const KEYFRAME_KEYS = ["t", "v", "value", "ease"];
 
 const OUTLINE: SubTable = { color: COLOUR, width: NONNEG };
-const ANIM: SubTable = { type: { is: "string" }, duration: { is: "time", above: 0 }, ease: { is: "enum", of: EASINGS } };
+const ANIM: SubTable = { type: { is: "string" }, duration: { is: "time", above: 0 }, ease: { is: "easing" } };
 /** The sub-fields of each object-valued clip field, as the renderer reads them. */
 export const OBJECT_FIELDS: Record<string, SubTable> = {
   crop: Object.fromEntries(["left", "right", "top", "bottom"].map((k) => [k, { is: "number", min: 0, below: 1 }])),
@@ -177,6 +178,10 @@ function subIssue(v: unknown, s: Sub, path: string, what: string, key: string): 
     }
     case "boolean": case "string": return typeof v === s.is ? [] : bad(`${what} ${key} must be a ${s.is}, got ${JSON.stringify(v)}`);
     case "color": return colour(v, path);
+    case "easing": {
+      const fault = easingIssue(v), near = typeof v === "string" ? suggest(v, EASINGS) : null;
+      return fault ? bad(`${what} ${fault}`, near ? `did you mean '${near}'? Or ${EASING_SPELLING}` : EASING_SPELLING) : [];
+    }
     case "colors": return Array.isArray(v) && v.length ? v.flatMap((c, i) => colour(c, `${path}[${i}]`)) : bad(`${what} ${key} must be a non-empty list of colours`);
   }
 }
@@ -361,10 +366,10 @@ export const VISUAL_FIELDS: FieldTable = {
   rotation: [T("number"), "degrees clockwise"],
   opacity: ranged("opacity", "opacity"),
   blend: [T("string"), BLENDS.join("|")],
-  keyframes: [T("object"), "{prop: [[t, value, easing?], ...]} t relative to clip start; props: " + ANIMATABLE.join(",")],
-  enter: [T("string", "object"), "entrance animation: name or {type, duration, ease}: " + ENTER_EXIT.join(",")],
-  exit: [T("string", "object"), "exit animation: name or {type, duration, ease}"],
-  transition: [T("string", "object"), "transition into this clip (the two clips' sound crossfades over it when the previous one ends within it; one that plays on past it keeps its sound): on a magnetic track FROM the previous clip; on another track from the clip it starts over (pair.ts): " + TRANSITIONS.join(",")],
+  keyframes: [T("object"), "{prop: [[t, value, easing?], ...]} t relative to clip start; easing = a name or a custom curve, cubic Bezier [x1,y1,x2,y2]; props: " + ANIMATABLE.join(",")],
+  enter: [T("string", "object"), "entrance animation: name or {type, duration, ease: name or Bezier [x1,y1,x2,y2]}: " + ENTER_EXIT.join(",")],
+  exit: [T("string", "object"), "exit animation: name or {type, duration, ease: name or Bezier [x1,y1,x2,y2]} (the curve runs backwards in time)"],
+  transition: [T("string", "object"), "transition into this clip, name or {type, duration, ease: name or Bezier [x1,y1,x2,y2]} (the two clips' sound crossfades over it when the previous one ends within it; one that plays on past it keeps its sound): on a magnetic track FROM the previous clip; on another track from the clip it starts over (pair.ts): " + TRANSITIONS.join(",")],
   motion: [T("string", "object"), "continuous motion: name or {type, amount, freq (Hz; " + FREQ_MOTIONS.join("|") + ")}: " + MOTIONS.join(",")],
   radius: ranged("radius", "rounded corner radius px"),
   shadow: [T("object", "boolean"), "{color, x, y, blur} drop shadow"],
@@ -414,7 +419,7 @@ export const TEXT_FIELDS: FieldTable = {
   align: [T("string"), ALIGNS.join("|")],
   max_width: [T("number", "string"), "wrap width px or % (default 88%, captions 84%; narrower when a centred box would leave the safe area)"],
   line_height: [T("number"), "multiplier (1.15)"],
-  reveal: [T("object"), `{unit: grapheme|word, stagger ${REVEAL_LIMITS.stagger[0]}-${REVEAL_LIMITS.stagger[1]} s, duration ${REVEAL_LIMITS.duration[0]}-${REVEAL_LIMITS.duration[1]} s, ease, rise 0-${REVEAL_LIMITS.rise[1]} px}: the letters (or words) come in one after another, each rising 'rise' px into place; a letter with its marks is one unit`],
+  reveal: [T("object"), `{unit: grapheme|word, stagger ${REVEAL_LIMITS.stagger[0]}-${REVEAL_LIMITS.stagger[1]} s, duration ${REVEAL_LIMITS.duration[0]}-${REVEAL_LIMITS.duration[1]} s, ease (a name or Bezier [x1,y1,x2,y2]), rise 0-${REVEAL_LIMITS.rise[1]} px}: the letters (or words) come in one after another, each rising 'rise' px into place; a letter with its marks is one unit`],
   uppercase: [T("boolean"), "force upper case in the burned-in text and exported titles; subtitle files and the embedded subtitle stream keep the source case"],
   letter_spacing: [T("number"), "extra px between characters"],
   italic: [T("boolean"), "italic style"],

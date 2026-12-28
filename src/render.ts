@@ -4,7 +4,7 @@ import * as Skia from "@napi-rs/canvas";
 import { type Canvas, createCanvas, ImageData, LottieAnimation, type SKRSContext2D } from "@napi-rs/canvas";
 import { setCanvas } from "./canvas.ts";
 import * as A from "./anim.ts";
-import { ease } from "./ease.ts";
+import { type Easing, ease } from "./ease.ts";
 import { applyEffects, applyMask, glitchRng, scratch, shapePath } from "./effects.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { coverOffset, FrameSource, hwDecodes, HWACCEL, MATTE_FACTS, videoToolbox } from "./media.ts";
@@ -552,7 +552,7 @@ export class Renderer {
     return [cx, cy];
   }
 
-  private trans(L: Layer): [Transition, number, string | undefined] | null {
+  private trans(L: Layer): [Transition, number, Easing | undefined] | null {
     const spec = transitionOf(L.c);
     if (!spec || !L.prev) return null;
     const d = transitionSpan(spec.duration, L.dur, L.prev.dur);

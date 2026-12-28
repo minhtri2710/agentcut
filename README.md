@@ -120,7 +120,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 
 | Nhóm | AgentCut |
 |---|---|
-| Dựng | magnetic timeline (Final Cut), **connected clips** (`attach_to`), `match_duration`, `until_end`, gap, split, trim, freeze frame, reverse, loop, speed, **speed ramp** (keyframe tốc độ), duplicate, marker, nhiều track, undo/redo |
+| Dựng | magnetic timeline (Final Cut), **connected clips** (`attach_to`), `match_duration`, `until_end`, gap, split, trim, freeze frame, reverse, loop, speed, **speed ramp** (keyframe tốc độ), **đường cong easing tự chọn** (cubic Bezier `[x1,y1,x2,y2]` như CSS, dùng được ở mọi chỗ nhận tên easing: keyframe, enter/exit, transition, reveal; kéo hoặc gõ số trong web UI), duplicate, marker, nhiều track, undo/redo |
 | Dựng chuyên nghiệp | **tách tiếng** (`detach_audio` / `attach_audio`), **J-cut / L-cut**, **slip / roll / slide**, **compound clip** (`make_compound` / `expand_compound`, regroup); split/trim giữ tiếng đã tách luôn khớp hình |
 | Loại clip (10) | video, image, text, captions, shape, color (solid/gradient), lottie, audio, gap, compound |
 | Transition (22) | crossfade, dip đen/trắng, **flash, glitch, zoom blur, spin**, zoom, circle, blur, slide/push/wipe theo 4 hướng |

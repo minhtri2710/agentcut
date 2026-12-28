@@ -1,10 +1,10 @@
 import { num } from "./time.ts";
 import type { Clip } from "./types.ts";
 import { kfPoint } from "../time-parse.ts";
-import { ease } from "../ease.ts";
+import { type Easing, ease } from "../ease.ts";
 
 /** a keyframe as the page edits it: [time, value, easing into it] */
-export type Kf = [number, number, string | undefined];
+export type Kf = [number, number, Easing | undefined];
 
 export const near = (a: number, b: number): boolean => Math.abs(a - b) < 0.0005;
 
@@ -23,7 +23,7 @@ export function kfTimes(c: Clip): number[] {
 }
 
 /** the set_keyframes payload for a prop (null clears it): linear easing is left out */
-export function packKf(list: Kf[]): (number | string | undefined)[][] | null {
+export function packKf(list: Kf[]): (number | Easing | undefined)[][] | null {
   return list.length
     ? list.slice().sort((a, b) => a[0] - b[0]).map((q) => (q[2] && q[2] !== "linear" ? [+q[0].toFixed(3), q[1], q[2]] : [+q[0].toFixed(3), q[1]]))
     : null;

@@ -673,7 +673,7 @@ op("duplicate_clip", "Copy a clip (optionally to another track/time); a video wi
   return { id: dup.id, track: dest.id, start: dup.start, ...(audio.length ? { audio } : {}) };
 });
 
-op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative to clip start. prop 'speed' = speed ramp (video only; its sound follows the ramp and changes pitch with it).",
+op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative to clip start; the easing is a name or a custom curve, a cubic Bezier [x1,y1,x2,y2] (custom easing; x 0..1, y -1..2). prop 'speed' = speed ramp (video only; its sound follows the ramp and changes pitch with it).",
   { id: "clip id", prop: ANIMATABLE.join("|"), keyframes: "list or null" }, (p, tl, a) => {
     const [, , c] = findClip(tl, a.id);
     const k = (c.keyframes ??= {});
