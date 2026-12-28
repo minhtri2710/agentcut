@@ -68,7 +68,7 @@ const DROPPED: Record<string, string> = {
   effects: "effects", filters: "filters", color: "colour grade", keyframes: "keyframes", mask: "mask", motion: "motion", enter: "enter animation",
   exit: "exit animation", border: "border", shadow: "shadow", radius: "rounded corners", reverse: "reverse", freeze: "freeze",
   loop: "loop", remove_background: "background removal", gradient: "gradient", glow: "glow", background: "text background",
-  stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
+  motion_blur: "motion blur", stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
 
 function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
@@ -251,6 +251,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   }
   for (const [k, v] of Object.entries(tl.settings || {}))
     if (k === "effects" && Array.isArray(v) && v.length) skipped.push({ id: "settings", type: "effects", reason: "whole-frame effects are not exported" });
+    else if (k === "motion_blur" && v === true) skipped.push({ id: "settings", type: "motion_blur", reason: "motion blur is not exported (turn it on in the NLE)" });
   // track settings matter only on a track that feeds the mix: an empty, muted or silent track's duck or audio processing changes nothing
   const used = tracks.filter((tr) => audioSources({ ...tl, tracks: [tr] }).length);
   // the mix ducks only under voice/dialogue clips, and never a voice or dialogue track

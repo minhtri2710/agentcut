@@ -366,6 +366,7 @@ export const VISUAL_FIELDS: FieldTable = {
   rotation: [T("number"), "degrees clockwise"],
   opacity: ranged("opacity", "opacity"),
   blend: [T("string"), BLENDS.join("|")],
+  motion_blur: [T("boolean"), "blur what the edit moves (keyframes, enter/exit, motion, transitions) as a camera with a 180 degree shutter would; on or off for this clip whatever the video setting (null: follow settings.motion_blur); movement inside footage is left as recorded"],
   keyframes: [T("object"), "{prop: [[t, value, easing?], ...]} t relative to clip start; easing = a name or a custom curve, cubic Bezier [x1,y1,x2,y2]; props: " + ANIMATABLE.join(",")],
   enter: [T("string", "object"), "entrance animation: name or {type, duration, ease: name or Bezier [x1,y1,x2,y2]}: " + ENTER_EXIT.join(",")],
   exit: [T("string", "object"), "exit animation: name or {type, duration, ease: name or Bezier [x1,y1,x2,y2]} (the curve runs backwards in time)"],
@@ -515,7 +516,7 @@ export const TRACK_FIELDS: FieldTable = {
 export const SETTINGS_FIELDS: FieldTable = {
   width: [T("number"), "canvas width px"], height: [T("number"), "canvas height px"], fps: [T("number"), "frames per second"],
   background: [T("string"), "canvas colour"], duration: [T("number", "null"), "force total duration"],
-  loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],
+  loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], motion_blur: [T("boolean"), "blur what the edit moves, as a camera with a 180 degree shutter would (default off; a clip's motion_blur wins)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],
   effects: [T("array"), "whole-frame effects, times relative to the timeline: " + Object.keys(EFFECTS).join(",")],
 };
 
