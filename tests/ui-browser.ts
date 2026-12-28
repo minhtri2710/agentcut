@@ -4010,7 +4010,7 @@ ${passThrough(realBin("ffprobe"))}`);
     await untilPage("clip off seen", atRev(load().revision));
     for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
       await lang(l); await viewport(w, h);
-      await js(`${combo}.scrollIntoView({ block: "center", inline: "end" })`);
+      await js(`${combo}.scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
       check(`  the clip's row is on screen (${l}, ${w} px)`, await js(`(function(){ var b = ${combo}.getBoundingClientRect(); return b.width > 40 && b.left >= 0 && b.right <= innerWidth; })()`));
       await shot(`motion-blur-clip-${l}-${w}`);
       await js(`$("main").scrollLeft = 0`);
@@ -4028,7 +4028,7 @@ ${passThrough(realBin("ffprobe"))}`);
     await untilPage("the switch again", `!!${sw}`);
     for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
       await lang(l); await viewport(w, h);
-      await js(`$("videoblur").scrollIntoView({ block: "center", inline: "end" })`);
+      await js(`$("videoblur").scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
       check(`  the video's switch and its words are on screen (${l}, ${w} px)`, await js(`(function(){ var n = $("videoblur"), b = n.getBoundingClientRect(); return b.width > 100 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })()`));
       await shot(`motion-blur-video-${l}-${w}`);
       await js(`$("main").scrollLeft = 0`);
