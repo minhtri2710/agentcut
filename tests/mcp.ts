@@ -6,7 +6,7 @@ import { delimiter, join, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { check, failures, isAlive, makeTmp, MCP_TS, removeTmp, SRC_CLI, until } from "./harness.ts";
+import { check, failures, isAlive, makeTmp, MCP_TS, removeTmp, runCli, SRC_CLI, until } from "./harness.ts";
 
 const cmd = process.env.AGENTCUT_MCP ? [process.env.AGENTCUT_MCP] : [process.execPath, MCP_TS];
 const tmp = makeTmp("mcp");
@@ -153,6 +153,47 @@ const gone = await call("render_status", { job_id: "nope", wait_seconds: 0 });
 check("render_status of an unknown job: not_found with a hint to re-run prepare/render", !gone.json.ok && gone.json.error.code === "not_found" && /prepare|render/.test(gone.json.error.hint ?? ""), gone.json);
 const V = (await call("timeline_schema")).json.timeline.version;
 check("timeline_schema reports the version a new project carries", Number.isInteger(V) && JSON.parse(readFileSync(join(tmp, "p", "project.json"), "utf8")).version === V, V);
+{ // looking ops and clip types up: exact names, words, and every refusal; the CLI prints what MCP returns
+  const reply = async (tool: string, args: Record<string, unknown> = {}) => (await call(tool, args)).json;
+  const look = async (tool: string, args: Record<string, unknown> = {}) => { const { ok, ...rest } = await reply(tool, args); return rest as any; };
+  const all = await look("ops_reference"), names: string[] = (await call("capabilities")).json.ops;
+  check("ops_reference without a lookup returns every op and nothing else", Object.keys(all).join() === names.join(), Object.keys(all));
+  const two = await look("ops_reference", { names: ["trim_clip", "split_clip"] });
+  check("ops_reference names returns exactly those ops in full, in the order asked", Object.keys(two).join() === "trim_clip,split_clip" && JSON.stringify(two.trim_clip) === JSON.stringify(all.trim_clip) && JSON.stringify(two.split_clip) === JSON.stringify(all.split_clip), Object.keys(two));
+  const words = await look("ops_reference", { search: "cut silence" }), { also_matched: rest = [], ...full } = words;
+  check("ops_reference search puts the best match first, returns at most 5 in full and names every other match once", Object.keys(full)[0] === "remove_silence" && Object.keys(full).length === 5 && JSON.stringify(full.remove_silence) === JSON.stringify(all.remove_silence)
+    && rest.length > 0 && new Set([...Object.keys(full), ...rest]).size === 5 + rest.length && rest.every((n: string) => names.includes(n)), words);
+  const few = await look("ops_reference", { search: "noise_db" });
+  check("  search reads argument names, and says nothing of other matches when all are returned", Object.keys(few)[0] === "remove_silence" && Object.keys(few).length <= 5 && !("also_matched" in few), Object.keys(few));
+  const err = async (tool: string, args: Record<string, unknown>) => (await reply(tool, args)).error;
+  const typo = await err("ops_reference", { names: ["split_clp"] }), mixed = await err("ops_reference", { names: ["trim_clip", "remove_silense"] });
+  check("a misspelled op name is unknown_op with the nearest name in the hint", typo?.code === "unknown_op" && typo.hint.includes("did you mean 'split_clip'?"), typo);
+  check("  one unknown name among known ones refuses the whole lookup and names it", mixed?.code === "unknown_op" && mixed.message.includes("remove_silense") && !mixed.message.includes("trim_clip") && mixed.hint.includes("'remove_silence'"), mixed);
+  const empty = [await err("ops_reference", { names: [] }), await err("ops_reference", { names: [""] }), await err("ops_reference", { search: "  " }), await err("ops_reference", { search: "?!" }), await err("ops_reference", { names: ["split_clip"], search: "cut" })];
+  check("an empty lookup, or names with search, is bad_arg with a hint", empty.every((e) => e?.code === "bad_arg" && e.hint), empty);
+  const misnamed = [await reply("ops_reference", { name: ["split_clip"] }), await reply("timeline_schema", { types: "audio" })];
+  check("a misnamed lookup argument is refused, not ignored into the whole reference", misnamed.every((r) => typeof r === "string" && /unrecognized/i.test(r)), misnamed.map((r) => JSON.stringify(r).slice(0, 120)));
+  const none = await err("ops_reference", { search: "zzzz qqqq" });
+  check("words that match no op are not_found, not an empty success", none?.code === "not_found" && !!none.hint, none);
+
+  const schema = await look("timeline_schema"), audio = await look("timeline_schema", { type: "audio" }), video = await look("timeline_schema", { type: "video" });
+  check("timeline_schema type returns that type's fields with the common fields and units as the full schema gives them",
+    Object.keys(audio.clip_types).join() === "audio" && [audio, video].every((s) => JSON.stringify(s.common_clip_fields) === JSON.stringify(schema.common_clip_fields) && JSON.stringify(s.units) === JSON.stringify(schema.units))
+    && JSON.stringify(audio.clip_types.audio) === JSON.stringify(schema.clip_types.audio), audio);
+  check("  and the enums its fields use, no others", Object.keys(audio.enums).join() === "easings,stem" && ["fit", "effects", "color_grade", "transitions"].every((k) => JSON.stringify(video.enums[k]) === JSON.stringify(schema.enums[k])) && !("caption_styles" in video.enums) && !("presets" in video.enums),
+    { audio: Object.keys(audio.enums), video: Object.keys(video.enums) });
+  const badType = await err("timeline_schema", { type: "vidoe" }), noType = await err("timeline_schema", { type: "" });
+  check("  an unknown type is bad_type with the nearest, an empty one too with the list", badType?.code === "bad_type" && badType.hint.includes("'video'") && noType?.code === "bad_type" && noType.hint.includes("video"), { badType, noType });
+
+  const same: [string[], string, Record<string, unknown>][] = [
+    [["ops"], "ops_reference", {}], [["ops", "trim_clip", "split_clip"], "ops_reference", { names: ["trim_clip", "split_clip"] }], [["ops", "--search", "cut silence"], "ops_reference", { search: "cut silence" }],
+    [["ops", "split_clp"], "ops_reference", { names: ["split_clp"] }], [["ops", "--search", "  "], "ops_reference", { search: "  " }],
+    [["schema"], "timeline_schema", {}], [["schema", "audio"], "timeline_schema", { type: "audio" }], [["schema", "vidoe"], "timeline_schema", { type: "vidoe" }],
+  ];
+  const differ: unknown[] = [];
+  for (const [args, tool, input] of same) { const c = runCli(args, { author: undefined, env }).json, m = await reply(tool, input); if (JSON.stringify(c) !== JSON.stringify(m)) differ.push({ args, cli: c, mcp: m }); }
+  check("the CLI's ops and schema print what the MCP tools return, refusals included", differ.length === 0, differ);
+}
 for (const [label, v] of [["version+1", V + 1], ["no version", undefined]] as const) {
   const d = join(tmp, `ver-${label.replace(/\W/g, "")}`);
   await call("create_project", { path: d, preset: "youtube" });

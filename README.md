@@ -140,7 +140,8 @@ Trên CLI, các lệnh đó (và `prepare`) còn cần `--author NAME` hoặc bi
 | Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác) |
 | Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ và bỏ từ đệm một chạm, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ, gửi kèm clip đang chọn và đoạn vào/ra làm ngữ cảnh) |
 
-Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (50 op).
+Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (mọi op).
+Chỉ cần một phần: `agentcut ops split_clip trim_clip` (đúng tên op) · `agentcut ops --search "cut silence"` (tìm theo từ tiếng Anh; in đầy đủ các op khớp nhất, các op còn lại chỉ ghi tên) · `agentcut schema video` (một loại clip). Với MCP: `ops_reference` nhận `names` hoặc `search`, `timeline_schema` nhận `type`.
 
 ## AI vision (tuỳ chọn)
 
@@ -185,7 +186,7 @@ Cho tới khi `prepare` chạy xong, preview và render video lỗi ngay với m
 | Phân tích | `probe F` · `beats F [--full] [--markers]` · `scenes F` · `silence F` · `loudness F` · `transcribe F [--language vi]` |
 | Giọng / font | `tts "text" -o out.wav [--voice Linh]` · `voices [--lang vi]` · `fonts [query]` |
 | Người dùng | `ui [DIR] [--port 4810]` |
-| Tham chiếu | `guide` · `schema` · `ops` · `capabilities` · `mcp` |
+| Tham chiếu | `guide` · `schema [TYPE]` · `ops [NAME… \| --search "…"]` · `capabilities` · `mcp` |
 | Feedback | `feedback add\|summary\|list\|resolve` |
 
 Cờ chung: `-p/--project DIR` (hoặc `AGENTCUT_PROJECT`, hoặc thư mục gần nhất có `project.json`), `--pretty`. Chi tiết từng cờ: `agentcut help`.

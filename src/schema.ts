@@ -710,9 +710,18 @@ export function newId(tl: Timeline, prefix: string): string {
   return `${prefix}${n}`;
 }
 
-export function schemaDoc() {
+/** the clip field whose values each enum of the schema lists (color grades and looks: the types with `filters` are the graded ones; a text's
+ *  `color` is a plain colour). `presets`, the canvas presets, belongs to no clip. */
+const ENUM_FIELDS: Record<string, string[]> = { enter_exit: ["enter", "exit"], transitions: ["transition"], motions: ["motion"], easings: ["keyframes"], fit: ["fit"], blend: ["blend"], stem: ["stem"], position: ["position"], caption_styles: ["style"], shapes: ["shape"], masks: ["mask"], effects: ["effects"], filters: ["filters"], color_grade: ["filters"], looks: ["filters"] };
+
+/** The timeline format: all of it, or what one clip type needs (its own fields, the common ones, the units and the enums its fields use). */
+export function schemaDoc(type?: string) {
   const f = (d: FieldTable) => Object.fromEntries(Object.entries(d).map(([k, v]) => [k, v[1]]));
-  return {
+  if (type !== undefined && !CLIP_TYPES.includes(type)) {
+    const s = suggest(type, CLIP_TYPES);
+    throw new EditError(`unknown clip type '${type}'`, "bad_type", `${s ? `did you mean '${s}'? ` : ""}clip types: ${CLIP_TYPES.join(", ")}`);
+  }
+  const all = {
     timeline: {
       version: SCHEMA_VERSION, revision: "integer, +1 on every save (optimistic concurrency: a write based on a stale revision fails with code conflict)",
       settings: f(SETTINGS_FIELDS),
@@ -725,6 +734,12 @@ export function schemaDoc() {
     common_clip_fields: f(COMMON_FIELDS),
     units: { time: "seconds (2.5, '2.5s', '1500ms', '00:02.5')", length: "px or '10%' of canvas", color: "#RRGGBB / #RRGGBBAA / rgba() / basic names" },
     enums: { enter_exit: ENTER_EXIT, transitions: TRANSITIONS, motions: MOTIONS, easings: EASINGS, fit: FITS, blend: BLENDS, stem: STEMS, position: POSITIONS, caption_styles: CAPTION_STYLES, shapes: SHAPES, masks: MASKS, effects: EFFECTS, filters: FILTERS, color_grade: f(GRADE_FIELDS), looks: Object.keys(LOOKS), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])) },
+  };
+  if (type === undefined) return all;
+  const has = fieldsFor(type);
+  return {
+    clip_types: { [type]: all.clip_types[type] }, common_clip_fields: all.common_clip_fields, units: all.units,
+    enums: Object.fromEntries(Object.entries(all.enums).filter(([k]) => ENUM_FIELDS[k]?.some((field) => field in has))),
   };
 }
 

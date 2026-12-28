@@ -232,8 +232,14 @@ export function buildServer() {
   });
   s.registerTool("capabilities", { description: "Every clip type, transition, animation, motion, effect, filter/look, mask, text & caption preset, template, canvas preset and op name. `engines` says which transcription, TTS and vision engines are usable now." },
     wrap(() => api.capabilities()));
-  s.registerTool("ops_reference", { description: "Every edit op accepted by apply_ops, with arguments." }, wrap(() => api.opsDoc()));
-  s.registerTool("timeline_schema", { description: "The timeline JSON format (fields per clip type, units, enums)." }, wrap(() => api.schema()));
+  s.registerTool("ops_reference", {
+    description: "Edit ops accepted by apply_ops, with arguments. All of them is about 28 KB: pass names or search for the ones you need.",
+    inputSchema: z.strictObject({ names: z.array(z.string()).optional().describe("exact op names: only these"), search: z.string().optional().describe("words: the best matching ops in full, other matches by name") }),
+  }, wrap((a) => api.opsDoc(a)));
+  s.registerTool("timeline_schema", {
+    description: "The timeline JSON format (fields per clip type, units, enums).",
+    inputSchema: z.strictObject({ type: z.string().optional().describe("a clip type: only what it needs") }),
+  }, wrap((a) => api.schema(a.type)));
 
   s.registerTool("create_project", {
     description: `Create a project folder and make it current; it starts at revision 0, which the result returns (your first apply_ops passes it). preset: ${presetsDoc()}.`,
@@ -246,7 +252,7 @@ export function buildServer() {
   const WHY = z.string().optional().describe("Why this batch is made (one line, up to 500 characters): kept beside the edit in the undo history and shown with it to the person and to other agents. apply_direction and apply_template record their own when you give none; say why for any other edit that is not obvious from its ops.");
   const ONLY = z.array(z.string()).optional().describe("The ids of the existing clips this batch may change; [] = only add. Give it whenever the request is about particular clips. A batch that edits, removes, moves or reorders any other clip, or changes settings, an existing track or a marker, is refused (out_of_scope) and nothing is saved; clips that only shift or follow the edit are fine, as are new clips. Omit it only when the request is about the whole video, settings, tracks or markers.");
   s.registerTool("apply_ops", {
-    description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
+    description: `Apply a batch of edit ops atomically. Each op is {op, ...args}. Ops: ${api.capabilities().ops.join(", ")} (args: ops_reference names). A batch that would add validation errors is rejected with issues+hints. Needs revision (the one you last read: project_info, or the previous result's revision; one write at a time, a parallel second write conflicts). Returns the new revision, new clip ids and the project root it changed (project). The batch is recorded in the undo history under the name your client declared when it connected.`,
     inputSchema: { ops: z.array(z.record(z.string(), z.any())), project: P, dry_run: z.boolean().default(false), allow_invalid: z.boolean().default(false),
       revision: REV, why: WHY, only: ONLY },
   }, wrap((a, signal) => review && !a.dry_run
