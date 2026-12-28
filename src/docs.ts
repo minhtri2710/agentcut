@@ -115,6 +115,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 ## Vocabulary
 - transitions: crossfade, dip_black, dip_white, flash, glitch, zoom, zoom_blur, spin, circle, blur, slide_*, push_*, wipe_*
 - enter/exit: fade, pop, bounce, flip, slide_*, zoom_in, zoom_out, wipe_*, blur, drop, spin, typewriter (text), words (text)
+- shutter (motion blur): settings.motion_blur or a clip's motion_blur (true|false; the clip wins): a 180 degree shutter over keyframes, enter/exit, motion and transitions
 - motion: ken_burns, ken_burns_out, zoom_slow, pan_left/right/up/down, pulse, float, sway, shake
 - effects (clip or whole video, optional start/duration window; flash: at + duration): glitch, rgb_split, flash, grain, zoom_blur, vignette, vhs, letterbox, strobe (its default 8 Hz is over the flash limit, see qa), blur, bw, invert, hue, brightness, contrast, saturate
 - color (video/image): look (${Object.keys(LOOKS).join("|")}), exposure, contrast, saturation, vibrance, temperature/tint (-1..1), lift/gamma/gain [r,g,b] -1..1, curves {master|r|g|b: [[x,y],..]}, hsl {reds|yellows|greens|cyans|blues|magentas|all: {hue, saturation, lightness}}
@@ -222,6 +223,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 - Hook in the first 1-2 s. Cut on beats. Shots 1-3 s for social. One idea per text card, >= 64 px.
 - 9:16: keep text out of top 10% and bottom 20% (verify with \`guides=true\`). Use \`fit: "blur"\` for landscape footage.
 - Sound effects (add_sound_effect): whoosh on a scene change, riser into a reveal, pop as a title appears, one hit for the big moment. A few per video, not one per cut. The person's own SFX/music folder instead: find_sounds, then place_sound (guide audio).
+- Motion blur (\`set_settings motion_blur=true\`, or \`motion_blur\` on a clip, which wins): for fast slides, whips, spins, zooms and energetic edits; not for slow moves, small text that must stay crisp while moving, or screen recordings. It blurs what the edit moves, not movement inside footage, and renders take longer.
 - Never invent logos/screens/metrics: use only given files; ask if an asset is missing.
 - "Done" requires evidence: a contact sheet or preview frame you looked at + the render result JSON.
 - Project folder must sit on a filesystem supporting hard links (APFS, NTFS, ext4; not exFAT/FAT -> \`unsupported_fs\`). Media may live anywhere. Unwritable folder -> \`not_writable\`.

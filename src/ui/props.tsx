@@ -217,6 +217,9 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
       <Group title="grpIn"><Choice c={c} k="enter" label={t("pIn")} list={FORM.enums.enter} ro={ro} read={named} /></Group>
       <Group title="grpOut"><Choice c={c} k="exit" label={t("pOut")} list={FORM.enums.exit} ro={ro} read={named} /></Group>
       <Group title="grpLoop"><Choice c={c} k="motion" label={t("pMotion")} list={FORM.enums.motion} ro={ro} read={named} /></Group>
+      <Group title="grpBlur">
+        <div className="prop"><label>{t("pThisClip")}</label><div className="pval one"><BlurPick c={c} ro={ro} label={t("grpBlur")} id="pblur" /></div><span /></div>
+      </Group>
       {hasPrevious(c) && <Group title="grpTransition"><TransitionPick c={c} ro={ro} /></Group>}
     </>
   );
@@ -238,6 +241,14 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
       <Group title="grpMatch"><MatchColor c={c} ro={ro} /></Group>
     </>
   );
+}
+
+/** a clip's motion_blur: on or off whatever the video's setting, or (cleared) following it */
+export function BlurPick({ c, ro, label, id }: { c: Clip; ro: boolean; label: string; id: string }) {
+  const video = t(S().timeline.settings.motion_blur ? "blurOn" : "blurOff");
+  return <Selector id={id} label={label} isLabelHidden size="sm" hasClear isDisabled={ro} width="100%" placeholder={t("blurFollows", video)}
+    value={typeof c.motion_blur === "boolean" ? String(c.motion_blur) : null} options={[{ value: "true", label: t("blurOn") }, { value: "false", label: t("blurOff") }]}
+    onChange={(x) => set(c, { motion_blur: x === null ? null : x === "true" })} />;
 }
 
 /** match_color from the whole pictures (the inspector has no regions): picking the clip to look like applies it, and the answer says how far to trust it */
