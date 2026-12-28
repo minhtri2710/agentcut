@@ -1,4 +1,5 @@
 // Leaf module for EditError, number and time parsing, and animation specs (shared by model.ts and anim.ts without a cycle; the page reads it through audiofx.ts and color.ts).
+import type { Easing } from "./ease.ts";
 import { timeValue } from "./time-parse.ts";
 
 export type Dict = Record<string, any>;
@@ -22,7 +23,7 @@ export function parseTime(v: unknown, field = "time"): number {
   throw new EditError(`${field}: cannot parse time ${JSON.stringify(v)}`, "bad_time", "use seconds (2.5), '2.5s', '1500ms' or 'mm:ss.ms'");
 }
 
-export interface Anim { type: string; duration: number; ease?: string; [k: string]: any }
+export interface Anim { type: string; duration: number; ease?: Easing; [k: string]: any }
 export function normAnim(v: unknown, dflt: number): Anim | null {
   if (v === undefined || v === null || v === false || v === "none" || v === "") return null;
   if (typeof v === "string") return { type: v, duration: dflt };

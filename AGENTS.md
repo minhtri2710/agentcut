@@ -69,6 +69,13 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"trim_clip","id":"vid1","trim_start":0.5}  {"op":"split_clip","id":"vid1","at":4.2}  {"op":"move_clip","id":"vid3","index":0}
 {"op":"add_transition","to":"vid2","type":"dip_black","duration":0.6}  {"op":"set_settings","preset":"reels"}
 
+## Custom curves (an easing may be a cubic Bezier [x1,y1,x2,y2]; y -1..2 overshoots)
+| curve | use |
+|---|---|
+| [0.16,1,0.3,1] | arrive: fast start, long soft landing (titles, cards) |
+| [0.34,1.56,0.64,1] | small overshoot (pop-in, position; not on a value already at its limit) |
+| [0.65,0,0.35,1] | firm in-out (a move between two places) |
+
 ## Rules of thumb
 - Hook in the first 1-2 s. Cut on beats. Shots 1-3 s for social. One idea per text card, >= 64 px.
 - 9:16: keep text out of top 10% and bottom 20% (verify with `guides=true`). Use `fit: "blur"` for landscape footage.

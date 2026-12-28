@@ -175,6 +175,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
         const name = spec?.type ?? "crossfade";
         tr = { cut: cutStart[i], left: Math.floor(ov[i] / 2), right: ov[i] - Math.floor(ov[i] / 2), name, id: c.id };
         if (name !== "crossfade") approximated.push({ id: c.id, type: "transition", reason: `'${name}' exported as a cross dissolve` });
+        if (spec?.ease) approximated.push({ id: c.id, type: "transition", reason: "its easing is not exported: the cross dissolve runs on the editor's own curve" });
       }
       spine.entries.push(p);
       spine.trans.push(tr);
