@@ -961,6 +961,69 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
       check("a proposal's file used by reference that changes before approval (same probe, other picture) is a conflict: nothing saved, no undo step",
         ap.status === 409 && got.ok === false && got.error.code === "conflict" && disk().revision === rr && undoCount() === ur, { ap: ap.j, got });
     }
+    { // media a batch makes (a sound effect, a copied import, speech): held outside media/ while the edit waits, so every version can be watched, and gone with the answer
+      const { sweepStale } = await import("../src/cache.ts"), { Project } = await import("../src/project.ts");
+      const scratch = join(RP, ".agentcut", "tmp");
+      const held = () => (existsSync(scratch) ? readdirSync(scratch).filter((d) => d.startsWith("proposal-")) : []);
+      const media = () => readdirSync(join(RP, "media")).sort();
+      const choose = (alts: unknown, revision: number) => agent.callTool({ name: "propose_alternatives", arguments: { alternatives: alts, revision } }).then((r: any) => JSON.parse(r.content[0].text));
+      const getJob = async (id: string) => (await (await fetch(ed.url + "api/jobs/" + id)).json()) as any;
+      const take = async (id: string, alt: number) => {
+        const a = await post("/api/chat/audition", { id, alt });
+        let j = await getJob(a.j.id);
+        for (let n = 0; n < 600 && j.status === "running"; n++) { await new Promise((r) => setTimeout(r, 100)); j = await getJob(a.j.id); }
+        return j;
+      };
+      const peak = (file: string) => Number(/max_volume: (-?[\d.]+) dB/.exec(spawnSync("ffmpeg", ["-hide_banner", "-i", file, "-map", "0:a", "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr)?.[1] ?? -Infinity);
+      const still = async (id: string, alt: number) => { const r = await fetch(ed.url + `api/chat/preview?id=${id}&alt=${alt}&t=0.5`); return { status: r.status, bytes: Buffer.from(await r.arrayBuffer()) }; };
+      const tone = join(tmp, "held-tone.wav"), vid = join(tmp, "held-vid.mp4");
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.9*sin(2*PI*500*t):d=1:s=48000", tone]);
+      spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=magenta:size=320x320:rate=30:duration=1", "-pix_fmt", "yuv420p", vid]);
+      const alts = [
+        { label: "effect", ops: [{ op: "add_sound_effect", kind: "hit", at: 0 }] },
+        { label: "copies", ops: [{ op: "import_media", path: tone, id: "held_tone", copy: true }, { op: "add_clip", track: "music", asset: "held_tone", at: 0 },
+          { op: "import_media", path: vid, id: "held_vid", copy: true }, { op: "add_clip", track: "overlay", asset: "held_vid", at: 0 }] },
+        { label: "voice", ops: [{ op: "add_voiceover", text: "Hello there.", voice: "openai:alloy" }] },
+      ];
+      const media0 = media(), rh = await rev(), uh = undoCount();
+      let wait = choose(alts, rh), v = await shown();
+      const media1 = media(), holding = held();
+      const pics = [await still(v.id, -1), await still(v.id, 1)];
+      const now = await take(v.id, -1), fx = await take(v.id, 0), copies = await take(v.id, 1), voice = await take(v.id, 2);
+      check("a waiting batch that makes media (a sound effect, copied imports, speech) can be watched: each version draws with its new sound and pictures, while media/ is as it was",
+        media1.join() === media0.join() && holding.length > 0 && [now, fx, copies, voice].every((j) => j.status === "done") && peak(fx.result.output) > peak(now.result.output) + 10 && peak(copies.result.output) > peak(now.result.output) + 10
+        && pics.every((p) => p.status === 200) && !pics[0].bytes.equals(pics[1].bytes),
+        { media0, media1, holding, jobs: [now, fx, copies, voice].map((j) => j.error ?? [j.status, peak(j.result.output)]), pics: pics.map((p) => p.status === 200 ? p.status : p.bytes.toString()) });
+      const crashed = join(scratch, "proposal-2147483646-abcdef"); // what an editor that was killed leaves: a pid no process has
+      mkdirSync(crashed); writeFileSync(join(crashed, "sfx.wav"), "x");
+      sweepStale(new Project(RP));
+      check("  what is held for a waiting edit is scratch of its process: a sweep removes a dead one's and leaves this editor's", !existsSync(crashed) && held().join() === holding.join() && (await still(v.id, 1)).status === 200, { holding, held: held() });
+      await post("/api/chat/reject", { id: v.id }); await wait;
+      check("  rejected: nothing held, media/ as it was", await until(async () => held().length === 0, 5000) && media().join() === media0.join() && disk().revision === rh, { held: held(), media: media() });
+
+      wait = choose(alts, rh); v = await shown();
+      const had = held().length;
+      const mine = await post("/api/ops", { ops: [{ op: "update_clip", id: "c1", set: { opacity: 0.4 } }], revision: rh });
+      const expired = await wait;
+      check("  expired by the person's own edit: nothing held, media/ as it was", had > 0 && mine.j.ok && expired.ok === false && await until(async () => held().length === 0, 5000) && media().join() === media0.join(), { had, held: held(), media: media() });
+
+      const re = await rev();
+      const bad = await choose([alts[0], { label: "bad", ops: [{ op: "add_sound_effect", kind: "pop", at: 0 }, { op: "update_clip", id: "nope", set: { opacity: 1 } }] }], re);
+      check("  a proposal refused because a later alternative fails leaves nothing held and nothing in media/", /alternative 2/.test(bad.error?.message) && held().length === 0 && media().join() === media0.join(), { bad, held: held() });
+
+      wait = choose(alts, re); v = await shown();
+      const ap = await post("/api/chat/approve", { id: v.id, alt: 1 }), got = await wait;
+      const added = media().filter((f) => !media0.includes(f));
+      check("  approved: one undo step, one copy of each file in media/, nothing held and nothing of the other versions",
+        ap.j.ok && got.ok === true && undoCount() === uh + 2 && added.join() === "held-tone.wav,held-vid.mp4" && await until(async () => held().length === 0, 5000), { ap: ap.j, added, held: held(), undo: undoCount() - uh });
+      await post("/api/undo", { revision: re + 1 });
+      const rf = await rev(), media2 = media();
+      wait = ask([{ op: "add_sound_effect", kind: "whoosh", at: 1 }], rf); v = await shown();
+      const one = await take(v.id, 0), heard = peak(one.result.output), ok1 = await post("/api/chat/approve", { id: v.id }), got1 = await wait;
+      check("  a single waiting sound effect is heard before approval and saved once", one.status === "done" && heard > -12 && ok1.j.ok && got1.ok === true
+        && media().filter((f) => !media2.includes(f)).join() === "sfx-whoosh-600ms-v1.wav" && await until(async () => held().length === 0, 5000), { one: one.error ?? [one.status, heard], ok1: ok1.j, got1, media: media() });
+      await post("/api/undo", { revision: rf + 1 });
+    }
     const r3 = await rev();
 
     // the agent gives up (its call is cancelled): the proposal expires
@@ -988,6 +1051,19 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     check("a send that names a review mode other than the current one is a conflict (one with none is bad_request): no run starts, nothing written",
       staleMode.status === 409 && staleMode.j.error.code === "conflict" && noMode.status === 400 && !existsSync(argsAt) && (await chat()).busy === false && offAgain.j.seq === seqOn + 1, { staleMode: staleMode.j, noMode: noMode.j, seqOn, off: offAgain.j });
     check("review mode turns off again; a mode that is not true/false is bad_request", offAgain.j.review === false && (await chat()).review === false && bad.status === 400, bad.j);
+    for (const [how, close] of [["the chat run is stopped", stop], ["the editor closes", async () => { ed.server.closeAllConnections(); ed.server.close(); }]] as const) {
+      await post("/api/chat/review", { on: true });
+      const again = await launch(true), late = new Client({ name: "chat-agent", version: "1" });
+      await late.connect(new StdioClientTransport({ command: again.server.command, args: again.server.args, env: { ...process.env as Record<string, string>, ...again.server.env } }));
+      const scratch = join(RP, ".agentcut", "tmp"), held = () => readdirSync(scratch).filter((d) => d.startsWith("proposal-")), media0 = readdirSync(join(RP, "media")).join(), rz = disk().revision;
+      const wait = late.callTool({ name: "apply_ops", arguments: { ops: [{ op: "add_sound_effect", kind: "riser", at: 3 }], revision: rz } }).then((r: any) => JSON.parse(r.content[0].text), (e) => ({ ok: false, error: String(e) }));
+      await until(async () => (await chat()).proposal, 20_000);
+      const had = held().length;
+      await close();
+      const res = await wait;
+      check(`a waiting edit's held media goes when ${how}`, had > 0 && res.ok === false && await until(async () => held().length === 0, 5000) && readdirSync(join(RP, "media")).join() === media0 && disk().revision === rz, { had, res, held: held() });
+      await late.close();
+    }
   } finally { process.env.PATH = PATH; delete process.env.AGENTCUT_TTS_URL; for (const f of after) f(); ed.server.close(); }
   const noLock = spawnSync(cmd[0], cmd.slice(1), { env: { ...env, AGENTCUT_PROJECT: RP, AGENTCUT_REVIEW_URL: "http://127.0.0.1:9/api/chat/proposal" }, input: "", encoding: "utf8", timeout: 30_000 });
   check("a review address without the project lock refuses to start (exit 2): review is only for the editor's locked session", noLock.status === 2 && /AGENTCUT_LOCK_PROJECT/.test(noLock.stderr), { status: noLock.status, err: noLock.stderr.slice(-300) });

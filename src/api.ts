@@ -190,15 +190,19 @@ export async function apply(project: string | undefined, ops: M.Dict[] | M.Dict,
 }
 
 /** A batch to show a person before it applies (the UI chat's review): a dry run on `revision` that also lists what it would change (changes.ts) and
- *  the expect that binds apply to it: the same ops on the same revision must give the same timeline again, or the apply is a conflict and saves nothing. */
+ *  the expect that binds apply to it: the same ops on the same revision must give the same timeline again, or the apply is a conflict and saves nothing.
+ *  states: what to preview; held: the folder with the media the batch made, which states.next plays and the caller removes (Project.holdStaged). */
 export async function propose(project: string | undefined, ops: M.Dict[], o: { revision: number | undefined; author: string; why?: string; allowInvalid?: boolean; signal?: AbortSignal; scope?: Scope; only?: string[] }) {
   parseOnly(o.only);
   checkAuthor(o.author); checkWhy(o.why); requireRevision(o.revision);
   if (!Array.isArray(ops)) throw new M.EditError("ops must be an array of op objects", "bad_request", "each op is {op: name, ...args}");
   const r = await rounds(project, ops, { dryRun: true, revision: o.revision, author: o.author, allowInvalid: o.allowInvalid, signal: o.signal, scope: o.scope, only: o.only, allowLargeDelete: true }, true);
   const side = (tl: M.Timeline) => ({ revision: tl.revision, duration: +M.totalDuration(M.resolve(M.clone(tl))).toFixed(3) });
-  return { ...r.result, before: side(r.before), after: side(r.next), ...diffTimelines(r.before, r.next), expect: { digest: digest(r.next), stamp: r.stamp, copies: r.copies, speech: r.result.speech_estimated === true } satisfies Expect,
-    states: { before: r.before, next: r.next } };
+  // the preview draws the media the batch made from where it is held; what is compared and applied keeps the media/ paths
+  const next = M.clone(r.next);
+  for (const a of Object.values(next.assets)) a.path = r.held?.files.get(a.path!) ?? a.path;
+  return { ...r.result, held: r.held?.dir, before: side(r.before), after: side(r.next), ...diffTimelines(r.before, r.next), expect: { digest: digest(r.next), stamp: r.stamp, copies: r.copies, speech: r.result.speech_estimated === true } satisfies Expect,
+    states: { before: r.before, next } };
 }
 
 /** A picture of a timeline state that is not saved (a proposal a person compares): the exact renderer at t, JPEG at `scale`. A t at or past its end has no
@@ -266,7 +270,7 @@ async function bindMedia(p: Project, before: M.Timeline, next: M.Timeline, into:
   if (late) throw changed(late.path);
 }
 
-/** bind: a proposal, whose copies into media/ and media it uses are hashed for the expect (bindMedia) */
+/** bind: a proposal, whose copies into media/ and media it uses are hashed for the expect (bindMedia), and whose staged files are held for its preview */
 async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts, bind = false) {
   if (TEXTY.test(JSON.stringify(list))) await loadCanvas(); // glyph coverage checks for fonts/presets
   o.signal?.throwIfAborted();
@@ -276,7 +280,7 @@ async function rounds(project: string | undefined, list: M.Dict[], o: ApplyOpts,
   p.author = o.author;
   p.signal = o.signal;
   if (o.expect || bind) p.copies = new Map();
-  try { return await applyRounds(p, list, o); } finally { await AN.release(p); }
+  try { return await applyRounds(p, list, o, bind); } finally { await AN.release(p); }
 }
 
 /** The reason a batch records when its caller gave none: only ops whose result already says why they did what they did (a direction with what its beats did, a template), never a guess for a plain edit. */
@@ -293,7 +297,7 @@ export const historyDropped = (n: number) => (n ? { history_dropped: n, history_
 
 const TAKES_CLIPS = new Set(["remove_clip", "remove_track", "remove_asset", "replace_timeline"]);
 
-async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
+async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts, hold: boolean) {
   const only = parseOnly(o.only);
   let scopeChecked = (!o.scope && !only) || !!o.dryRun;
   let deleteChecked = !!(o.allowLargeDelete || only || o.dryRun);
@@ -329,7 +333,7 @@ async function applyRounds(p: Project, list: M.Dict[], o: ApplyOpts) {
       }
       const prep = results.some((r) => r.pending) ? { prepare_needed: true, next: "prepare (vision requests recorded; preview/render need them)" } : {};
       const speech = p.speechEstimated ? { speech_estimated: true, speech_note: "a dry run speaks nothing: each voiceover is silence of an estimated length; the real speech is made (and any provider used) only when the batch is saved" } : {};
-      return { before: tl, next, stamp: p.stamp, copies, result: { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...speech, ...historyDropped(dropped) } };
+      return { before: tl, next, stamp: p.stamp, copies, held: hold ? p.holdStaged() : undefined, result: { ok: true, project: p.root, dry_run: !!o.dryRun, revision: next.revision, results, duration: M.totalDuration(next), ...brief(issues), ...prep, ...speech, ...historyDropped(dropped) } };
     } catch (e) {
       if (!(e instanceof AN.NeedsAnalysis)) throw e;
       // a batch limited by scope or only that speaks is first checked with estimated speech: a batch out of bounds makes no request to a speech provider (no charge)
