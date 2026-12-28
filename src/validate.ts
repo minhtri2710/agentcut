@@ -13,7 +13,7 @@ import {
   EASINGS, EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
-  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES,
+  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES, VOLUME_MAX,
 } from "./schema.ts";
 
 /** per clip-reference field: [message for a missing target, its hint, message for the clip itself, its hint] */
@@ -199,14 +199,15 @@ function rangeOf(e: string): [number, number] {
   return r;
 }
 
-function overshootIssues(kfs: any[], path: string, issues: Issue[]) {
+/** an easing that passes its keys may not take `what` outside [lo, hi] */
+function overshootIssues(kfs: any[], path: string, issues: Issue[], what: string, lo: number, hi: number) {
   const pts = parseKfs([...kfs]);
-  const mid = (SPEED_MIN + SPEED_MAX) / 2;
+  const mid = (lo + hi) / 2;
   for (let i = 1; i < pts.length; i++) {
     const [t0, v0] = pts[i - 1], [t1, v1, e] = pts[i];
     if (!OVERSHOOT.includes(e as string) || t1 - t0 <= 1e-9) continue;
     const worst = rangeOf(e!).map((m) => v0 + (v1 - v0) * m).reduce((a, b) => (Math.abs(b - mid) > Math.abs(a - mid) ? b : a));
-    if (!(worst >= SPEED_MIN && worst <= SPEED_MAX)) issues.push({ level: "error", path, message: `easing '${e}' between t=${t0} and t=${t1} takes the speed to ${+worst.toFixed(3)}, outside ${SPEED_MIN}..${SPEED_MAX}`, hint: "use ease_out or ease_in_out, or keep the keyframe values away from the limits" });
+    if (!(worst >= lo - 1e-9 && worst <= hi + 1e-9)) issues.push({ level: "error", path, message: `easing '${e}' between t=${t0} and t=${t1} takes the ${what} to ${+worst.toFixed(3)}, outside ${lo}..${hi}`, hint: "use ease_out or ease_in_out, or keep the keyframe values away from the limits" });
   }
 }
 
@@ -353,13 +354,14 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
             issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `${prop} keyframe ${JSON.stringify(kk[1])} must be ${keyframeRange(prop)[1]}` });
         }
         const parsed = issues.length === n0;
+        if (prop === "volume" && parsed) overshootIssues(kfs as any[], `${p}.keyframes.volume`, issues, "volume", 0, VOLUME_MAX);
         if (prop === "speed") {
           if (isRetimed(c)) issues.push({ level: "error", path: `${p}.speed`, message: `'${c.id}' has speed ${c.speed} and a speed ramp; the ramp sets the speed and \`speed\` would be ignored`, hint: "a ramp sets the speed; remove `speed` or the ramp" });
           const la = linkedAudio(tl, c).map(([, x]) => x.id);
           if (la.length) issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `video '${c.id}' has a speed ramp and detached audio '${la.join("', '")}', which plays at constant speed and drifts from the picture`,
             hint: la.length > 1 ? `no op joins the ${la.length} audio pieces: ${la.map((id) => `remove_clip id=${id}`).join(", ")} to drop that audio and its processing, then update_clip id=${c.id} muted=false so the video's own sound (which follows the ramp) plays`
               : `attach_audio id=${c.id} puts the sound back on the video with its processing, and the video's own sound follows the ramp; if attach_audio refuses because the audio no longer lines up, make the field it names match the video's, or remove_clip id=${la[0]} to drop that audio and its processing` });
-          if (parsed) overshootIssues(kfs as any[], `${p}.keyframes.speed`, issues);
+          if (parsed) overshootIssues(kfs as any[], `${p}.keyframes.speed`, issues, "speed", SPEED_MIN, SPEED_MAX);
           const ra = own(assets, c.asset) && assets[c.asset];
           if (parsed && ra && c.type === "video" && typeof ra.duration === "number" && ra.duration > 0 && !c.loop && !c.freeze) pastEnd(issues, p, c.asset, sourceLen(ra, c.type), parseTime(c.in ?? 0) + speedIntegral(kfs as any[], dur), "the last frame is held", canLoop(assets, c));
         }
