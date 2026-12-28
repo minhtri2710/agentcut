@@ -789,6 +789,17 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
     check("  proposed and approved: the provider gets exactly one request, at approval, and the voiceover is saved",
       hitsBefore === 0 && ttsHits === 1 && sayOk.j.ok === true && said.ok === true && said.revision === r2 + 1 && disk().revision === r2 + 1 && vos().length === 1, { hitsBefore, ttsHits, sayOk: sayOk.j, said, vos: vos() });
 
+    // large deletions: the person's own edit is theirs, and a reviewed batch is approved by the person
+    const many = [0, 1, 2, 3].map((i) => ({ op: "add_clip", track: "main", type: "color", color: `#00000${i}`, duration: 1, id: `m${i}` })), cut = many.map((a) => ({ op: "remove_clip", id: a.id }));
+    const added = await post("/api/ops", { ops: many, revision: await rev() });
+    const byHand = await post("/api/ops", { ops: cut, revision: added.j.revision });
+    check("the person's own large deletion in the editor is not stopped", byHand.j.ok === true, byHand.j);
+    const re = await post("/api/ops", { ops: many, revision: byHand.j.revision });
+    wait = ask(cut, re.j.revision);
+    v = await shown();
+    const okd = await post("/api/chat/approve", { id: v.id }), done2 = await wait;
+    check("  a large deletion in review mode is shown, clip by clip, and applies on approval", v.alternatives[0].changes.filter((c: any) => c.kind === "removed").length === 4 && okd.j.ok === true && done2.ok === true, { v: v.alternatives[0].changes, okd: okd.j, done2 });
+
     // alternatives: 2-4 labelled batches on one revision; the person compares their pictures and changes, chooses one (one undo step), the others are dropped
     {
       const choose = (alts: unknown, revision: number) => agent.callTool({ name: "propose_alternatives", arguments: { alternatives: alts, revision } }).then((r: any) => JSON.parse(r.content[0].text));
@@ -1151,6 +1162,33 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   const got = (r: any) => r && { segments: r.segments?.length, removed: r.removed?.map((w: any) => ({ text: w.text, start: +w.start.toFixed(2), end: +w.end.toFixed(2) })), left_in: r.left_in, removed_seconds: +r.removed_seconds?.toFixed(2) };
   check("remove_fillers is listed by capabilities and the ops reference", caps.ops.includes("remove_fillers") && JSON.stringify(listed).includes("remove_fillers"), listed.ok);
   check("remove_fillers cuts the same through the CLI and MCP", JSON.stringify(got(viaCli.results?.[0])) === JSON.stringify(want) && JSON.stringify(got(viaMcp.results?.[0])) === JSON.stringify(want), { viaCli, viaMcp });
+}
+
+// ---------------------------------------------------------------- large deletion guard: the agent entry points
+console.log("large deletion");
+{
+  const P = join(tmp, "large-proj"), made = await call("create_project", { path: P, preset: "square" });
+  const ids = ["k0", "k1", "k2", "k3", "k4"], add = ids.map((id, i) => ({ op: "add_clip", track: "main", type: "color", color: `#${i}${i}${i}${i}${i}${i}`, duration: 1, id }));
+  const built = (await call("apply_ops", { project: P, revision: made.json.revision, ops: add })).json, drop = ids.slice(1).map((id) => ({ op: "remove_clip", id }));
+  const disk = () => readFileSync(join(P, "project.json"), "utf8"), saved = disk();
+  const no = (await call("apply_ops", { project: P, revision: built.revision, ops: drop })).json;
+  const dry = (await call("apply_ops", { project: P, dry_run: true, ops: drop })).json;
+  check("apply_ops refuses a large deletion (large_delete, a dry run too) and saves nothing", no.error?.code === "large_delete" && dry.error?.code === "large_delete" && no.error.deleted?.clips === 4 && /allow_large_delete/.test(no.error.hint) && disk() === saved, { no, dry });
+  const yes = (await call("apply_ops", { project: P, revision: built.revision, ops: drop, allow_large_delete: true })).json;
+  check("  allow_large_delete applies it at the revision the refusal did not use", yes.ok === true && yes.revision === built.revision + 1, yes);
+  const back = (await call("undo", { project: P, revision: yes.revision })).json;
+  const named = (await call("apply_ops", { project: P, revision: back.revision, ops: drop, only: ids.slice(1) })).json;
+  check("  undo is not stopped, and only naming the deleted clips applies it", back.ok === true && named.ok === true, { back, named });
+  const again = (await call("undo", { project: P, revision: named.revision })).json;
+
+  const run = (args: string[]) => runCli([...args, "-p", P], { author: "cli" });
+  const rev = String(again.revision), before = disk(), ops = JSON.stringify(drop);
+  const refused = [run(["apply", "--ops", ops, "--revision", rev]), run(["apply", "--ops", ops, "--dry-run"]), run(["op", "remove_track", "id=main", "--revision", rev])];
+  check("the CLI's apply and op refuse it too and save nothing", refused.every((r) => r.status !== 0 && r.json?.error?.code === "large_delete") && disk() === before, refused.map((r) => r.json ?? r.stderr));
+  const applied = run(["apply", "--ops", ops, "--revision", rev, "--allow-large-delete"]);
+  run(["undo", "--revision", String(applied.json?.revision)]);
+  const op = run(["op", "remove_track", "id=main", "--revision", String(Number(applied.json?.revision) + 1), "--allow-large-delete"]);
+  check("  --allow-large-delete applies it", applied.json?.ok === true && op.json?.ok === true, [applied.json ?? applied.stderr, op.json ?? op.stderr]);
 }
 
 await client.close();

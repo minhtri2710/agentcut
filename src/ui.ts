@@ -285,7 +285,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       const body = await readJson(req);
       const rev = body.revision; // as sent: no revision is missing_revision, and anything but a whole number >= 0 is bad_revision that echoes it
       // the page is one person at one browser: its author is the server's own constant, whatever the request body says
-      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal }));
+      if (path === "/api/ops") return json(res, 200, await api.apply(root, body.ops, { revision: rev, label: body.label, author: UI_AUTHOR, why: body.why, signal: gone.signal, allowLargeDelete: true }));
       if (path === "/api/undo") return json(res, 200, { ok: true, ...(await api.undo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) }); // steps: the history panel undoes back to an entry
       if (path === "/api/redo") return json(res, 200, { ok: true, ...(await api.redo(root, body.steps ?? 1, rev, UI_AUTHOR, gone.signal)) });
       if (path === "/api/chat") return json(res, 200, { ok: true, ...(await startChat(body.message, body.cli, body.review, body.scope, body.frame, gone.signal, body.selection)) });
@@ -661,7 +661,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     const w = pending, a = w.alts[k as number], chosen = n > 1 ? { chosen: { alternative: k as number, label: a.label } } : {};
     w.applying = true;
     try {
-      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, why: w.why, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope, only: w.only })), ...chosen };
+      const r = { ...(await api.apply(root, a.ops, { revision: w.revision, author: w.author, why: w.why, allowInvalid: w.allowInvalid, expect: a.expect, scope: w.scope, only: w.only, allowLargeDelete: true })), ...chosen };
       settle(200, r, { status: "approved", revision: r.revision, ...(n > 1 ? { alternative: k as number, label: a.label } : {}) });
       return r;
     } catch (e: any) {

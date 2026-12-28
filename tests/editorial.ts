@@ -26,7 +26,7 @@ await applyLatest(P, [...ids.map((n) => ({ op: "import_media", path: join(M, n +
 await api.moments.index(P);
 const rv = async () => (await api.review(P, { black: false })) as any;
 const of = (r: any, type: string) => r.findings.filter((f: any) => f.type === type);
-const wipe = async () => { const tl = (await api.info(P, "json")).timeline as any; const ops = tl.tracks.flatMap((t: any) => t.clips.filter((c: any) => !c.attach_to || t.id === "text").map((c: any) => ({ op: "remove_clip", id: c.id }))); if (ops.length) await applyLatest(P, ops); }; // a clip attached to another goes with it
+const wipe = async () => { const tl = (await api.info(P, "json")).timeline as any; const ops = tl.tracks.flatMap((t: any) => t.clips.filter((c: any) => !c.attach_to || t.id === "text").map((c: any) => ({ op: "remove_clip", id: c.id }))); if (ops.length) await applyLatest(P, ops, { allowLargeDelete: true }); }; // a clip attached to another goes with it
 const main = (...c: any[]) => c.map((x) => ({ op: "add_clip", track: "main", ...x }));
 const complete = (f: any) => typeof f.confidence === "number" && f.confidence > 0 && f.confidence <= 1 && f.basis && Object.keys(f.basis).length && typeof f.limits === "string" && f.limits.length > 20 && f.hint;
 
