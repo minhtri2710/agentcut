@@ -145,9 +145,10 @@ export function sweepDeadParts(file: string) {
   } catch { /* no directory yet, or busy: the next write sweeps */ }
 }
 
-/** The scratch folders of a project, `<project>/.agentcut/tmp/<kind>-<pid>-<mkdtemp suffix>/`: a render's (or a library preview's) and an upload's.
+/** The scratch folders of a project, `<project>/.agentcut/tmp/<kind>-<pid>-<mkdtemp suffix>/`: a render's (or a library preview's), an upload's and
+ *  the media of an edit waiting for review (project.ts holdStaged).
  *  cache.ts sweepStale removes one whose pid is gone (scratchPid). */
-const SCRATCH_KINDS = ["render", "upload"] as const;
+const SCRATCH_KINDS = ["render", "upload", "proposal"] as const;
 export const scratchRoot = (root: string) => join(root, ".agentcut", "tmp");
 /** A new scratch folder of `kind` under project `root` (the tmp folder is ensured first). */
 export const scratchDir = (root: string, kind: (typeof SCRATCH_KINDS)[number]) => mkdtempSync(join(ensureDir(root, scratchRoot(root)), `${kind}-${process.pid}-`));

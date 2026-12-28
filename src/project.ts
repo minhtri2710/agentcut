@@ -12,7 +12,7 @@ import { enterExitOf } from "./anim.ts";
 import { notice } from "./notice.ts";
 import { alive } from "./reaper.ts";
 import { WHY_BAD, WHY_MAX } from "./why.ts";
-import { checkDir, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, isInUse, lexists, notWritable, outside, probeLinks, whenFree, writeFile } from "./safe-write.ts";
+import { checkDir, commit, createExclusive, createFile, ensureDir, ensureRoot, IN_USE_CODES, IN_USE_WAIT_MS, isInUse, lexists, liveTemp, notWritable, outside, probeLinks, removeTemp, scratchDir, whenFree, writeFile } from "./safe-write.ts";
 
 export const PROJECT_FILE = "project.json";
 export const MAX_HISTORY = 100;
@@ -326,7 +326,8 @@ export class Project {
   /** Set while a batch is bound to a review (api.propose, an approved apply): the sha256 of each media file an op copied into media/, by project-relative path. */
   copies: Map<string, string> | undefined;
 
-  /** Files an op wrote into media/ while a batch was applied (imports, synthesized speech). A batch that is not saved discards them. */
+  /** Files an op wrote into media/ while a batch was applied (imports, synthesized speech and effects). A batch that is not saved discards them;
+   *  one that waits for review holds them (holdStaged). */
   private staged: string[] = [];
   private readonly historyCache = new Map<string, { key: string; meta: ListedEntry }>();
   stage(file: string) { this.staged.push(file); return file; }
@@ -339,6 +340,22 @@ export class Project {
       const st = lstatSync(f, { throwIfNoEntry: false });
       if (!keep && st?.isFile() && dirname(presolve(f)) === media) rmSync(f, { force: true });
     }
+  }
+
+  /** A batch checked for review (api.propose) is not saved, but its preview plays the files it staged: they move out of media/ into a scratch folder of
+   *  this process instead of being discarded. Returns that folder and, by the path the timeline records, where each file is now; undefined when the
+   *  batch staged none. The caller removes the folder (removeTemp); a dead process's is swept (cache.ts sweepStale). */
+  holdStaged(): { dir: string; files: Map<string, string> } | undefined {
+    if (!this.staged.length) return;
+    const dir = liveTemp(scratchDir(this.root, "proposal")), files = new Map<string, string>();
+    try {
+      for (const f of this.staged) {
+        const to = join(dir, basename(f));
+        commit(f, to);
+        files.set(this.rel(f), to);
+      }
+    } catch (e) { void removeTemp(dir); throw e; }
+    return { dir, files };
   }
 
   /** project.json as a timeline; a file with no valid revision is bad_revision here, so every command names the damage (its hint points to undo). */
