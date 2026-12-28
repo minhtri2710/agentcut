@@ -4,6 +4,9 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
+import { Fragment } from "react";
+import type { Bezier } from "../ease.ts";
+import { CurveEditor } from "./curve.tsx";
 import { Boxes, Braces, Clapperboard, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
 import { ops } from "./api.ts";
 import { clipPatch, regroupIds } from "./edits.ts";
@@ -65,11 +68,14 @@ function addKey(c: Clip) {
 }
 
 /** one field of a key row changed: the row keeps its other two */
-function commitKey(c: Clip, p: string, list: Kf[], i: number, part: Partial<{ t: number; v: number; ease: string }>) {
+function commitKey(c: Clip, p: string, list: Kf[], i: number, part: Partial<{ t: number; v: number; ease: string | Bezier }>) {
   const [t0, v0, e0] = list[i], next = list.slice();
   next[i] = [part.t ?? t0, part.v ?? v0, part.ease ?? e0 ?? "linear"];
-  setKf(c, p, next);
+  return setKf(c, p, next);
 }
+
+/** what picking "custom curve" starts from (CSS's `ease`: it stays inside every property's limits) */
+const FIRST_CURVE: Bezier = [0.25, 0.1, 0.25, 1];
 
 function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
   if (!c || c.type === "gap") return <div id="kfbox" />;
@@ -88,14 +94,18 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
             <div className="row"><Badge label={p} /><span className="mut grow">{t("kfCols")}</span>
               <IconButton size="sm" variant="ghost" label={t("clearTitle", p)} icon={ico(Trash2)} isDisabled={ro} onClick={() => setKf(c, p, [])} /></div>
             {list.map((q, i) => (
+              <Fragment key={i}>
               <div key={key + i} className="kfrow">
                 <Num data-col="t" aria-label={t("kfTime")} step={0.05} defaultValue={q[0]} disabled={ro} onKeyDown={blurOnEnter}
                   onBlur={(e) => { const x = e.currentTarget.valueAsNumber; if (Number.isFinite(x) && x !== q[0]) commitKey(c, p, list, i, { t: x }); }} />
                 <Num data-col="v" aria-label={p} step={0.05} defaultValue={q[1]} disabled={ro} onKeyDown={blurOnEnter}
                   onBlur={(e) => { const x = e.currentTarget.valueAsNumber; if (Number.isFinite(x) && x !== q[1]) commitKey(c, p, list, i, { v: x }); }} />
-                <Selector data-col="ease" size="sm" label="easing" isLabelHidden value={q[2] || "linear"} options={FORM.easings} isDisabled={ro} onChange={(v) => commitKey(c, p, list, i, { ease: v! })} />
+                <Selector data-col="ease" size="sm" label="easing" isLabelHidden value={Array.isArray(q[2]) ? "custom" : q[2] || "linear"} isDisabled={ro}
+                  options={[...FORM.easings, { value: "custom", label: t("easeCustom") }]} onChange={(v) => commitKey(c, p, list, i, { ease: v === "custom" ? FIRST_CURVE : v! })} />
                 <IconButton data-col="del" size="sm" variant="ghost" label={t("kfDelete")} icon={ico(X)} isDisabled={ro} onClick={() => setKf(c, p, list.filter((_, j) => j !== i))} />
               </div>
+              {Array.isArray(q[2]) && <CurveEditor key={c.id + "." + p} value={q[2]} disabled={ro} onCommit={(b) => commitKey(c, p, list, i, { ease: b })} />}
+              </Fragment>
             ))}
           </div>
         );

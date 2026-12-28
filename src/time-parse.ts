@@ -1,3 +1,4 @@
+import type { Easing } from "./ease.ts";
 const TIME_RE = /^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/;
 
 export function timeValue(v: unknown): number {
@@ -10,5 +11,5 @@ export function timeValue(v: unknown): number {
   return m ? (+(m[1] || 0)) * 3600 + +m[2] * 60 + +m[3] : Number(s);
 }
 
-export const kfPoint = (k: any, time: (v: unknown) => number): [number, number, string | undefined] =>
+export const kfPoint = (k: any, time: (v: unknown) => number): [number, number, Easing | undefined] =>
   Array.isArray(k) ? [time(k[0]), Number(k[1]), k[2]] : [time(k.t ?? 0), Number(k.v ?? k.value ?? 0), k.ease];

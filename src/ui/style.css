@@ -252,6 +252,12 @@ textarea.code:focus{outline:2px solid var(--accent);outline-offset:-1px}
 #kfbox .row>:first-child{flex:1;min-width:0}
 .kfprop{display:flex;flex-direction:column;gap:4px}
 .kfrow{display:grid;grid-template-columns:60px 60px minmax(0,1fr) 24px;gap:4px;align-items:center}
+.curve{display:flex;flex-direction:column;gap:4px;padding:0 0 6px}
+.curve svg{width:100%;max-width:240px;align-self:center;background:var(--panel);border:1px solid var(--line);border-radius:6px;touch-action:none;user-select:none}
+.curvebox{fill:none;stroke:var(--line);stroke-dasharray:4 3}.curvearm{stroke:var(--mut)}.curveline{fill:none;stroke:var(--accent);stroke-width:2}
+.curvehandle{fill:var(--raised);stroke:var(--accent);stroke-width:2;cursor:grab}.curvehandle:focus-visible{fill:var(--accent);outline:none}
+.curvenums{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.curvenums label{display:flex;flex-direction:column;gap:2px;font-size:10px;color:var(--mut);min-width:0}.curvenums input{width:100%;min-width:0;box-sizing:border-box}
 #regroups{display:contents}
 #out img{width:100%;border-radius:6px;cursor:zoom-in}
 .outfile a{color:var(--color-text-info);display:inline-flex;gap:6px;align-items:center}

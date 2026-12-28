@@ -2,10 +2,10 @@
 import type { Clip, EnterExit, Motion, Transition } from "./schema.ts";
 import { normAnim, parseTime } from "./parse.ts";
 import { own } from "./own.ts";
-import { ease } from "./ease.ts";
+import { type Easing, ease } from "./ease.ts";
 import { kfPoint } from "./time-parse.ts";
 
-type KF = [number, number, string | undefined];
+type KF = [number, number, Easing | undefined];
 const kfCache = new WeakMap<object, KF[]>();
 export function parseKfs(kfs: any[]): KF[] {
   let pts = kfCache.get(kfs);
@@ -46,7 +46,7 @@ export function speedSampler(kfs: any[], step = 1 / 240): (t: number) => number 
 }
 
 /** The `reveal` field of a text clip: its units (graphemes or words) appear one after another, each rising into place. */
-export interface RevealSpec { unit?: "grapheme" | "word"; stagger?: number; duration?: number; ease?: string; rise?: number }
+export interface RevealSpec { unit?: "grapheme" | "word"; stagger?: number; duration?: number; ease?: Easing; rise?: number }
 export const REVEAL_DEFAULTS = { unit: "grapheme", stagger: 0.05, duration: 0.45, ease: "spring_out", rise: 24 } as const;
 /** How far each of n units has come at clip time t: opacity a (0..1) and a lift dy (px, 0 once it has landed). Both are rounded (a to 1/64, dy to 1/4 px) so the picture is a function of t and the drawn canvas can be cached by them. */
 export function revealStates(spec: RevealSpec, t: number, n: number): { a: number; dy: number }[] {
@@ -109,12 +109,12 @@ export function enterExit(c: Clip, tl: number, D: number, m: Mods, W: number, H:
     const d = animationDuration(c, key, D, spec);
     const e = spec.ease || own(DEFAULT_EASE, kind) || "ease_out";
     if (key === "enter" && tl < d) applyAnim(kind, ease(e, tl / d), m, W, H);
-    else if (key === "exit" && tl > D - d) applyAnim(kind, ease(["back_out", "bounce_out", "elastic_out"].includes(e) ? "ease_in_out" : e, (D - tl) / d), m, W, H);
+    else if (key === "exit" && tl > D - d) applyAnim(kind, ease(["back_out", "bounce_out", "elastic_out"].includes(e as string) ? "ease_in_out" : e, (D - tl) / d), m, W, H);
   }
 }
 
 export const OPACITY_EPS = 0.001;
-export const transitionProgress = (curve: string | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
+export const transitionProgress = (curve: Easing | undefined, elapsed: number, duration: number) => ease(curve || "ease_in_out", elapsed / duration);
 
 /** Modify incoming B and outgoing A at eased progress p. */
 export function transitionMods(kind: Transition, p: number, mB: Mods, mA: Mods | null, W: number, H: number): [[number, number, number], number] | null {

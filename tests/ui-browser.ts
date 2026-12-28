@@ -456,6 +456,68 @@ try {
   check("delete a keyframe", await untilFile((tl) => clipIn(tl, "txt1")?.keyframes?.opacity?.length === 1), clipIn(load(), "txt1").keyframes);
   await shot("keyframes");
 
+  console.log("custom easing curve");
+  {
+    const before = clipIn(load(), "txt1").keyframes.opacity;
+    await applyLatest(dir, [{ op: "set_keyframes", id: "txt1", prop: "opacity", keyframes: [[0, 0], [0.8, 1]] }]);
+    await untilPage("two rows", `document.querySelectorAll("#kfbox .kfrow").length === 2 && ${atRev(load().revision)}`);
+    const ease = () => clipIn(load(), "txt1")?.keyframes?.opacity?.[1]?.[2], is = (w: number[]) => untilFile((tl) => JSON.stringify(clipIn(tl, "txt1")?.keyframes?.opacity?.[1]?.[2]) === JSON.stringify(w));
+    const shown = (w: number[]) => untilPage("curve shown", `${atRev(load().revision)} && [].map.call(document.querySelectorAll("#kfbox [data-curve]"), function (i) { return Number(i.value); }).join() === "${w.join()}"`);
+    const num = (n: string) => `document.querySelector('#kfbox [data-curve="${n}"]')`;
+    await pick(`document.querySelectorAll('#kfbox [data-col="ease"]')[1]`, t("easeCustom"));
+    check("picking custom curve writes a Bezier and shows the editor", await is([0.25, 0.1, 0.25, 1]) && await shown([0.25, 0.1, 0.25, 1]), ease());
+    let rev = load().revision;
+    await typeIn(num("x1"), "0.16");
+    check("typing a number writes the curve, one revision", await is([0.16, 0.1, 0.25, 1]) && load().revision === rev + 1 && await shown([0.16, 0.1, 0.25, 1]), [ease(), load().revision - rev]);
+    rev = load().revision;
+    const handle = `document.querySelector('#kfbox [data-handle="1"]')`;
+    await js(`${handle}.scrollIntoView({ block: "center" })`);
+    await js(`${handle}.focus()`);
+    await press("ArrowUp", "ArrowUp", 38);
+    check("an arrow key moves the handle by 0.01, one revision, and the handle keeps the focus", await is([0.16, 0.11, 0.25, 1]) && await shown([0.16, 0.11, 0.25, 1]) && load().revision === rev + 1
+      && await js(`document.activeElement === ${handle}`), [ease(), load().revision - rev]);
+    rev = load().revision;
+    // the handle dragged to progress (0.5, 1.5): the drawing is 224 x 204 units, its progress square 200 x 60 per unit from (12, 12)
+    const from = await js(`(function(){var r=${handle}.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+    const to = await js(`(function(){var r=document.querySelector("#kfbox .curve svg").getBoundingClientRect();return {x:r.left+r.width*(12+0.5*200)/224,y:r.top+r.height*(12+(2-1.5)*60)/204}})()`);
+    await page("Input.dispatchMouseEvent", { type: "mousePressed", x: from.x, y: from.y, button: "left", clickCount: 1 });
+    await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: (from.x + to.x) / 2, y: (from.y + to.y) / 2, button: "left" });
+    await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: to.x, y: to.y, button: "left" });
+    await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", clickCount: 1 });
+    const near = (e: any) => Array.isArray(e) && Math.abs(e[0] - 0.5) <= 0.01 && Math.abs(e[1] - 1.5) <= 0.02 && e[2] === 0.25 && e[3] === 1;
+    // 1.5 overshoots opacity, which stops at 1: refused, and the editor goes back to the saved curve
+    check("a drag to a curve that would pass opacity 1 is refused: nothing saved, the saved curve shown again", await untilPage("refused", `$("msg").className === "err"`) && load().revision === rev && await shown([0.16, 0.11, 0.25, 1]), [ease(), await js(`$("msg").textContent`)]);
+    await applyLatest(dir, [{ op: "set_keyframes", id: "txt1", prop: "x", keyframes: [[0, 200, [0.16, 0.11, 0.25, 1]], [1, 800, [0.16, 0.11, 0.25, 1]]] }]);
+    await untilPage("x rows", `document.querySelectorAll("#kfbox .curve").length === 3 && ${atRev(load().revision)}`);
+    const xs = `[].filter.call(document.querySelectorAll("#kfbox .kfprop"), function (p) { return p.textContent.indexOf("x") === 0; })[0]`;
+    rev = load().revision;
+    const svg = `${xs}.querySelectorAll(".curve svg")[1]`;
+    await js(`${svg}.scrollIntoView({ block: "center" })`);
+    const a = await js(`(function(){var r=${svg}.querySelector('[data-handle="1"]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+    const b = await js(`(function(){var r=${svg}.getBoundingClientRect();return {x:r.left+r.width*(12+0.5*200)/224,y:r.top+r.height*(12+(2-1.5)*60)/204}})()`);
+    await page("Input.dispatchMouseEvent", { type: "mousePressed", x: a.x, y: a.y, button: "left", clickCount: 1 });
+    await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, button: "left" });
+    await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: b.x, y: b.y, button: "left" });
+    await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button: "left", clickCount: 1 });
+    const second = () => clipIn(load(), "txt1")?.keyframes?.x?.[1]?.[2];
+    check("dragging a handle writes the curve once, on release", await untilFile((tl) => near(clipIn(tl, "txt1")?.keyframes?.x?.[1]?.[2])) && load().revision === rev + 1, [second(), load().revision - rev]);
+    await untilPage("drag shown", atRev(load().revision));
+    await undoLatest(dir);
+    check("one undo takes the drag back, and the editor follows", JSON.stringify(second()) === JSON.stringify([0.16, 0.11, 0.25, 1])
+      && await untilPage("undone", `${atRev(load().revision)} && ${xs}.querySelectorAll('[data-curve="y1"]')[1].value === "0.11"`), second());
+    for (const l of ["en", "vi"] as const) for (const [w, h] of [[1440, 900], [360, 768]]) {
+      await lang(l); await viewport(w, h);
+      await js(`${xs}.querySelector(".curve").scrollIntoView({ block: "center", inline: "end" })`);
+      check(`  the curve editor fits the inspector (${l}, ${w} px)`, await untilPage(`fits ${l} ${w}`, `(function(){ var c = ${xs}.querySelector(".curve"), b = c.getBoundingClientRect(), s = $("sidebody").getBoundingClientRect(), svg = c.querySelector("svg").getBoundingClientRect();
+        return c.scrollWidth <= c.clientWidth + 1 && b.left >= s.left - 1 && b.right <= s.right + 1 && svg.width >= 180 && [].every.call(c.querySelectorAll("input"), function (i) { return i.getBoundingClientRect().width >= 40; }); })()`));
+      await shot(`curve-${l}-${w}`);
+      await js(`$("main").scrollLeft = 0`);
+    }
+    await lang("en"); await viewport(1440);
+    await applyLatest(dir, [{ op: "set_keyframes", id: "txt1", prop: "x", keyframes: null }, { op: "set_keyframes", id: "txt1", prop: "opacity", keyframes: before }]);
+    await untilPage("restored", `document.querySelectorAll("#kfbox .kfrow").length === 1 && ${atRev(load().revision)}`);
+  }
+
   console.log("timeline gestures");
   // two clips on a scratch track "g", removed with the track at the end of this section so the counts of the later rows are unchanged
   const tStart = await nowT();
