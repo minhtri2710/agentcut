@@ -171,8 +171,8 @@ function deadRuns() {
 }
 
 /** Remove what a dead process left behind (SIGKILL, crash, power loss; catchable stops clean up after themselves), run at the
- *  start of prepare, of render and of cache prune. Deletes only (a) `.part-<pid>-` files in the project cache dir, (b) `render-<pid>-xxxxxx` and `upload-<pid>-xxxxxx`
- *  directories in <project>/.agentcut/tmp and (c) `vision-<pid>-xxxxxx` run dirs in <user cache>/helper-runs, only when `alive(pid)` is false (ESRCH only). Every target is a direct child of a
+ *  start of prepare, of render and of cache prune. Deletes only (a) `.part-<pid>-` files in the project cache dir, (b) `render-<pid>-xxxxxx`, `upload-<pid>-xxxxxx` and
+ *  `proposal-<pid>-xxxxxx` directories in <project>/.agentcut/tmp and (c) `vision-<pid>-xxxxxx` run dirs in <user cache>/helper-runs, only when `alive(pid)` is false (ESRCH only). Every target is a direct child of a
  *  directory that realpath-resolves to where it claims to be under the project or the user cache (symlinked areas are skipped, never followed),
  *  is re-checked with `contained` right before the delete, and is never a symlink. A pid that was reused by an unrelated live
  *  process looks alive and keeps its file: the safe direction. Names carry no host, so a project shared over a network

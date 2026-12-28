@@ -132,7 +132,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   }
   /** the batch the review-mode run waits on (one at a time: its MCP call holds until it is answered); applying: approved, being saved */
   /** one choice of the waiting batch: its label, ops, the expect that binds its apply, and the states its previews draw (in memory only, never saved) */
-  type Alt = { label: string; ops: Dict[]; expect: api.Expect; before: Timeline; next: Timeline; frames: Map<string, Promise<{ data: Buffer } | { error: string }>>; stamps: { before: string; next: string }; takes: Map<string, string> };
+  type Alt = { label: string; ops: Dict[]; expect: api.Expect; before: Timeline; next: Timeline; frames: Map<string, Promise<{ data: Buffer } | { error: string }>>; stamps: { before: string; next: string }; takes: Map<string, string>; held?: string };
   let pending: { id: string; alts: Alt[]; revision: number; author: string; why?: string; allowInvalid: boolean; scope?: Scope; only?: string[]; view: Dict; res: ServerResponse; applying: boolean } | undefined;
   let assetsKey: string | undefined;
   let assets: Record<string, Asset> | undefined;
@@ -532,26 +532,33 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (!chat.token || token.length !== mine.length || !timingSafeEqual(token, mine)) throw new EditError("no chat run in review mode sent this", "forbidden", "only the review-mode chat run's MCP server proposes edits");
     if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
     const list = alternativesOf(body), allowInvalid = body.allow_invalid === true, scope = chat.scope, only = body.only as string[] | undefined, alts: Alt[] = [], shown: Dict[] = []; // only: api.propose checks its shape
-    for (const [k, a] of list.entries()) {
-      let r: Awaited<ReturnType<typeof api.propose>>;
-      try {
-        r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, why: body.why, allowInvalid, signal, scope, only });
-        // choosing an alternative applies it as one undo step: one that changes nothing would apply none, and looks like a choice that did something
-        const bare = (tl: Dict) => JSON.stringify({ ...tl, revision: 0 });
-        if (list.length > 1 && bare(r.states.before) === bare(r.states.next)) throw new EditError("it changes nothing", "bad_request", "send only alternatives that each change the timeline; keeping it as it is is the person's Reject all");
+    const held: string[] = []; // the media each checked batch made (api.propose): this edit's to remove, or nobody's if it is never shown
+    try {
+      for (const [k, a] of list.entries()) {
+        let r: Awaited<ReturnType<typeof api.propose>>;
+        try {
+          r = await api.propose(root, a.ops, { revision: body.revision, author: body.author, why: body.why, allowInvalid, signal, scope, only });
+          if (r.held) held.push(r.held);
+          // choosing an alternative applies it as one undo step: one that changes nothing would apply none, and looks like a choice that did something
+          const bare = (tl: Dict) => JSON.stringify({ ...tl, revision: 0 });
+          if (list.length > 1 && bare(r.states.before) === bare(r.states.next)) throw new EditError("it changes nothing", "bad_request", "send only alternatives that each change the timeline; keeping it as it is is the person's Reject all");
+        }
+        catch (e: any) { if (list.length > 1 && e instanceof EditError) e.message = `alternative ${k + 1} (${a.label}): ${e.message}`; throw e; }
+        const { expect, states, held: holds, ...view } = r, at = view.changes.find((c) => c.t !== undefined)?.t ?? 0;
+        alts.push({ label: a.label, ops: a.ops, expect, before: states.before, next: states.next, frames: new Map(), stamps: { before: timelineStamps(p, states.before), next: timelineStamps(p, states.next) }, takes: new Map(), held: holds });
+        shown.push({ label: a.label, ops: a.ops, at, ...view });
       }
-      catch (e: any) { if (list.length > 1 && e instanceof EditError) e.message = `alternative ${k + 1} (${a.label}): ${e.message}`; throw e; }
-      const { expect, states, ...view } = r, at = view.changes.find((c) => c.t !== undefined)?.t ?? 0;
-      alts.push({ label: a.label, ops: a.ops, expect, before: states.before, next: states.next, frames: new Map(), stamps: { before: timelineStamps(p, states.before), next: timelineStamps(p, states.next) }, takes: new Map() });
-      shown.push({ label: a.label, ops: a.ops, at, ...view });
+      if (!chat.token || !mine.equals(Buffer.from(chat.token)) || signal.aborted) throw new EditError("the chat run ended before its edit was shown", "aborted", "nothing was changed");
+      if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
+      p.checkRevision(body.revision as number, p.load().revision); // saved while it was checked: the live-sync poll may already have passed that revision
+      const id = randomBytes(8).toString("hex"), view = { id, author: body.author, revision: body.revision, ...(scope ? { scope } : {}), ...(only ? { only } : {}), alternatives: shown };
+      pending = { id, alts, revision: body.revision, author: body.author, why: body.why, allowInvalid, scope, only, view, res, applying: false };
+      res.on("close", () => { if (pending?.id === id) expire("the agent stopped waiting for the review"); });
+      proposalSeq++; broadcast("proposal", proposalNews());
+    } catch (e) {
+      for (const dir of held) void removeTemp(dir);
+      throw e;
     }
-    if (!chat.token || !mine.equals(Buffer.from(chat.token)) || signal.aborted) throw new EditError("the chat run ended before its edit was shown", "aborted", "nothing was changed");
-    if (pending) throw new EditError("an edit is already waiting for review", "busy", "wait for the person's answer to it");
-    p.checkRevision(body.revision as number, p.load().revision); // saved while it was checked: the live-sync poll may already have passed that revision
-    const id = randomBytes(8).toString("hex"), view = { id, author: body.author, revision: body.revision, ...(scope ? { scope } : {}), ...(only ? { only } : {}), alternatives: shown };
-    pending = { id, alts, revision: body.revision, author: body.author, why: body.why, allowInvalid, scope, only, view, res, applying: false };
-    res.on("close", () => { if (pending?.id === id) expire("the agent stopped waiting for the review"); });
-    proposalSeq++; broadcast("proposal", proposalNews());
   }
   /** the batches a proposal offers: {ops} is one, {alternatives: [{label, ops}]} 2 to MAX_ALTS */
   function alternativesOf(body: Dict): { label: string; ops: Dict[] }[] {
@@ -631,14 +638,15 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     });
     return managed.record;
   }
-  /** the takes of the waiting edit are not kept past it: running ones are cancelled, files removed. A file that cannot be removed is reported on stderr, never thrown:
-   *  the answer is already decided (an approved batch is committed) and both sides must hear it as it is */
+  /** the takes of the waiting edit and the media held for them are not kept past it: running takes are cancelled, files removed. A file that cannot be removed
+   *  is reported on stderr, never thrown: the answer is already decided (an approved batch is committed) and both sides must hear it as it is */
   function dropTakes(w: NonNullable<typeof pending>) {
     for (const m of runner.list()) if (m.kind === "audition" && (m as Dict).proposal === w.id && m.status === "running") runner.cancel(m.id, "the edit was answered");
     for (const a of w.alts) for (const f of a.takes.values()) for (const g of [f, f + ".json"]) {
       releaseFile(g);
       try { rmSync(g, { force: true }); } catch (e: any) { notice(`a version kept for the answered edit could not be removed (${g}): ${e?.message ?? e}`); }
     }
+    for (const a of w.alts) if (a.held) void removeTemp(a.held);
   }
   /** answer the waiting batch and tell every page how it ended */
   function settle(status: number, body: Dict, end: Omit<Extract<ChatEvent, { kind: "review" }>, "kind" | "id">) {
