@@ -468,7 +468,7 @@ console.log("motion blur: off by default; on, only what the edit moves is blurre
   await on(whirl);
   const whirled = await draw(whirl, at);
   const lost = whirled.filter((v, i) => i % 4 === 3 && v === 0 && turned[i] > 8).length;
-  check("a fast spin keeps the ends of its arc", lost < 50, { lost }); 
+  check("a fast spin keeps the ends of its arc", lost < 50, { lost });
 
   const flung = await project("mb_flung", [rect({ keyframes: { x: [[0, -200000], [0.2, 200000]] } })]);
   await on(flung);
