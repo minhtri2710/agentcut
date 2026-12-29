@@ -7,7 +7,7 @@ import { loadCanvas } from "./canvas.ts";
 import * as FB from "./feedback.ts";
 import * as FMT from "./formats.ts";
 import { fontsKnown, listFonts, needsProbe } from "./fonts.ts";
-import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, preparedFiles, renderCachedFrame } from "./frame-cache.ts";
+import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, preparedFiles, unsmoothed, renderCachedFrame } from "./frame-cache.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { LOOKS } from "./color.ts";
 import { needFfmpeg, preRoll, probe as probeMedia } from "./media.ts";
@@ -91,7 +91,7 @@ function seenVideo(tl: M.Timeline) {
 
 /** timeline ready to draw: absolute paths + prepared background mattes (EditError not_prepared if prepare is needed). Synchronous: the media of
  *  a matte or stem must be hashed already, else NeedsHash (file-hash.ts), so call it through ready or withHashes. */
-export const drawable = (p: Project, tl: M.Timeline) => attachPrepared(p.absolutized(tl), p.root);
+export const drawable = (p: Project, tl: M.Timeline, final = false) => attachPrepared(p.absolutized(tl), p.root, final);
 /** drawable, its media hashed first */
 const ready = (p: Project, tl: M.Timeline, signal?: AbortSignal) => withHashes(() => drawable(p, tl), signal);
 /** ready, and its mattes and stems held until release is called */
@@ -396,7 +396,8 @@ export async function frameImage(project: string | undefined, t: number | string
   p.requireValid(tl);
   const tt = M.frameTime(tl, t, "t");
   const { renderFrame } = await renderMod();
-  return { t: tt, revision: tl.revision, data: (await renderFrame(await ready(p, tl, o.signal), tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides, o.signal)).data };
+  const draw = await ready(p, tl, o.signal);
+  return { t: tt, revision: tl.revision, data: (await renderFrame(draw, tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides, o.signal)).data, ...unsmoothed(draw) };
 }
 
 /** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG; not when `signal` has aborted), and the clips drawn in region
@@ -434,9 +435,9 @@ export async function frame(project: string | undefined, t: number | string, o: 
   const tt = M.parseTime(t);
   if (o.region !== undefined) return frameRegion(project, tt, o);
   const out = outPath(openProject(project), o.out, `previews/frame-${tt.toFixed(2).padStart(7, "0")}s.jpg`);
-  const { data: png } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out), signal: o.signal });
+  const { data: png, smooth_missing } = await frameImage(project, tt, { scale: o.scale, guides: o.guides, format: stillFmt(out), signal: o.signal });
   await writeOut(openProject(project), out, png, o.signal);
-  return { image: out, t: tt, bytes: png.length };
+  return { image: out, t: tt, bytes: png.length, ...(smooth_missing ? { smooth_missing } : {}) };
 }
 
 /** frame() of one part of the canvas, drawn from full-scale pixels (render.ts renderRegion). */
@@ -516,7 +517,7 @@ export async function sheet(project: string | undefined, o: { times?: (number | 
   const out = outPath(p, o.out, `previews/sheet-${Date.now()}.jpg`);
   const png = await contactSheet(draw, plan.times, o.cols ?? 4, tileW, !!o.guides, stillFmt(out), signal);
   await writeOut(p, out, png, signal);
-  return { image: out, duration: T, ...plan };
+  return { image: out, duration: T, ...plan, ...unsmoothed(draw) };
 }
 
 const inspectMod = async () => { await loadCanvas(); return import("./inspect.ts"); };
@@ -562,7 +563,7 @@ export async function motion(project: string | undefined, o: { start?: number | 
     await writeOut(p, f, buf, o.signal);
     images.push(f);
   }
-  return { images, strips: r.strips };
+  return { images, strips: r.strips, ...unsmoothed(at) };
 }
 
 /** Editorial lint with times: unsafe/short text, text over faces, shot lengths, off-beat cuts, black frames + validation warnings. */
@@ -713,7 +714,7 @@ export async function render(project: string | undefined, o: {
     const { renderVideo } = await import("./encode.ts");
     // audio-only outputs mix sound only: no mattes or reframe/track keyframes needed, only the stems of separate_audio clips
     const audio = !!FMT.AUDIO_FORMATS[extname(out).toLowerCase()];
-    const held = await withHashes(() => { const draw = audio ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl); return { draw, release: holdPrepared(draw) }; }, o.signal);
+    const held = await withHashes(() => { const draw = audio ? attachStems(p.absolutized(tl), p.root) : drawable(p, tl, !o.preview); return { draw, release: holdPrepared(draw) }; }, o.signal);
     const draw = held.draw;
     release = held.release; // until the contact sheet is drawn
     const res: M.Dict = await renderVideo(draw, p.root, out, {
@@ -732,6 +733,7 @@ export async function render(project: string | undefined, o: {
       res.subtitles = { cues: inRange.length, codec: SUB.embedCodec(out) };
     }
     const qa = (async () => {
+      Object.assign(res, unsmoothed(draw)); // only a preview gets here with frames missing
       if (res.codec === "gif" || o.preview) return; // a gif is made at 15 fps and 540 px at most on purpose: nothing to compare; a preview is watched, not delivered
       try {
         o.signal?.throwIfAborted();

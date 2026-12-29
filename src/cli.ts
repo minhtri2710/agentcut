@@ -40,7 +40,8 @@ Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cp
              the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
 Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
-             separate_audio need; preview and render fail with code not_prepared until it ran, audio-only renders only for missing stems)
+             separate_audio need, and the frames of smooth_slow_motion; preview and render fail with code not_prepared until it ran (a preview draws
+             repeated frames for missing smooth_slow_motion), audio-only renders only for missing stems)
              cache [info] · cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]  (generated files only: stale, then unreferenced
              first; never media, exports, fonts or history, nor a file an open reader holds; info lists them all by owner and kind, and what a prune frees.
              proxies and shared are the user cache's, for every project, and only go when named: shared = HDR LUTs and analyses made with no project open)
@@ -50,7 +51,7 @@ Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draf
              captions -o subs${extsOf(SUB_FORMATS, "|subs")} [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
              export -o edit${extsOf(INTERCHANGE_FORMATS, "|edit")}  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
              package DIR [--revision N] [--include-unused]  (a portable copy: a new project folder with the current timeline and every file it uses under
-             relative paths, cached mattes and stems included; revision 0, no history; omitted lists what could not be copied and why)
+             relative paths, cached mattes, stems and smooth slow motion frames included; revision 0, no history; omitted lists what could not be copied and why)
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)

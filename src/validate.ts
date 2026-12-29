@@ -1,4 +1,5 @@
 // Timeline validation: asset facts, field/range/colour checks, speed-ramp overshoot, loop rules, attachments, and compound recursion.
+import { SMOOTH_IDLE, SMOOTH_REFUSALS, smoothIdle, smoothRefusal } from "./smooth.ts";
 import { parseKfs, speedIntegral } from "./anim.ts";
 import { audioFxIssues } from "./audiofx.ts";
 import { COLOR_SPACES, colourIssue, GRADE_FIELDS, gradeIssues, LOOKS, NO_MATRIX } from "./color.ts";
@@ -320,6 +321,11 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         checkName(c.remove_background.model, MATTE_MODELS, `${p}.remove_background.model`, issues, "matte model");
       }
       if (c.type === "video" || c.type === "audio") checkName(c.stem, STEMS, `${p}.stem`, issues, "stem");
+      if (c.type === "video" && c.smooth_slow_motion === true && tl.assets[c.asset]) {
+        const why = smoothRefusal(c, tl.assets[c.asset]), idle = why ? null : smoothIdle(c, tl.assets[c.asset], Number(tl.settings.fps));
+        if (why) issues.push({ level: "error", path: `${p}.smooth_slow_motion`, message: `smooth slow motion cannot be used here: ${SMOOTH_REFUSALS[why]}`, hint: `update_clip id=${c.id} set={smooth_slow_motion:null}` });
+        if (idle) issues.push({ level: "warning", path: `${p}.smooth_slow_motion`, message: `smooth slow motion has no effect: ${SMOOTH_IDLE[idle]}`, hint: `slow the clip down, or update_clip id=${c.id} set={smooth_slow_motion:null}` });
+      }
       if ((c.type === "video" || c.type === "image") && c.color && typeof c.color === "object") {
         checkFields(c.color, GRADE_FIELDS, `${p}.color`, issues, "color grade");
         if ("look" in c.color) checkName(c.color.look, Object.keys(LOOKS), `${p}.color.look`, issues, "look");

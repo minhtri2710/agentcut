@@ -1,5 +1,5 @@
 // A portable copy of a project: a new project folder that holds the current timeline and every file it needs: the media its clips use, the font files,
-// subtitle files and LUTs its clips name, the project's own fonts/, and the cached mattes and stems its clips use. Every path in it is relative, so the
+// subtitle files and LUTs its clips name, the project's own fonts/, and the cached mattes, smooth slow motion frames and stems its clips use. Every path in it is relative, so the
 // folder can move to another machine and open, play, render and take edits with the originals gone. It holds the current state only: the copy
 // starts at revision 0 with no history, and nothing in it names where the original was. The original is only read.
 // The copy is built in a hidden folder beside the output and renamed into place when it is complete, so the output exists only whole. A copy cut short
@@ -12,7 +12,7 @@ import { allClips, clipFileRefs, clone, EditError } from "./model.ts";
 import { FONT_FILE } from "./schema.ts";
 import { changed, type Hashed, hashFile, withHashes } from "./file-hash.ts";
 import { fileStamp } from "./file-stamp.ts";
-import { mattesFor, stemsFor } from "./ops-vision.ts";
+import { mattesFor, smoothsFor, stemsFor } from "./ops-vision.ts";
 import { makeLimiter } from "./proc.ts";
 import { Project } from "./project.ts";
 import { alive } from "./reaper.ts";
@@ -174,7 +174,7 @@ export async function packageProject(p: Project, o: { out: string; revision?: nu
   }
   // the cached mattes and stems the clips use: keyed by the bytes of their source, not its path, so they hold in the copy
   let derived: string[] = [];
-  try { derived = await withHashes(() => { const at = p.absolutized(tl0); return [...mattesFor(at, p.root), ...stemsFor(at, p.root)].flatMap((m) => outputFiles(m.job)); }, o.signal); }
+  try { derived = await withHashes(() => { const at = p.absolutized(tl0); return [...mattesFor(at, p.root), ...stemsFor(at, p.root), ...smoothsFor(at, p.root)].flatMap((m) => outputFiles(m.job)); }, o.signal); }
   catch (e) { o.signal?.throwIfAborted(); if (!(e instanceof EditError)) throw e; warnings.push(`cached mattes and stems were not copied: ${e.message}`); }
   for (const f of new Set(derived)) {
     const st = lstatSync(f, { throwIfNoEntry: false });

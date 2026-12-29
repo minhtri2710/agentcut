@@ -115,13 +115,15 @@ export class Layer {
       const speed = Number(c.speed ?? 1) || 1;
       const fit = c.fit === "blur" ? "contain" : c.fit ?? "cover";
       const mt = c._matte; // remove_background: the cached alpha matte replaces the source pixels (ops-vision attachPrepared)
+      const sm = c._smooth; // smooth_slow_motion: the made file replaces the source over the stretch the clip reads, on the same clock less `from`
+      const srcFps = sm ? sm.fps : a.fps;
       this.src = new FrameSource({
-        path: mt ? mt.path : a.path, kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps: a.fps,
-        srcIn: parseTime(c.in ?? 0), segLen: this.dur * speed,
-        rate: this.ramp ? (a.fps || r.fps) : r.fps / speed,
+        path: mt ? mt.path : sm ? sm.path : a.path, kind: a.kind, srcW: mt ? mt.w : a.width!, srcH: mt ? mt.h : a.height!, srcFps,
+        srcIn: parseTime(c.in ?? 0) - (sm ? sm.from : 0), segLen: this.dur * speed,
+        rate: this.ramp ? (srcFps || r.fps) : r.fps / speed,
         fit, box: [this.box[0] * this.q, this.box[1] * this.q], focus: c.focus, crop: c.crop, filters: c.filters, color: c.color, pan: this.pan, interactive: r.interactive, retain: r.retain,
-        loop: isOn(c, "loop"), srcDuration: sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
-        ...(mt ? { facts: MATTE_FACTS } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts, streamGroup: a.stream_group }),
+        loop: isOn(c, "loop"), srcDuration: sm ? sm.seconds : sourceLen(a, c.type), reverse: !!c.reverse, freeze: !!c.freeze,
+        ...(mt ? { facts: MATTE_FACTS } : sm ? { codec: "h264", facts: sm.facts, hold: true } : { codec: a.codec, alpha: a.alpha, facts: a as VideoFacts, streamGroup: a.stream_group }),
       });
     }
     return this.src;

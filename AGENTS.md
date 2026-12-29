@@ -5,7 +5,7 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
 For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI):
-`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/prepare/cache) · `shorts` (one long video -> many short projects) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
+`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/smooth slow motion/prepare/cache) · `shorts` (one long video -> many short projects) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 Need a few ops or one clip type? Don't read the whole reference: `ops_reference names=[...]` or `search="cut silence"`, `timeline_schema type="video"` (CLI: `agentcut ops NAME...` / `--search "..."`, `agentcut schema video`).
 
@@ -65,6 +65,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)
 {"op":"set_keyframes","id":"vid3","prop":"speed","keyframes":[[0,1],[1,0.25,"ease_in_out"],[2,3]]}   speed ramp
+{"op":"smooth_slow_motion","id":"vid3"}                                                  slow motion with made in-between frames; then prepare and LOOK (guide vision)
 {"op":"add_effect","id":"vid1","type":"glitch","start":0,"duration":0.5}                 omit id = whole video
 {"op":"trim_clip","id":"vid1","trim_start":0.5}  {"op":"split_clip","id":"vid1","at":4.2}  {"op":"move_clip","id":"vid3","index":0}
 {"op":"add_transition","to":"vid2","type":"dip_black","duration":0.6}  {"op":"set_settings","preset":"reels"}

@@ -6,7 +6,7 @@ import { fileStamp } from "./file-stamp.ts";
 import { type Clip, allClips, type Dict, EditError, type Timeline } from "./model.ts";
 import { withHashes } from "./file-hash.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
-import { collectAnalyses, mattesFor, stemsFor } from "./ops-vision.ts";
+import { collectAnalyses, mattesFor, smoothsFor, stemsFor } from "./ops-vision.ts";
 import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 
@@ -33,7 +33,7 @@ function jobsFor(p: Project, tl: Timeline) {
     }
   });
   const at = p.absolutized(tl), seen = new Set<string>();
-  const used = [...[...mattesFor(at, p.root), ...stemsFor(at, p.root)].map((m) => m.job), ...analyses].filter((d) => !seen.has(d.file) && seen.add(d.file));
+  const used = [...[...mattesFor(at, p.root), ...stemsFor(at, p.root), ...smoothsFor(at, p.root)].map((m) => m.job), ...analyses].filter((d) => !seen.has(d.file) && seen.add(d.file));
   return { ops, jobs: used.filter((d) => !V.isReady(d)), used };
 }
 
@@ -47,6 +47,7 @@ export function referencedFiles(p: Project): References {
   for (const c of clips) {
     if (away.has(c.id) && c.enabled !== false) {
       if (c.remove_background) { unknown.add("matte"); delete c.remove_background; }
+      if (c.smooth_slow_motion) { unknown.add("smooth"); delete c.smooth_slow_motion; }
       if (c.stem) { unknown.add("stems"); delete c.stem; }
     }
     if (c.pending?.auto_reframe && away.has(c.id)) { unknown.add("subject"); delete c.pending.auto_reframe; }
@@ -61,7 +62,7 @@ export function referencedFiles(p: Project): References {
   catch (e) {
     if (!(e instanceof EditError)) throw e;
     const at = p.absolutized(tl);
-    return { files: files([...mattesFor(at, p.root), ...stemsFor(at, p.root)].map((m) => m.job)), unknown, missing: gone };
+    return { files: files([...mattesFor(at, p.root), ...stemsFor(at, p.root), ...smoothsFor(at, p.root)].map((m) => m.job)), unknown, missing: gone };
   }
 }
 

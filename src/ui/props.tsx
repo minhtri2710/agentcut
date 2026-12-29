@@ -7,6 +7,7 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { Diamond } from "lucide-react";
 import { denoiseStrength } from "../audiofx.ts";
 import { LOOKS } from "../color.ts";
+import { smoothEstimate, smoothPlan } from "../smooth.ts";
 import { VISUAL_TYPES } from "../clip-types.ts";
 import { blendsFrom } from "../pair.ts";
 import { PAIR } from "./view.ts";
@@ -111,6 +112,18 @@ function Toggle({ c, k, label, ro }: { c: Clip; k: string; label: string; ro: bo
   return <div className="prop"><label>{label}</label><div className="pval one"><Switch label={label} isLabelHidden size="sm" value={v} isDisabled={ro} onChange={(x) => set(c, { [k]: on ? (x ? null : false) : x || null })} /></div><span /></div>;
 }
 
+/** smooth slow motion: offered on a slowed clip, with what to look for where it is chosen */
+function SmoothSlow({ c, ro }: { c: Clip; ro: boolean }) {
+  const slow = !!(c.keyframes || {}).speed || Number(c.speed ?? 1) < 1, on = c.smooth_slow_motion === true;
+  const a = st.S?.timeline.assets[c.asset] as unknown as Dict | undefined, plan = on && a ? smoothPlan(c, a, dur(c), st.S!.timeline.settings.fps) : null;
+  const cost = plan && smoothEstimate(a!.width, a!.height, plan.frames * plan.factor);
+  return <div id="smoothslow">
+    <Toggle c={c} k="smooth_slow_motion" label={t("pSmooth")} ro={ro || (!slow && !on)} />
+    <div className="mut">{t(slow || on ? "smoothWarn" : "smoothNeedsSlow")}</div>
+    {cost && <div className="mut">{t("smoothCost", cost.seconds, cost.mb)}</div>}
+  </div>;
+}
+
 /** a transition plays into a clip from the clip pair.ts names, on a track the renderer draws (view.ts PAIR: pair.ts with the page's clip times);
  *  a transition already there can always be cleared */
 const pairsWithPrevious = (c: Clip) => {
@@ -210,6 +223,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
       {c.type === "video" && <Toggle c={c} k="reverse" label={t("pReverse")} ro={ro} />}
       {(c.type === "video" || c.type === "lottie") && <Toggle c={c} k="loop" label={t("pLoop")} ro={ro} />}
       {(c.keyframes || {}).speed && <div className="mut">{t("speedRamp")}</div>}
+      {c.type === "video" && <SmoothSlow c={c} ro={ro} />}
     </Group>
   );
   if (tab === "anim") return (

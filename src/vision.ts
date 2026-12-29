@@ -8,8 +8,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { hashOf, withHashes } from "./file-hash.ts";
-import { inputSeek, TIE_BIAS } from "./media.ts";
-import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText } from "./model.ts";
+import { ffmpegVersion, inputSeek, preRoll, TIE_BIAS } from "./media.ts";
+import { matrixFor, conversionFor } from "./color.ts";
+import type { SmoothPlan } from "./smooth.ts";
+import { makeSmooth, SMOOTH_ENCODE, type SmoothJob } from "./smooth-run.ts";
+import { type Dict, EditError, MATTE_MB, MATTE_MODELS, MATTE_PINS, type ModelPin, ORT_ENV, pictureColour, sizeText, type VideoFacts } from "./model.ts";
 import { type Note, note } from "./notes.ts";
 import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
@@ -51,7 +54,7 @@ const approxMb = (bytes: number) => +(bytes / 1e6).toFixed(2);
 export function modelsToDownload(jobs: Derived[]) {
   const need = new Map<string, { model: string; approx_mb: number; path: string }>();
   for (const d of jobs)
-    for (const model of KINDS[d.kind].models(d))
+    for (const model of helperSpec(d.kind)?.models(d) ?? [])
       if (!modelCached(model)) need.set(model, { model, approx_mb: own(MATTE_MB, model) ?? approxMb(PINNED_MODELS[model].bytes), path: modelFile(model) });
   return [...need.values()];
 }
@@ -150,6 +153,12 @@ export interface Derived { kind: Kind; file: string; job: Record<string, unknown
 /** A stems job writes two files: `file` holds the voice and is committed last, beside it the music (stemFile). */
 export const stemFile = (d: Derived, stem: string) => d.file.replace(/\.voice\.flac$/, `.${stem}.flac`);
 
+/** A derived asset made by FFmpeg alone, with no helper, no package and no model: `run` writes it to the temp `tmp` and commits it. */
+interface LocalSpec {
+  label: string; ext: (job: Dict) => string; files: (d: Derived) => string[];
+  run: (d: Derived, tmp: string, onFrames?: (n: number) => void, signal?: AbortSignal) => Promise<void>;
+}
+
 /** Each kind of derived asset: the helper command that makes it, the op it serves (named in errors), the packages uv runs it with and what a first
  *  run downloads, the cache file's extension, the models it loads, the files it leaves in the cache (`file` last: it marks the result ready), and
  *  where the helper writes (`out`: the job fields naming the temp files; a JSON analysis answers on stdout instead), what must exist before it runs
@@ -181,10 +190,19 @@ const KINDS = {
       await commitWhenFree(tmp, d.file, signal); // last: the voice file is what marks the pair ready
     },
   },
-} satisfies Record<string, KindSpec>;
+  smooth: {
+    label: "smooth_slow_motion", ext: () => ".mp4", files: (d) => [d.file],
+    run: async (d, tmp, onFrames, signal) => {
+      await makeSmooth(d.job as unknown as SmoothJob, [d.w!, d.h!], tmp, onFrames, signal);
+      await commitWhenFree(tmp, d.file, signal);
+    },
+  },
+} satisfies Record<string, KindSpec | LocalSpec>;
 export type Kind = keyof typeof KINDS;
-/** The table entry of `kind`, as one KindSpec (the table's entries have their own types) */
-const specOf = (kind: Kind): KindSpec => KINDS[kind];
+/** The table entry of `kind`, as one type (the table's entries have their own) */
+const specOf = (kind: Kind): KindSpec | LocalSpec => KINDS[kind];
+/** The entry of a kind the Python helper makes; null for one FFmpeg makes alone */
+const helperSpec = (kind: Kind): KindSpec | null => { const s = specOf(kind); return "run" in s ? null : s; };
 /** The files `d` leaves in the cache (cache.ts counts them as referenced). */
 export const outputFiles = (d: Derived): string[] => KINDS[d.kind].files(d);
 export const isReady = (d: Derived) => outputFiles(d).every((f) => existsSync(f));
@@ -244,13 +262,16 @@ const uvCommand = () => { const u = process.env.AGENTCUT_UV || "uv"; return /[\\
 /** Is uv there? A file or PATH lookup: uv is never started. */
 const uvFound = () => { const uv = uvCommand(); return /[\\/]/.test(uv) ? isExecutable(uv) : has(uv); };
 /** Names every distinct job kind of a batch and what its first run downloads. */
-const uvMissing = (kinds: Kind[]) => {
-  const all = (f: (s: KindSpec) => string) => [...new Set(kinds.map((k) => f(KINDS[k])))].join(" and ");
-  return new EditError(`${all((s) => s.label)} ${new Set(kinds.map((k) => KINDS[k].label)).size > 1 ? "need" : "needs"} uv (runs the Python vision helper)`, "missing_dependency",
+const uvMissing = (specs: KindSpec[]) => {
+  const all = (f: (s: KindSpec) => string) => [...new Set(specs.map(f))].join(" and ");
+  return new EditError(`${all((s) => s.label)} ${new Set(specs.map((s) => s.label)).size > 1 ? "need" : "needs"} uv (runs the Python vision helper)`, "missing_dependency",
     "install uv (`brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`) or set AGENTCUT_UV=/path/to/uv; the first run downloads " + all((s) => s.firstRun));
 };
 /** Jobs that must run need uv: checked before the model gate and any download, so a missing uv is reported first and nothing is fetched. */
-export function requireUv(ds: Derived[]) { if (!uvFound()) throw uvMissing(ds.map((d) => d.kind)); }
+export function requireUv(ds: Derived[]) {
+  const specs = ds.flatMap((d) => helperSpec(d.kind) ?? []);
+  if (specs.length && !uvFound()) throw uvMissing(specs);
+}
 
 /** What `capabilities` says about the vision engine. A file or PATH lookup: uv is never started and nothing is downloaded. */
 export function visionEngine() {
@@ -268,7 +289,7 @@ export function visionEngine() {
  *  --no-config; with every ancestor of the dir owned by this user or root and closed to others, no other folder chooses uv's settings. */
 async function runHelper(root: string, d: Derived, out: string, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal, offline = false): Promise<any> {
   const uv = uvCommand();
-  const job: Dict = { ...d.job, ...specOf(d.kind).out?.(out) };
+  const job: Dict = { ...d.job, ...helperSpec(d.kind)!.out?.(out) };
   const dir = mkdtempSync(join(root, `vision-${process.pid}-`));
   try {
     const script = join(dir, "helper.py");
@@ -280,7 +301,7 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
 
 function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal, offline = false): Promise<any> {
   checkHelper(script);
-  const spec = specOf(d.kind), env = { ...process.env, ...ORT_ENV, ...spec.env, ...(offline ? { UV_OFFLINE: "1" } : {}) };
+  const spec = helperSpec(d.kind)!, env = { ...process.env, ...ORT_ENV, ...spec.env, ...(offline ? { UV_OFFLINE: "1" } : {}) };
   return new Promise((res, rej) => {
     const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...spec.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
@@ -294,7 +315,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
       for (const l of lines) { const m = PROGRESS.exec(l); if (m) onFrames?.(Number(m[1])); else err += l + "\n"; }
     });
     ch.on("error", (e: any) => rej(e.code === "ENOENT"
-      ? uvMissing([d.kind])
+      ? uvMissing([spec])
       : new EditError(`vision helper failed to start (${job.cmd}): ${e.message}`, "vision_failed")));
     ch.on("close", (code) => {
       if (signal?.aborted) return rej(signal.reason);
@@ -325,6 +346,13 @@ const baseOf = (d: Derived) => d.root ?? userCache();
 export async function compute(d: Derived, onFrames?: (n: number) => void, signal?: AbortSignal, allowDownload = false, onBytes?: (model: string, bytes: number, totalBytes: number) => void, offline = false): Promise<{ cached: boolean }> {
   signal?.throwIfAborted();
   if (isReady(d)) return { cached: true };
+  const spec = specOf(d.kind);
+  if ("run" in spec) {
+    const tmp = liveTemp(tmpSibling(d.file, baseOf(d)));
+    try { await spec.run(d, tmp, onFrames, signal); }
+    finally { await removeTemp(tmp); }
+    return { cached: false };
+  }
   const root = helperRoot(); // refused before anything is written, the cache dir included
   requireUv([d]);
   const need = modelsToDownload([d]);
@@ -332,9 +360,9 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
   for (const n of need) { const pin = PINNED_MODELS[n.model]; await downloadModel(pin, signal, undefined, (bytes) => onBytes?.(pin.name, bytes, pin.bytes)); }
   if (need.length) onFrames?.(0); // the download is over: a progress report with no download field, before the helper's first frame (a first uv install can take minutes)
   const tmp = liveTemp(tmpSibling(d.file, baseOf(d))); // listed until removed: a stems voice temp is still there while the music waits to be committed
-  specOf(d.kind).setup?.();
+  spec.setup?.();
   try {
-    await specOf(d.kind).commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal, offline), signal);
+    await spec.commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal, offline), signal);
   } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }
@@ -362,10 +390,37 @@ function seekOf(start: number, o: { pre?: number; video_start?: number }) {
 }
 /** A job of `kind`: its helper command goes first in the params, which (with the file's hash and the helper's) are the cache key. */
 const derived = (kind: Kind, path: string, job: Dict, root: string | undefined, frames: number, extra: Partial<Derived> = {}): Derived => {
-  const spec = specOf(kind), params = { cmd: spec.cmd, ...job };
+  const spec = helperSpec(kind)!, params = { cmd: spec.cmd, ...job };
   checkJob({ ...params, frames });
   return { kind, file: join(cacheDir(root), `${kind}-${cacheKey(path, params)}${spec.ext(params)}`), job: { ...params, path }, root, frames: Math.max(1, Math.round(frames)), ...extra };
 };
+
+/** A recorded frame rate (rounded to 3 decimals by probe) as the fraction it came from: whole, NTSC (n*1000/1001), else thousandths. */
+function fpsFraction(fps: number): [number, number] {
+  if (Number.isInteger(fps)) return [fps, 1];
+  const n = Math.round(fps * 1.001);
+  return Math.abs((n * 1000) / 1001 - fps) < 0.001 ? [n * 1000, 1001] : [Math.round(fps * 1000), 1000];
+}
+
+/** The made file of a clip's smooth slow motion (smooth.ts plans it, smooth-run.ts writes it): `factor` x the source's frame rate over the
+ *  stretch the clip reads, at the source's size. Refused with the reason where the made frames would not be true to the source. */
+export function smoothJob(asset: Dict, assetPath: string, plan: SmoothPlan, root?: string): Derived {
+  const w = Number(asset.width), h = Number(asset.height);
+  const pix = String(asset.pix_fmt ?? ""), rgb = /^(rgb|bgr|gbr)/.test(pix), convert = conversionFor(asset.color_primaries, asset.color_transfer);
+  const [num, den] = fpsFraction(Number(asset.fps));
+  const matrix = matrixFor(String(asset.color_space ?? "unknown"), w, h, convert, asset.pix_fmt);
+  const job: SmoothJob = {
+    path: assetPath, from: plan.from, frames: plan.frames, factor: plan.factor, rate: [num, den],
+    container_start: asset.container_start, pre: preRoll(asset as VideoFacts, num / den), video_start: asset.video_start,
+    pix_fmt: rgb || /444/.test(pix) ? "yuv444p" : "yuv420p",
+    ...(matrix ? { matrix } : {}),
+    ...(convert ? { convert } : {}), ...(rgb && !convert ? { rgb: true } : {}),
+  };
+  checkJob({ start: job.from, container_start: job.container_start, fps: num / den, w, h, frames: job.frames });
+  const { path, ...params } = job;
+  const key = cacheKey(path, { ...params, ffmpeg: ffmpegVersion(), encode: SMOOTH_ENCODE, lut: convert ? lutSha(convert) : null });
+  return { kind: "smooth", file: join(cacheDir(root), `smooth-${key}.mp4`), job: job as unknown as Dict, root, frames: plan.frames * plan.factor, w, h };
+}
 
 /** Subject centre over time (the largest face YuNet finds, with its score, else the saliency centroid); x/y are 0..1 of the full source frame.
  *  The job carries the face model's path; the cache key carries only the model's hash and the score threshold. */

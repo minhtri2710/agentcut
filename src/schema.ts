@@ -482,6 +482,7 @@ function composeFields(t: string): FieldTable {
   }
   if (t === "video" || t === "image" || t === "audio") Object.assign(f, MEDIA_FIELDS);
   if (t === "video" || t === "audio") Object.assign(f, AUDIO_FX_FIELDS);
+  if (t === "video") f.smooth_slow_motion = [T("boolean"), "smooth slow motion: a clip played slower than its source gives frames for shows made in-between frames (optical flow) instead of repeats; off by default; prepare computes them; good for camera moves and steady objects, look at hands, fast gestures and spinning things (see op smooth_slow_motion)"];
   if (t === "audio") {
     for (const k of ["fit", "size", "focus", "crop", "filters", "color", "freeze", "remove_background"]) delete f[k];
     f.keyframes = [T("object"), "{volume: [[t, gain]]}"];

@@ -4096,6 +4096,42 @@ ${passThrough(realBin("ffprobe"))}`);
     await js(`${sw}.click()`);
     check("  switching it off is saved", await untilFile((tl) => tl.settings.motion_blur === false));
   }
+  console.log("smooth slow motion");
+  {
+    await viewport(1440); await reload(); await lang("en");
+    const clipId = load().tracks.find((tr: any) => tr.id === "main").clips.find((c: any) => c.type === "video" && c.enabled !== false).id as string;
+    const sw = `document.querySelector("#smoothslow input")`, box = `$("smoothslow")`;
+    await applyLatest(dir, [{ op: "update_clip", id: clipId, set: { speed: 1, remove_background: null } }]);
+    await untilPage("normal speed seen", atRev(load().revision));
+    await clickClip(clipId);
+    await click("#itab-speed");
+    await untilPage("the smooth switch", `!!${sw}`);
+    check("at normal speed the switch is off, disabled, and says why", await js(`(${sw}.disabled || ${sw}.getAttribute("aria-disabled") === "true") && !${sw}.checked && ${box}.textContent.indexOf("slower than 1") > 0`), await js(`${box}.innerHTML.slice(0, 900)`));
+    await applyLatest(dir, [{ op: "update_clip", id: clipId, set: { speed: 0.25 } }]);
+    await untilPage("slow seen", `${atRev(load().revision)} && !${sw}.disabled`);
+    check("  on a slowed clip it is offered with what to look at", await js(`${box}.textContent.indexOf("hands") > 0`), await js(`${box}.textContent`));
+    await js(`${sw}.click()`);
+    check("  switching it on is one edit of the clip", await untilFile((tl) => clipIn(tl, clipId).smooth_slow_motion === true));
+    await untilPage("shown on", `${sw}.checked && ${atRev(load().revision)}`);
+    check("  and what preparing costs, before it starts", await untilPage("the estimate", `/about \\d+ s of CPU.*MB/.test(${box}.textContent)`), await js(`${box}.textContent`));
+    check("  the preview says it repeats frames and offers Prepare", await untilPage("the warning", `document.body.textContent.indexOf("Repeated frames: needs Prepare") >= 0 && $("prepare").style.display !== "none" && $("vstat").textContent.indexOf("ms/frame") > 0`, 20000));
+    for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+      await lang(l); await viewport(w, h);
+      await js(`${box}.scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
+      check(`  the switch and its warning are on screen (${l}, ${w} px)`, await js(`(function(){ var n = ${box}, b = n.getBoundingClientRect(); return b.width > 100 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })()`));
+      await shot(`smooth-${l}-${w}`);
+      await js(`$("main").scrollLeft = 0`);
+      await shot(`smooth-status-${l}-${w}`);
+    }
+    await lang("en"); await viewport(1440);
+    await click("#prepare");
+    check("  Prepare makes the frames and the warning goes", await untilPage("prepared", `document.body.textContent.indexOf("Repeated frames: needs Prepare") < 0 && $("prepare").style.display === "none"`, 90000));
+    await shot("smooth-prepared");
+    await click("#itab-speed");
+    await untilPage("the switch again", `!!${sw}`);
+    await js(`${sw}.click()`);
+    check("  switching it off is saved", await untilFile((tl) => !clipIn(tl, clipId).smooth_slow_motion));
+  }
   check("no page exceptions", consoleErrors.length === 0, consoleErrors);
   await shot("final");
   console.log("containment");

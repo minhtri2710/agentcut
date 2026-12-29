@@ -1,7 +1,7 @@
 // What a project's folder and the user cache hold, by owner: user data (media, exports, fonts, history: listed, never removed), generated files that are
-// made again when needed (.agentcut/cache: vision analyses, mattes, stems, the black-frame scan's darkness memos, transcripts, moment catalogs; previews/: frames, sheets, strips, the
+// made again when needed (.agentcut/cache: vision analyses, mattes, smooth slow motion frames, stems, the black-frame scan's darkness memos, transcripts, moment catalogs; previews/: frames, sheets, strips, the
 // UI's Play drafts, library stills and chat frames; the user cache's source proxies, HDR LUTs and analyses made with no project open) and scratch (.agentcut/tmp). "Referenced" = needed by the
-// current timeline now (mattes of remove_background clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away; a matte, stem or analysis whose request reads a missing file cannot be told apart from the others of its kind, so those are all kept, whatever size asks); "stale" =
+// current timeline now (mattes of remove_background clips, the made frames of smooth_slow_motion clips, stems of separate_audio clips, analyses of pending vision requests, the transcripts and moment catalogs of its files - all of them while a media file is away; a matte, stem or analysis whose request reads a missing file cannot be told apart from the others of its kind, so those are all kept, whatever size asks); "stale" =
 // a generated file the current timeline would not ask for again (its name records what made it: preview-names.ts). A cleanup takes stale files first, then the
 // other unreferenced ones, oldest first, and referenced ones (prepare rebuilds them; transcripts and catalogs take a new engine run or index) only when a size asks for it; never a file a live reader holds (holds.ts).
 import { createHash } from "node:crypto";
@@ -45,7 +45,7 @@ type Current = ReturnType<typeof current>;
 const KINDS: { area: Area; kind: string; at: RegExp; asked?: (name: string, now: Current) => boolean; needed?: true; again?: string }[] = [
   { area: "cache", kind: "words", at: /(^|\/)words-[^/]*$/, asked: (n, now) => now.away || now.words!.has(n), needed: true, again: "transcripts: open the Transcript panel or run index_moments words=true (needs a transcription engine)" },
   { area: "cache", kind: "moments", at: /(^|\/)moments-[^/]*$/, asked: (n, now) => now.away || now.catalogs!.has(n), needed: true, again: "moment catalogs: run index_moments" },
-  ...["matte", "stems", "subject", "track", "dark"].map((kind) => ({ area: "cache" as const, kind, at: new RegExp(`(^|/)${kind}-[^/]*$`) })),
+  ...["matte", "smooth", "stems", "subject", "track", "dark"].map((kind) => ({ area: "cache" as const, kind, at: new RegExp(`(^|/)${kind}-[^/]*$`) })),
   { area: "cache", kind: "other", at: /^/ },
   { area: "previews", kind: "play", at: /^ui\/play-[^/]*$/, asked: (n, now) => !now.namer || !playStale(n, now.namer) },
   { area: "previews", kind: "library", at: /^ui\/library(\/|$)/, asked: (n) => !libraryStale(n) },
