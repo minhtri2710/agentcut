@@ -261,15 +261,17 @@ export function Chat() {
       {eng.clis.length > 1 && (
         <Selector id="ccli" size="sm" label={t("chatCli")} value={st.chat.cli ?? ""} isDisabled={st.chat.busy} options={eng.clis} onChange={(v) => { st.chat.cli = v; newChat(); }} />
       )}
-      <Model />
-      <div id="clog">
-        {!st.chat.log.length && <EmptyState isCompact icon={ico(Bot)} title={t("chat")} description={t("chatHint")} />}
-        {st.chat.log.map((e, i) => <Entry key={i} e={e} />)}
+      <div id="cbody">
+        <Model />
+        <div id="clog">
+          {!st.chat.log.length && <EmptyState isCompact icon={ico(Bot)} title={t("chat")} description={t("chatHint")} />}
+          {st.chat.log.map((e, i) => <Entry key={i} e={e} />)}
+        </div>
+        {st.chat.proposal && <Proposal v={st.chat.proposal} />}
+        <Limits />
+        <CheckboxInput id="creview" label={t("reviewMode")} description={t("reviewModeHint")} value={st.chat.review} isDisabled={st.chat.busy}
+          onChange={(on: boolean) => api("/api/chat/review", { on }).then(onChatMode, (e: ApiError) => fail(e))} />
       </div>
-      {st.chat.proposal && <Proposal v={st.chat.proposal} />}
-      <Limits />
-      <CheckboxInput id="creview" label={t("reviewMode")} description={t("reviewModeHint")} value={st.chat.review} isDisabled={st.chat.busy}
-        onChange={(on: boolean) => api("/api/chat/review", { on }).then(onChatMode, (e: ApiError) => fail(e))} />
       <form id="cform2" onSubmit={send}>
         <TextArea htmlName="msg" label={t("chat")} isLabelHidden rows={3} placeholder={t("chatPlaceholder")} value={msg} onChange={setMsg}
           onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form!.requestSubmit(); } }} />

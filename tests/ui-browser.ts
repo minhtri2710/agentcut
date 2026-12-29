@@ -3153,11 +3153,18 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
         check("  a reloaded page shows the model and the warning", await untilPage("kept", warned), await js(`$("chat") && $("chat").textContent.slice(0, 600)`));
         await answer("zai", "glm-5.3");
         await shots("chat-model-warn", ["cmodelwarn"]);
-        // a warning takes height from the panel, which scrolls: Send stays reachable
-        const view = await js(`(function(){ var p = $("chat"), s = $("csend"); s.scrollIntoView({ block: "nearest" }); var b = s.getBoundingClientRect(), r = p.getBoundingClientRect(); return { top: b.top - r.top, under: r.bottom - b.bottom }; })()`) as { top: number; under: number };
-        check("  with the warning, Send is reached by scrolling the panel", view.top >= -1 && view.under >= -1, view);
-        await shot("chat-model-warn-send");
-        await js(`$("main").scrollLeft = 0`);
+        // the warning takes height from what is above the form: the message box and Send stay on screen with nothing scrolled
+        for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+          await lang(l); await viewport(w, h);
+          const out = await js(`(function(){ var p = $("chat"); [p].concat([].slice.call(p.querySelectorAll("div"))).forEach(function (n) { n.scrollTop = 0; });
+            $("main").scrollLeft = 0; if (innerWidth < 1000) p.scrollIntoView({ block: "nearest", inline: "end" });
+            var r = p.getBoundingClientRect();
+            return [p.querySelector("textarea"), $("csend")].map(function (n) { var b = n.getBoundingClientRect(); return Math.round(Math.max(r.top - b.top, b.bottom - Math.min(r.bottom, innerHeight), -b.top)); }); })()`) as number[];
+          check(`  with the warning, the message box and Send show without scrolling (${l}, ${w}x${h})`, !!await js(`!!$("cmodelwarn")`) && out.every((px) => px <= 0), { pixelsOutside: out });
+          await shot(`chat-model-warn-form-${l}-${w}`);
+          await js(`$("main").scrollLeft = 0`);
+        }
+        await lang("en"); await viewport(1440);
         await click("#cnew");
         check("  New chat takes the model and the warning away", await untilPage("fresh", `!$("cmodel") && !$("cmodelwarn")`));
       } finally { if (PI_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = PI_DIR; }
