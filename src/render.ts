@@ -19,6 +19,7 @@ import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords
 import { revealIssues } from "./schema.ts";
 import { sheetCoverage, sheetFrameIndex } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
+import * as MB from "./motion-blur.ts";
 
 setCanvas(Skia);
 
@@ -57,6 +58,8 @@ export class Layer {
   /** prev: the layer its transition plays from; next: the layers whose transitions play from it (on a free track, more than one can) */
   prev: Layer | null = null; next: Layer[] = [];
   q = 1; opaque = false; box: [number, number] = [0, 0];
+  /** motion blur is on for this clip: its own setting, else the video's (in a compound, the compound clip's) */
+  blurs: boolean; jumps: ReturnType<typeof MB.jumps> = [];
   asset?: Dict; src?: FrameSource; cache = new LRU<Canvas>(32);
   words: CWord[] = []; pages: number[][] = []; spans: [number, number][] = [];
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
@@ -64,6 +67,7 @@ export class Layer {
   private ramp?: any[]; private sampler?: (t: number) => number; private staticFr?: Frame; private child?: Renderer;
   constructor(public r: Renderer, public track: Track, public c: Clip, start: number, duration: number) {
     this.type = c.type; this.start = start; this.dur = duration; this.end = this.start + this.dur;
+    this.blurs = (c.motion_blur ?? r.tl.settings.motion_blur) === true;
     const k = r.k;
     if (this.type === "video" || this.type === "image" || this.type === "lottie") {
       this.asset = r.tl.assets[c.asset];
@@ -128,8 +132,11 @@ export class Layer {
     if (!this.child) {
       if (this.r.closed) throw new Error("renderer closed: no nested renderer starts after close()");
       const r = this.r, { effects, ...st } = r.tl.settings;
-      const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null },
+      const ch = new Renderer({ version: r.tl.version, revision: r.tl.revision, name: this.c.id, settings: { ...st, background: "#00000000", duration: null, motion_blur: this.c.motion_blur ?? st.motion_blur },
         assets: r.tl.assets, tracks: this.c.tracks ?? [], markers: [] }, r.k, r.skipText, r.interactive, r.retain);
+      // the nested timeline runs at the compound's speed, so the shutter covers that much more of it, and only the part the compound plays
+      ch.shutter = r.shutter * (Number(this.c.speed ?? 1) || 1);
+      ch.plays = [this.subT(0), this.subT(this.dur)];
       this.child = ch;
     }
     return this.child;
@@ -231,12 +238,13 @@ export class Layer {
 
   private scaledBox() { return { w: Math.round(this.box[0] * this.q), h: Math.round(this.box[1] * this.q) }; }
 
-  async frame(tl: number, m: A.Mods, signal?: AbortSignal): Promise<Frame | null> {
+  /** span: the clip-local shutter a focus pan is blurred over (passed when a blurred clip is drawn; a query leaves it out) */
+  async frame(tl: number, m: A.Mods, signal?: AbortSignal, span?: [number, number]): Promise<Frame | null> {
     const c = this.c, r = this.r;
     switch (this.type) {
       case "video": case "image": {
         const s = this.media();
-        if (this.pan) return this.panFrame(await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl), signal), s, tl);
+        if (this.pan) return this.panFrame(await s.readAt(this.type === "image" ? 0 : this.srcOffset(tl), signal), s, tl, span);
         if (this.type === "image" || c.freeze) { // still: decode + upload once, then reuse the canvas every frame
           if (!this.staticFr) {
             const buf = await s.readAt(0, signal);
@@ -274,14 +282,35 @@ export class Layer {
   }
 
   /** animated focus (keyframes.focus_x/focus_y): crop the visible window out of the cover-scaled source frame */
-  private panFrame(buf: Buffer, s: FrameSource, tl: number): Frame {
+  private panFrame(buf: Buffer, s: FrameSource, tl: number, span?: [number, number]): Frame {
     const kf = this.c.keyframes, [vw, vh] = s.view, f0 = this.c.focus ?? [0.5, 0.5];
-    const fx = Math.min(1, Math.max(0, kf.focus_x ? A.kfValue(kf.focus_x, tl) : Number(f0[0])));
-    const fy = Math.min(1, Math.max(0, kf.focus_y ? A.kfValue(kf.focus_y, tl) : Number(f0[1])));
-    const x0 = Math.round(coverOffset(fx, s.w, vw)), y0 = Math.round(coverOffset(fy, s.h, vh));
+    const corner = (at: number): [number, number] => {
+      const fx = Math.min(1, Math.max(0, kf.focus_x ? A.kfValue(kf.focus_x, at) : Number(f0[0])));
+      const fy = Math.min(1, Math.max(0, kf.focus_y ? A.kfValue(kf.focus_y, at) : Number(f0[1])));
+      return [Math.round(coverOffset(fx, s.w, vw)), Math.round(coverOffset(fy, s.h, vh))];
+    };
+    if (span) {
+      const [a, b] = span, [p, q, r] = [a, (a + b) / 2, b].map(corner); // by way of the middle: a pan may turn back
+      const n = MB.instants((Math.hypot(q[0] - p[0], q[1] - p[1]) + Math.hypot(r[0] - q[0], r[1] - q[1])) / this.q);
+      if (n > 1) return this.pannedOver(buf, s, MB.inOrder(Array.from({ length: n }, (_, i) => corner(a + (b - a) * (i + 0.5) / n)), (at) => at));
+    }
+    const [x0, y0] = corner(tl);
     const out = (this.panBuf ??= Buffer.alloc(vw * vh * 4)); // consumed before the next frame of this layer
     for (let y = 0; y < vh; y++) buf.copy(out, y * vw * 4, ((y0 + y) * s.w + x0) * 4, ((y0 + y) * s.w + x0 + vw) * 4);
     return { buf: out, w: vw, h: vh };
+  }
+
+  /** the window averaged over the places it holds during the shutter (a power of two of them), sampled from the source picture around them */
+  private pannedOver(buf: Buffer, s: FrameSource, at: [number, number][]): Frame {
+    const [vw, vh] = s.view, [fx, fy] = at[0];
+    const xs = at.map((p) => p[0]), ys = at.map((p) => p[1]), x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0 + vw, h = Math.max(...ys) - y0 + vh;
+    const part = createCanvas(w, h);
+    part.getContext("2d").drawImage(toCanvas(buf, s.w, s.h), x0, y0, w, h, 0, 0, w, h);
+    const steps = MB.passes(at.map(([x, y]) => [1, 0, 0, 1, fx - x, fy - y]));
+    const all = MB.average(part, createCanvas(w, h), w, h, 0, 0, steps);
+    const out = createCanvas(vw, vh);
+    out.getContext("2d").drawImage(all, fx - x0, fy - y0, vw, vh, 0, 0, vw, vh);
+    return { canvas: out, w: vw, h: vh };
   }
 
   /** fit "blur": the contained frame + a tiny blurred cover copy that draw() stretches underneath (no full-res temp). */
@@ -428,6 +457,12 @@ function gradient(ctx: SKRSContext2D, g: Dict, w: number, h: number) {
 }
 
 // ------------------------------------------------------------------ compositor
+/** what animates a layer at one instant (Renderer.mods) */
+interface LayerState { m: A.Mods; overlay: ReturnType<typeof A.transitionMods>; P: (p: string, d: number) => number; opacity: number }
+/** where a layer's frame is drawn (Renderer.pose) */
+interface Pose { sx: number; sy: number; cx: number; cy: number; rot: number }
+/** a layer that moves within the shutter: its picture, the place it is drawn at, the corners it sweeps (canvas px) and the movements to average over */
+interface Moving { L: Layer; fr: Frame; state: LayerState; pose: Pose; travel: number; steps: MB.Matrix[]; swept: [number, number][] }
 /** The size a Renderer draws at (even sides). One function, so a layout worked out before drawing is the one drawn. */
 const frameSize = (st: Timeline["settings"], scale: number) => ({ W: even(st.width * scale), H: even(st.height * scale) });
 /** A sheet or strip tile: `tileW` wide, never wider than the timeline. */
@@ -480,6 +515,9 @@ export class Renderer {
   layers: Layer[] = [];
   canvas: Canvas; ctx: SKRSContext2D; bg: string; transparent: boolean; opaque: boolean;
   private layerCanvases = new Map<Layer, Canvas>();
+  /** seconds of this timeline the shutter is open, and the part of it that is shown (a compound plays part of its nested timeline) */
+  shutter: number; plays: [number, number] = [0, Infinity];
+  private blurCanvases: Canvas[] = [];
   /** skipText: text and captions clips get no layer (the black-frame scan judges the picture under them). Layout is still resolved on the whole timeline.
    *  A skipped clip ends its track's run like a gap, so the clip after it has no transition partner: the scan shows that clip alone, with no blend.
    *  retain: the editor's cached frame Renderer (frame-cache.ts): its sources keep their decoded frames in the frame store, so a seek back needs no new decoder (frame-store.ts).
@@ -491,6 +529,7 @@ export class Renderer {
     ({ W: this.W, H: this.H } = frameSize(st, scale));
     this.k = this.W / this.W0;
     this.fps = Number(st.fps);
+    this.shutter = MB.SHUTTER_FRAMES / this.fps;
     this.bg = css(st.background ?? "#000000");
     const alpha = parseColor(st.background ?? "#000000")[3];
     this.transparent = alpha === 0;
@@ -505,6 +544,7 @@ export class Renderer {
         if (prev) { layer.prev = of.get(prev)!; layer.prev.next.push(layer); }
         of.set(clip, layer);
         this.layers.push(layer);
+        if (layer.blurs) layer.jumps = MB.jumps(clip, duration);
       }
     }
     this.query = layerQuery(this.layers);
@@ -528,7 +568,7 @@ export class Renderer {
 
   /** Closes every layer's decoders; resolves once they have exited. A call that ends with its renderer awaits this, so it leaves no decoder holding a file. */
   closed = false; // set by close(): a frame still in flight (an aborted render does not wait for it) starts no decoder after it; a layer the loop evicts stays reusable
-  close(): Promise<void> { this.closed = true; const done = Promise.all(this.layers.map((L) => L.close())).then(() => {}); this.layerCanvases.clear(); return done; }
+  close(): Promise<void> { this.closed = true; const done = Promise.all(this.layers.map((L) => L.close())).then(() => {}); this.layerCanvases.clear(); this.blurCanvases = []; return done; }
 
   private center(c: Clip, lw: number, lh: number): [number, number] {
     const { W0, H0, k, W, H } = this;
@@ -572,15 +612,29 @@ export class Renderer {
       if (t > L.end + 1 || t < L.start - 1) { L.close(); this.recent.delete(L); }
     }
     await this.warm(t, active, signal);
+    let group: Moving[] = []; // neighbours that move as one, waiting to be blurred together
+    const drawGroup = () => { if (group.length) this.paintMoving(t, group); group = []; };
     for (const L of active) {
       signal?.throwIfAborted();
       const state = this.mods(L, t);
+      let fr: Frame | null = null, moving: Moving | null = null;
       if (state.opacity > A.OPACITY_EPS) {
-        const fr = await L.frame(t - L.start, state.m, signal);
-        if (fr) this.paint(L, t - L.start, fr, state);
+        const span = L.blurs ? this.span(L, t) : undefined, scale = state.m.scale;
+        fr = await L.frame(t - L.start, state.m, signal, span);
+        // a caption's pop scales it while its picture is made: every instant of the shutter shows it at that size
+        if (fr && span) moving = this.movement(L, span, fr, state, scale ? state.m.scale / scale : 1);
       }
+      if (moving) {
+        if (group.length && !this.movesAs(group[group.length - 1], moving)) drawGroup();
+        group.push(moving);
+        if (state.overlay) { drawGroup(); this.overlay(state.overlay); }
+        continue;
+      }
+      drawGroup();
+      if (fr) this.paint(L, t - L.start, fr, state);
       if (state.overlay) this.overlay(state.overlay);
     }
+    drawGroup();
     const gfx = this.tl.settings.effects;
     if (gfx?.length) {
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; ctx.filter = "none";
@@ -592,15 +646,102 @@ export class Renderer {
     return this.canvas;
   }
 
-  private paint(L: Layer, tl: number, fr: Frame, { m, P, opacity }: ReturnType<Renderer["mods"]>) {
-    const { ctx, W, H } = this, c = L.c;
-    const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P);
+  /** the clip-local shutter of layer L at timeline time t: inside the clip, the part of its timeline that is shown, and one continuous movement */
+  private span(L: Layer, t: number): [number, number] {
+    const breaks = [...L.jumps];
+    // an outgoing clip that plays on past a transition goes back to its own place as the transition ends
+    for (const N of L.next) { const tn = this.trans(N); if (tn) breaks.push({ at: N.start + tn[1] - L.start, after: false }); }
+    // on the hold curve its own transition shows it at its place only once it is over
+    const own = this.trans(L);
+    if (own?.[2] === "hold") breaks.push({ at: own[1], after: false });
+    return MB.shutterSpan(t - L.start, this.shutter, Math.max(0, this.plays[0] - L.start), Math.min(L.dur, this.plays[1] - L.start), breaks);
+  }
+
+  /** How L's picture moves within the shutter [a, b], or null when it stays put (under MB.instants' threshold) and is drawn sharp. */
+  private movement(L: Layer, [a, b]: [number, number], fr: Frame, state: LayerState, pop: number): Moving | null {
+    if (!(b > a)) return null;
+    const place = (at: number) => {
+      const { m, P } = this.mods(L, L.start + at);
+      m.scale *= pop;
+      return this.pose(L, at, fr, m, P);
+    };
+    const matrix = (p: Pose) => MB.placing(p.sx, p.sy, p.cx, p.cy, p.rot);
+    const w = (fr.under ? fr.under.w : fr.w) / 2, h = (fr.under ? fr.under.h : fr.h) / 2;
+    const corners: [number, number][] = [[-w, -h], [w, -h], [-w, h], [w, h]];
+    const path = [a, (a + b) / 2, b].map((at) => matrix(place(at)));
+    let travel = 0, leading = corners[0];
+    for (const corner of corners) {
+      const [p, q, r] = path.map((m) => MB.moved(m, ...corner)), d = Math.hypot(q[0] - p[0], q[1] - p[1]) + Math.hypot(r[0] - q[0], r[1] - q[1]);
+      if (d > travel) { travel = d; leading = corner; }
+    }
+    const n = MB.instants(travel);
+    if (n === 1) return null;
+    // draw at the end where the picture is larger and move from there, so a clip growing from nothing is only ever shrunk
+    const back = MB.area(path[0]) < MB.area(path[2]), at = (i: number) => a + (b - a) * ((back ? n - 1 - i : i) + 0.5) / n;
+    const poses = MB.inOrder(Array.from({ length: n }, (_, i) => place(at(i))), (p) => MB.moved(matrix(p), ...leading)), matrices = poses.map(matrix), pose = poses[0];
+    if (matrices.some((m) => !(MB.area(m) > 1e-8))) return null;
+    const steps = MB.passes(matrices);
+    return { L, fr, state, pose, travel, steps, swept: matrices.flatMap((m) => corners.map(([x, y]) => MB.moved(m, x, y))) };
+  }
+
+  /** Whether two neighbours in draw order move as one picture (the two sides of a push): blurred apart, what is under them would show between them. */
+  private movesAs(p: Moving, q: Moving): boolean {
+    if (p.steps.length !== q.steps.length || (p.L.c.blend ?? "normal") !== "normal" || (q.L.c.blend ?? "normal") !== "normal") return false;
+    return p.steps.every((x, i) => [[0, 0], [this.W, 0], [0, this.H], [this.W, this.H]].every(([u, v]) => {
+      const [ax, ay] = MB.moved(x, u, v), [bx, by] = MB.moved(q.steps[i], u, v);
+      return Math.hypot(ax - bx, ay - by) <= 0.5;
+    }));
+  }
+
+  private blurCanvas(i: number, w: number, h: number): Canvas {
+    let c = this.blurCanvases[i];
+    if (!c || c.width < w || c.height < h) c = this.blurCanvases[i] = createCanvas(Math.max(w, c?.width ?? 0), Math.max(h, c?.height ?? 0));
+    return c;
+  }
+
+  /** Draw the layers of one movement into a picture of the box they sweep, average it over the shutter, and put it on the frame. */
+  private paintMoving(t: number, group: Moving[]) {
+    let X0 = Infinity, Y0 = Infinity, X1 = -Infinity, Y1 = -Infinity, pad = 0, travel = 0;
+    for (const { L, fr, state, swept, travel: d } of group) {
+      // what reaches past the layer's box: the blurred background's margin, a shadow, an outline, a blur
+      const sh = L.c.shadow === true ? {} : L.c.shadow;
+      const shadow = sh ? (Math.max(Math.abs(Number(sh.x ?? SHADOW.x)), Math.abs(Number(sh.y ?? SHADOW.y))) + 2 * Number(sh.blur ?? SHADOW.blur)) * this.k : 0;
+      const line = L.c.border ? Number(L.c.border.width ?? 4) * this.k * L.q : 0;
+      const soft = 3 * (state.P("blur", 0) * this.k + state.m.blur);
+      pad = Math.max(pad, 4 + shadow + line + soft + (fr.under ? 0.1 * Math.max(fr.under.w, fr.under.h) : 0));
+      travel = Math.max(travel, d);
+      for (const [x, y] of swept) { X0 = Math.min(X0, x); Y0 = Math.min(Y0, y); X1 = Math.max(X1, x); Y1 = Math.max(Y1, y); }
+    }
+    // no more than what can move into the frame, and never more than a frame's length beyond it (a clip thrown further leaves only a faint trail there)
+    const reach = Math.min(Math.ceil(travel + pad), Math.max(this.W, this.H));
+    X0 = Math.floor(Math.max(X0 - pad, -reach)); Y0 = Math.floor(Math.max(Y0 - pad, -reach)); X1 = Math.ceil(Math.min(X1 + pad, this.W + reach)); Y1 = Math.ceil(Math.min(Y1 + pad, this.H + reach));
+    const w = X1 - X0, h = Y1 - Y0;
+    if (!(w > 0 && h > 0)) return;
+    const first = this.blurCanvas(0, w, h), x = first.getContext("2d");
+    x.save();
+    x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, first.width, first.height);
+    x.beginPath(); x.rect(0, 0, w, h); x.clip();
+    x.translate(-X0, -Y0);
+    for (const g of group) this.paint(g.L, t - g.L.start, g.fr, g.state, { ctx: x, pose: g.pose });
+    x.restore();
+    const out = MB.average(first, this.blurCanvas(1, w, h), w, h, X0, Y0, group[0].steps);
+    const { ctx } = this;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = BLEND[(group[0].L.c.blend ?? "normal") as Blend];
+    ctx.drawImage(out, 0, 0, w, h, X0, Y0, w, h);
+    ctx.restore();
+  }
+
+  /** into: draw into the picture of a moving group, at the place the clip holds at one end of the shutter (its blend mode applies when the group is put on the frame) */
+  private paint(L: Layer, tl: number, fr: Frame, { m, P, opacity }: LayerState, into?: { ctx: SKRSContext2D; pose: Pose }) {
+    const { W, H } = this, c = L.c, ctx = into?.ctx ?? this.ctx;
+    const { sx, sy, cx, cy, rot } = into?.pose ?? this.pose(L, tl, fr, m, P);
     const blur = P("blur", 0) * this.k + m.blur;
-    const blend = c.blend ?? "normal";
+    const blend = into ? "normal" : c.blend ?? "normal";
     const fx = [...(c.effects || []), ...m.fx.map((f) => ({ type: f.type, intensity: f.p, p: f.p }))];
     const simple = Math.abs(rot) < 1e-3 && Math.abs(sx - 1) < 1e-3 && Math.abs(sy - 1) < 1e-3;
     // fast path: opaque full-canvas frame, nothing fancy -> raw copy
-    if (fr.buf && L.opaque && simple && opacity >= 1 - A.OPACITY_EPS && blend === "normal" && !m.masks.length && !fx.length && !c.mask
+    if (fr.buf && !into && L.opaque && simple && opacity >= 1 - A.OPACITY_EPS && blend === "normal" && !m.masks.length && !fx.length && !c.mask
       && !c.radius && !c.shadow && !c.border && blur < 0.5 && fr.w === W && fr.h === H && Math.abs(cx - W / 2) < 0.5 && Math.abs(cy - H / 2) < 0.5) {
       ctx.putImageData(new ImageData(new Uint8ClampedArray(fr.buf.buffer, fr.buf.byteOffset, W * H * 4), W, H), 0, 0);
       return;
@@ -618,11 +759,11 @@ export class Renderer {
     if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, slot, mutable); img = r.canvas; opacity *= r.opacity; slot = r.next; }
     if (c.mask) img = applyMask(img, c.mask, this.k * L.q, slot, !fx.length && !!fr.static);
     const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
-    this.draw(img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
+    this.draw(ctx, img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
   }
 
   /** what animates layer L at timeline time t: its motion, entrance/exit and transitions (in, and out into the next clips), the transition's solid overlay, and its keyframed fields */
-  private mods(L: Layer, t: number) {
+  private mods(L: Layer, t: number): LayerState {
     const { W, H } = this, c = L.c, tl = t - L.start, m = new A.Mods(), kf = c.keyframes || {};
     const P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(c[p] ?? d));
     A.motionMods(c, tl, L.dur, m, W, H);
@@ -739,9 +880,8 @@ export class Renderer {
     ctx.restore();
   }
 
-  private draw(img: Canvas, c: Clip, cx: number, cy: number, sx: number, sy: number, rot: number, opacity: number, blend: string,
+  private draw(ctx: SKRSContext2D, img: Canvas, c: Clip, cx: number, cy: number, sx: number, sy: number, rot: number, opacity: number, blend: string,
     blur: number, masks: any[], q: number, under?: { img: Canvas; w: number; h: number }, opaque = false, stable = false) {
-    const ctx = this.ctx;
     const lw = under ? under.w : img.width, lh = under ? under.h : img.height;
     if (Math.abs(sx) < 1e-4 || Math.abs(sy) < 1e-4) return;
     ctx.save();

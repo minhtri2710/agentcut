@@ -3992,6 +3992,51 @@ ${passThrough(realBin("ffprobe"))}`);
         got.size?.[0] === 1280 && got.px?.length === patches.length && off.every((x: number) => x <= TOL), { got, want, TOL });
     }
   }
+  console.log("motion blur");
+  {
+    await viewport(1440); await reload(); await lang("en");
+    const clipId = load().tracks.find((tr: any) => tr.id === "main").clips[0].id as string;
+    const sw = `document.querySelector("#videoblur input")`, combo = `document.querySelector("#side .prop [id=pblur]")`;
+    await untilPage("the video's switch", `!!${sw}`);
+    check("with nothing selected the inspector offers motion blur for the whole video, off", !(await js(`${sw}.checked`)) && load().settings.motion_blur === undefined);
+    await js(`${sw}.click()`);
+    check("  switching it on is one edit of the video's settings", await untilFile((tl) => tl.settings.motion_blur === true));
+    await untilPage("shown on", `${sw}.checked && ` + atRev(load().revision));
+    await clickClip(clipId);
+    await click("#itab-anim");
+    await untilPage("the clip's row", `!!${combo}`);
+    check("  a clip says it follows the video until it has its own value", await js(`${combo}.textContent`) === "As the video (On)", await js(`${combo}.textContent`));
+    check("  Off on the clip is saved on the clip", await pick(combo, "Off") && await untilFile((tl) => clipIn(tl, clipId).motion_blur === false) && load().settings.motion_blur === true);
+    await untilPage("clip off seen", atRev(load().revision));
+    for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+      await lang(l); await viewport(w, h);
+      await js(`${combo}.scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
+      check(`  the clip's row is on screen (${l}, ${w} px)`, await js(`(function(){ var b = ${combo}.getBoundingClientRect(); return b.width > 40 && b.left >= 0 && b.right <= innerWidth; })()`));
+      await shot(`motion-blur-clip-${l}-${w}`);
+      await js(`$("main").scrollLeft = 0`);
+    }
+    await lang("en"); await viewport(1440);
+    await click("#itab-more");
+    await js(`[].forEach.call(document.querySelectorAll("#cform button[aria-expanded=false]"), function (b) { b.click(); })`);
+    await untilPage("the full form's row", `!!$("f-motion_blur")`);
+    check("  the full form offers the same three states, not a checkbox", await js(`$("f-motion_blur").type !== "checkbox" && $("f-motion_blur").textContent === "Off"`), await js(`$("f-motion_blur").outerHTML.slice(0, 200)`));
+    check("  picking On there is saved on the clip", await pick(`$("f-motion_blur")`, "On") && await untilFile((tl) => clipIn(tl, clipId).motion_blur === true));
+    await untilPage("clip on seen", atRev(load().revision));
+    await js(`$("f-motion_blur").closest(".frow").querySelector("[aria-label^=Clear]").click()`);
+    check("  and clearing it leaves the clip with no value of its own", await untilFile((tl) => clipIn(tl, clipId).motion_blur === undefined), clipIn(load(), clipId));
+    await reload();
+    await untilPage("the switch again", `!!${sw}`);
+    for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+      await lang(l); await viewport(w, h);
+      await js(`$("videoblur").scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
+      check(`  the video's switch and its words are on screen (${l}, ${w} px)`, await js(`(function(){ var n = $("videoblur"), b = n.getBoundingClientRect(); return b.width > 100 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })()`));
+      await shot(`motion-blur-video-${l}-${w}`);
+      await js(`$("main").scrollLeft = 0`);
+    }
+    await lang("en"); await viewport(1440);
+    await js(`${sw}.click()`);
+    check("  switching it off is saved", await untilFile((tl) => tl.settings.motion_blur === false));
+  }
   check("no page exceptions", consoleErrors.length === 0, consoleErrors);
   await shot("final");
   console.log("containment");

@@ -8,6 +8,7 @@ import { useFieldDraft } from "./field-draft.tsx";
 import { t, type Key } from "./i18n.ts";
 import { FORM } from "./tables.ts";
 import { fail } from "./messages.ts";
+import { BlurPick } from "./props.tsx";
 import { trackOf } from "./state.ts";
 import type { Clip } from "./types.ts";
 
@@ -40,7 +41,8 @@ function Field({ c, k, types, doc, ro, value, wrap }: { c: Clip; k: string; type
   const list = FORM.enums[k], id = "f-" + k;
   const onSet = (raw: string) => commit(c, k, types, raw, wrap);
   let input;
-  if (list && (value === undefined || value === null || typeof value === "string"))
+  if (k === "motion_blur") input = <BlurPick c={c} ro={ro} label={k} id={id} />; // unset is a third state: it follows the video
+  else if (list && (value === undefined || value === null || typeof value === "string"))
     input = <Selector id={id} size="sm" label={k} isLabelHidden isDisabled={ro} hasClear value={(value as string | undefined) ?? null} options={list} hasSearch={list.length > 12}
       onChange={(v) => onSet(v ?? "")} width="100%" />;
   else if (types.length === 1 && types[0] === "boolean") {

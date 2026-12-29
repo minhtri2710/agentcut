@@ -3,6 +3,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Selector } from "@astryxdesign/core/Selector";
+import { Switch } from "@astryxdesign/core/Switch";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Fragment } from "react";
 import type { Bezier } from "../ease.ts";
@@ -143,6 +144,12 @@ export function Side() {
       )}
       <div id="sidebody">
       {!c && <EmptyState isCompact icon={ico(MousePointerClick)} title={t("inspector")} description={t("inspectorHint")} />}
+      {!c && st.S && (
+        <div className="isec" id="videoblur">
+          <Switch label={t("blurVideo")} description={t("blurHint")} size="sm" value={S().timeline.settings.motion_blur === true}
+            onChange={(x) => { ops([{ op: "set_settings", motion_blur: x }], "motion blur " + (x ? "on" : "off")); }} />
+        </div>
+      )}
       {c && tab !== "more" && <PropTab key={c.id + ":" + tab} c={c} tab={tab} ro={nested} />}
       {c && tab === "more" && c.type !== "gap" && <ClipForm c={c} ro={nested} />}
       <div className="isec" style={{ display: c && tab === "more" ? "" : "none" }}>

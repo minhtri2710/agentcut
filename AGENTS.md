@@ -80,6 +80,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 - Hook in the first 1-2 s. Cut on beats. Shots 1-3 s for social. One idea per text card, >= 64 px.
 - 9:16: keep text out of top 10% and bottom 20% (verify with `guides=true`). Use `fit: "blur"` for landscape footage.
 - Sound effects (add_sound_effect): whoosh on a scene change, riser into a reveal, pop as a title appears, one hit for the big moment. A few per video, not one per cut. The person's own SFX/music folder instead: find_sounds, then place_sound (guide audio).
+- Motion blur (`set_settings motion_blur=true`, or `motion_blur` on a clip, which wins): for fast slides, whips, spins, zooms and energetic edits; not for slow moves, small text that must stay crisp while moving, or screen recordings. It blurs what the edit moves, not movement inside footage, and renders take longer.
 - Never invent logos/screens/metrics: use only given files; ask if an asset is missing.
 - "Done" requires evidence: a contact sheet or preview frame you looked at + the render result JSON.
 - Project folder must sit on a filesystem supporting hard links (APFS, NTFS, ext4; not exFAT/FAT -> `unsupported_fs`). Media may live anywhere. Unwritable folder -> `not_writable`.

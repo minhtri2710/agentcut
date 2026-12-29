@@ -5,6 +5,7 @@
 // review's safe area, and the interchange export naming what it cannot carry.
 // Run: bun tests/motion.ts [--keep]          (needs ffmpeg on PATH)
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, undoLatest } from "./harness.ts";
 
@@ -359,6 +360,166 @@ console.log("a trim, a retime and the interchange export");
   check("  a retimed composition still validates", !v.issues?.some((i: any) => i.level === "error"), v.issues?.slice(0, 2));
   const ex: any = await api.exportTimeline(d, { format: "otio", out: join(tmp, "x.otio") });
   check("the interchange export names the composition as skipped, with a reason", (ex.skipped ?? []).some((s: any) => s.id === "l" && /compound/i.test(s.reason)), ex.skipped);
+}
+
+console.log("motion blur: off by default; on, only what the edit moves is blurred, as an average over a 180 degree shutter");
+{
+  const FPS = 30, SCALE = 0.5, H = 0.25 / FPS; // half the shutter, seconds
+  const draw = async (d: string, t: number) => { const P = new Project(d), R = new Renderer(P.absolutized(resolve(P.load())), SCALE); try { await R.frame(t); return Buffer.from(R.pixels()); } finally { await R.close(); } };
+  /** the same instant from unblurred frames: n of them across [a, b], averaged with premultiplied alpha */
+  const average = async (d: string, a: number, b: number, n = 64) => {
+    const P = new Project(d), R = new Renderer(P.absolutized(resolve(P.load())), SCALE), sum = new Float64Array(R.W * R.H * 4);
+    try {
+      for (let i = 0; i < n; i++) {
+        await R.frame(a + (b - a) * (i + 0.5) / n);
+        const px = R.pixels();
+        for (let p = 0; p < px.length; p += 4) { const al = px[p + 3] / 255; for (let k = 0; k < 3; k++) sum[p + k] += px[p + k] * al; sum[p + 3] += px[p + 3]; }
+      }
+    } finally { await R.close(); }
+    const out = Buffer.alloc(sum.length);
+    for (let p = 0; p < sum.length; p += 4) { const al = sum[p + 3] / n; for (let k = 0; k < 3; k++) out[p + k] = al ? Math.round(sum[p + k] / n / (al / 255)) : 0; out[p + 3] = Math.round(al); }
+    return out;
+  };
+  /** mean difference of premultiplied channels over the pixels where the two pictures or `also` differ: how far a is from b where it matters */
+  const off = (a: Buffer, b: Buffer, also: Buffer) => {
+    let e = 0, n = 0;
+    for (let p = 0; p < a.length; p += 4) {
+      const q = [0, 1, 2, 3].map((k) => { const v = (x: Buffer) => (k === 3 ? x[p + 3] : x[p + k] * x[p + 3] / 255); return [v(a), v(b), v(also)]; });
+      if (!q.some(([x, y, z]) => Math.abs(y - z) > 2 || Math.abs(x - y) > 2)) continue;
+      for (const [x, y] of q) e += Math.abs(x - y);
+      n += 4;
+    }
+    return n ? e / n : 0;
+  };
+  const rect = (x: Record<string, unknown> = {}) => ({ op: "add_clip", track: "overlay", type: "shape", shape: "rect", size: [220, 500], fill: "#ffffff", at: 0, duration: 2, id: "box", ...x });
+  const slide = { keyframes: { x: [[0, 100], [0.4, 980]] } };
+  const project = async (name: string, ops: any[]) => { const d = mk(name, "reels"); await applyLatest(d, ops); return d; };
+  const on = (d: string, value: boolean | null = true) => applyLatest(d, [{ op: "set_settings", motion_blur: value }]);
+  const sharpAndBlurred = async (d: string, t: number) => { await on(d, false); const sharp = await draw(d, t); await on(d); return { sharp, blurred: await draw(d, t) }; };
+  /** the blurred frame at t is the average over [a, b]: its error is under a fifth of the sharp frame's (an edge may sit a pixel off, as a sharp one does) */
+  const matches = async (name: string, d: string, t: number, a = t - H, b = t + H) => {
+    const { sharp, blurred } = await sharpAndBlurred(d, t);
+    await on(d, false);
+    const want = await average(d, a, b);
+    await on(d);
+    const err = off(blurred, want, sharp), was = off(sharp, want, blurred);
+    check(name, was > 8 && err < was / 5 && err < 20, { error: +err.toFixed(2), sharp: +was.toFixed(2) });
+  };
+  const same = async (name: string, d: string, t: number) => { const { sharp, blurred } = await sharpAndBlurred(d, t); check(name, sharp.equals(blurred)); };
+
+  const d = await project("mb_slide", [rect(slide)]);
+  const plain = await draw(d, 0.2);
+  await on(d, false);
+  check("motion_blur false draws the same bytes as no setting", plain.equals(await draw(d, 0.2)));
+  await matches("a fast keyframed slide is the average over the shutter", d, 0.2);
+  await same("  once it has landed it is exactly sharp", d, 1);
+  await on(d, false);
+  await applyLatest(d, [{ op: "update_clip", id: "box", set: { motion_blur: true } }]);
+  const clipOn = await draw(d, 0.2);
+  check("a clip's motion_blur true blurs it with the video's setting off", !clipOn.equals(plain));
+  await on(d);
+  await applyLatest(d, [{ op: "update_clip", id: "box", set: { motion_blur: false } }]);
+  check("  a clip's false wins over the video's true", plain.equals(await draw(d, 0.2)));
+  await applyLatest(d, [{ op: "update_clip", id: "box", set: { motion_blur: null } }]);
+  check("  and null gives the clip back to the video's setting", clipOn.equals(await draw(d, 0.2)));
+  await undoLatest(d, 1);
+  check("  undo restores the clip's own value", plain.equals(await draw(d, 0.2)));
+
+  await same("a slow drift under 2 px in the shutter stays sharp", await project("mb_slow", [rect({ keyframes: { x: [[0, 300], [2, 420]] } })]), 1);
+
+  const hold = await project("mb_hold", [rect({ keyframes: { x: [[0, 200], [1, 900, "hold"]] } })]);
+  for (const t of [1 - 1 / 120, 1, 1 + 1 / 120]) await same("no smear across a hold keyframe at " + t.toFixed(4) + " s", hold, t);
+
+  await matches("the first frame of a clip blurs only forward", await project("mb_first", [rect({ motion: { type: "shake", amount: 3 }, at: 1, duration: 1 })]), 1, 1, 1 + H);
+
+  const spin = await project("mb_spin", [rect({ keyframes: { rotation: [[0, 0], [0.5, 360]] } })]);
+  await matches("a spin follows the turn", spin, 0.25);
+  await matches("a zoom follows the growth", await project("mb_zoom", [rect({ keyframes: { scale: [[0, 0.3], [0.3, 2]] } })]), 0.15);
+  await matches("a custom curve", await project("mb_curve", [rect({ keyframes: { y: [[0, 200], [0.4, 1700, [0.7, 0, 0.3, 1]]] } })]), 0.2);
+  await matches("an entrance animation", await project("mb_enter", [rect({ enter: { type: "drop", duration: 0.3, ease: "linear" } })]), 0.15);
+  const push = await project("mb_push", [
+    { op: "add_clip", track: "main", type: "color", color: "#ffffff", duration: 1, id: "a" },
+    { op: "add_clip", track: "main", type: "color", color: "#ffff00", duration: 1, id: "b", transition: { type: "push_left", duration: 0.4 } },
+  ]);
+  await on(push);
+  const seam = await draw(push, 0.8), reds = seam.filter((_, i) => i % 4 === 0), blues = seam.filter((_, i) => i % 4 === 2);
+  check("the two sides of a push blur as one picture: a blurred edge between them, no dark seam", reds.every((v) => v >= 250) && blues.some((v) => v > 20 && v < 235), { darkest: Math.min(...reds) });
+  await matches("a focus pan blurs the picture inside its box", await project("mb_pan", [{ op: "add_clip", track: "main", src: photo, duration: 1, id: "p", fit: "cover", keyframes: { focus_x: [[0, 0], [0.2, 1]] } }]), 0.1);
+
+  const snap = await project("mb_snap", [
+    { op: "add_clip", track: "main", type: "color", color: "#ffffff", duration: 1, id: "a" },
+    { op: "add_clip", track: "main", type: "color", color: "#ffff00", duration: 1, id: "b", transition: { type: "push_left", duration: 0.4, ease: "hold" } },
+  ]);
+  for (const t of [1 - 1 / 120, 1, 1 + 1 / 120]) await same("no smear across a hold transition at " + t.toFixed(4) + " s", snap, t);
+  await matches("a focus pan that turns back within the shutter", await project("mb_turn", [{ op: "add_clip", track: "main", src: photo, duration: 1, id: "p", fit: "cover", keyframes: { focus_x: [[0.09, 0.2], [0.1, 0.7], [0.11, 0.2]] } }]), 0.1);
+
+  await matches("a layer that turns back within the shutter", await project("mb_bounce", [rect({ keyframes: { x: [[0.09, 300], [0.1, 700], [0.11, 300]] } })]), 0.1);
+
+  const clear = await project("mb_alpha", [{ op: "set_settings", background: "#00000000" }, rect(slide)]);
+  await matches("on a transparent background the edges stay transparent in part", clear, 0.2);
+
+  const compound = await project("mb_compound", [rect(slide), { op: "make_compound", ids: ["box"], id: "group" }]);
+  await matches("a clip inside a compound", compound, 0.2);
+  await applyLatest(compound, [{ op: "update_clip", id: "group", set: { motion_blur: false } }]);
+  await on(compound);
+  const groupOff = await draw(compound, 0.2);
+  await on(compound, false);
+  check("  the compound's own false reaches the clips inside it", groupOff.equals(await draw(compound, 0.2)));
+  await applyLatest(compound, [{ op: "update_clip", id: "group", set: { motion_blur: true } }]);
+  const groupOn = await draw(compound, 0.2);
+  await applyLatest(compound, [{ op: "expand_compound", id: "group" }]);
+  check("  expand_compound hands the setting to the clips", groupOn.equals(await draw(compound, 0.2)) && clip(await tl(compound), "box").motion_blur === true);
+
+  const whirl = await project("mb_whirl", [{ op: "set_settings", background: "#00000000" }, rect({ size: [60, 1400], keyframes: { rotation: [[0, 0], [0.1, 720]] } })]);
+  await on(whirl, false);
+  const at = 390 / 7200; // the arc crosses upright between the shutter's ends and its middle
+  const turned = await average(whirl, at - H, at + H);
+  await on(whirl);
+  const whirled = await draw(whirl, at);
+  const lost = whirled.filter((v, i) => i % 4 === 3 && v === 0 && turned[i] > 8).length;
+  check("a fast spin keeps the ends of its arc", lost < 50, { lost });
+
+  const flung = await project("mb_flung", [rect({ keyframes: { x: [[0, -200000], [0.2, 200000]] } })]);
+  await on(flung);
+  const F = new Project(flung), far = new Renderer(F.absolutized(resolve(F.load())), SCALE);
+  try {
+    await far.frame(0.1);
+    const sizes = (far as any).blurCanvases.map((c: any) => [c.width, c.height]);
+    check("a clip thrown far across the screen is blurred on a picture no larger than the frame and its reach", sizes.length > 0 && sizes.every(([w, h]: number[]) => w <= far.W + 2 * far.H && h <= 3 * far.H), { sizes, W: far.W, H: far.H });
+  } finally { await far.close(); }
+
+  const caps = await project("mb_caps", [{ op: "add_captions", words: [{ text: "Nhanh", start: 0, end: 1 }], preset: "bold_pop", style: "word", font_size: 220, id: "cap", at: 0, duration: 1, keyframes: { x: [[0, 100], [0.2, 980]] } }]);
+  const rows = (px: Buffer) => { const w = 540; let n = 0; for (let y = 0; y < px.length / 4 / w; y++) for (let x = 0; x < w; x++) if (px[(y * w + x) * 4] > 100) { n++; break; } return n; };
+  const c = await sharpAndBlurred(caps, 0.012);
+  check("a popping caption that slides keeps its popped size", Math.abs(rows(c.sharp) - rows(c.blurred)) <= 2 && !c.sharp.equals(c.blurred), { sharp: rows(c.sharp), blurred: rows(c.blurred) });
+
+  await on(spin);
+  const P = new Project(spin), R = new Renderer(P.absolutized(resolve(P.load())), SCALE), order: Record<string, string> = {};
+  try { for (const t of [0.4, 0.1, 0.25, 0.1, 0.4]) { await R.frame(t); const h = createHash("sha1").update(R.pixels()).digest("hex"); check("a frame is a function of its time (" + t + " s)", (order[t] ??= h) === h); } } finally { await R.close(); }
+  check("  and the same from a renderer that drew nothing before", order[0.25] === createHash("sha1").update(await draw(spin, 0.25)).digest("hex"));
+
+  const { renderCachedFrame } = await import("../src/frame-cache.ts");
+  const cached = async () => { const p = new Project(d); return (await renderCachedFrame({ p, tl: p.load(), scale: SCALE, light: false, t: 0.2, guides: false, format: "png", drawable: (_p: any, t: any) => _p.absolutized(t), renderMod: () => import("../src/render.ts") })).data; };
+  await applyLatest(d, [{ op: "update_clip", id: "box", set: { motion_blur: null } }]);
+  await on(d);
+  const cachedOn = await cached();
+  await on(d, false);
+  const cachedOff = await cached();
+  check("the page's cached paused frame is redrawn when the setting changes", !cachedOn.equals(cachedOff));
+  await on(d);
+  await api.render(d, { out: join(tmp, "still.png"), start: 0.2 });
+  await api.frame(d, 0.2, { scale: 1, out: join(tmp, "preview.png") });
+  check("the preview frame and the rendered still are the same picture", readFileSync(join(tmp, "still.png")).equals(readFileSync(join(tmp, "preview.png"))));
+
+  for (const [bad, ops] of [["a number", [{ op: "set_settings", motion_blur: 0.5 }]], ["text", [{ op: "update_clip", id: "box", set: { motion_blur: "yes" } }]]] as const) {
+    const before = digest(await tl(d)), e: any = await applyLatest(d, ops as any).then(() => null, (x) => x);
+    const said = JSON.stringify(e);
+    check("motion_blur as " + bad + " is refused with a hint and nothing changes", /motion_blur/.test(said) && /true or false/.test(said) && digest(await tl(d)) === before, said);
+  }
+  const ex: any = await api.exportTimeline(d, { format: "otio", out: join(tmp, "mb.otio") });
+  check("the interchange export reports motion blur as not carried", (ex.skipped ?? []).some((s: any) => /motion blur/.test(s.reason)), ex.skipped);
+  const found: any = runCli(["ops", "--search", "motion blur"], { author: "motion-test" }), shutter: any = runCli(["ops", "--search", "shutter"], { author: "motion-test" });
+  check("op search finds the setting by 'motion blur' and by 'shutter'", [found, shutter].every((r) => /set_settings/.test(JSON.stringify(r.json))), { found: found.json, shutter: shutter.json });
 }
 
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);

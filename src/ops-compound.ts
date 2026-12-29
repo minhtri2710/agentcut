@@ -131,7 +131,7 @@ export function registerCompoundOps(h: OpHelpers) {
 
   h.op("expand_compound", "Break a compound clip apart: its nested clips go back onto the same-id tracks (created if missing) at their current " +
     "timeline positions, trimmed to the visible part (in/duration). On the compound's magnetic track they are spliced in its place (gaps fill holes). " +
-    "Every clip and gap it places gets a `group` stamp {id, name, track, parent?} (parent = the stamp the expanded compound itself carried); make_compound from=<id> regroups them, and the rebuilt compound takes that parent stamp back. The compound's volume, muted and enabled go to its clips; layer fields that act on its picture (effects, opacity, mask, ...), until_end, pending, and a transition on a non-magnetic track or with none of its clips back on its storyline are refused (layer_properties; values that change nothing, like opacity 1, are fine). On another storyline the clips take the gap make_compound left there, else a new track just above it. Needs speed 1.", { id: "compound clip id or ref" }, (p, tl, a) => {
+    "Every clip and gap it places gets a `group` stamp {id, name, track, parent?} (parent = the stamp the expanded compound itself carried); make_compound from=<id> regroups them, and the rebuilt compound takes that parent stamp back. The compound's volume, muted, enabled and motion_blur go to its clips (motion_blur to those without their own); layer fields that act on its picture (effects, opacity, mask, ...), until_end, pending, and a transition on a non-magnetic track or with none of its clips back on its storyline are refused (layer_properties; values that change nothing, like opacity 1, are fine). On another storyline the clips take the gap make_compound left there, else a new track just above it. Needs speed 1.", { id: "compound clip id or ref" }, (p, tl, a) => {
       resolve(tl);
       const [home, ci, c] = findClip(tl, h.resolveRef(tl, String(a.id ?? "")));
       if (c.type !== "compound") throw new EditError(`'${c.id}' is a ${c.type} clip, not a compound`, "bad_type", "pass the id of a compound clip (see info)");
@@ -156,6 +156,7 @@ export function registerCompoundOps(h: OpHelpers) {
           trim(n, x0 - s, e - x1, c.id);
           const fields = fieldsFor(n.type); // what the compound did to all its audio and to its visibility now sits on each clip
           if (c.enabled === false) n.enabled = false;
+          if (typeof c.motion_blur === "boolean" && "motion_blur" in fields) n.motion_blur ??= c.motion_blur;
           if (c.muted && "muted" in fields) n.muted = true;
           if (c.volume !== undefined && "volume" in fields) n.volume = round6(Number(n.volume ?? 1) * Number(c.volume));
           n.group = stamp();

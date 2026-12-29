@@ -94,7 +94,7 @@ function checkFields(obj: Dict, fields: FieldTable, path: string, issues: Issue[
       continue;
     }
     const t = jtype(v);
-    if (v !== null && !spec[0].includes(t)) issues.push({ level: "error", path: `${path}.${k}`, message: `'${k}' is ${t}, expected ${spec[0].join("/")}` });
+    if (v !== null && !spec[0].includes(t)) issues.push({ level: "error", path: `${path}.${k}`, message: `'${k}' is ${t}, expected ${spec[0].join("/")}`, ...(spec[0].join() === "boolean" ? { hint: "true or false, unquoted" } : {}) });
   }
 }
 
