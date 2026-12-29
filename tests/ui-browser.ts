@@ -3114,6 +3114,54 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       await click("#cselclear");
       check("  the composer's button deselects the clips; the marked range stays", await untilPage("deselected", `!$("cselclear") && /0\\.25–1 s/.test($("csel").textContent) && $("csel").textContent.indexOf(${JSON.stringify(id)}) < 0 && !document.querySelector(".clip.sel")`), await js(`$("csel") && $("csel").textContent`));
     }
+    // which model answers (a stand-in pi whose default is claude-code/default): named in the log and above it, a warning when another answers, kept over a reload
+    {
+      const piDir = join(tmp, "chat-pi-agent"), said = join(tmp, "chat-pi.jsonl"), PI_DIR = process.env.PI_CODING_AGENT_DIR;
+      mkdirSync(piDir, { recursive: true });
+      writeFileSync(join(piDir, "settings.json"), JSON.stringify({ defaultProvider: "claude-code", defaultModel: "default" }));
+      process.env.PI_CODING_AGENT_DIR = piDir;
+      fakeBin(bin, "pi", `${ARGS}fs.readFileSync(0); process.stdout.write(fs.readFileSync(${JSON.stringify(said)}, "utf8"));`);
+      const answer = async (provider: string, model: string, responseModel?: string) => {
+        writeFileSync(said, [{ type: "session", id: "p9" }, { type: "message_end", message: { role: "assistant", provider, model, responseModel, content: [{ type: "text", text: "Done that." }] } }, { type: "agent_end" }].map((o) => JSON.stringify(o) + "\n").join(""));
+        const before = await js(`$("clog").querySelectorAll(".cbot").length`);
+        await js(`fetch("/api/chat").then((r) => r.json()).then((c) => fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "tidy", cli: "pi", review: c.review }) }))`);
+        return untilPage("answered", `$("clog").querySelectorAll(".cbot").length > ${before} && !__off("csend")`, 20_000);
+      };
+      const fits = (id: string) => js(`(function(){ var n = $("${id}"), b = n.getBoundingClientRect(), p = $("chat").getBoundingClientRect(); return b.width > 0 && b.height > 0 && n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1 && b.left >= p.left - 1 && b.right <= p.right + 1; })()`);
+      const shots = async (name: string, ids: string[]) => {
+        for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+          await lang(l); await viewport(w, h);
+          await js(`$("${ids[0]}").scrollIntoView({ block: "center", inline: "end" })`);
+          for (const id of ids) check(`  #${id} fits its panel (${l}, ${w} px)`, await fits(id));
+          await shot(`${name}-${l}-${w}`);
+          await js(`$("main").scrollLeft = 0`);
+        }
+        await lang("en"); await viewport(1440);
+      };
+      try {
+        const ok = await answer("claude-code", "default", "claude-opus-5");
+        check("model: the answer is named as the CLI reports it, in the log and above it, with no warning", ok && await untilPage("named", `!!$("cmodel") && $("cmodel").textContent === "Model: claude-code/default (claude-opus-5)"`)
+          && await js(`[].some.call($("clog").querySelectorAll(".cmodel"), function (n) { return n.textContent === "claude-code/default (claude-opus-5)"; }) && !$("cmodelwarn")`), await js(`$("chat").textContent.slice(0, 600)`));
+        await shots("chat-model", ["cmodel"]);
+        await answer("zai", "glm-5.3");
+        const warned = `!!$("cmodelwarn") && $("cmodelwarn").getAttribute("role") === "alert" && /zai\\/glm-5\\.3 is answering, not your default claude-code\\/default\\./.test($("cmodelwarn").textContent) && /bill separately.*new chat.*login/.test($("cmodelwarn").textContent) && !$("cmodel")`;
+        check("  another model than the default: a warning naming both, the billing and what helps", await untilPage("warned", warned), await js(`$("cmodelwarn") && $("cmodelwarn").textContent`));
+        await answer("zai", "glm-5.3");
+        check("  still one warning after the next answer from it", await js(`document.querySelectorAll("#cmodelwarn").length === 1 && !__off("csend")`));
+        await reload();
+        await click("#tab-chat");
+        check("  a reloaded page shows the model and the warning", await untilPage("kept", warned), await js(`$("chat") && $("chat").textContent.slice(0, 600)`));
+        await answer("zai", "glm-5.3");
+        await shots("chat-model-warn", ["cmodelwarn"]);
+        // a warning takes height from the panel, which scrolls: Send stays reachable
+        const view = await js(`(function(){ var p = $("chat"), s = $("csend"); s.scrollIntoView({ block: "nearest" }); var b = s.getBoundingClientRect(), r = p.getBoundingClientRect(); return { top: b.top - r.top, under: r.bottom - b.bottom }; })()`) as { top: number; under: number };
+        check("  with the warning, Send is reached by scrolling the panel", view.top >= -1 && view.under >= -1, view);
+        await shot("chat-model-warn-send");
+        await js(`$("main").scrollLeft = 0`);
+        await click("#cnew");
+        check("  New chat takes the model and the warning away", await untilPage("fresh", `!$("cmodel") && !$("cmodelwarn")`));
+      } finally { if (PI_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = PI_DIR; }
+    }
     } finally { process.env.PATH = PATH; }
     await click("#tab-media");
   }

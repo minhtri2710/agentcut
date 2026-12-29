@@ -3,8 +3,9 @@
 // claude, pi and omp print JSON lines; devin speaks ACP (Agent Client Protocol) on stdio, and this side answers its permission requests.
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { type Scope, scopeText, type Selection } from "./changes.ts";
 import { EditError } from "./model.ts";
 import { has, selfCommand, spawnChild, stopOnAbort, terminate } from "./proc.ts";
@@ -12,7 +13,12 @@ import { createFile, ensureDir, removeTemp } from "./safe-write.ts";
 
 /** the frame the person pointed at with a message (ui.ts chatFrame): the revision and time, the region (0..1 of the frame), the clips drawn there, the picture */
 export type FrameNote = { revision: number; t: number; region: [number, number, number, number]; image: string; url: string; clips: { id: string; type: string; track: string; clip_t: number; source_t: number | null }[] };
-export type ChatEvent = { kind: "user"; text: string; review?: boolean; scope?: Scope; selection?: Selection; frame?: FrameNote } | { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
+/** the model a CLI says gave an answer: model is what it asked for, resolved the model that stood for it when that differs (pi's aliases, such as claude-code/default) */
+export type ModelUsed = { provider?: string; model: string; resolved?: string };
+/** a conversation's model as the panel shows it: the last answer's, and the warning that holds (answered instead of usual: the CLI's default, or what answered before) */
+export type ModelState = { last: ModelUsed; warning?: { why: "default" | "changed"; answered: string; usual: string } };
+
+export type ChatEvent = ({ kind: "model" } & ModelUsed) | { kind: "user"; text: string; review?: boolean; scope?: Scope; selection?: Selection; frame?: FrameNote } | { kind: "session"; session: string } | { kind: "text"; text: string } | { kind: "tool"; name: string; input: unknown }
   | { kind: "tool_result"; ok: boolean; text: string } | { kind: "done"; session?: string; error?: string; stopped?: boolean }
   | { kind: "review"; id: string; status: "approved" | "rejected" | "expired"; revision?: number; reason?: string; alternative?: number; label?: string };
 
@@ -34,6 +40,17 @@ const serverEnv = (root: string, review?: Review, scope?: Scope): Record<string,
   ...(review ? { AGENTCUT_REVIEW_URL: review.url, AGENTCUT_REVIEW_TOKEN: review.token } : {}), ...(scope ? { AGENTCUT_SCOPE: JSON.stringify(scope) } : {}) });
 const mcpServers = (root: string, review?: Review, scope?: Scope) => ({ mcpServers: { agentcut: { ...mcpCommand(), env: serverEnv(root, review, scope) } } });
 
+/** pi's default model as "provider/model", from its settings file in the directory pi itself uses; undefined when that cannot be told. Only settings.json is
+ *  read (never the auth files), and pi is not started: its own startup is what may pick another model. */
+function piDefault(): string | undefined {
+  const dir = (process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")).replace(/^~(?=$|[\\/])/, homedir());
+  if (!isAbsolute(dir)) return undefined; // pi would resolve it against the run's folder
+  try {
+    const s = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+    return typeof s?.defaultProvider === "string" && typeof s?.defaultModel === "string" ? `${s.defaultProvider}/${s.defaultModel}` : undefined;
+  } catch { return undefined; } // no settings file, or one that cannot be read: there is nothing to compare with
+}
+
 /** How each CLI the panel can drive runs one message (in the order the panel offers them): its name in the install hint, the JSON it prints (claude's
  *  stream-json, pi's json mode, which omp shares, or ACP on stdio), and its argv and the config files it reads (written before each run into its working
  *  folder, private to the editor and outside the project, so nothing a project holds is loaded from there; removed when the run ends).
@@ -44,11 +61,11 @@ const mcpServers = (root: string, review?: Review, scope?: Scope) => ({ mcpServe
  *  Code mode, only agentcut MCP tools granted; inside a repository devin reads config and rules from every folder up to its root, so its folder is a root
  *  itself (an empty .git/HEAD). */
 type Launch = { args: string[]; cwd: string; files: [string, string][] };
-interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; launch: (cwd: string, servers: string, session: string | undefined, prompt: string) => Omit<Launch, "cwd"> }
+interface CliSpec { name: string; protocol: "claude" | "pi" | "acp"; defaultModel?: () => string | undefined; launch: (cwd: string, servers: string, session: string | undefined, prompt: string) => Omit<Launch, "cwd"> }
 const CLIS = {
   claude: { name: "Claude Code (claude)", protocol: "claude", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, "mcp.json"), servers]], args: ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", join(cwd, "mcp.json"),
     "--setting-sources", "user", "--tools", "", "--allowedTools", "mcp__agentcut", "--permission-mode", "dontAsk", "--append-system-prompt", prompt, ...(session ? ["--resume", session] : [])] }) },
-  pi: { name: "pi", protocol: "pi", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
+  pi: { name: "pi", protocol: "pi", defaultModel: piDefault, launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, ".pi", "mcp.json"), servers]], args: ["-p", "--mode", "json", "--approve", "--tools", "codemode,mcp__agentcut*",
     "--no-skills", "--no-context-files", "--no-prompt-templates", "--append-system-prompt", prompt, ...(session ? ["--session", session] : [])] }) },
   omp: { name: "omp", protocol: "pi", launch: (cwd, servers, session, prompt) => ({ files: [[join(cwd, ".mcp.json"), servers]], args: ["-p", "--mode", "json", "--no-tools", "--no-extensions", "--no-skills",
     "--no-context-files", "--no-lsp", "--append-system-prompt", prompt, ...(session ? ["--resume", session] : [])] }) },
@@ -58,6 +75,24 @@ export type ChatCli = keyof typeof CLIS;
 /** the CLIs the panel can drive, in the order it offers them */
 export const CHAT_CLIS = Object.keys(CLIS) as ChatCli[];
 export const isChatCli = (c: unknown): c is ChatCli => (CHAT_CLIS as readonly unknown[]).includes(c);
+/** the model `cli` is set to use, where it can be told without running it */
+export const defaultModel = (cli: ChatCli): string | undefined => (CLIS[cli] as CliSpec).defaultModel?.();
+
+/** The conversation's model after an answer from `m`. A warning holds when `m` is not the CLI's default (`usual`, when known), or is another than the one
+ *  before. An alias is compared as asked for, so what it stands for never raises one. */
+export function answeredBy(state: ModelState | undefined, m: ModelUsed, usual: string | undefined): ModelState {
+  const key = (x: ModelUsed) => (x.provider ? `${x.provider}/${x.model}` : x.model), answered = key(m), before = state && key(state.last);
+  if (usual && answered !== usual) return { last: m, warning: { why: "default", answered, usual } };
+  if (before && answered !== before) return { last: m, warning: { why: "changed", answered, usual: before } };
+  const held = state?.warning;
+  return { last: m, ...(held && held.why === "changed" ? { warning: held } : {}) };
+}
+
+/** a CLI's model report as an event, none when it names no model */
+const modelUsed = (provider: unknown, model: unknown, resolved?: unknown): ChatEvent[] => {
+  const name = (v: unknown) => (typeof v === "string" ? v.slice(0, 200) : "");
+  return name(model) ? [{ kind: "model", ...(name(provider) ? { provider: name(provider) } : {}), model: name(model), ...(name(resolved) && resolved !== model ? { resolved: name(resolved) } : {}) }] : [];
+};
 const names = CHAT_CLIS.map((c) => CLIS[c].name);
 const INSTALL = `install one of these agent CLIs and sign in once: ${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}; then reload this page`;
 
@@ -130,13 +165,14 @@ export function chatEvents(line: string): ChatEvent[] {
   try { m = JSON.parse(line); } catch { return []; }
   if (m.type === "system" && m.subtype === "init" && m.session_id) return [{ kind: "session", session: m.session_id }];
   const parts: any[] = Array.isArray(m.message?.content) ? m.message.content : [];
-  if (m.type === "assistant") return parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: m.error ? errorText(p.text, "claude") : p.text }] : p.type === "tool_use" ? [{ kind: "tool", name: toolName(p.name), input: p.input }] : []);
+  if (m.type === "assistant") return [...(m.error || m.message?.model === "<synthetic>" ? [] : modelUsed(undefined, m.message?.model)), // claude's own error reply is no model's answer
+    ...parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: m.error ? errorText(p.text, "claude") : p.text }] : p.type === "tool_use" ? [{ kind: "tool", name: toolName(p.name), input: p.input }] : [])];
   if (m.type === "user") return parts.filter((p) => p.type === "tool_result").map((p) => ({ kind: "tool_result", ok: !p.is_error, text: texts(p.content) }));
   if (m.type === "result") return [{ kind: "done", session: m.session_id, ...(m.is_error ? { error: String(m.result ?? m.subtype) } : {}) }];
   return [];
 }
 
-/** One pi or omp --mode json line as chat events: the session, each finished assistant message (text, tool calls), each tool result, the end. `last` keeps the session id and the last error for the end. */
+/** One pi or omp --mode json line as chat events: the session, each finished assistant message (its model, text, tool calls), each tool result, the end. `last` keeps the session id and the last error for the end. */
 export function piEvents(line: string, last: { session?: string; error?: string } = {}): ChatEvent[] {
   let m: any;
   try { m = JSON.parse(line); } catch { return []; }
@@ -146,7 +182,8 @@ export function piEvents(line: string, last: { session?: string; error?: string 
   const msg = m.message, parts: any[] = Array.isArray(msg.content) ? msg.content : [];
   if (msg.role === "assistant") {
     if (msg.stopReason === "error") last.error = String(msg.errorMessage ?? "the model request failed");
-    return parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: p.text }] : p.type === "toolCall" ? [{ kind: "tool", name: toolName(p.name), input: p.arguments }] : []);
+    return [...modelUsed(msg.provider, msg.model, msg.responseModel),
+      ...parts.flatMap((p): ChatEvent[] => p.type === "text" && p.text ? [{ kind: "text", text: p.text }] : p.type === "toolCall" ? [{ kind: "tool", name: toolName(p.name), input: p.arguments }] : [])];
   }
   if (msg.role === "toolResult") return [{ kind: "tool_result", ok: !msg.isError, text: texts(msg.content) }];
   return [];

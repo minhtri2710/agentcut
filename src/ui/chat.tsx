@@ -206,7 +206,19 @@ function Pointed() {
   );
 }
 
+const modelName = (m: Dict) => (m.provider ? m.provider + "/" : "") + m.model + (m.resolved ? " (" + m.resolved + ")" : "");
+
+/** the model that answers this conversation, and the warning when it is not the one expected: kept by the server, so a reload and every page show it */
+function Model() {
+  const v = st.chat.model;
+  if (!v) return null;
+  const w = v.warning; // it names the model itself: the line is not said twice
+  if (!w) return <div id="cmodel" className="mut">{t("modelNow", modelName(v.last))}</div>;
+  return <div id="cmodelwarn" role="alert" data-why={w.why}>{(w.why === "default" ? t("modelNotDefault", w.answered, w.usual) : t("modelChanged", w.usual, w.answered)) + " " + t("modelAdvice")}</div>;
+}
+
 function Entry({ e }: { e: Dict }) {
+  if (e.kind === "model") return <div className="cmodel mut">{modelName(e)}</div>;
   if (e.kind === "user") return (
     <div className="cuser">{e.text}
       {e.frame && <a className="cframe" href={e.frame.url} target="_blank" rel="noreferrer"><img src={e.frame.url} alt={t("frameAlt")} /></a>}
@@ -249,6 +261,7 @@ export function Chat() {
       {eng.clis.length > 1 && (
         <Selector id="ccli" size="sm" label={t("chatCli")} value={st.chat.cli ?? ""} isDisabled={st.chat.busy} options={eng.clis} onChange={(v) => { st.chat.cli = v; newChat(); }} />
       )}
+      <Model />
       <div id="clog">
         {!st.chat.log.length && <EmptyState isCompact icon={ico(Bot)} title={t("chat")} description={t("chatHint")} />}
         {st.chat.log.map((e, i) => <Entry key={i} e={e} />)}

@@ -152,6 +152,7 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .cuser{align-self:flex-end;background:var(--accent);color:var(--color-on-accent);border-radius:12px 12px 4px 12px;padding:6px 10px;max-width:90%;white-space:pre-wrap}
 .cbot{background:var(--raised);border-radius:12px 12px 12px 4px;padding:6px 10px;white-space:pre-wrap;overflow-wrap:anywhere}
 .ctool{font:11px var(--font-family-code);color:var(--mut);overflow-wrap:anywhere;padding-left:4px}.cerr{color:var(--color-text-error)}
+.cmodel,#cmodel{font:11px var(--font-family-code);overflow-wrap:anywhere;padding-left:4px}#cmodelwarn{border:1px solid var(--color-border-warning,currentColor);border-radius:8px;padding:4px 8px;font-size:11px;line-height:1.35;color:var(--color-text-warning);overflow-wrap:anywhere;flex-shrink:0}
 #cform2{display:flex;flex-direction:column;gap:8px}
 #climits{font-size:12px;display:flex;flex-direction:column;gap:6px}#climits summary{cursor:pointer}.cprot{flex-wrap:wrap;gap:4px}#ctracks{border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:4px 12px}
 #cpointed{display:flex;flex-direction:column;gap:4px;font-size:12px}.cframe img{display:block;max-width:100%;max-height:120px;margin-top:6px;border-radius:6px}.cscope{font-size:11px;opacity:.85;margin-top:4px}

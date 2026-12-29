@@ -22,11 +22,12 @@ export function answered(id: string) {
   if (st.chat.proposal?.id !== id) return;
   st.chat.proposal = null; st.chat.answering = false; forget(); statusChanged(); changed();
 }
-/** the chat's mode as the server has it (its stream on each change and on connect, its answers): review on or off and whether a run goes on;
+/** the chat's mode as the server has it (its stream on each change and on connect, its answers): review on or off, whether a run goes on, and which
+ *  model answers the conversation;
  *  seq orders them, so an answer that arrives after newer news changes nothing */
 export function onChatMode(v: Dict) {
   if (typeof v.seq !== "number" || v.seq < st.chat.modeSeq) return;
-  st.chat.modeSeq = v.seq; st.chat.review = !!v.review;
+  st.chat.modeSeq = v.seq; st.chat.review = !!v.review; st.chat.model = v.model ?? null;
   if (st.chat.busy !== !!v.busy) { st.chat.busy = !!v.busy; statusChanged(); } // the status line says when the agent edits alongside
   changed();
 }
