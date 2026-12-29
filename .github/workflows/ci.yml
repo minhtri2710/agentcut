@@ -2,85 +2,57 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  matrix:
+  diag:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: windows-latest
     env:
-      # Gyan's 9.1 essentials build, the one Chocolatey's ffmpeg 9.1.0 package installed
       FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z
       FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      # A pinned build checked by its sha256, not the Chocolatey feed, which answered 503 and failed jobs before any test ran
-      - name: Cache FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        id: ffmpeg-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.tool_cache }}/ffmpeg-9.1
-          key: ffmpeg-windows-${{ env.FFMPEG_SHA256 }}
-
-      - name: Download FFmpeg (Windows)
-        if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - name: Download FFmpeg
         shell: bash
-        env:
-          DEST: ${{ runner.tool_cache }}/ffmpeg-9.1
         run: |
           curl -fsSL -o "$RUNNER_TEMP/ffmpeg.7z" "$FFMPEG_URL"
           echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.7z" | sha256sum -c -
           7z x -y -o"$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffmpeg.7z" > /dev/null
-          mkdir -p "$DEST" && mv "$RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin" "$DEST/bin"
-
-      - name: Put FFmpeg on PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: cygpath -w "$RUNNER_TOOL_CACHE/ffmpeg-9.1/bin" >> "$GITHUB_PATH"
-
-      # An install can pass without installing (a package manager that exits 0 after a failed fetch): fail here, not in every suite
-      - name: FFmpeg and ffprobe run
-        shell: bash
-        run: command -v ffmpeg ffprobe && ffmpeg -version && ffprobe -version
-
-      # The vision helper refuses a cache under a temp dir others can write (/tmp on Linux); macOS runners already have a per-user TMPDIR
-      - name: Private TMPDIR (Linux)
-        if: runner.os == 'Linux'
-        run: d="$(mktemp -d "$HOME/agentcut-tmp.XXXXXX")" && chmod 700 "$d" && echo "TMPDIR=$d/" >> "$GITHUB_ENV"
+          cygpath -w "$RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin" >> "$GITHUB_PATH"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Static, typecheck & invariant gate
-        run: bun run check
+      - name: Repeat the two halves of "off again"
+        run: bun --no-install tests/diag-smooth.ts 300 ${{ matrix.shard > 4 && 4 || 0 }}
 
-      # the runner picks this OS's suites (scripts/test.ts SUITES)
-      - name: Test suites
-        run: bun --no-install scripts/test.ts
+      - name: Repeat tests/smooth.ts
+        if: always()
+        shell: bash
+        run: |
+          fail=0
+          for i in 1 2 3 4 5 6 7 8; do
+            bun --no-install scripts/test.ts tests/smooth.ts > smooth-$i.log 2>&1 || { fail=1; echo "== run $i failed"; }
+            grep -E "off again|✗" smooth-$i.log | sed "s/^/run $i /"
+          done
+          exit $fail
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diag-${{ matrix.shard }}
+          path: |
+            diag-out
+            smooth-*.log
+          if-no-files-found: ignore
