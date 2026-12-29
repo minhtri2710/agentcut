@@ -407,9 +407,9 @@ export async function exportBaked(tl: Timeline, format: "fcpxml" | "otio", out: 
         });
         if (result.frames !== frames) throw new EditError(`${basename(file)} has ${result.frames} frames, ${frames} expected`, "encode_failed");
         if (alpha && (await isSolid(file, signal))) { // nothing to see through: ProRes 422, about half the size
-          const plain = join(staged!, "opaque.mov");
+          const plain = join(staged!, "opaque.part"); // no baked file ends so
           const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(file), "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
-            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", plain], { signal });
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-f", "mov", plain], { signal });
           if (r.status !== 0) throw new EditError(`cannot write ${basename(file)}: ${r.stderr.slice(-400)}`, "encode_failed");
           commit(plain, file);
         }

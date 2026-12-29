@@ -204,7 +204,7 @@ if (!only) {
   console.log("what is baked and what is not");
   const d = join(tmp, "rules");
   api.create(d, { width: W, height: H, fps: 30 });
-  await applyLatest(d, [main(A, { id: "a" }), main(B, { id: "b", color: { exposure: 0.3 } }), main(C, { id: "c" }),
+  await applyLatest(d, [main(A, { id: "a" }), main(B, { id: "b", name: "opaque", color: { exposure: 0.3 } }), main(C, { id: "c" }),
     over({ src: STICKER, id: "s", size: [100, 100], at: 3, duration: 1 }), { op: "add_clip", track: "music", src: MUSIC, id: "mu", until_end: true }]);
   const plainFile = join(tmp, "rules-plain.fcpxml");
   await api.exportTimeline(d, { out: plainFile });
