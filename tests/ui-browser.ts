@@ -178,9 +178,14 @@ const clickClip = async (id: string) => {
 };
 /** open the list of a Selector (its combobox: a page expression) and pick the option with this text */
 const pick = async (combo: string, label: string) => {
+  // a list another one has just closed reads as open until the browser delivers its toggle event, and a click then closes it
+  if (!(await untilPage(`the list closed before picking ${label}`, `(${combo}).getAttribute("aria-expanded") !== "true"`))) return false;
   await js(`(${combo}).click()`);
   const opt = `[].filter.call(document.querySelectorAll('[role="option"]'), function (o) { return o.getClientRects().length && o.textContent.trim() === ${JSON.stringify(label)}; })[0]`;
-  if (!(await untilPage(`option ${label}`, `!!${opt}`))) return false;
+  if (!(await untilPage(`option ${label}`, `!!${opt}`))) {
+    console.log("    lists", await js(`JSON.stringify({ expanded: (${combo}).getAttribute("aria-expanded"), open: [].map.call(document.querySelectorAll(":popover-open"), function (p) { return p.textContent.slice(0, 60); }) })`));
+    return false;
+  }
   await js(`${opt}.click()`);
   return true;
 };
@@ -4072,7 +4077,6 @@ ${passThrough(realBin("ffprobe"))}`);
     }
     await lang("en"); await viewport(1440);
     await click("#itab-more");
-    await js(`[].forEach.call(document.querySelectorAll("#cform button[aria-expanded=false]"), function (b) { b.click(); })`);
     await untilPage("the full form's row", `!!$("f-motion_blur")`);
     check("  the full form offers the same three states, not a checkbox", await js(`$("f-motion_blur").type !== "checkbox" && $("f-motion_blur").textContent === "Off"`), await js(`$("f-motion_blur").outerHTML.slice(0, 200)`));
     check("  picking On there is saved on the clip", await pick(`$("f-motion_blur")`, "On") && await untilFile((tl) => clipIn(tl, clipId).motion_blur === true));
