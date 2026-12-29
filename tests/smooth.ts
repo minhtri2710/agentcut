@@ -158,6 +158,25 @@ async function refused(run: () => Promise<unknown>) {
 }
 
 {
+  console.log("split, crop and grade");
+  const d = await project("split", [{ src: pan, speed: 0.25, smooth_slow_motion: true }]);
+  await api.prepare(d);
+  const whole = await render(d);
+  await applyLatest(d, [{ op: "split_clip", id: clipsOf(d)[0].id, at: 2 }]);
+  check("split after preparing: each half asks for its own stretch", clipsOf(d).every((c: any) => c.smooth_slow_motion) && (await api.prepareStatus(d)).missing.length === 2);
+  await api.prepare(d);
+  const halves = await render(d);
+  check("the halves show what the whole clip showed", halves.length === whole.length && halves.every((f, i) => i > 116 || differ(f, whole[i]) < 16), Math.max(...halves.slice(0, 117).map((f, i) => differ(f, whole[i]))));
+  const look = { crop: { left: 0.1, right: 0.1 }, color: { exposure: 0.4, saturation: 0.5 }, filters: [{ type: "hflip" }] };
+  const g = await project("graded", [{ src: pan, speed: 0.25, ...look }]);
+  const plain = await render(g);
+  await set(g, { smooth_slow_motion: true });
+  await api.prepare(g);
+  const graded = await render(g);
+  check("crop, filters and grade apply to the made frames as to the source's", [0, 40, 80].every((i) => differ(graded[i], plain[i]) < 32) && !same(graded, plain), [0, 40, 80].map((i) => differ(graded[i], plain[i])));
+}
+
+{
   console.log("colour and geometry");
   const kinds: [string, string[]][] = [
     ["10bit", ["-vf", "format=yuv420p10le", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p10le"]],
