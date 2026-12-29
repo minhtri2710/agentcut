@@ -217,7 +217,7 @@ function fadeFilters(x: Fade, start: number): string[] {
 }
 
 /** Every enabled clip on an unmuted track, compound clips flattened into parent-time clips (audio needs speed 1). */
-function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: Clip; gain: number }> {
+function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: Clip; gain: number; owner: string }> {
   const xf = crossfades(tracks);
   for (const t of tracks) {
     if (t.muted) continue;
@@ -226,20 +226,21 @@ function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: C
       if (c1.enabled === false) continue;
       const f = xf.get(c1), c0 = f ? { ...c1, _xf: f } : c1, c = mapClip(c0, w);
       if (!c) continue;
-      if (c.type !== "compound") { yield { track, clip: c, gain }; continue; }
+      if (c.type !== "compound") { yield { track, clip: c, gain, owner: c.id }; continue; }
       if (c.muted || isRetimed(c) || !Array.isArray(c.tracks)) continue;
       const w0 = parseTime(c.in ?? 0);
-      yield* flatClips(c.tracks, { base: parseTime(c.start ?? 0), w0, w1: w0 + parseTime(c.duration), gain: gain * Number(c.volume ?? 1), track, fades: c._xf ?? [] });
+      for (const x of flatClips(c.tracks, { base: parseTime(c.start ?? 0), w0, w1: w0 + parseTime(c.duration), gain: gain * Number(c.volume ?? 1), track, fades: c._xf ?? [] })) yield { ...x, owner: c.id };
     }
   }
 }
 
+/** Every clip that is heard. owner: the id of the clip on the timeline it sounds from (a compound's, for a clip inside one). */
 export function audioSources(tl: Timeline) {
-  const out: { track: Track; clip: Clip; path: string; volume: number }[] = [];
-  for (const { track, clip: c, gain } of flatClips(tl.tracks)) {
+  const out: { track: Track; clip: Clip; path: string; volume: number; owner: string }[] = [];
+  for (const { track, clip: c, gain, owner } of flatClips(tl.tracks)) {
     if (!hasSound(c, tl.assets)) continue;
     const a = tl.assets[c.asset], vol = Number(c.volume ?? 1) * gain;
-    if (vol > 0) out.push({ track, clip: c, path: c._stem ?? a.path, volume: vol }); // _stem: the separated stem (ops-vision attachPrepared/attachStems)
+    if (vol > 0) out.push({ track, clip: c, path: c._stem ?? a.path, volume: vol, owner }); // _stem: the separated stem (ops-vision attachPrepared/attachStems)
   }
   return out;
 }
@@ -324,9 +325,13 @@ function fromOrigin(c: Clip, tr: Track, O: number, sr: number, srcRate: number |
   return m;
 }
 
+/** A part of the mix for a file of its own (export-bake.ts): only the clips of these owners are heard, ducked and crossfaded as in the whole mix (which is
+ *  still what voices and pairs are read from), gain applied last, written as 32-bit float so nothing clips before an editor turns it down. */
+export interface Stem { only: ReadonlySet<string>; gain: number }
+
 /** `signal` stops the running ffmpeg and rejects with signal.reason. bounded: mix only the clips heard in [t0 - preroll, t1] (see MixBounds); the output is [t0, t1), a bounded one's made by one ffmpeg.
  *  out: the WAV file to write, which is returned; or, bounded only, a sink that takes the samples as 16-bit stereo PCM while they are mixed (scratch names the temporary files). */
-export async function buildAudio(tl: Timeline, out: string | { sink: Writable; scratch: string }, t0 = 0, t1?: number, signal?: AbortSignal, bounded?: MixBounds): Promise<string> {
+export async function buildAudio(tl: Timeline, out: string | { sink: Writable; scratch: string }, t0 = 0, t1?: number, signal?: AbortSignal, bounded?: MixBounds, stem?: Stem): Promise<string> {
   (await needFfmpeg());
   resolve(tl);
   const T = Math.max(0.04, totalDuration(tl));
@@ -336,7 +341,7 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
   // on the grid of EVAL_FRAME's 256-sample gain frames, so ducking and volume automation step at the samples they step at in the whole mix
   const pre = bounded ? Math.max(bounded.preroll, ...[...tl.tracks, ...audioSources(tl).map((x) => x.clip)].map((x) => FX.compressorMemory(x.compressor))) : 0;
   const O = bounded ? GAIN_FRAME * Math.floor((Math.max(0, t0 - pre) * sr) / GAIN_FRAME) : 0, off = O / sr, len = bounded ? Math.round(t1 * sr) - O : 0;
-  const srcs = audioSources(tl).filter((x) => !bounded || (parseTime(x.clip.start ?? 0) < t1! && parseTime(x.clip.start ?? 0) + parseTime(x.clip.duration) > off))
+  const srcs = audioSources(tl).filter((x) => (!stem || stem.only.has(x.owner)) && (!bounded || (parseTime(x.clip.start ?? 0) < t1! && parseTime(x.clip.start ?? 0) + parseTime(x.clip.duration) > off)))
     .map((x) => (bounded ? { ...x, clip: fromOrigin(x.clip, x.track, O, sr, x.path === tl.assets[x.clip.asset]?.path ? tl.assets[x.clip.asset]?.sample_rate : undefined) } : x));
   const voice = voiceSpans(tl).sort((a, b) => a[0] - b[0]);
   const merged: [number, number][] = [];
@@ -493,8 +498,8 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
         // loudnorm (linear) holds back about 60 ms at the end of its input, which would cut the last sound of the mix: it is given silence to flush, and the trim below ends the mix where the timeline does
         post.push("apad=pad_dur=0.5", `loudnorm=${target}:measured_I=${meas.input_i}:measured_TP=${meas.input_tp}:measured_LRA=${meas.input_lra}:measured_thresh=${meas.input_thresh}:offset=${meas.target_offset}:linear=true,aresample=${sr}`);
     }
-    post.push(cut);
-    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), ...pcm, "pcm_s16le", outWav], { signal });
+    post.push(cut, ...(stem ? [`volume=${stem.gain.toFixed(6)}:precision=float`] : []));
+    r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(raw), "-af", post.join(","), ...pcm, stem ? "pcm_f32le" : "pcm_s16le", outWav], { signal });
     if (r.status !== 0) throw new EditError(`audio loudness pass failed: ${r.stderr.trim().slice(-600)}`, "audio_failed");
   } finally {
     for (const f of [graphFile, raw]) try { unlinkSync(f); } catch { /* ignore */ }

@@ -2,7 +2,7 @@
 import { COMPRESSORS, EQ_PRESETS } from "./audiofx.ts";
 import { GRADE_FIELDS, GRADE_RANGES, LOOKS } from "./color.ts";
 import { FIELD_SECTION_NAMES } from "./field-sections.ts";
-import { CODECS, MP4_FAMILY, QUALITIES, RENDER_EXTS, SUBTITLED } from "./formats.ts";
+import { CODECS, INTERCHANGE_NAMES, MP4_FAMILY, QUALITIES, RENDER_EXTS, SUBTITLED } from "./formats.ts";
 import { LIBRARY } from "./library.ts";
 import { COMPOSITIONS } from "./motion.ts";
 import { TEMPLATES } from "./presets.ts";
@@ -26,7 +26,7 @@ const FORM = {
 
 /** The export dialog's lists (src/formats.ts): what render writes, the outputs that take a subtitle track, the codecs an .mp4 takes, the qualities, and the
  *  MP4 family the page plays in its own player and offers to download. */
-const OUT = { formats: RENDER_EXTS, subtitled: SUBTITLED, mp4Codecs: Object.entries(CODECS).filter(([, c]) => c.exts.includes(".mp4")).map(([k]) => k), qualities: QUALITIES, playable: MP4_FAMILY };
+const OUT = { formats: RENDER_EXTS, subtitled: SUBTITLED, mp4Codecs: Object.entries(CODECS).filter(([, c]) => c.exts.includes(".mp4")).map(([k]) => k), qualities: QUALITIES, playable: MP4_FAMILY, handoff: INTERCHANGE_NAMES };
 
 /** name -> value (build-ui.ts substitutes __NAME__); the MOT and TPL tables hold what the page shows of each entry */
 export const DEFINES = {

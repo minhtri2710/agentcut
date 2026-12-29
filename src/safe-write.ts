@@ -115,6 +115,18 @@ export function tmpSibling(file: string, base?: string): string {
   return nameBeside(file);
 }
 
+/** A new folder next to `dir` to fill before commitDir: what an external program writes lands there, never at the final name. */
+export function stageDir(dir: string, base?: string): string {
+  const staged = tmpSibling(dir, base);
+  try { mkdirSync(staged); } catch (e: any) { throw notWritable(e) ?? e; }
+  return staged;
+}
+/** Give the folder stageDir made its final name. Whatever is at that name already stays: it is refused. */
+export function commitDir(staged: string, dir: string) {
+  if (lexists(dir)) throw new EditError(`${dir} already exists`, "exists", "export to another name, or move that folder away");
+  try { renameSync(staged, dir); } catch (e: any) { throw notWritable(e) ?? e; }
+}
+
 /** Short tag of this machine in the part files it writes: a pid means nothing on another machine that shares the output folder. */
 export const HOST_TAG = createHash("sha1").update(hostname()).digest("hex").slice(0, 8);
 

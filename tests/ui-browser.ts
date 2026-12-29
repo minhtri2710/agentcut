@@ -1877,6 +1877,58 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     check("Portable copy in the export dialog runs as a task and shows the new folder in renders/", await untilPage("package done", `!$("export").open && !!document.querySelector('#tasklist .task[data-kind="package"][data-status="done"] .tfolder')`, 120_000)
       && (() => { const made = readdirSync(join(dir, "renders")).filter((n) => n.includes("-portable-") && !pkgBefore.includes(n)); return made.length === 1 && existsSync(join(dir, "renders", made[0], "project.json")); })(),
       await js(`[$("msg").textContent, document.querySelector('#tasklist') && $("tasklist").textContent.slice(0, 300)]`));
+    // The hand-off to another editor: from the same dialog, with the baking switch, its estimate before the start, and the files in renders/.
+    // On a short timeline of its own (one graded shot), undone below: baking the long one the suite has built up would take minutes and gigabytes
+    const whole = load();
+    await applyLatest(dir, [{ op: "replace_timeline", timeline: { ...whole, settings: { ...whole.settings, effects: [], duration: null }, markers: [], tracks: [{ id: "main", kind: "video", magnetic: true, clips: [{ id: "hand", type: "video", asset: Object.keys(whole.assets).find((k) => whole.assets[k].path.endsWith("a.mp4")), duration: 1, color: { saturation: 0.2 } }] }] } }], { allowLargeDelete: true });
+    await untilPage("short timeline", atRev(load().revision));
+    const made = () => readdirSync(join(dir, "renders"));
+    await click("#exportb");
+    await untilPage("export open for hand-off", `$("export").open`);
+    await pick(`$("eformat")`, "FCPXML (Final Cut Pro)");
+    check("a hand-off format offers the baking switch, off, and none of the render's fields", await js(`!!$("ebake") && !$("ecodec") && !$("efrom") && !$("ebake-estimate")`), await js(`$("export").textContent.slice(0, 400)`));
+    await click("#ebake");
+    const estimated = () => untilPage("estimate", `!!$("ebake-estimate") && /\\d/.test($("ebake-estimate").textContent)`, 60_000);
+    check("  ticked, it says how many files, how large and how long before anything is written", await estimated() && !made().some((n) => n.endsWith(" media")), await js(`$("export").textContent.slice(0, 500)`));
+    for (const l of ["en", "vi"] as const) for (const [w, h] of [[1440, 900], [360, 768]]) {
+      await press("Escape", "Escape", 27);
+      await viewport(1440);
+      await lang(l); await viewport(w, h);
+      await click("#exportb");
+      await untilPage("export open", `$("export").open`);
+      await estimated();
+      check(`  the dialog fits (${l}, ${w} px)`, await untilPage(`fits ${l} ${w}`, `(function(){ var d = $("export"), b = d.getBoundingClientRect(), f = d.querySelector("form"); return b.left >= -1 && b.right <= innerWidth + 1 && f.scrollWidth <= f.clientWidth + 1 && $("ego").getBoundingClientRect().right <= innerWidth + 1; })()`), await js(`JSON.stringify($("export").getBoundingClientRect())`));
+      await shot(`bake-${l}-${w}`);
+    }
+    await press("Escape", "Escape", 27);
+    await viewport(1440); await lang("en");
+    await click("#exportb");
+    await untilPage("export open to bake", `$("export").open`);
+    await estimated();
+    await click("#ego");
+    check("  the export writes the file and its media folder into renders/ and says to keep them together", await untilPage("baked", `!$("export").open && !!$("handoff") && $("handoff").textContent.indexOf(" media") >= 0 && !__off("render")`, 120_000)
+      && made().some((n) => n.endsWith(".fcpxml")) && made().some((n) => n.endsWith(" media") && readdirSync(join(dir, "renders", n)).length > 0), await js(`[$("msg").textContent, $("out").textContent.slice(0, 400)]`));
+    for (const w of [1440, 360]) {
+      await viewport(w, w === 360 ? 768 : 900);
+      await js(`$("handoff").scrollIntoView({ block: "center", inline: "end" })`);
+      await shot(`handoff-en-${w}`);
+      await js(`$("main").scrollLeft = 0`);
+    }
+    await viewport(1440);
+    await click("#exportb");
+    await untilPage("export open for otio", `$("export").open`);
+    await pick(`$("eformat")`, "OTIO (DaVinci Resolve, Premiere)");
+    await click("#ebake"); // the switch kept its state: off again
+    await click("#ego");
+    check("  without the switch an OTIO file is offered for download", await untilPage("otio", `!$("export").open && !!document.querySelector('#handoff a[download][href$=".otio"]')`, 60_000), await js(`[$("msg").textContent, $("out").textContent.slice(0, 400)]`));
+    await api.undo(dir, 1, load().revision);
+    await untilPage("the long timeline back", atRev(load().revision));
+    // the dialog keeps its choice: left on a render format for the rows below
+    await click("#exportb");
+    await untilPage("export open to reset", `$("export").open`);
+    await pick(`$("eformat")`, "mp4");
+    await press("Escape", "Escape", 27);
+    await untilPage("export closed", `!$("export").open`);
   }
   // The page's commands: one list (src/ui/actions.ts) behind the keys, the command palette (Cmd/Ctrl+K) and the shortcut list (?). J, K and L are the
   // transport: L plays forwards (again: faster), J backwards (the still picture walked back, as a drag shows it), K stops. I and O mark the range Play

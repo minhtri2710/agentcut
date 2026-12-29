@@ -402,9 +402,15 @@ export function buildServer() {
     inputSchema: { project: P, action: z.enum(["info", "prune"]).default("info"), max_mb: z.number().optional(), older_than: z.string().optional(), area: z.enum(PRUNE_AREAS).optional(), dry_run: z.boolean().default(false) },
   }, wrap((a, signal) => (a.action === "prune" ? api.cache.prune(proj(a.project), { maxMb: a.max_mb, olderThan: a.older_than, area: a.area, dryRun: a.dry_run, signal }) : api.cache.info(proj(a.project), signal))));
   s.registerTool("export_timeline", {
-    description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form).",
-    inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional() },
-  }, wrap((a, signal) => api.exportTimeline(proj(a.project), { format: a.format, out: a.output, signal })));
+    description: "Hand the edit to a human editor: write an FCPXML (Final Cut Pro) or OTIO (OpenTimelineIO: DaVinci Resolve, Premiere, Avid) project that references the original media. Two lists of {id, type, reason}: skipped (not exported) and approximated (exported in another form). bake=true also renders what the format cannot carry (grades, masks, text styles, effects, speed ramps, ducking, processed sound) into ProRes and WAV files in a folder beside the project file, so it looks and sounds like the render, and lists them in baked (file, clips, frames, reasons, bytes); what the format carries stays editable. Slower and large: dry_run=true first says what would be written, its size and time. A baking export runs as a job: it waits up to wait_seconds, else returns job_id for render_status (cancel_job stops it). Missing mattes, stems or smooth frames: not_prepared.",
+    inputSchema: { project: P, format: z.enum(INTERCHANGE_NAMES).optional().describe(`default: from the output extension (${extsOf(INTERCHANGE_FORMATS, ", ")}); fcpxml when there is no output`), output: z.string().optional(), bake: z.boolean().default(false), dry_run: z.boolean().default(false).describe("with bake: write nothing, say what would be"), wait_seconds: z.number().default(55).describe("with bake") },
+  }, async (a, { signal }) => {
+    let project: string;
+    try { project = proj(a.project); } catch (e) { return fail(e); }
+    const write = (signal: AbortSignal, progress?: (d: number, n: number) => void) => api.exportTimeline(project, { format: a.format, out: a.output, bake: a.bake, dryRun: a.dry_run, signal, progress });
+    if (!a.bake || a.dry_run) return wrap((_: {}, signal) => write(signal))({}, { signal });
+    return waitJob(startJob("export", project, (progress, signal) => write(signal, progress)), a.wait_seconds, signal);
+  });
   s.registerTool("export_captions", {
     description: `Write the captions clips as a subtitle file (${extsOf(SUB_FORMATS, " or ")}) in timeline time, same pages as the burned-in captions. For a soft subtitle track inside the video use render subtitles=true.`,
     inputSchema: { project: P, output: z.string().optional().describe(`${extsOf(SUB_FORMATS, " or ")} path`), format: z.enum(SUB_NAMES).optional(), ids: z.array(z.string()).optional().describe("only these captions clips") },

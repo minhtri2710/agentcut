@@ -11,7 +11,7 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview", "clear-hit"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview", "clear-hit", "bake"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
@@ -49,7 +49,8 @@ Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draf
                     [--codec ${CODEC_NAMES.join("|")}] [--alpha] [--subtitles] [--workers N] [--no-sheet]
              (the result has has_audio, contact_sheet in previews/ and loudness; a timeline with no audible clip gets no audio track)
              captions -o subs${extsOf(SUB_FORMATS, "|subs")} [--ids cap1,cap2]  (subtitle file from captions clips, timeline times)
-             export -o edit${extsOf(INTERCHANGE_FORMATS, "|edit")}  (hand off to Final Cut Pro / DaVinci Resolve / Premiere)
+             export -o edit${extsOf(INTERCHANGE_FORMATS, "|edit")} [--bake [--dry-run]]  (hand off to Final Cut Pro / DaVinci Resolve / Premiere; --bake renders
+             what the format cannot carry to media files beside it, so it looks and sounds like the render; --dry-run: their list, size and time, nothing written)
              package DIR [--revision N] [--include-unused]  (a portable copy: a new project folder with the current timeline and every file it uses under
              relative paths, cached mattes, stems and smooth slow motion frames included; revision 0, no history; omitted lists what could not be copied and why)
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
@@ -290,7 +291,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "motion": res = await api.motion(P, { start: f.start, end: f.end, frames: num(f.frames, "--frames"), pad: num(f.pad, "--pad"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), signal }); break;
       case "package": res = await api.packageProject(P, { out: need(pos[0], "DIR", "package DIR [--revision N] [--include-unused]", { file: true }), revision: num(f.revision, "--revision"), includeUnused: f["include-unused"], signal, progress }); break;
-      case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output, signal }); break;
+      case "export-timeline": case "handoff": case "export": res = await api.exportTimeline(P, { format: f.format, out: f.output, bake: f.bake, dryRun: f["dry-run"], signal, progress }); break;
       case "render": {
         if ((INTERCHANGE_NAMES as string[]).includes(f.format) || formatOfExt(INTERCHANGE_FORMATS, extname(f.output ?? ""))) { res = await api.exportTimeline(P, { format: f.format, out: f.output, signal }); break; }
         if ((SUB_NAMES as string[]).includes(f.format)) { res = await api.exportCaptions(P, { format: f.format, out: f.output, signal }); break; }
