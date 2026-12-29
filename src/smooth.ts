@@ -52,7 +52,8 @@ export interface SmoothPlan { from: number; frames: number; factor: number }
 export function smoothPlan(c: Dict, asset: Dict, duration: number, fps: number): SmoothPlan | null {
   if (smoothIdle(c, asset, fps)) return null;
   const rate = Number(asset.fps), start = Number(asset.video_start ?? 0);
-  const used = c.keyframes?.speed ? speedSampler(c.keyframes.speed)(duration) : duration * Number(c.speed ?? 1);
+  // reversed, the renderer reads back from the segment's end, duration x the scalar speed (render.ts media()), whatever a ramp adds up to
+  const used = c.keyframes?.speed && !c.reverse ? speedSampler(c.keyframes.speed)(duration) : duration * (Number(c.speed ?? 1) || 1);
   const total = Math.max(1, Math.floor((Number(asset.video_duration ?? asset.duration) - start) * rate + 0.01));
   const at = parseTime(c.in ?? 0) - start, within = (k: number, low: number) => Math.min(total - 1, Math.max(low, k));
   const first = within(Math.floor(at * rate + 1e-6) - HANDLE, 0), last = within(Math.ceil((at + used) * rate - 1e-6) + HANDLE, first);

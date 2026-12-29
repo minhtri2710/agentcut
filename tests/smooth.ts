@@ -151,6 +151,14 @@ async function refused(run: () => Promise<unknown>) {
   await api.prepare(r);
   const back = await render(r), real = frames(truth);
   check("reversed, the frames run back along the truth", [20, 61, 101].every((i) => Math.min(...[-2, -1, 0, 1, 2].map((k) => differ(back[i], real[119 - i + k] ?? real[0]))) < 30), [20, 61, 101].map((i) => differ(back[i], real[119 - i])));
+  // reversed, a ramp reads back from the segment's end (duration x the scalar speed), far past what the ramp itself adds up to
+  const q = await project("revramp", [{ src: pan, duration: 0.8, reverse: true, keyframes: { speed: [[0, 0.25], [0.8, 0.5]] } }]);
+  const where = (fs: Buffer[]) => fs.map((f) => real.reduce((best, t, k) => (differ(f, t) < differ(f, real[best]) ? k : best), 0));
+  const before = where(await render(q));
+  await set(q, { smooth_slow_motion: true });
+  await api.prepare(q);
+  const after = where(await render(q)), off = after.map((k, i) => Math.abs(k - before[i]));
+  check("reversed with a ramp, the made frames show the same stretch of the source", Math.max(...off) <= 4, { before, after });
   const c = await project("comp", [{ src: pan, speed: 0.25, smooth_slow_motion: true }]);
   await applyLatest(c, [{ op: "make_compound", ids: [clipsOf(c)[0].id] }]);
   await api.prepare(c);
