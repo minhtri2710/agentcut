@@ -27,6 +27,14 @@ function differ(a: Buffer, b: Buffer, edge = 16) {
   return sum / n;
 }
 const same = (a: Buffer[], b: Buffer[]) => a.length === b.length && a.every((f, i) => f.equals(b[i]));
+/** how two renders differ: their lengths, how many frames do, and the first of those with their mean squared and largest byte difference */
+function unlike(a: Buffer[], b: Buffer[]) {
+  const off = a.flatMap((f, i) => (!b[i] || f.equals(b[i]) ? [] : [{ frame: i, mse: +differ(f, b[i], 0).toFixed(4), max: f.reduce((m, v, k) => Math.max(m, Math.abs(v - b[i][k])), 0) }]));
+  return { frames: [a.length, b.length], differing: off.length, first: off.slice(0, 8) };
+}
+/** how two stills differ: their file sizes and their decoded pixels, as `unlike` */
+const unlikeStills = (a: Buffer, b: Buffer) => ({ bytes: [a.length, b.length], ...unlike(pixelsOf(a), pixelsOf(b)) });
+const pixelsOf = (png: Buffer) => [spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: png, maxBuffer: 1 << 26 }).stdout];
 const x264 = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"];
 /** a textured picture that pans 2 px a frame at 120 fps: every 4th frame is the 30 fps source, all of them are the truth at 0.25x */
 const PAN = ["-f", "lavfi", "-i", `mandelbrot=size=${W * 3}x${H}:rate=1,trim=end_frame=1,loop=loop=-1:size=1,setpts=N/120/TB,fps=120,crop=${W}:${H}:x=2*n:y=0`];
@@ -108,7 +116,9 @@ async function refused(run: () => Promise<unknown>) {
   const info: any = await api.cache.info(d);
   check("the cache lists it as referenced", info.cache.kinds.smooth?.files === 1 && info.cache.kinds.smooth.referenced === 1, info.cache.kinds);
   await set(d, { smooth_slow_motion: null });
-  check("off again: the frames it had before", same(await render(d), plain) && (await still(d, 1.3)).equals(plainStill));
+  const again = await render(d), stillAgain = await still(d, 1.3);
+  check("off again: the render has the frames it had before", same(again, plain), unlike(plain, again));
+  check("off again: the still at 1.3 s is the one it was", stillAgain.equals(plainStill), unlikeStills(plainStill, stillAgain));
   await (await import("../src/frame-cache.ts")).closeFrameCache(); // the editor's kept renderer holds the file it read
   const off: any = await api.cache.info(d);
   await api.cache.prune(d, { maxMb: 0 });
