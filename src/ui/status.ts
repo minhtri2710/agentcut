@@ -49,6 +49,7 @@ export function activity(): Part | null {
   if (st.chat.busy) return { id: "agent", tone: "busy", text: t("agentRunning") };
   if (st.prep) return { id: "preparing", tone: "busy", text: st.prep === "starting" ? t("preparing") : prepareText(st.prep) };
   if (previewErr && previewErr.code === "not_prepared") return { id: "needs-prepare", tone: "warn", text: t("stNeedsPrepare"), title: previewErr.message, act: "prepare" };
+  if (st.smoothMissing) return { id: "smooth-missing", tone: "warn", text: t("stSmoothMissing"), title: t("stSmoothMissingTitle"), act: "prepare" };
   if (st.rendering) return { id: "rendering", tone: "busy", text: t("stRendering", Math.round((st.out?.progress ?? 0) * 100)) };
   if (st.play) return { id: "play-prep", tone: "busy", text: st.play.pct === null ? t("stPlayPrep") : t("stPlayPrepPct", st.play.pct) };
   if (st.playing && st.starved) return { id: "starved", tone: "warn", text: t("stStarved") };

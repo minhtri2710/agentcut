@@ -1,21 +1,29 @@
 // The names of generated files: a Play's draft, a library still and a chat frame in previews/, a media file's transcript and moment catalog in .agentcut/cache. Each name holds what made it, so a name the
 // current timeline would not ask for again is stale (cache.ts lists and removes those first). ui.ts and library.ts write by these names.
 import { createHash } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
 import { PREVIEW_MIX } from "./audio.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { PREVIEW_ENCODE } from "./formats.ts";
 import { conversionStamp } from "./hdr-lut.ts";
-import { clipEnd, clipStart, visualPlan, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
+import { allClips, clipEnd, clipStart, visualPlan, clone, resolve, totalDuration, type Clip, type Timeline } from "./model.ts";
 import type { Project } from "./project.ts";
 import { PROXY_LONG_SIDE } from "./proxy.ts";
 import { ENV, STEP } from "./sound.ts";
 import { VERSION } from "./version.ts";
+import { cacheDir } from "./vision.ts";
 
 /** what a quick Play is (its scale and the bounded mix of its sound): part of its cache name, so a cached file made under other preview rules is never served */
 const QUICK_KEY = createHash("sha1").update(JSON.stringify({ scale: 0.25, mix: PREVIEW_MIX, grade: "HDR conversion and grade after resize, yuv444p", proxy: PROXY_LONG_SIDE, encode: PREVIEW_ENCODE })).digest("hex").slice(0, 8);
 
+/** The smooth slow motion files the project holds, when `tl` asks for any: a Play drawn before prepare repeats frames, and after it is another picture. */
+const smoothMade = (p: Project, tl: Timeline) => {
+  const dir = cacheDir(p.root);
+  return [...allClips(tl.tracks)].some((c) => c.smooth_slow_motion) && existsSync(dir) ? readdirSync(dir).filter((n) => /^smooth-[0-9a-f]+\.mp4$/.test(n)).sort().join() : "";
+};
+
 /** The versions of the files `tl` plays and the HDR LUTs it converts through, in short. */
-export const playHash = (p: Project, tl: Timeline) => createHash("sha1").update(`${timelineStamps(p, tl)}\n${conversionStamp(tl.assets)}`).digest("hex").slice(0, 12);
+export const playHash = (p: Project, tl: Timeline) => createHash("sha1").update(`${timelineStamps(p, tl)}\n${conversionStamp(tl.assets)}${smoothMade(p, tl)}`).digest("hex").slice(0, 12);
 
 /** The text clips a Play can never show, found once per timeline: a top-level text clip on a track that is not magnetic and that no string of the resolved timeline `r` but its own id names (no clip attaches to it,
  *  matches or ends at it; no "track#n" reference can count it: start and duration are final in `r`, whatever attach_to, match_duration, until_end or end_at made them), and that is not

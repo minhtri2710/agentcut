@@ -452,6 +452,7 @@ async function tryVideoToolbox(use: string): Promise<boolean> {
 }
 
 interface SourceOpts {
+  hold?: boolean; // the path is a prepared cache file, held from cleanup until close (holds.ts)
   path: string; kind: string; srcW: number; srcH: number; srcFps?: number | null;
   srcIn?: number; segLen?: number; // source seconds used by the clip (for reverse)
   rate: number; // output frames per SOURCE second
@@ -564,7 +565,7 @@ export class FrameSource {
   private storeKey: string | null = null; // the frame store's name for this source's slots (null: not retained): the picture, the file's version, the grid
   private proxy: string | null; // the ready proxy this interactive read decodes in place of the source (proxy.ts), or null
   private awaited: ProxySource | null = null; // the proxy this read is to use and that was not ready when it was opened
-  private held: string | null = null; // the background-removal matte this source reads, or the LUT its conversion names (a matte is SDR: never both); every seek opens it again, so it is held from cache cleanup until close (holds.ts)
+  private held: string | null = null; // the prepared file this source reads, or the LUT its conversion names (a matte is SDR: never both); every seek opens it again, so it is held from cache cleanup until close (holds.ts)
   constructor(private o: SourceOpts) {
     if (!Number.isFinite(o.rate) || o.rate <= 0) throw new EditError(`frame rate must be a number > 0, got ${JSON.stringify(o.rate)}`, "bad_media", "check the asset's fps in project.json");
     // a pass of a loop ends at the picture's length: without it there is no slot where a pass ends (a freeze reads no pass)
@@ -631,7 +632,7 @@ export class FrameSource {
         this.storeKey = JSON.stringify([this.pixelKey, o.path, st, luts, o.srcIn ?? 0, o.facts!.container_start, o.facts!.video_start]);
     }
     // last: a source refused above (a bad filter, a missing decoder) is never closed, so it must hold nothing. No await above, so no cleanup by this process came in between; holdLut sees to one by another
-    if (o.facts === MATTE_FACTS) holdFile(this.held = o.path);
+    if (o.hold || o.facts === MATTE_FACTS) holdFile(this.held = o.path);
     else if (lut) this.held = holdLut(lut);
   }
 

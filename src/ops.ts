@@ -23,7 +23,7 @@ import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
 import { registerDirectionOps } from "./ops-direction.ts";
-import { registerVisionOps } from "./ops-vision.ts";
+import { registerVisionOps, smoothReport } from "./ops-vision.ts";
 import { digestOf } from "./motion.ts";
 import { registerMotionOps } from "./ops-motion.ts";
 
@@ -392,7 +392,7 @@ async function addClip(p: Project, tl: Timeline, a: Dict): Promise<Dict> {
   place(tl, tr, c, a);
   resolve(tl);
   if (c.attach_to) reposition(tr, c); // place() put it by a provisional start: the new clip goes where its target puts it (the others keep their layers)
-  return { id: c.id, type: c.type, track: tr.id, start: c.start, duration: c.duration };
+  return { id: c.id, type: c.type, track: tr.id, start: c.start, duration: c.duration, ...(a.smooth_slow_motion === true ? smoothReport(p, tl, c) : {}) };
 }
 
 op("add_clip", "Add a clip. Type is inferred (src/asset -> video|image|audio|lottie, text -> text, words/srt -> captions). " +
@@ -470,7 +470,7 @@ op("update_clip", "Merge fields into a clip: set {field: value}; null deletes. S
       placeAt(tl, tr, c, clipStart(c));
     }
     resolve(tl); // a new start keeps the clip's place in the draw order (a free track's list); transitions pair by time (pair.ts)
-    return { id: c.id, start: c.start, duration: c.duration };
+    return { id: c.id, start: c.start, duration: c.duration, ...(patch.smooth_slow_motion === true ? smoothReport(p, tl, c) : {}) };
   });
 
 op("remove_clip", "Remove a clip (and clips attached to it, and those attached to them; clips whose match_duration names it keep their last length as a plain number, listed in unlinked_durations). Magnetic tracks close the gap; ripple=true does it on other tracks too.", { id: "clip id", ripple: "bool", keep_attached: "detach instead of removing attached clips" }, (p, tl, a) => {

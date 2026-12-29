@@ -134,6 +134,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Bố cục | **fit "blur"** (video ngang trong khung dọc, nền mờ), cover/contain/fill/none, focus để reframe, **mask** (rect, tròn, elip, tim, sao, linear, mirror; feather, invert), viền theo mask, đổ bóng, bo góc, 10 blend mode, keyframe đầy đủ (x, y, scale, rotation, opacity, blur, volume, speed, focus) |
 | Đồ hoạ | 8 shape (rect, circle, ellipse, star, heart, arrow, triangle, line), nền màu hoặc gradient, **Lottie** |
 | Âm thanh | trộn nhiều track, ducking theo role (nhạc -20 dB dưới giọng), fade, transition crossfade cả tiếng của hai clip nó nối khi clip trước kết thúc trong transition, như trên storyline (equal power, như audio crossfade trong FCPXML); clip trước còn chạy tiếp sau transition thì giữ nguyên tiếng, hai tiếng cộng lại, automation volume, speed giữ cao độ, đảo ngược, denoise, EQ (preset hoặc band), compressor, pan, pitch, normalize, `enhance_voice` một lệnh, `align_sound` đặt đúng tiếng va của hiệu ứng vào thời điểm chọn, `add_sound_effect` tự tổng hợp whoosh / riser / pop / hit, thư mục âm thanh và nhạc của riêng bạn (`agentcut sounds add`, tìm bằng `find_sounds` hoặc tab Âm thanh, đặt bằng `place_sound` đúng nhịp nhạc; thư mục chỉ được đọc; thư viện lớn được đo dần, mỗi lần tìm khoảng 20 giây và cho biết còn bao nhiêu tệp). Dùng thư mục của bạn khi nó có đúng tiếng cần; không thì dùng `add_sound_effect` ngay trên máy (whoosh cho chỗ chuyển cảnh, riser trước khi lộ điều bất ngờ, pop khi tiêu đề hiện, hit cho khoảnh khắc chính; vài cái mỗi video, đừng gắn vào mọi chỗ cắt; nghe thử: tab Âm thanh trong `agentcut ui` hoặc `agentcut sfx whoosh -o a.wav`), **tách giọng/nhạc AI** (`separate_audio`, Spleeter 2-stems), track làm bus, chuẩn loudness 2-pass về -14 LUFS |
+| Quay chậm mượt (tuỳ chọn) | `smooth_slow_motion` cho clip video phát chậm: tạo khung hình xen giữa (optical flow của FFmpeg) thay vì lặp khung; tắt mặc định, không cần model; hợp với máy quay di chuyển, chữ, khói, nước và vật ít động, có thể nhoè ở tay chân cử động nhanh và vật đang quay |
 | Giọng đọc | `add_voiceover` (TTS từng câu, kèm phụ đề khớp thời gian thật), 3 provider: giọng hệ thống, piper, HTTP tương thích OpenAI |
 | AI vision (tuỳ chọn) | **xoá phông** (`remove_background`, **6 model matte** gồm `rvm_mobilenetv3` ổn định theo khung hình), **auto reframe** theo khuôn mặt (YuNet) hoặc vùng nổi bật (mỗi cảnh của nguồn đóng khung riêng: khung nhảy đúng ở khung hình đầu của cảnh mới, không lia ngang qua chỗ cắt), **track_to** (chữ/overlay bám theo vật thể; khung `box` chỉ được theo trong cảnh đã vẽ nó: sang cảnh khác phần bám đứng yên và kết quả `untracked` ghi đoạn nào, hãy `split_clip` rồi `track_to` từng phần) |
 | Tự động | 5 template, `snap_to_beats`, `remove_silence`, `remove_range`, `remove_fillers` (cắt "um", "uh", "ờ", "ừm": transcript cho biết từ nào là từ đệm, chỗ cắt lấy theo âm thanh giữa hai khoảng ngắt; hai giới hạn: engine nhận giọng, nhất là Whisper, thường bỏ từ đệm khỏi transcript nên không tìm được, và từ đệm nói liền với từ trước hoặc sau thì được giữ lại và liệt kê trong `left_in`, chỉ kèm mốc gần đúng `near` để nghe lại, không phải điểm cắt), `add_voiceover`, `add_sequence`, `until_end`, `end_at` |
@@ -145,6 +146,18 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 
 Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (mọi op).
 Chỉ cần một phần: `agentcut ops split_clip trim_clip` (đúng tên op) · `agentcut ops --search "cut silence"` (tìm theo từ tiếng Anh; in đầy đủ các op khớp nhất, các op còn lại chỉ ghi tên) · `agentcut schema video` (một loại clip). Với MCP: `ops_reference` nhận `names` hoặc `search`, `timeline_schema` nhận `type`.
+
+## Quay chậm mượt
+
+Clip phát chậm hơn mức số khung hình của nguồn đủ dùng thì mặc định lặp khung. Bật `smooth_slow_motion` để thay bằng khung hình xen giữa:
+
+```bash
+agentcut set vid1 speed=0.5 smooth_slow_motion=true --author me --revision 3
+agentcut prepare --author me      # tạo khung hình (một lõi CPU; op trả về thời gian ước tính)
+agentcut frame 1.2                # xem kỹ trước khi xuất
+```
+
+Trước khi `prepare`, xem thử vẫn lặp khung (kết quả ghi `smooth_missing`), còn render lỗi `not_prepared`. Hãy nhìn bàn tay, cử chỉ nhanh và vật đang quay: chỗ nào nhoè hoặc nhân đôi thì tắt. Không dùng được cho clip tốc độ thường hoặc nhanh, nguồn đã đủ khung, clip đứng hình, lặp, xoá phông, nguồn trong suốt hoặc có frame rate thay đổi. Nguồn HDR và 10-bit được chuyển sang BT.709 8-bit. Không chuyển sang FCPXML/OTIO.
 
 ## AI vision (tuỳ chọn)
 

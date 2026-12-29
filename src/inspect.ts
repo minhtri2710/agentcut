@@ -288,7 +288,7 @@ function compositeKey(r: Renderer, times: number[], drawn: number[]): string | u
     const a = r.tl.assets[c.asset], m = c._matte;
     if (!a || a.format === "concat" || (HWACCEL && c.type === "video" && hwDecodes(a.codec, m?.w ?? a.width ?? 0, m?.h ?? a.height ?? 0))) return false;
     assets.set(c.asset, a);
-    return addFile(a.path) && (!m || addFile(m.path)) &&
+    return addFile(a.path) && (!m || addFile(m.path)) && (!c._smooth || addFile(c._smooth.path)) &&
       (c.filters ?? []).every((f: any) => f?.type !== "lut" || addFile(f.path));
   }));
   if (!eligible(r.tl.tracks)) return;

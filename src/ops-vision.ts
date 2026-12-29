@@ -2,7 +2,7 @@
 // track_to (an overlay/text follows a tracked box or the subject), and separate_audio (cached voice/music stems). The heavy lifting runs in vision.ts (uv + Python), and
 // never inside apply_ops: an op whose analysis is not cached records its request in clip.pending (remove_background and
 // separate_audio just set their field), and `prepare` (prepare.ts) computes the missing assets and re-runs the pending ops.
-import { eachHashed } from "./file-hash.ts";
+import { eachHashed, NeedsHash } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll, TIE_BIAS } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, type Timeline, type VideoFacts } from "./model.ts";
 import { type Note, note } from "./notes.ts";
@@ -11,6 +11,8 @@ import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 import { audioSources } from "./audio.ts";
 import { kfValue } from "./anim.ts";
+import { SMOOTH_IDLE, SMOOTH_REFUSALS, SMOOTH_WARNING, smoothEstimate, smoothIdle, smoothPlan, smoothRefusal } from "./smooth.ts";
+import { requireMakeable, type SmoothJob } from "./smooth-run.ts";
 
 /** the codes behind an auto_reframe result's warnings, for a caller that says them in another language (shorts.ts) */
 export const warningNotes = new WeakMap<string[], Note[]>();
@@ -249,6 +251,16 @@ export function registerVisionOps(h: OpHelpers) {
       return V.isReady(m) ? { id: c.id, remove_background: c.remove_background, matte: m.file } : { remove_background: c.remove_background, ...pendingResult(c.id) };
     });
 
+  h.op("smooth_slow_motion", "Smooth slow motion (optical flow) for a video clip that plays slower than its source gives frames for: in-between frames are made instead of repeating frames (sets field smooth_slow_motion; fast; off=true removes it). Off by default. prepare computes the frames with FFmpeg minterpolate into the project cache (.agentcut/cache; no model, no download; one core; 5 s of 30 fps source at 0.5x: about 40 s of CPU and 1 GB of memory at 1080x1920, 3 min and 4 GB at 4K); until then previews and contact sheets show the source's repeated frames and name the clip in smooth_missing, and render fails with code not_prepared. GOOD FOR camera moves, text, smoke, water and steady objects. DO NOT USE IT, or look hard, on fast limbs, hand gestures and anything spinning: they can smear or double. After prepare, LOOK at frames of the clip (preview_frame, motion_strip) before calling it done. Refused: clips at normal or fast speed, sources with enough frames of their own, freeze, loop, remove_background, transparent sources, variable frame rate (at prepare). A compound clip's own speed does not reach the clips inside it. Not carried over by export_timeline.",
+    { id: "video clip", off: "true to turn it off" },
+    (p, tl, a) => {
+      const c = get(tl, a.id);
+      if (a.off) { delete c.smooth_slow_motion; return { id: c.id, smooth_slow_motion: false }; }
+      c.smooth_slow_motion = true;
+      resolve(tl);
+      return { id: c.id, ...smoothReport(p, tl, c) };
+    });
+
   h.op("separate_audio", "Play only the voice or only the music of a clip's sound (sets field stem; fast): AI source separation (Spleeter 2 stems) computed by prepare into the project cache (.agentcut/cache, keyed by file hash; both stems at once, 44.1 kHz) and mixed in place of the source sound; the two stems add up to the original. Preview, render and audio_check fail with code not_prepared until it exists. Needs uv (downloads onnxruntime on first use); the two models (39 MB each) are downloaded only by prepare with allow_download=true. For both parts: duplicate_clip the audio clip (or detach_audio the video first), then stem voice on one and music on the other, and lower or duck the music. A video with detached audio sets it on its audio clips. off=true removes it.",
     { id: "video/audio clip", stem: "voice|music", off: "true to turn it off" },
     (p, tl, a) => {
@@ -350,6 +362,51 @@ export function mattesFor(tl: Timeline, root: string) {
     (c) => ({ clip: c, job: matteFor(root, tl, c, tl.assets[c.asset].path) }));
 }
 
+/** The made-file job of one clip's smooth slow motion (clip.duration resolved); null when the setting has nothing to do. */
+export function smoothFor(root: string | undefined, tl: Timeline, c: Clip, path: string) {
+  const a = asset(tl, c), plan = smoothPlan(c, a, clipDur(c), Number(tl.settings.fps));
+  return plan && { plan, job: V.smoothJob(a, path, plan, root) };
+}
+
+/** Smooth slow motion jobs of every enabled video clip with the setting that it can act on (compounds included) of an absolutized timeline. */
+export function smoothsFor(tl: Timeline, root: string) {
+  const at = resolve(structuredClone(tl)), length = new Map([...allClips(at.tracks)].map((c) => [c.id, clipDur(c)]));
+  const wanted = [...allClips(tl.tracks)].filter((c) => c.type === "video" && c.smooth_slow_motion === true && c.enabled !== false && !smoothRefusal(c, tl.assets[c.asset]));
+  return eachHashed(wanted, (c) => {
+    const made = smoothFor(root, tl, { ...c, duration: length.get(c.id)! }, tl.assets[c.asset].path);
+    return made && { clip: c, ...made };
+  }).filter((x) => x !== null);
+}
+
+/** Point every smooth_slow_motion clip at its made file (`_smooth`, never saved). A clip whose file is not there yet gets null: it draws the source's
+ *  own frames. Returns those ids. */
+function linkSmooth(tl: Timeline, root: string) {
+  for (const c of allClips(tl.tracks)) delete c._smooth; // this is the only source of `_smooth`
+  return smoothsFor(tl, root).filter(({ clip, plan, job }) => {
+    if (!V.isReady(job)) { clip._smooth = null; return true; }
+    const j = job.job as unknown as SmoothJob, fps = (j.rate[0] * j.factor) / j.rate[1], made = j.convert || j.rgb;
+    const a = tl.assets[clip.asset], tag = (name: string) => (made ? "bt709" : String(a[name] ?? "unknown"));
+    clip._smooth = { path: job.file, from: plan.from, fps, seconds: (plan.frames * plan.factor) / fps,
+      facts: { container_start: 0, video_start: 0, format: "mov,mp4,m4a,3gp,3g2,mj2", reorder: 0, pix_fmt: j.pix_fmt, color_space: tag("color_space"), color_primaries: tag("color_primaries"), color_transfer: tag("color_transfer") } };
+    return false;
+  }).map(({ clip }) => clip.id);
+}
+/** What an op that turns smooth_slow_motion on answers (the clip resolved): refused where the setting can do nothing, else what prepare will make,
+ *  roughly how long it takes on one core and how large the file is, and what to look at. Reads no file: add_clip and update_clip have changed the
+ *  timeline by now, and an op that stopped to hash would run again on top of that. */
+export function smoothReport(p: Project | null, tl: Timeline, c: Clip): Dict {
+  if (c.type !== "video") throw new EditError(`'${c.id}' is a ${c.type} clip; smooth slow motion needs a video clip`, "bad_type", "pass the id of a video clip");
+  const a = asset(tl, c), fps = Number(tl.settings.fps), why = smoothRefusal(c, a) ?? smoothIdle(c, a, fps);
+  if (why) throw new EditError(`smooth slow motion cannot be used on '${c.id}': ${{ ...SMOOTH_REFUSALS, ...SMOOTH_IDLE }[why]}`, "bad_value", "slow the clip down first (update_clip speed=0.5 or a speed ramp), or leave smooth_slow_motion off", ".smooth_slow_motion");
+  requireMakeable(a.width, a.height);
+  const plan = smoothPlan(c, a, clipDur(c), fps)!, frames = plan.frames * plan.factor, estimate = smoothEstimate(a.width, a.height, frames);
+  let ready = false; // known only when the source is hashed already; else the frames are reported as still to make, and prepare finds them
+  try { ready = V.isReady(smoothFor(p?.root, tl, c, absPath(p, a.path))!.job); }
+  catch (e) { if (!(e instanceof NeedsHash)) throw e; }
+  return { smooth_slow_motion: true, source_frames: plan.frames, made_frames: frames, check: SMOOTH_WARNING,
+    ...(ready ? {} : { pending: true, estimate_seconds: estimate.seconds, estimate_mb: estimate.mb, hint: PREPARE_HINT }) };
+}
+
 /** Stem jobs of every enabled clip with a stem whose sound is heard (compounds included) of an absolutized timeline. */
 export function stemsFor(tl: Timeline, root: string) {
   return eachHashed([...allClips(tl.tracks)].filter((c) => c.stem && c.enabled !== false && hasSound(c, tl.assets)),
@@ -379,17 +436,17 @@ export function attachStems(tl: Timeline, root: string) {
 
 /** Render prep on an absolutized copy: point every remove_background clip at its matte (`_matte`, never saved; any other `_matte` is dropped). Fails fast
  *  with not_prepared while a matte is missing or a vision request is pending, instead of computing inside a preview. */
-export function attachPrepared(tl: Timeline, root: string) {
+export function attachPrepared(tl: Timeline, root: string, final = false) {
   for (const c of allClips(tl.tracks)) delete c._matte; // this is the only source of `_matte`: a hand-set one is never drawn
   const mattes = mattesFor(tl, root).filter(({ clip, job }) => {
     if (!V.isReady(job)) return true;
     clip._matte = { path: job.file, w: job.w, h: job.h };
     return false;
   }).map(({ clip }) => clip.id);
-  const stems = linkStems(tl, root);
+  const stems = linkStems(tl, root), smooth = linkSmooth(tl, root), slow = final ? smooth : [];
   const pending = [...allClips(tl.tracks)].flatMap((c) => Object.keys(c.pending ?? {}).map((op) => `${op} ${c.id}`));
-  if (mattes.length || stems.length || pending.length)
-    throw new EditError(`not prepared: ${[...mattes.map((id) => `remove_background ${id} (matte missing)`), ...stemsMissing(stems), ...pending.map((x) => `${x} (pending)`)].join(", ")}`,
-      "not_prepared", PREPARE_HINT, undefined, { mattes, stems, pending });
+  if (mattes.length || stems.length || slow.length || pending.length)
+    throw new EditError(`not prepared: ${[...mattes.map((id) => `remove_background ${id} (matte missing)`), ...stemsMissing(stems), ...slow.map((id) => `smooth_slow_motion ${id} (frames missing)`), ...pending.map((x) => `${x} (pending)`)].join(", ")}`,
+      "not_prepared", PREPARE_HINT, undefined, { mattes, stems, smooth: slow, pending });
   return tl;
 }

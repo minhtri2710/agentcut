@@ -69,7 +69,8 @@ function fetchFrame(scale: number | null, ctl: AbortController, light = false): 
   const url = "/api/frame?t=" + at.toFixed(3) + "&scale=" + sc + "&rev=" + rev + (light ? "&light=1" : "");
   const t0 = performance.now(), frame = $<HTMLImageElement>("frame");
   const current = () => !ctl.signal.aborted && my > shown;
-  return fetch(url, { signal: ctl.signal }).then((r) => { if (!r.ok) return r.json().then((j) => { throw j.error; }); return r.blob(); }).then((b) => {
+  let repeats = false; // the picture's smooth slow motion frames are not prepared
+  return fetch(url, { signal: ctl.signal }).then((r) => { if (!r.ok) return r.json().then((j) => { throw j.error; }); repeats = r.headers.has("x-smooth-missing"); return r.blob(); }).then((b) => {
     if (!current()) return false;
     shown = my; presented = null;
     const old = frame.src;
@@ -77,7 +78,7 @@ function fetchFrame(scale: number | null, ctl: AbortController, light = false): 
     // the picture counts as on screen once it is decoded, and only while no newer one replaced it
     if (!light) frame.decode().then(() => { if (shown === my) { presented = { id: my, t: at, revision: rev }; framed(); } }, () => {}); frame.classList.remove("none"); if (old.indexOf("blob:") === 0) URL.revokeObjectURL(old);
     $("vstat").textContent = t("msPerFrame", Math.round(performance.now() - t0));
-    if (!st.prep && st.needPrepare) { st.needPrepare = false; changed(); }
+    if (!st.prep && (st.needPrepare !== repeats || st.smoothMissing !== repeats)) { st.needPrepare = st.smoothMissing = repeats; changed(); }
     setPreviewError(null);
     pictureSettled();
     return true;

@@ -28,7 +28,8 @@ export const st = {
   playJob: null as string | null,
   renderJob: null as string | null,
   prep: null as Job | "starting" | null, // the Prepare button's job while it runs
-  needPrepare: false, // the viewer answered not_prepared: offer Prepare
+  needPrepare: false, // the viewer answered not_prepared, or shows repeated frames: offer Prepare
+  smoothMissing: false, // the picture shown repeats frames: its smooth slow motion is not prepared
   play: null as { pct: number | null } | null, // a play draft being made (pct null: not started yet)
   playing: false, // the play draft is shown in <video>
   rate: 1, // the forward Play's speed (L again: 2, 4)

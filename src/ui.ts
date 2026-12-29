@@ -213,7 +213,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (revision !== undefined && !(Number.isInteger(revision) && revision >= 0)) throw new EditError("revision must be a whole number >= 0", "bad_request");
       const light = url.searchParams.get("light") === "1"; // a drag's picture (frame.ts), not the exact one
       const r = await api.frameImage(root, Math.max(0, t), { scale: Math.min(1, Math.max(0.1, scale)), reuse: true, light, signal: gone.signal, revision });
-      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", "x-revision": String(r.revision) });
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", "x-revision": String(r.revision), ...(r.smooth_missing ? { "x-smooth-missing": "1" } : {}) });
       res.end(r.data);
       // the page has its first picture: what the first Play waits for is loaded now, off its path (a failed try is made again by that Play, which reports it)
       if (!warmed) { warmed = true; api.warmPlay().catch(() => { warmed = false; }); }

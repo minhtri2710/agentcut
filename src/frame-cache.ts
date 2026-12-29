@@ -9,13 +9,19 @@ import { clearReadCost } from "./media.ts";
 import { frameTime, resolve, totalDuration } from "./layout.ts";
 import { allClips, clone } from "./schema.ts";
 
-/** the prepared outputs (`_matte`, `_stem`) a drawable timeline adds to the files its saved timeline names */
-export const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._stem].filter((x): x is string => typeof x === "string"));
+/** the prepared outputs (`_matte`, `_smooth`, `_stem`) a drawable timeline adds to the files its saved timeline names */
+export const preparedFiles = (dt: M.Timeline) => [...allClips(dt.tracks)].flatMap((c) => [c._matte?.path, c._smooth?.path, c._stem].filter((x): x is string => typeof x === "string"));
+/** What a picture of a drawable timeline says when smooth_slow_motion is on and its frames are not prepared (ops-vision linkSmooth marks those
+ *  clips \`_smooth: null\`); nothing otherwise. */
+export function unsmoothed(dt: M.Timeline): { smooth_missing?: string[] } {
+  const ids = [...allClips(dt.tracks)].filter((c) => c._smooth === null).map((c) => c.id);
+  return ids.length ? { smooth_missing: ids } : {};
+}
 import type * as M from "./model.ts";
 import type { Project } from "./project.ts";
 import type { Renderer } from "./render.ts";
 
-export interface FrameResult { t: number; revision: number; data: Buffer }
+export interface FrameResult { t: number; revision: number; data: Buffer; smooth_missing?: string[] }
 interface FrameReuseOpts {
   p: Project;
   tl: M.Timeline;
@@ -132,7 +138,7 @@ export async function renderCachedFrame(o: FrameReuseOpts, retries = 0): Promise
     }
     try {
       const canvas = await cur.r.frame(tt, guides, o.signal);
-      return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format) };
+      return { t: tt, revision: tl.revision, data: o.signal?.aborted ? Buffer.alloc(0) : encodeStill(canvas, format), ...unsmoothed(dt) };
     } catch (e) {
       // a request that was cancelled is no failure of the Renderer
       if (!cur.failed && !(o.signal?.aborted && e === o.signal.reason)) {
