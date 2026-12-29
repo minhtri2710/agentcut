@@ -1,6 +1,5 @@
 import { api } from "./api.ts";
 import { t } from "./i18n.ts";
-import { OUT } from "./tables.ts";
 import { droppedNote, fail, show } from "./messages.ts";
 import { $, changed, LABEL, moved, progressed, st, total } from "./state.ts";
 import type { Dict, Job } from "./types.ts";
@@ -174,7 +173,8 @@ export function startPackage() {
 export function startRender(opts: Dict = { draft: st.draft }): boolean {
   if (st.rendering) { show("err", t("cmdOff", t("exportBtn"), t("offBusy"))); return false; }
   st.rendering = true; st.out = { progress: 0 }; changed();
-  api(OUT.handoff.includes(opts.format) ? "/api/handoff" : "/api/render", opts).then((j) => { st.renderJob = j.id; settle(j as Job, opts); }, (e) => { st.rendering = false; st.out = null; changed(); fail(e); });
+  // only a hand-off says whether to bake
+  api("bake" in opts ? "/api/handoff" : "/api/render", opts).then((j) => { st.renderJob = j.id; settle(j as Job, opts); }, (e) => { st.rendering = false; st.out = null; changed(); fail(e); });
   return true;
 }
 
