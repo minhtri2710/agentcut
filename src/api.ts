@@ -619,7 +619,8 @@ export async function packageProject(project: string | undefined, o: { out: stri
 }
 
 /** Hand the edit to a human editor: FCPXML (Final Cut Pro) or OpenTimelineIO (DaVinci Resolve, Premiere, Avid...). */
-export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string; signal?: AbortSignal } = {}) {
+/** bake: render what the format cannot carry into media files beside the project file (export-bake.ts); dryRun then lists them, with their size and time. */
+export async function exportTimeline(project: string | undefined, o: { format?: string; out?: string; bake?: boolean; dryRun?: boolean; progress?: (done: number, total: number) => void; signal?: AbortSignal } = {}) {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
@@ -627,11 +628,19 @@ export async function exportTimeline(project: string | undefined, o: { format?: 
   // an explicit format is the caller's word whatever the file is called; the extension alone must name one (no silent fcpxml)
   const format = (o.format ?? (o.out ? FMT.formatOfExt(FMT.INTERCHANGE_FORMATS, ext) : "fcpxml") ?? "").toLowerCase() as FMT.InterchangeFormat;
   if (!own(FMT.INTERCHANGE_FORMATS, format)) throw new M.EditError(`unknown interchange format '${o.format ?? (ext || o.out)}'`, "bad_format", `use ${FMT.interchangeDoc(" or ")}, or pass format ${FMT.INTERCHANGE_NAMES.join("|")} with the output`);
+  if (o.dryRun && !o.bake) throw new M.EditError("dry_run is for a baking export: without bake nothing is rendered", "bad_value", "pass bake=true, or drop dry_run");
   const out = o.out ? given(o.out) : p.defaultOutput(FMT.INTERCHANGE_FORMATS[format].ext);
+  let release = () => {};
   try {
+    if (o.bake) { // the mattes, stems and smooth frames a render needs, held while the files are drawn
+      const held = await withHashes(() => { const draw = attachPrepared(p.absolutized(M.resolve(M.clone(tl))), p.root, true); return { draw, release: holdPrepared(draw) }; }, o.signal);
+      release = held.release;
+      const { exportBaked } = await import("./export-bake.ts");
+      return await exportBaked(held.draw, format, out, p.root, { dryRun: o.dryRun, progress: o.progress, signal: o.signal });
+    }
     const { exportTimeline: ex } = await import("./export.ts");
     return await ex(p.absolutized(M.resolve(tl)), format, out, p.root, o.signal);
-  } finally { if (!o.out) p.releaseOutput(out); }
+  } finally { release(); if (!o.out) p.releaseOutput(out); }
 }
 
 /** Write the captions clips (timeline times, the pages the renderer shows) as .srt or .vtt. ids limits it to some clips. */

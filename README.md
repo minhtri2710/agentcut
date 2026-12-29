@@ -127,7 +127,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Chữ | **10 mẫu chữ** (title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic), font hệ thống bất kỳ, tự lấy glyph từ font khác khi thiếu dấu tiếng Việt, chữ CJK, emoji, stroke, glow, gradient, nền bo góc |
 | Hiệu ứng vào/ra (19) | fade, pop, bounce, flip, typewriter, hiện từng từ, slide/wipe 4 hướng, zoom in/out, blur, drop, spin |
 | Chuyển động (11) | ken_burns, ken_burns_out, zoom_slow, pan 4 hướng, pulse, float, sway, shake |
-| Nhòe chuyển động | tắt mặc định; bật cho cả video (`set_settings motion_blur=true`) hoặc từng clip (`motion_blur`, thắng thiết lập chung), màn trập 180°. Làm nhòe những gì bản dựng di chuyển (keyframe, enter/exit, motion, transition), không nhòe chuyển động có sẵn trong cảnh quay. Hợp cho trượt nhanh, whip, xoay, zoom; không nên dùng cho chuyển động chậm, chữ nhỏ, quay màn hình. Xuất video lâu hơn; FCPXML/OTIO không mang theo |
+| Nhòe chuyển động | tắt mặc định; bật cho cả video (`set_settings motion_blur=true`) hoặc từng clip (`motion_blur`, thắng thiết lập chung), màn trập 180°. Làm nhòe những gì bản dựng di chuyển (keyframe, enter/exit, motion, transition), không nhòe chuyển động có sẵn trong cảnh quay. Hợp cho trượt nhanh, whip, xoay, zoom; không nên dùng cho chuyển động chậm, chữ nhỏ, quay màn hình. Xuất video lâu hơn; FCPXML/OTIO chỉ mang theo khi nướng |
 | Phụ đề | 6 mẫu (tiktok, bold_pop, pill, clean, reveal, neon), 4 kiểu (karaoke, word, reveal, line); nguồn: word timing, SRT/VTT, whisper (bám theo các clip đã cắt); xuất `.srt`/`.vtt` hoặc track phụ đề mềm trong video; không chỉ định vị trí thì `add_captions` tự đặt tránh nút của ứng dụng và khuôn mặt (từ phân tích đã lưu sẵn), kết quả nói rõ đã đổi gì (`place`), còn vướng gì (`unclear`) và chưa kiểm được gì (`unchecked`) |
 | Hiệu ứng (16) | glitch, RGB split, flash, film grain, zoom blur, vignette, VHS, letterbox, strobe, blur, b&w, invert, hue, brightness, contrast, saturate; áp cho từng clip hoặc cả video, có cửa sổ thời gian |
 | Màu | **16 look** (10 look cơ bản: cinematic, warm, cool, vintage, bw, vivid, fade, teal_orange, moody, pastel + 6 film stock: kodak_gold, portra, velvia, cinestill, bleach_bypass, kodachrome), exposure, contrast, saturation, vibrance, temperature/tint, lift/gamma/gain, curves, HSL theo dải màu; filter: eq, LUT .cube, chromakey, chống rung, khử nhiễu, sharpen, lật; `match_color` khớp phơi sáng/nhiệt độ/sắc thái của một clip theo clip khác (không chọn vùng thì chỉ là ước lượng), nguồn HDR (PQ/HLG) và BT.2020, cả video lẫn ảnh tĩnh, được chuyển về BT.709; file xuất gắn tag BT.709 |
@@ -141,7 +141,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Phân tích | beat/tempo/bar (FFT viết bằng TS), cắt cảnh, khoảng lặng, loudness, transcript, chủ thể (`analyze_subject`) |
 | Tự kiểm tra | contact sheet, preview frame (guides, phóng to một vùng), **scopes** (waveform, vectorscope, histogram + số đo), **review** (lint biên tập có mốc thời gian, gồm chữ che khuôn mặt `text_over_face`), **audio_check** (ảnh waveform + mix + spectrogram, clipping, true peak, khoảng lặng, nhạc chưa duck, tiếng bị triệt tiêu khi phát mono), **motion_strip** (10 frame liên tiếp mỗi transition) |
 | Xuất file | mp4 H.264 / **HEVC**, mov ProRes 422 / **ProRes 4444 có alpha**, webm VP9 (có alpha), mkv, gif, **chỉ audio** (wav/mp3/m4a/aac/flac), **một frame** png/webp (giữ alpha) · render một đoạn (`--start/--end`) · tự động kiểm tra `qa` sau render, gồm cảnh báo hình nháy quá 3 lần/giây (WCAG 2.3.1; chỉ là sàng lọc, không chứng nhận video an toàn) |
-| Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác) |
+| Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác). Tuỳ chọn **nướng** (`--bake`, tắt mặc định): những phần đó được render thành media ProRes/WAV cạnh tệp dự án để hình và tiếng giống bản render |
 | Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ và bỏ từ đệm một chạm, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ, gửi kèm clip đang chọn và đoạn vào/ra làm ngữ cảnh) |
 
 Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (mọi op).
@@ -157,7 +157,7 @@ agentcut prepare --author me      # tạo khung hình (một lõi CPU; op trả 
 agentcut frame 1.2                # xem kỹ trước khi xuất
 ```
 
-Trước khi `prepare`, xem thử vẫn lặp khung (kết quả ghi `smooth_missing`), còn render lỗi `not_prepared`. Hãy nhìn bàn tay, cử chỉ nhanh và vật đang quay: chỗ nào nhoè hoặc nhân đôi thì tắt. Không dùng được cho clip tốc độ thường hoặc nhanh, nguồn đã đủ khung, clip đứng hình, lặp, xoá phông, nguồn trong suốt hoặc có frame rate thay đổi. Nguồn HDR và 10-bit được chuyển sang BT.709 8-bit. Không chuyển sang FCPXML/OTIO.
+Trước khi `prepare`, xem thử vẫn lặp khung (kết quả ghi `smooth_missing`), còn render lỗi `not_prepared`. Hãy nhìn bàn tay, cử chỉ nhanh và vật đang quay: chỗ nào nhoè hoặc nhân đôi thì tắt. Không dùng được cho clip tốc độ thường hoặc nhanh, nguồn đã đủ khung, clip đứng hình, lặp, xoá phông, nguồn trong suốt hoặc có frame rate thay đổi. Nguồn HDR và 10-bit được chuyển sang BT.709 8-bit. FCPXML/OTIO chỉ mang theo khi nướng (`--bake`).
 
 ## AI vision (tuỳ chọn)
 
@@ -198,7 +198,7 @@ Cho tới khi `prepare` chạy xong, preview và render video lỗi ngay với m
 | Kiểm tra | `review [--beats music]` · `audio [--spectrogram]` · `motion [--start S --end S]` |
 | Video ngắn | `moments index [--words]` · `shorts suggest [--min S] [--max S]` · `shorts make --picks JSON -o DIR` |
 | Vision | `prepare [--status] [--allow-download]` · `subject F` · `cache [info\|prune]` |
-| Xuất | `render [-o out.mp4…] [--draft] [--codec …] [--subtitles] [--start S --end S]` · `captions -o subs.srt` · `export -o edit.fcpxml\|edit.otio` |
+| Xuất | `render [-o out.mp4…] [--draft] [--codec …] [--subtitles] [--start S --end S]` · `captions -o subs.srt` · `export -o edit.fcpxml\|edit.otio [--bake [--dry-run]]` |
 | Phân tích | `probe F` · `beats F [--full] [--markers]` · `scenes F` · `silence F` · `loudness F` · `transcribe F [--language vi]` |
 | Giọng / font | `tts "text" -o out.wav [--voice Linh]` · `voices [--lang vi]` · `fonts [query]` |
 | Người dùng | `ui [DIR] [--port 4810]` |

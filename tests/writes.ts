@@ -453,6 +453,27 @@ console.log("render/export/caption/preview output at project.json, .agentcut/ or
   if (S.lexists(up)) check("project.json under another letter case: output_is_source", (await code(() => api.exportTimeline(p, { format: "fcpxml", out: up }))) === "output_is_source" && sums() === before);
 }
 
+console.log("two files whose 64-bit ids round to the same number are two files (NTFS ids pass 2^53)");
+{
+  const p = await project("wide-ids"), out = join(p, "renders", "o.mp4"), child = join(tmp, "wide-ids.ts");
+  copyFileSync(join(m, "av.mp4"), out);
+  writeFileSync(child, `import { mock } from "bun:test";
+import * as fs from "node:fs";
+const { statSync, lstatSync } = fs;
+// every file gets an id past 2^53, one apart from the next: equal as numbers, different as the integers they are
+const seen: string[] = [];
+const wide = (stat: any) => (f: string, o?: any) => {
+  const s = stat(f, o), id = (1n << 60n) + BigInt(seen.includes(f) ? seen.indexOf(f) : seen.push(f) - 1);
+  return Object.assign(s, { ino: o?.bigint ? id : Number(id) });
+};
+mock.module("node:fs", () => ({ ...fs, statSync: wide(statSync), lstatSync: wide(lstatSync) }));
+const { refuseSource } = await import(${JSON.stringify(join(import.meta.dirname, "..", "src", "project.ts"))});
+try { refuseSource(process.argv[2], { assets: {}, tracks: [] }, process.argv[3]); console.log("ok"); } catch (e: any) { console.log(e.code, e.message); }
+`);
+  const r = spawnSync(process.execPath, ["--no-install", child, p, out], { encoding: "utf8" });
+  check("an existing output is not taken for project.json", r.stdout.trim() === "ok", [r.stdout, r.stderr.slice(-400)]);
+}
+
 console.log("output paths through another spelling of the root, font files, and assets that cannot be inspected");
 {
   const entry = (root: string) => join(root, ".agentcut", "history", "undo", "0000000000000000099.json");

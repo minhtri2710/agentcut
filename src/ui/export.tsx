@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { api } from "./api.ts";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
@@ -15,6 +16,8 @@ import type { Dict } from "./types.ts";
 import { seek } from "./viewer.tsx";
 import { stopPlay } from "./jobs.ts";
 
+
+const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1e6));
 
 export function openExport() { st.exporting = true; changed(); }
 const close = () => { st.exporting = false; changed(); };
@@ -40,12 +43,29 @@ export function ExportDialog() {
     const { a, b } = st.range, has = a !== null || b !== null;
     if (has || marked) { setFrom(a); setTo(b); setMarked(has); }
   }, [st.exporting]);
+  const handoff = OUT.handoff.includes(format), [bake, setBake] = useState(false);
+  // what the baked files would be, asked again when the dialog, the format or the timeline changes; an answer for an earlier question is dropped
+  const [estimate, setEstimate] = useState<Dict | null>(null);
+  const revision = st.S?.revision;
+  useEffect(() => {
+    setEstimate(null);
+    if (!st.exporting || !handoff || !bake) return;
+    let live = true;
+    api("/api/handoff", { format, bake: true, dry_run: true }).then((r) => { if (live) setEstimate(r as Dict); }, (e) => { if (live) setEstimate({ error: e.message }); });
+    return () => { live = false; };
+  }, [st.exporting, format, bake, revision]);
+  const name = (x: string) => (x === "fcpxml" ? "FCPXML (Final Cut Pro)" : x === "otio" ? "OTIO (DaVinci Resolve, Premiere)" : x.slice(1));
   return (
     <Dialog id="export" isOpen={st.exporting} onOpenChange={(o) => { if (!o) close(); }} purpose="form" width={460}>
       <DialogHeader title={t("exportTitle")} onOpenChange={(o) => { if (!o) close(); }} />
-      <form className="eform" onSubmit={(e) => { e.preventDefault(); close(); startRender(request({ format, codec, quality, from, to, subs })); }}>
-        <Selector id="eformat" label={t("format")} value={format} onChange={(x) => setFormat(x!)} options={OUT.formats.map((x) => ({ value: x, label: x.slice(1) }))} />
-        <div className="row2">
+      <form className="eform" onSubmit={(e) => { e.preventDefault(); close(); startRender(handoff ? { format, bake } : request({ format, codec, quality, from, to, subs })); }}>
+        <Selector id="eformat" label={t("format")} value={format} onChange={(x) => setFormat(x!)} options={[...OUT.formats, ...OUT.handoff].map((x) => ({ value: x, label: name(x) }))} />
+        {handoff ? <>
+          <CheckboxInput id="ebake" label={t("bake")} value={bake} onChange={setBake} />
+          <div className="mut">{t(bake ? "bakeOn" : "bakeOff")}</div>
+          {bake && <div id="ebake-estimate" className="mut" role="status">{!estimate ? t("bakeEstimating") : estimate.error ? estimate.error
+            : estimate.estimate.files ? t("bakeEstimate", estimate.estimate.files, megabytes(estimate.estimate.bytes), estimate.estimate.seconds) : t("bakeNothing")}</div>}
+        </> : <><div className="row2">
           <Selector id="ecodec" label={t("codec")} value={codec} isDisabled={format !== ".mp4"} onChange={(x) => setCodec(x!)} options={OUT.mp4Codecs} />
           <Selector id="equality" label={t("quality")} value={quality} onChange={(x) => setQuality(x!)} options={OUT.qualities} />
         </div>
@@ -54,6 +74,7 @@ export function ExportDialog() {
           <label className="nfield">{t("to")}<Num id="eto" min={0} step="any" placeholder={st.S ? st.S.duration.toFixed(2) : ""} value={to ?? ""} onChange={(e) => setTo(numOf(e.currentTarget))} /></label>
         </div>
         <CheckboxInput id="esubs" label={t("subtitles")} value={subs} isDisabled={!OUT.subtitled.includes(format)} onChange={setSubs} />
+        </>}
         <div className="dactions">
           <Button id="epkg" label={t("pkgBtn")} tooltip={t("pkgTitle")} onClick={() => { close(); startPackage(); }} />
           <span className="grow" />
@@ -65,12 +86,33 @@ export function ExportDialog() {
   );
 }
 
+/** a hand-off's result: the file, the media baked beside it, and what the editor still has to know */
+function Handoff({ r, url }: { r: Dict; url: string }) {
+  const name = String(r.output).split(/[\\/]/).pop()!;
+  const list = (title: string, items: Dict[]) => items.length > 0 && (
+    <details><summary>{title} ({items.length})</summary>{items.map((x, i) => <div key={i}>{x.id}: {x.reason}</div>)}</details>
+  );
+  return (
+    <div id="out" className="isec">
+      <div id="handoff" className="outfile">
+        <div>{t("output", "renders/" + name)}</div>
+        {r.media
+          ? <div>{t("handoffMedia", r.baked.length, "renders/" + String(r.media).split(/[\\/]/).pop()!)}</div>
+          : <a href={url} download={name}>{ico(Download)} {t("downloadFile", String(r.format).toUpperCase())}</a>}
+        {list(t("handoffSkipped"), r.skipped)}
+        {list(t("handoffApproximated"), r.approximated)}
+      </div>
+    </div>
+  );
+}
+
 /** a render's result: the file, its facts, the QA of the written file (issues with a time seek there) and the contact sheet */
 export function Out() {
   useChannel("jobs"); // the progress bar follows the render
   const o = st.out, r = o && o.result, qa = r && r.qa;
   const [viewing, setViewing] = useState(false);
   if (!o) return <div id="out" />;
+  if (r?.format && OUT.handoff.includes(r.format)) return <Handoff r={r} url={o.url!} />;
   const coverage = o.coverage ?? r;
   const name = r ? String(r.output).split(/[\\/]/).pop()! : "";
   const ext = name.slice(name.lastIndexOf(".")); // the page names its renders (Project.defaultOutput): the extension is lower-case

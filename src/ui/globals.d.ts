@@ -15,8 +15,8 @@ declare const __FORM__: {
   grade: [string, string][];
 };
 /** the export dialog's lists from src/formats.ts (src/ui-defines.ts OUT): render extensions, the ones with a subtitle track, .mp4 codecs, qualities,
- *  and the MP4 family the page plays and offers to download */
-declare const __OUT__: { formats: string[]; subtitled: string[]; mp4Codecs: string[]; qualities: string[]; playable: string[] };
+ *  the MP4 family the page plays and offers to download, and the hand-off formats */
+declare const __OUT__: { formats: string[]; subtitled: string[]; mp4Codecs: string[]; qualities: string[]; playable: string[]; handoff: string[] };
 /** the library's items (src/library.ts LIBRARY): kind -> names, each previewed at /api/library/<kind>/<name> */
 declare const __LIB__: Record<import("../library-kinds.ts").LibraryKind, string[]>;
 /** the templates (src/presets.ts TEMPLATES): name -> doc and args, each arg with its kind (media, audio, visual, text, lines, items, number, color, text_preset, transition) */

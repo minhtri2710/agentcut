@@ -115,7 +115,8 @@ export function declaredAuthor(v: unknown): string {
 export function refuseSource(root: string, tl: Pick<Timeline, "assets" | "tracks"> | null, out: string) {
   const unreadable = (f: string, e: any) => new EditError(`cannot inspect ${f}: ${e.code ?? e.message}`, "unsafe_path", "fix the link or the permissions on that path, or choose another output path");
   const absent = (e: any) => e.code === "ENOENT" || e.code === "ENOTDIR";
-  const stat = (f: string, follow: boolean) => { try { return (follow ? statSync : lstatSync)(f); } catch (e: any) { if (absent(e)) return undefined; throw unreadable(f, e); } };
+  // bigint: an NTFS file id passes 2^53, where two files' ids round to one number
+  const stat = (f: string, follow: boolean) => { try { return (follow ? statSync : lstatSync)(f, { bigint: true }); } catch (e: any) { if (absent(e)) return undefined; throw unreadable(f, e); } };
   const canon = (f: string) => {
     const a = presolve(f), rest = [basename(a)];
     for (let d = dirname(a); ; d = dirname(d)) {

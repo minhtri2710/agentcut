@@ -350,6 +350,12 @@ export async function startUi(project: string | undefined, o: { port?: number; c
         return json(res, 200, { ok: true, ...(await api.placedAt(root, String(body.id), t)) });
       }
       if (path === "/api/render") return json(res, 200, { ok: true, ...(body.play ? plays.start(body) : render(body)) });
+      if (path === "/api/handoff") {
+        refuseUnknown(Object.keys(body), ["format", "bake", "dry_run"], "handoff");
+        // what a baking export would write, at once; the export itself is a job
+        if (body.dry_run === true) return json(res, 200, { ok: true, ...(await api.exportTimeline(root, { format: handoffFormat(body), bake: true, dryRun: true, signal: gone.signal })) });
+        return json(res, 200, { ok: true, ...handoff(body) });
+      }
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(consentOf(body.allow_download)) });
       // the Media tab's folder import: the plan (writes nothing), then the import of the files the person kept, as a job
       if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { paths: importPaths(body, []), signal: gone.signal })) });
@@ -395,6 +401,23 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       onError: (j) => { if (out) p.releaseOutput(out); broadcast("job", j); }, // an export that wrote nothing gives back the name it reserved
     });
     return managed.record;
+  }
+
+  function handoffFormat(body: Dict) {
+    if (!own(INTERCHANGE_FORMATS, body.format)) throw new EditError(`unknown interchange format ${JSON.stringify(body.format)}`, "bad_format", `one of ${Object.keys(INTERCHANGE_FORMATS).join(" ")}`);
+    return body.format as string;
+  }
+  /** a hand-off file into renders/ (export_timeline), with the media it bakes beside it: an export job like a render */
+  function handoff(body: Dict) {
+    const format = handoffFormat(body), out = p.defaultOutput(INTERCHANGE_FORMATS[format as keyof typeof INTERCHANGE_FORMATS].ext);
+    let last = 0;
+    return runner.start({
+      kind: "export",
+      run: (progress, signal) => api.exportTimeline(root, { format, out, bake: body.bake === true, signal, progress }),
+      onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
+      onDone: (j, r: any) => { j.url = fileUrl(r.output); broadcast("job", j); },
+      onError: (j) => { p.releaseOutput(out); broadcast("job", j); },
+    }).record;
   }
 
   /** the page's download consent: the names of the models its dialog showed (each was clicked through), or none. Only those may be fetched: a missing model

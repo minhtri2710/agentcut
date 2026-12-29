@@ -17,11 +17,15 @@ import { allClips, clipDur, clipStart, type Clip, type Dict, EditError, type Iss
 import { refuseSource } from "./project.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
 
-interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
+export interface Skipped { id: string; type: string; reason: string } // one entry of `skipped` or `approximated`
+
+/** What of a clip (or of a track's sound, by track id) the format does not carry, as the names the two lists use: `picture` and `sound` are decided
+ *  apart, so a hand-off that renders what is not carried (export-bake.ts) reads the same findings the lists report. */
+export interface Part { picture: string[]; sound: string[] }
 
 // ------------------------------------------------------------------ time
 interface Rate { fps: number; num: number; den: number; ntsc: boolean } // frameDuration = num/den seconds
-function rateOf(fps: unknown): Rate {
+export function rateOf(fps: unknown): Rate {
   const f = Number(fps) > 0 ? Number(fps) : 30;
   const r = Math.round(f);
   if (Math.abs(r - f) > 1e-3 && Math.abs(f - (r * 1000) / 1001) < 5e-3) return { fps: (r * 1000) / 1001, num: 1001, den: r * 1000, ntsc: true };
@@ -61,6 +65,7 @@ interface Plan {
   above: Lane[]; below: Lane[];       // FCPXML lanes (+1.. above the storyline, -1.. below / audio)
   videoLanes: Lane[]; audioLanes: Lane[]; // OTIO tracks (bottom -> top), main included
   skipped: Skipped[]; approximated: Skipped[]; exported: Set<string>;
+  parts: Map<string, Part>;
 }
 
 const LAYOUT = ["x", "y", "position", "size", "scale", "scale_x", "scale_y", "rotation", "crop", "focus", "margin"];
@@ -70,12 +75,27 @@ const DROPPED: Record<string, string> = {
   loop: "loop", remove_background: "background removal", gradient: "gradient", glow: "glow", background: "text background",
   motion_blur: "motion blur", smooth_slow_motion: "smooth slow motion", stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
+const SOUND_ONLY = new Set(["stem", "denoise", "eq", "compressor", "pan", "pitch", "normalize"]);
+const BOTH = new Set(["reverse", "loop", "freeze"]);
+/** The clip fields a hand-off does carry, or that say nothing about picture or sound (timing, names, and what is judged apart: fit, blend, opacity,
+ *  fades, transitions, pending). Every other field a clip holds is not carried, so a field added later is baked or reported, never silently lost. */
+export const CARRIED = new Set(["id", "type", "name", "start", "duration", "enabled", "note", "group", "preset", "until_end", "end_at", "attach_to",
+  "offset", "match_duration", "end_offset", "asset", "src", "in", "speed", "volume", "muted", "fade_in", "fade_out", "fit", "blend", "opacity", "transition", "pending"]);
+/** What a title element carries of a text clip, besides CARRIED. */
+export const CARRIED_TITLE = new Set(["text", "font", "font_size", "color", "weight", "italic", "stroke", "letter_spacing", "align", "uppercase"]);
+const isSet = (v: unknown) => !(v === undefined || v === null || v === false || v === "none" || (Array.isArray(v) && !v.length));
 
 function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   const rate = rateOf(tl.settings?.fps);
   const F = (sec: number) => Math.round(sec * rate.fps + 1e-9);
   const skipped: Skipped[] = [], approximated: Skipped[] = [];
   const exported = new Set<string>();
+  const parts = new Map<string, Part>();
+  const part = (id: string, side: keyof Part, why: string) => {
+    let p = parts.get(id);
+    if (!p) parts.set(id, (p = { picture: [], sound: [] }));
+    if (!p[side].includes(why)) p[side].push(why);
+  };
   const assets = tl.assets || {};
   const tracks = tl.tracks || [];
   const mi = tracks.findIndex((t) => t.magnetic && (t.kind ?? "video") !== "audio");
@@ -86,18 +106,28 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     for (const [k, label] of Object.entries(DROPPED)) {
       const v = c[k];
       if (k === "color" && kind === "title") continue; // a title's colour is its fill, not a grade
-      if (v === undefined || v === null || v === false || v === "none" || (Array.isArray(v) && !v.length)) continue;
-      if (k === "keyframes" && kind === "media" && !Object.keys(v).some((x) => x !== "speed")) continue; // a speed ramp is listed as approximated
+      if (!isSet(v)) continue;
+      if (k === "keyframes") {
+        const props = Object.keys(v as Dict);
+        if (props.includes("volume")) part(c.id, "sound", "volume keyframes");
+        if (props.includes("speed")) part(c.id, "sound", "speed ramp");
+        if (props.some((x) => x !== "volume")) part(c.id, "picture", props.some((x) => x !== "volume" && x !== "speed") ? label : "speed ramp");
+        if (kind === "media" && !props.some((x) => x !== "speed")) continue; // a speed ramp is listed as approximated
+      } else {
+        if (!SOUND_ONLY.has(k)) part(c.id, "picture", label);
+        if (SOUND_ONLY.has(k) || BOTH.has(k)) part(c.id, "sound", label);
+      }
       lost.push(label);
     }
-    if (LAYOUT.some((k) => c[k] !== undefined && c[k] !== null) && kind !== "gap") lost.push("layout (position/size/scale/rotation/crop)");
+    for (const [k, v] of Object.entries(c)) if (isSet(v) && !k.startsWith("_") && !CARRIED.has(k) && !(kind === "title" && CARRIED_TITLE.has(k)) && !own(DROPPED, k) && !LAYOUT.includes(k)) part(c.id, "picture", k);
+    if (LAYOUT.some((k) => c[k] !== undefined && c[k] !== null) && kind !== "gap") { lost.push("layout (position/size/scale/rotation/crop)"); part(c.id, "picture", "layout"); }
     if (c.blend && c.blend !== "normal") lost.push(`blend '${c.blend}'`);
     // FCPXML conform types are fit / fill / none: blur gets the conform of contain, and fill (stretch) the conform of cover. OTIO has no conform, so the NLE's default applies
     const fitTo = fmt === "fcpxml" ? own({ blur: "fit 'contain'", fill: "fit 'cover'" }, c.fit) : c.fit && c.fit !== "cover" ? "the NLE's default fit" : undefined;
-    if (fitTo) approximated.push({ id: c.id, type: "fit", reason: `fit '${c.fit}' exported as ${fitTo}${c.fit === "blur" ? " (the blurred background is not carried)" : ""}` });
+    if (fitTo) { approximated.push({ id: c.id, type: "fit", reason: `fit '${c.fit}' exported as ${fitTo}${c.fit === "blur" ? " (the blurred background is not carried)" : ""}` }); part(c.id, "picture", `fit '${c.fit}'`); }
     if (fmt === "otio") {
-      if (c.opacity !== undefined && c.opacity !== 1) lost.push("opacity");
-      if (c.fade_in || c.fade_out) lost.push("audio fades");
+      if (c.opacity !== undefined && c.opacity !== 1) { lost.push("opacity"); part(c.id, "picture", "opacity"); }
+      if (c.fade_in || c.fade_out) { lost.push("audio fades"); part(c.id, "sound", "audio fades"); }
     }
     if (lost.length) skipped.push({ id: c.id, type: "fields", reason: `not exported: ${[...new Set(lost)].join(", ")}` });
   };
@@ -111,21 +141,21 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     if (audioTrack && c.type !== "audio" && c.type !== "video") { skipped.push({ id: c.id, type: c.type, reason: "visual clip on an audio track (not drawn)" }); return null; }
     if (c.type === "text") {
       if (!String(c.text ?? "").trim()) { skipped.push({ id: c.id, type: c.type, reason: "empty text" }); return null; }
-      if (fmt === "otio") approximated.push({ id: c.id, type: "text", reason: "OTIO has no titles: exported as a named Gap with metadata.agentcut (text, font, colour)" });
+      if (fmt === "otio") { approximated.push({ id: c.id, type: "text", reason: "OTIO has no titles: exported as a named Gap with metadata.agentcut (text, font, colour)" }); part(c.id, "picture", "title"); }
       notes(c, "title");
       return { ...base, kind: "title", video: true };
     }
     if (c.type === "video" || c.type === "image" || c.type === "audio") {
       const a = assets[c.asset];
       if (!a || !a.path) { skipped.push({ id: c.id, type: c.type, reason: `asset '${c.asset}' missing` }); return null; }
-      if (a.kind === "lottie") { skipped.push({ id: c.id, type: c.type, reason: "Lottie animations have no NLE equivalent" }); return null; }
+      if (a.kind === "lottie") { skipped.push({ id: c.id, type: c.type, reason: "Lottie animations have no NLE equivalent" }); part(c.id, "picture", "Lottie animation"); return null; }
       if (a.kind === "image" || c.type === "image") {
         if (audioTrack) return null;
         notes(c, "still");
         return { ...base, kind: "still", video: true, volume: 1 };
       }
       const speed = Number(c.speed ?? 1) || 1;
-      if (c.keyframes?.speed) approximated.push({ id: c.id, type: "speed_ramp", reason: `speed keyframes exported as constant speed ${speed}` });
+      if (c.keyframes?.speed) { approximated.push({ id: c.id, type: "speed_ramp", reason: `speed keyframes exported as constant speed ${speed}` }); part(c.id, "picture", "speed ramp"); part(c.id, "sound", "speed ramp"); }
       const hasAudio = a.kind === "audio" || !!a.has_audio;
       const wantVideo = a.kind === "video" && c.type === "video" && !audioTrack;
       const wantAudio = hasAudio && !c.muted && !(tr.muted && !audioTrack) && (c.volume ?? 1) > 0;
@@ -143,6 +173,8 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
       lottie: "Lottie animations have no NLE equivalent", compound: "compound clips are not exported yet (expand_compound first)",
     };
     skipped.push({ id: c.id, type: String(c.type), reason: own(why, c.type) ?? `unknown clip type '${c.type}'` });
+    part(c.id, "picture", c.type === "color" ? "colour generator" : String(c.type));
+    if (c.type === "compound") part(c.id, "sound", "compound");
     return null;
   };
 
@@ -243,7 +275,7 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     const a = assets[p.c.asset], need = (p.srcIn + p.dur * p.speed) / rate.fps, over: Issue[] = [];
     const len = sourceLen(a, p.c.type);
     if (typeof a.duration === "number" && a.duration > 0) pastEnd(over, "", p.c.asset, len, need, "");
-    if (over.length) approximated.push({ id: p.c.id, type: "source_length", reason: `clip ${p.c.id} needs ${+need.toFixed(2)} s, source has ${+len.toFixed(2)} s` });
+    if (over.length) { approximated.push({ id: p.c.id, type: "source_length", reason: `clip ${p.c.id} needs ${+need.toFixed(2)} s, source has ${+len.toFixed(2)} s` }); part(p.c.id, "picture", "past the end of its source"); part(p.c.id, "sound", "past the end of its source"); }
   }
   for (const c of allClips(tracks)) {
     const ops = Object.keys(c.pending ?? {});
@@ -256,17 +288,20 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
   const used = tracks.filter((tr) => audioSources({ ...tl, tracks: [tr] }).length);
   // the mix ducks only under voice/dialogue clips, and never a voice or dialogue track
   const voiced = voiceSpans(tl).length > 0;
-  for (const tr of used) if (tr.duck && voiced && !isSpeech(tr.role)) skipped.push({ id: tr.id, type: "duck", reason: "auto-ducking is not exported (set volume keyframes in the NLE)" });
+  for (const tr of used) if (tr.duck && voiced && !isSpeech(tr.role)) { skipped.push({ id: tr.id, type: "duck", reason: "auto-ducking is not exported (set volume keyframes in the NLE)" }); part(tr.id, "sound", "ducking"); }
   for (const tr of used) {
     const fx = AUDIO_FX_KEYS.filter((k) => tr[k] !== undefined && tr[k] !== null && tr[k] !== false);
-    if (fx.length) skipped.push({ id: tr.id, type: "audio_fx", reason: `track audio processing not exported: ${fx.join(", ")}` });
+    if (fx.length) { skipped.push({ id: tr.id, type: "audio_fx", reason: `track audio processing not exported: ${fx.join(", ")}` }); part(tr.id, "sound", `track ${fx.join(", ")}`); }
   }
-  return { rate, total, main, spine, above, below, videoLanes, audioLanes, skipped, approximated, exported };
+  return { rate, total, main, spine, above, below, videoLanes, audioLanes, skipped, approximated, exported, parts };
 
   function gapEntry(tr: Track | null, s: number, e: number): Placed {
     return { c: { id: "gap", type: "gap", duration: 0 }, tr: tr ?? tracks[0], kind: "gap", start: s, dur: e - s, srcIn: 0, speed: 1, video: false, audio: false, volume: 1, enabled: true };
   }
 }
+
+/** The findings of the two lists by clip id (track settings by track id): what a hand-off to `format` would not carry. */
+export const notCarried = (tl: Timeline, format: InterchangeFormat) => buildPlan(tl, format).parts;
 
 // ------------------------------------------------------------------ XML helpers
 type Attrs = Record<string, string | number | undefined | null>;
@@ -299,8 +334,11 @@ const col = (v: unknown, d: [number, number, number, number]) => parseColor(v, d
 /** FCPXML audio role of each track role that has one */
 const ROLE: Partial<Record<Role, string>> = { voice: "dialogue", dialogue: "dialogue", music: "music", sfx: "effects" };
 
+/** href: the URL to write for a media file (default: its absolute file:// URL). */
+interface Links { name?: string; href?: (path: string) => string }
+
 // ------------------------------------------------------------------ FCPXML 1.10
-export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+export function exportFcpxml(tl: Timeline, o: Links = {}): { xml: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
   const plan = buildPlan(tl, "fcpxml");
   const { rate, skipped, approximated } = plan;
   // FCP convention: keep the timebase denominator (e.g. 6700/3000s), whole seconds as "Ns"
@@ -333,7 +371,7 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
       hasVideo: isAudio ? undefined : "1", format: isAudio ? undefined : formatFor(Number(a.width) || W, Number(a.height) || H, isImage ? null : Number(a.fps) || null),
       hasAudio: hasAudio ? "1" : undefined, videoSources: isAudio ? undefined : "1", audioSources: hasAudio ? "1" : undefined,
       audioChannels: hasAudio ? String(a.channels ?? 2) : undefined, audioRate: hasAudio ? String(a.sample_rate ?? 48000) : undefined,
-    }, X("media-rep", { kind: "original-media", src: fileUrl(a.path) })));
+    }, X("media-rep", { kind: "original-media", src: (o.href ?? fileUrl)(a.path) })));
     return id;
   };
   let titleFx: string | undefined, dissolveFx: string | undefined, xfadeFx: string | undefined;
@@ -444,7 +482,7 @@ export function exportFcpxml(tl: Timeline, o: { name?: string } = {}): { xml: st
 }
 
 // ------------------------------------------------------------------ OpenTimelineIO (JSON)
-export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
+export function exportOtio(tl: Timeline, o: Links = {}): { json: string; skipped: Skipped[]; approximated: Skipped[]; clips: number } {
   const plan = buildPlan(tl, "otio");
   const { rate, skipped, approximated } = plan;
   const R = rate.fps;
@@ -464,7 +502,7 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
     const a = tl.assets[aid];
     const range = a.kind === "image" || !a.duration ? null : TR(0, wholeFrames(Number(a.duration), R));
     return { OTIO_SCHEMA: "ExternalReference.1", metadata: { agentcut: { asset: aid, kind: a.kind, width: a.width ?? null, height: a.height ?? null } },
-      name: basename(a.path), available_range: range, available_image_bounds: null, target_url: fileUrl(a.path) };
+      name: basename(a.path), available_range: range, available_image_bounds: null, target_url: (o.href ?? fileUrl)(a.path) };
   };
   let clips = 0;
   const item = (p: Placed, audio: boolean): Dict => {
@@ -521,12 +559,12 @@ export function exportOtio(tl: Timeline, o: { name?: string } = {}): { json: str
 
 // ------------------------------------------------------------------ file output
 /** Write `tl` (resolved + absolutized) as FCPXML or OTIO to `out`; `base` is the project folder when `out` is inside it. */
-export async function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string, signal?: AbortSignal) {
+export async function exportTimeline(tl: Timeline, format: InterchangeFormat | string, out: string, base?: string, signal?: AbortSignal, href?: Links["href"]) {
   const f = String(format).toLowerCase() as InterchangeFormat;
   if (!own(INTERCHANGE_FORMATS, f)) throw new EditError(`unknown interchange format '${format}'`, "bad_format", `use ${interchangeDoc(" or ")}`);
   let body: string, skipped: Skipped[], approximated: Skipped[], clips: number;
-  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl));
-  else ({ json: body, skipped, approximated, clips } = exportOtio(tl));
+  if (f === "fcpxml") ({ xml: body, skipped, approximated, clips } = exportFcpxml(tl, { href }));
+  else ({ json: body, skipped, approximated, clips } = exportOtio(tl, { href }));
   if (base) refuseSource(base, tl, out);
   await writeFileWhenFree(out, body, base, signal);
   return {
