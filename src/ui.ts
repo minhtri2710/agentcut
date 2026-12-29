@@ -14,7 +14,7 @@ import { wordsFor } from "./moments.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
 import { parseScope, parseSelection, type Scope, selectionNote } from "./changes.ts";
-import { CHAT_CLIS, type ChatCli, chatEngine, type ChatEvent, type FrameNote, isChatCli, runChat } from "./chat.ts";
+import { answeredBy, CHAT_CLIS, type ChatCli, chatEngine, type ChatEvent, defaultModel, type FrameNote, isChatCli, type ModelState, runChat } from "./chat.ts";
 import { JobRunner, type JobRecord } from "./jobs.ts";
 import { fileStamp, timelineStamps } from "./file-stamp.ts";
 import { conversionStamp } from "./hdr-lut.ts";
@@ -118,13 +118,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   const thumbs = new Map<string, Promise<Buffer>>();
   const waves = new Map<string, Promise<number[]>>();
   const cacheDir = join(root, "previews", "ui");
-  const chat: { ctl?: AbortController; session?: string; cli?: ChatCli; review: boolean; token?: string; scope?: Scope } = { review: false }; // the chat panel's agent run (one at a time), the conversation it continues and the CLI that holds it; review: its edits wait for the person (off unless they turn it on), token: the review-mode run's, which its MCP server sends its batches with
+  const chat: { ctl?: AbortController; session?: string; cli?: ChatCli; model?: ModelState; review: boolean; token?: string; scope?: Scope } = { review: false }; // the chat panel's agent run (one at a time), the conversation it continues and the CLI that holds it; review: its edits wait for the person (off unless they turn it on), token: the review-mode run's, which its MCP server sends its batches with
   let scratch: { dir: string; release: () => void } | undefined; // the agent CLIs' private folder, outside the project: made for the first run, removed when the editor closes
   let running: Promise<void> | undefined, closed = false;
   function chatFolder() {
     if (scratch && existsSync(scratch.dir)) return scratch.dir;
     scratch?.release();
-    chat.session = undefined; // a CLI finds its conversation by the folder it runs in: a new folder starts a new one
+    newConversation(); // a CLI finds its conversation by the folder it runs in: a new folder starts a new one
     const dir = osTemp("chat");
     scratch = { dir, release: untilExit(() => {
       chat.ctl?.abort(); // Windows cannot remove a running process's folder
@@ -143,8 +143,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
    *  seq rises with every change of either, so a page keeps the newest it heard of when an older answer arrives late; it starts at the clock, so a page
    *  that outlived an editor takes the next one's news */
   let modeSeq = Date.now();
-  const chatMode = () => ({ review: chat.review, busy: !!chat.ctl, seq: modeSeq });
+  const chatMode = () => ({ review: chat.review, busy: !!chat.ctl, model: chat.model ?? null, seq: modeSeq });
   const modeChanged = () => { modeSeq++; broadcast("chatmode", chatMode()); };
+  /** the next message starts a new conversation: no session to resume, and no model it was answered by */
+  const newConversation = () => {
+    chat.session = undefined;
+    if (chat.model) { chat.model = undefined; modeChanged(); }
+  };
   /** the waiting edit as every page shows it; seq counts its changes (shown, answered, expired) as modeSeq does the mode's */
   let proposalSeq = Date.now();
   const proposalNews = () => ({ seq: proposalSeq, proposal: pending?.view ?? null });
@@ -317,7 +322,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
         return json(res, 200, { ok: true, ...chatMode() });
       }
       if (path === "/api/chat/stop") { chat.ctl?.abort(); return json(res, 200, { ok: true, stopping: !!chat.ctl }); }
-      if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); chat.session = undefined; return json(res, 200, { ok: true }); }
+      if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); newConversation(); return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
       // the pauses remove_fillers cuts by: the page marks with them what the op will cut (fillers.ts)
@@ -730,12 +735,20 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       }
       if (closed) throw new EditError("the editor is closing", "aborted");
       ctl.signal.throwIfAborted();
-      if (chat.cli !== cli) { chat.session = undefined; chat.cli = cli; } // a conversation belongs to the CLI that holds it
+      if (chat.cli !== cli) { newConversation(); chat.cli = cli; } // a conversation belongs to the CLI that holds it
       const token = chat.review ? randomBytes(24).toString("hex") : undefined;
       const folder = chatFolder(); // before chat.session is read: a new folder drops it
+      let said = "";
+      const usual = defaultModel(cli);
       running = runChat(cli, root, folder, [message, selected, frame && frameText(frame)].filter(Boolean).join("\n\n"), chat.session, (e) => {
         if ((e.kind === "session" || e.kind === "done") && e.session) chat.session = e.session;
+        if (e.kind !== "model") return broadcast("chat", e);
+        const { kind: _, ...m } = e, named = JSON.stringify(m);
+        if (named === said) return; // the log names a model when it answers first in a run, and again when another takes over
+        said = named;
         broadcast("chat", e);
+        chat.model = answeredBy(chat.model, m, usual);
+        modeChanged();
       }, ctl.signal, token ? { url: `http://127.0.0.1:${(server.address() as any).port}/api/chat/proposal`, token } : undefined, scope, o.chatSetupMs); // throws missing_dependency before anything starts
       chat.token = token; chat.scope = scope;
       ctl.signal.addEventListener("abort", () => expire("the chat was stopped", "aborted"), { once: true });

@@ -115,7 +115,7 @@ async function editor(name: string, options: Record<string, unknown> = {}, plant
   };
   const start = async (cli: string) => { rmSync(record, { force: true }); const sent = await send(cli); return sent.ok && until(() => existsSync(record), 15_000); };
   const close = async () => { stop.abort(); ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); await api.closeFrameCache(dir); };
-  return { dir, call, send, done, run, start, idle, close };
+  return { dir, url: base, events, call, send, done, run, start, idle, close };
 }
 const recorded = () => JSON.parse(readFileSync(record, "utf8"));
 /** the review token the run was given, read the way the CLI gets it: its config file (or inline), or session/new for ACP */
@@ -242,6 +242,89 @@ for (const [kind, options] of [["deadline", { chatSetupMs: 5_000 }], ["stop", {}
     const done = await e.run("devin", 20_000);
     check("the deadline is for setting up only: a prompt answered later than it still finishes", !!done && !done.error && !done.stopped, done);
   } finally { rmSync(mode, { force: true }); await e.close(); }
+}
+
+console.log("which model answered");
+{
+  const piDir = join(tmp, "pi-agent"), settings = join(piDir, "settings.json");
+  mkdirSync(piDir, { recursive: true });
+  process.env.PI_CODING_AGENT_DIR = piDir;
+  const byDefault = (provider: string, model: string) => writeFileSync(settings, q({ defaultProvider: provider, defaultModel: model }));
+  /** one finished assistant message as pi and omp print it; the last of a run stops, the others call a tool */
+  const msg = (provider: string, model: string, more: object = {}) => ({ type: "message_end", message: { role: "assistant", provider, model, content: [{ type: "text", text: "ok" }], stopReason: "stop", ...more } });
+  const answers = (...lines: object[]) => writeFileSync(refusal, q({ lines: [{ type: "session", id: "p1" }, ...lines, { type: "agent_end" }] }));
+  const claudeAnswers = (...models: string[]) => writeFileSync(refusal, q({ lines: [{ type: "system", subtype: "init", session_id: "s1", model: "claude-init[1m]" },
+    ...models.map((model) => ({ type: "assistant", message: { model, content: [{ type: "text", text: "ok" }] } })), { type: "result", subtype: "success", session_id: "s1" }] }));
+  const ALIAS = { provider: "claude-code", model: "default", resolved: "claude-opus-5" };
+  const alias = () => msg("claude-code", "default", { responseModel: "claude-opus-5" });
+  byDefault("claude-code", "default");
+  const e = await editor("proj-model");
+  try {
+    const state = async () => (await e.call("/api/chat")).model;
+    let seen = 0;
+    /** run one message; the model events it added */
+    const run = async (cli: string) => { const done = await e.run(cli); const added = e.events.slice(seen).filter((x) => x.kind === "model").map(({ kind: _, ...m }) => m); seen = e.events.length; return { done, added }; };
+
+    answers(alias());
+    let r = await run("pi");
+    check("pi: the answer's provider and model reach the page, an alias with the model it stands for, and no warning", q(r.added) === q([ALIAS]) && q(await state()) === q({ last: ALIAS }), { r, state: await state() });
+
+    await e.call("/api/chat/reset", {});
+    check("  New chat forgets the model", (await state()) === null, await state());
+
+    // the real run of 2026-12-28: 13 model calls of one message, all from zai/glm-5.3, pi's default being claude-code/default
+    const zai = { provider: "zai", model: "glm-5.3" }, offDefault = { why: "default", answered: "zai/glm-5.3", usual: "claude-code/default" };
+    answers(...Array.from({ length: 12 }, () => msg("zai", "glm-5.3", { stopReason: "toolUse", content: [{ type: "toolCall", name: "codemode", arguments: {} }] })), msg("zai", "glm-5.3"));
+    r = await run("pi");
+    check("  another provider at the first message: one model event for the run's 13 answers, and a warning naming it and the default", q(r.added) === q([zai]) && q(await state()) === q({ last: zai, warning: offDefault }), { r, state: await state() });
+    r = await run("pi");
+    check("  the next message from it says the model again and keeps the one warning", q(r.added) === q([zai]) && q((await state()).warning) === q(offDefault), { r, state: await state() });
+    const page = await fetch(e.url + "/api/events", { signal: AbortSignal.timeout(10_000) });
+    const reader = page.body!.getReader();
+    let text = "";
+    while (!/event: chatmode\ndata: .*\n\n/.test(text)) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); }
+    await reader.cancel();
+    const told = JSON.parse(/event: chatmode\ndata: (.*)\n\n/.exec(text)?.[1] ?? "{}").model;
+    check("  a page opened or reconnected later is told the model and the warning", q(told) === q({ last: zai, warning: offDefault }), told);
+
+    answers(alias());
+    await run("pi");
+    check("  back on the default within the conversation: a warning of the change", q((await state()).warning) === q({ why: "changed", answered: "claude-code/default", usual: "zai/glm-5.3" }), await state());
+
+    await e.call("/api/chat/reset", {});
+    answers(alias(), msg("zai", "glm-5.3", { stopReason: "error", content: [], errorMessage: "429" }), alias());
+    r = await run("pi");
+    check("  one run of several models shows each in order, a refused request's included", q(r.added) === q([ALIAS, zai, ALIAS]) && (await state()).warning?.why === "changed", { r, state: await state() });
+
+    // no default to compare with: shown, warned only when it changes within the conversation
+    for (const [what, write] of [["no settings file", () => rmSync(settings, { force: true })], ["settings that are not JSON", () => writeFileSync(settings, "{")], ["settings with no default", () => writeFileSync(settings, "{}")]] as const) {
+      write();
+      await e.call("/api/chat/reset", {});
+      answers(msg("zai", "glm-5.3"));
+      r = await run("pi");
+      const first = await state();
+      answers(msg("openai", "gpt"));
+      await run("pi");
+      check(`  default unknown (${what}): the model is shown, and only a change is warned of`, q(r.added) === q([zai]) && q(first) === q({ last: zai }) && q((await state()).warning) === q({ why: "changed", answered: "openai/gpt", usual: "zai/glm-5.3" }), { r, first, state: await state() });
+    }
+
+    byDefault("claude-code", "default");
+    r = await run("omp"); // the stand-in still answers openai/gpt
+    check("omp: the model is shown, pi's default is not held against it, and another CLI starts afresh", q(r.added) === q([{ provider: "openai", model: "gpt" }]) && q(await state()) === q({ last: { provider: "openai", model: "gpt" } }), { r, state: await state() });
+
+    claudeAnswers("<synthetic>", "claude-opus-5", "claude-opus-5");
+    r = await run("claude");
+    check("claude: the model of its messages (no provider), not of its own error reply", q(r.added) === q([{ model: "claude-opus-5" }]) && q(await state()) === q({ last: { model: "claude-opus-5" } }), { r, state: await state() });
+    claudeAnswers("claude-sonnet-5");
+    await run("claude");
+    check("  a change within the conversation is warned of", q((await state()).warning) === q({ why: "changed", answered: "claude-sonnet-5", usual: "claude-opus-5" }), await state());
+
+    rmSync(refusal, { force: true });
+    r = await run("devin");
+    check("a CLI that reports no model shows none", !!r.done && !r.done.error && !r.added.length && (await state()) === null, { r, state: await state() });
+    r = await run("pi");
+    check("  nor does pi when its answers name none", !!r.done && !r.added.length && (await state()) === null, { r, state: await state() });
+  } finally { rmSync(refusal, { force: true }); delete process.env.PI_CODING_AGENT_DIR; await e.close(); }
 }
 
 console.log("the folder taken away mid-run");
