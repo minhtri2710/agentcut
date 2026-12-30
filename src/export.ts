@@ -292,7 +292,9 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     const heard = tr.clips.filter((c) => exported.has(c.id) && c.enabled !== false && !c.muted && (c.type === "audio" || !!assets[c.asset]?.has_audio));
     for (const a of heard) {
       const b = joinAfter(heard, a, at);
-      if (b && !(a.fade_out && b.fade_in)) approximated.push({ id: a.id, type: "join_fade", reason: `the render's short fades where it meets '${b.id}' are not exported: that cut is hard` });
+      if (!b || (a.fade_out && b.fade_in)) continue;
+      approximated.push({ id: a.id, type: "join_fade", reason: `the render's short fades where it meets '${b.id}' are not exported: that cut is hard` });
+      for (const x of [a, b]) part(x.id, "sound", "join fade"); // bake=true renders their sound
     }
   }
   // the mix ducks only under voice/dialogue clips, and never a voice or dialogue track

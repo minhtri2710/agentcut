@@ -1,7 +1,7 @@
 // restore_range: put back the stretch a cut left out between two pieces (joins.ts), without undo, so later edits stay.
 import { joinAfter, type Places, run, skipped } from "./joins.ts";
 import { lengthRuled, retarget } from "./layout.ts";
-import { type Clip, clipDur, clipStart, type Dict, EditError, findClip, iterClips, linkedAudio, parseTime, resolve, round6, type Timeline, type Track } from "./model.ts";
+import { type Clip, clipDur, clipEnd, clipStart, type Dict, EditError, findClip, iterClips, linkedAudio, parseTime, resolve, round6, type Timeline, type Track } from "./model.ts";
 import { shiftKfs } from "./ops-edit.ts";
 import type { OpHelpers } from "./ops.ts";
 
@@ -62,14 +62,14 @@ export function registerRestoreOps(h: OpHelpers) {
         throw new EditError(`'${l.id}' and '${r.id}' are not attached to the same picture`, "audio_misaligned", "attach or detach both, then restore");
       }
 
-      // the detached sound of the two pictures that meets at the cut, leaving out the same stretch
-      const before = linkedAudio(tl, l), after = linkedAudio(tl, r);
-      let sound: [Track, Clip, Clip] | null = null;
+      // the detached sound of the two pictures: each layer that reaches the cut must meet there and leave out the same stretch
+      const before = linkedAudio(tl, l), after = linkedAudio(tl, r), at = clipStart(r), sounds: [Track, Clip, Clip][] = [], paired = new Set<Clip>();
       for (const [atr, al] of before) for (const [other, ar] of after) {
-        const ag = atr === other ? skipped(al, ar, AT) : null;
-        if (ag !== null && Math.abs(clipStart(ar) - clipStart(r)) <= EPS && Math.abs(ag / speedOf(al) - t) <= 1e-3) sound = [atr, al, ar];
+        const ag = atr === other && !paired.has(al) && !paired.has(ar) ? skipped(al, ar, AT) : null;
+        if (ag !== null && Math.abs(clipStart(ar) - at) <= EPS && Math.abs(ag / speedOf(al) - t) <= 1e-3) { sounds.push([atr, al, ar]); paired.add(al).add(ar); }
       }
-      if (!sound && (before.length || after.length)) throw new EditError(`the detached audio of '${l.id}' and '${r.id}' does not meet at the cut the way their pictures do`, "audio_misaligned",
+      const loose = before.some(([, x]) => !paired.has(x) && clipEnd(x) > at - EPS) || after.some(([, x]) => !paired.has(x) && clipStart(x) < at + EPS);
+      if (loose || (!sounds.length && (before.length || after.length))) throw new EditError(`the detached audio of '${l.id}' and '${r.id}' does not meet at the cut the way their pictures do`, "audio_misaligned",
         `line the sound up with the picture again (roll_edit, slip_clip), or attach_audio / remove_clip ${[...before, ...after].map(([, x]) => x.id).join(", ")}, then restore`);
 
       // on a track that keeps its own starts, the later pieces make room; checked before anything moves
@@ -87,7 +87,7 @@ export function registerRestoreOps(h: OpHelpers) {
       const move = (c: Clip) => { if (c.attach_to) c.offset = round6(parseTime(c.offset ?? 0) + t); else c.start = round6(clipStart(c) + t); };
       for (const c of moving) move(c);
       const merged = grow(tl, tr, l, r, t);
-      if (sound) grow(tl, sound[0], sound[1], sound[2], t, merged);
+      for (const [atr, al, ar] of sounds) grow(tl, atr, al, ar, t, merged);
       resolve(tl);
       return { id: l.id, restored_seconds: round6(t), merged };
     });

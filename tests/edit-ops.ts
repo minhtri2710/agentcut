@@ -1356,6 +1356,19 @@ console.log("restore_range: a cut stretch comes back without undo");
   const [c5, r5] = await run(t(), [main, { op: "detach_audio", id: "v" }, cut, { op: "update_clip", id: "vid1", set: { fit: "contain" } }, restore]);
   const sounds = clipsOf(c5).filter((c: any) => c.type === "audio");
   check("pictures a later edit keeps apart keep a sound each, attached to their own", r5[4].merged === false && sounds.length === 2 && sounds.map((c: any) => c.attach_to).join() === "v,vid1" && near(sounds[0].duration, 3) && near(sounds[1].start, 3), sounds);
+  // two layers of detached sound: every one that reaches the cut comes back, or nothing changes
+  const layered = async () => {
+    const [x] = await run(t(), [main, { op: "detach_audio", id: "v" }, cut]);
+    const track = x.tracks.find((tr: any) => tr.id === "dialogue")!;
+    x.tracks.push({ ...structuredClone(track), id: "layer", clips: track.clips.map((c: any) => ({ ...c, id: c.id + "b" })) });
+    return x;
+  };
+  const [c6] = await run(await layered(), [restore]);
+  const layers = c6.tracks.filter((tr: any) => tr.id === "dialogue" || tr.id === "layer").map((tr: any) => tr.clips.map((c: any) => [c.attach_to, c.duration]));
+  check("every layer of detached sound is restored", JSON.stringify(layers) === JSON.stringify([[["v", 6]], [["v", 6]]]), layers);
+  const half = await layered();
+  half.tracks.find((tr: any) => tr.id === "layer")!.clips.pop();
+  check("a layer that reaches the cut from one side only is refused", (await code(half, [restore])) === "audio_misaligned");
   const overlay = { op: "add_clip", track: "overlay", asset: "v", id: "o", at: 0, duration: 4 };
   const codes = [
     await code(t(), [main, restore]),

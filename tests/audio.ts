@@ -2,7 +2,7 @@
 // Measures rendered audio with FFmpeg. Run: bun tests/audio.ts [--keep]          (needs ffmpeg on PATH)
 import { ChildProcess, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, settled, sleep, undoLatest, until } from "./harness.ts";
@@ -1461,6 +1461,10 @@ console.log("where a stretch was cut out, the sound does not click");
   const out = join(tmp, "joins.fcpxml");
   const hand: any = await api.exportTimeline(dir, { out });
   check("the plain hand-off keeps the hard cut and says the fades are not carried", hand.approximated.some((a: any) => a.type === "join_fade" && a.id === "a"), hand.approximated);
+  const baked: any = await api.exportTimeline(dir, { out: join(tmp, "joins-baked.fcpxml"), bake: true });
+  const sounds = baked.baked.filter((f: any) => f.file.endsWith(".wav")).map((f: any) => pcmOf(isAbsolute(f.file) ? f.file : join(tmp, f.file)));
+  check("  bake=true renders the sound of both sides, faded as the render fades it", !baked.approximated.some((a: any) => a.type === "join_fade") && sounds.length === 2
+    && sounds.every((x: Float32Array) => click(x, 1, x.length - 1) < 2 * own), { baked: baked.baked, approximated: baked.approximated, clicks: sounds.map((x: Float32Array) => click(x, 1, x.length - 1) / own) });
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);
