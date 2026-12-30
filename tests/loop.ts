@@ -1,6 +1,6 @@
 // The loop point: where the finished video, or a clip with loop=true, starts over. Each row is a synthetic case whose answer is known by construction.
 // Run: bun tests/loop.ts [--keep]          (needs ffmpeg on PATH)
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -60,8 +60,12 @@ console.log("the finished video's loop point");
 }
 {
   const tone = (name: string, src: string) => project(name, [main(still), voice(sound(name, src))]);
-  const even = await asked(await tone("even", "sine=f=220:r=48000:d=3"));
-  check("a tone of whole cycles has no step at the join, and the encoder's tail is measured", types(even) === "" && even.loop_points?.[0]?.sound?.tail_ms === 0, even.loop_points?.[0]);
+  const evenDir = await tone("even", "sine=f=220:r=48000:d=3"), even = await asked(evenDir);
+  const rendered = join(tmp, "even.mp4"), pcm = join(tmp, "even.f32");
+  await api.render(evenDir, { out: rendered, sheet: false });
+  ff("-i", rendered, "-map", "0:a", "-ac", "2", "-ar", "48000", "-f", "f32le", pcm);
+  const tail = Math.round((statSync(pcm).size / 8 / 48000 - 3) * 10000) / 10;
+  check("a tone of whole cycles has no step at the join, and the encoder's tail is measured", types(even) === "" && even.loop_points?.[0]?.sound?.tail_ms === tail, { tail, point: even.loop_points?.[0] });
   const noise = await asked(await tone("noise", "anoisesrc=c=white:r=48000:a=0.3:d=3"));
   check("  noise, whose every sample steps, is not called a click", types(noise) === "", loops(noise));
   const mid = await tone("mid", "sine=f=220.25:r=48000:d=3");
@@ -97,6 +101,36 @@ console.log("a clip with loop=true");
   await applyLatest(ramp, [{ op: "set_keyframes", id: "l1", prop: "speed", keyframes: [[0, 1], [3, 2]] }]);
   const r = await api.review(ramp, { black: false }) as any;
   check("  a speed ramp is named as not checked rather than passed", !!r.loop_points?.[0]?.unchecked, r.loop_points);
+}
+console.log("fixes and clips that never play");
+{
+  const dir = await project("locked", [main(whole, { id: "f1", exit: { type: "fade", duration: 0.5 } })]);
+  await applyLatest(dir, [{ op: "update_track", id: "main", set: { locked: true } }]);
+  const black = loops(await asked(dir))[0];
+  check("a finding on a locked track is reported without a fix that would be refused", black?.type === "loop_black" && !black.fix, black);
+  const tone = await project("lockedtone", [main(still), voice(sound("lockedmid", "sine=f=220.25:r=48000:d=3"))]);
+  await applyLatest(tone, [{ op: "update_track", id: "voice", set: { locked: true } }]);
+  const click = loops(await asked(tone))[0];
+  check("  the click's fades too", click?.type === "loop_click" && !click.fix, click);
+}
+{
+  const over = (name: string, extra: object, o: { seconds?: number; hidden?: boolean; force?: number } = {}) => project(name, [main(still, { duration: 3 }), main(still, { duration: 3 }),
+    { op: "add_clip", track: "overlay", src: cut, at: 0, duration: o.seconds ?? 6, loop: true, id: "l1", ...extra },
+    ...(o.hidden ? [{ op: "update_track", id: "overlay", set: { hidden: true } }] : []), ...(o.force ? [{ op: "set_settings", duration: o.force }] : [])]);
+  const none = async (dir: string) => { const r = await api.review(dir, { black: false }) as any; return types(r) === "" && !r.loop_points; };
+  check("a frozen clip with loop=true never starts over", await none(await over("frozen", { freeze: true })));
+  check("  nor is the picture of a clip on a hidden track judged", await none(await over("hidden", {}, { hidden: true })));
+  check("  nor a wrap past the end of the video", await none(await over("past", {}, { force: 1.5 })));
+}
+console.log("the encoder's tail");
+{
+  const { finishedJoin } = await import("../src/loop.ts") as any;
+  // a tone cut in mid cycle, then the 8 ms of silence an AAC decoder that keeps the padding adds after the programme
+  const sr = 48000, n = 3 * sr, x = new Float32Array(2 * (n + 384));
+  for (let i = 0; i < n; i++) x[2 * i] = x[2 * i + 1] = 0.2 * Math.sin((2 * Math.PI * 220.25 * i) / sr);
+  const j = finishedJoin?.(x, sr, n);
+  check("padding after the programme does not hide the click between its end and its start", j?.step > 2 * j?.beside && j?.step > 0.02, j);
+  check("  and is reported with the silence it adds", j?.tail_ms === 8 && j?.silence_ms === 8, j);
 }
 console.log("CLI and MCP");
 {

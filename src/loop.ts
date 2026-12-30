@@ -109,17 +109,30 @@ function soundJoin(x: Float32Array, sr: number, end: number, start: number): Sou
     silence_ms: Math.round(((quietEnd + quietStart) / sr) * 1000) };
 }
 
+/** The finished video's sound join in the decoded samples of an .mp4 holding `programme` sample frames of it. A decoder may keep the padding the AAC encoder adds
+ *  after the last sample, and a player may or may not play it, so both ends are judged and the worse click is reported; padding played is silence before the start. */
+export function finishedJoin(x: Float32Array, sr: number, programme: number): SoundJoin {
+  const n = x.length / 2, cut = soundJoin(x, sr, Math.min(n, programme), 0);
+  if (n <= programme) return { ...cut, tail_ms: r1(((n - programme) / sr) * 1000) };
+  const padded = soundJoin(x, sr, n, 0), clicks = (j: SoundJoin) => (j.step > CLICK_FLOOR ? j.step / Math.max(j.beside, 0.001) : 0), worse = clicks(padded) > clicks(cut) ? padded : cut;
+  return { ...cut, step: worse.step, beside: worse.beside, silence_ms: padded.silence_ms, tail_ms: r1(((n - programme) / sr) * 1000) };
+}
+
 const PICTURE_LIMITS = "compares 160 px grey frames on both sides of the join with the change from frame to frame within 0.2 s of it: a cut or a fade that is meant reads the same as a mistake; a slip of one frame in slow or grainy footage is usually not told apart";
-const SOUND_LIMITS = "measures the whole mix as an .mp4 carries it (AAC, after loudness mastering), so sound played over the join can cover it, with nothing added between the two sides; a player or an app may add its own gap, fade or re-encode, which cannot be measured here";
+const SOUND_LIMITS = "measures the whole mix as an .mp4 carries it (AAC, after loudness mastering; with and without the encoder's padding at the end, tail_ms as this ffmpeg decodes it), so sound played over the join can cover it, with nothing added between the two sides; a player or an app may add its own gap, fade or re-encode, which cannot be measured here";
 
 /** Fades of `seconds` on the clips that sound at the two ends of the finished video, as one batch */
 function clickFix(tl: Timeline, T: number): LoopFinding["fix"] | undefined {
   const ops: Record<string, unknown>[] = [];
+  let refused = false;
   for (const { clip: c } of audioSources(tl)) {
     const set = { ...(Math.abs(clipEnd(c) - T) < 0.05 && !c.fade_out && { fade_out: 0.02 }), ...(clipStart(c) < 0.05 && !c.fade_in && { fade_in: 0.02 }) };
-    if (Object.keys(set).length && tl.tracks.some((tr) => tr.clips.some((x) => x.id === c.id))) ops.push({ op: "update_clip", id: c.id, set });
+    const track = tl.tracks.find((tr) => tr.clips.some((x) => x.id === c.id));
+    if (!Object.keys(set).length || !track) continue;
+    if (track.locked) refused = true; // fading the others alone would leave the click
+    else ops.push({ op: "update_clip", id: c.id, set });
   }
-  return ops.length ? { ops, label: "20 ms fades on " + ops.map((o) => o.id).join(", ") } : undefined;
+  return ops.length && !refused ? { ops, label: "20 ms fades on " + ops.map((o) => o.id).join(", ") } : undefined;
 }
 
 /** The findings of one join. `clip`: the looped clip it belongs to, none for the finished video. */
@@ -130,7 +143,7 @@ export function judge(p: LoopPoint, tl: Timeline, T: number, beats: number[] = [
   if (g) {
     for (const [side, at, inner] of [["last", g.last_light, g.inside_last_light], ["first", g.first_light, g.inside_first_light]] as const) {
       if (!(inner > 0 && at < FADED * inner)) continue;
-      const edge = !p.id ? tl.tracks.flatMap((tr) => tr.clips).find((c) => (side === "last" ? c.exit && Math.abs(clipEnd(c) - T) < 0.05 : c.enter && clipStart(c) < 0.05)) : undefined;
+      const edge = !p.id ? tl.tracks.filter((tr) => !tr.locked).flatMap((tr) => tr.clips).find((c) => (side === "last" ? c.exit && Math.abs(clipEnd(c) - T) < 0.05 : c.enter && clipStart(c) < 0.05)) : undefined;
       const field = side === "last" ? "exit" : "enter";
       add({ type: "loop_black", confidence: at === 0 ? 0.95 : r1(clamp(1 - at / inner)), message: `the ${side} frame ${at === 0 ? "is black" : `is faded (${Math.round((at / inner) * 100)}% of the light 0.5 s further in)`}: it shows as a dip ${where}`,
         hint: p.id ? "a loop goes back to the start of the file: use a file without the fade, or set loop=false" : `remove the fade at the ${side === "last" ? "end" : "start"} (the clip's ${field}, a dip transition or opacity keyframes)`,
@@ -190,7 +203,7 @@ async function joinImage(tl: Timeline, fps: number, ends: number, starts: number
 }
 
 /** The sound of the finished video as an .mp4 carries it, mixed once for every join of one review; null when nothing sounds */
-export interface Mix { x: Float32Array; sr: number; tail_ms: number }
+export interface Mix { x: Float32Array; sr: number; programme: number }
 export async function renderedMix(tl: Timeline, root: string, signal?: AbortSignal): Promise<Mix | null> {
   if (!audioSources(tl).length) return null;
   const fps = Number(tl.settings.fps) || 30, seconds = Math.round(totalDuration(tl) * fps) / fps, sr = Number(tl.settings.sample_rate ?? 48000), dir = scratchDir(root, "render");
@@ -199,8 +212,7 @@ export async function renderedMix(tl: Timeline, root: string, signal?: AbortSign
     await buildAudio(structuredClone(tl), wav, 0, seconds, signal);
     const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(wav), ...FORMATS[".mp4"].audio, "-t", seconds.toFixed(6), mp4], { signal });
     if (r.status !== 0) throw new EditError(`audio encode failed: ${r.stderr.slice(-300)}`, "encode_failed");
-    const x = await samples(mp4, dir, sr, signal);
-    return { x, sr, tail_ms: r1((x.length / 2 / sr - seconds) * 1000) };
+    return { x: await samples(mp4, dir, sr, signal), sr, programme: Math.round(seconds * sr) };
   } finally { await removeTemp(dir); }
 }
 
@@ -209,7 +221,7 @@ export async function videoLoopPoint(tl: Timeline, mix: Mix | null, signal?: Abo
   const fps = Number(tl.settings.fps) || 30, n = Math.round(totalDuration(tl) * fps);
   if (n < 2) throw new EditError("the video is too short to have a loop point", "empty", "a loop point needs at least two frames");
   const out: LoopPoint = { t: r3((n - 1) / fps), picture: await pictureJoin(tl, fps, n, 0, n, signal), image: await joinImage(tl, fps, n, 0, signal) };
-  if (mix) out.sound = { ...soundJoin(mix.x, mix.sr, mix.x.length / 2, 0), tail_ms: mix.tail_ms };
+  if (mix) out.sound = finishedJoin(mix.x, mix.sr, mix.programme);
   return out;
 }
 
@@ -218,10 +230,10 @@ export function loopedClips(tl: Timeline): { clip: Clip; wrap: number; unchecked
   const out: { clip: Clip; wrap: number; unchecked?: string }[] = [];
   for (const tr of tl.tracks) for (const c of tr.clips) {
     const a = c.asset ? tl.assets[c.asset] : undefined;
-    if (!c.loop || c.enabled === false || !a || (c.type !== "video" && c.type !== "audio")) continue;
+    if (!c.loop || c.freeze || c.enabled === false || !a || (c.type !== "video" && c.type !== "audio")) continue;
     const len = c.type === "video" ? sourceLen(a, "video") : soundPeriod(tl, c) ?? a.duration ?? 0;
     const ramp = !!c.keyframes?.speed, speed = Number(c.speed ?? 1) || 1, wrap = (len - parseTime(c.in ?? 0)) / speed;
-    if (len > 0 && (ramp ? true : clipDur(c) > wrap + 1e-3)) out.push({ clip: c, wrap, ...(ramp && { unchecked: "a speed ramp: the time it starts over is not worked out" }) });
+    if (len > 0 && (ramp ? true : clipDur(c) > wrap + 1e-3 && clipStart(c) + wrap < totalDuration(tl) - 1e-3)) out.push({ clip: c, wrap, ...(ramp && { unchecked: "a speed ramp: the time it starts over is not worked out" }) });
   }
   return out;
 }
@@ -244,7 +256,7 @@ async function suspect(tl: Timeline, root: string, at: number, signal?: AbortSig
 export async function clipLoopPoint(tl: Timeline, root: string, mix: () => Promise<Mix | null>, { clip: c, wrap, unchecked }: ReturnType<typeof loopedClips>[number], asked: boolean, signal?: AbortSignal): Promise<LoopPoint> {
   if (unchecked) return { id: c.id, t: r3(clipStart(c)), unchecked };
   const out: LoopPoint = { id: c.id, t: r3(clipStart(c) + wrap) };
-  if (c.type === "video") {
+  if (c.type === "video" && !tl.tracks.find((tr) => tr.clips.includes(c))?.hidden) {
     const fps = Number(tl.settings.fps) || 30, speed = Number(c.speed ?? 1) || 1, frames = Math.ceil((wrap + INSIDE + SIDE / fps) * fps), starts = Math.ceil(wrap * fps - 1e-6);
     const own = { id: c.id, type: c.type, asset: c.asset, start: 0, duration: frames / fps, in: c.in ?? 0, speed, loop: true, fit: "contain" } as Clip;
     const alone: Timeline = { ...tl, settings: { ...tl.settings, effects: [] }, markers: [], tracks: [{ id: "loop", kind: "video", clips: [own] }] as Timeline["tracks"] };
