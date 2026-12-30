@@ -273,6 +273,11 @@ console.log("history authors");
     extra.every((r) => r.error?.code === "usage" && /-p DIR/.test(r.error.hint)) && rev() === before, extra);
   const shapeless = send([notList]);
   check("apply given a file whose ops are not a list is bad_arg with a hint, nothing saved", shapeless.error?.code === "bad_arg" && !!shapeless.error.hint && rev() === before, shapeless);
+  const junk = join(tmp, "junk.wav");
+  writeFileSync(junk, "junk");
+  const unheard = [join(tmp, "no-such-file.wav"), tmp, junk, join(m, "green.mp4")].map((f) => cli(["loudness", f], { ...HC, ok: false }));
+  check("loudness of a missing file, a folder, a file that is not media or one with no sound is refused, never answered with empty measures",
+    unheard.map((r) => r.error?.code).join() === "not_found,bad_media,bad_media,no_audio", unheard);
   const eq = cliLatest(["op", "add_marker", "t=8", "--author=zed"], HC);
   check("guard: --flag=value still joins its value", eq.ok === true && top().author === "zed", top());
   const neg = cli(["op", "add_marker", "t=9", "--revision", "-1"], { ...HC, ok: false });
