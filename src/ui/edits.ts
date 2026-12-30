@@ -1,4 +1,5 @@
 import { planFillerCuts } from "../fillers.ts";
+import { joinAfter, type Places, skipped } from "../joins.ts";
 import { near, packKf, pts } from "./keyframes.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Dict, Op, Track } from "./types.ts";
@@ -112,6 +113,15 @@ export function clipWords(c: Clip, words: { text: string; start: number; end: nu
     const t0 = s + (w.start - cin) / sp, t1 = s + (w.end - cin) / sp;
     return { text: w.text, t0, t1, on: t1 > s + 1e-3 && t0 < s + d - 1e-3 };
   });
+}
+
+const PLACES: Places<Clip> = { start, dur, src: (c) => num(c.in || 0) };
+/** For each word, the piece restore_range takes to bring it back: the word lies in a stretch cut out right before or right after clip c (joins.ts), and the
+ *  piece is the one before that cut. clips: the clips of c's track. */
+export function cutOut(clips: Clip[], c: Clip, words: { start: number; end: number }[]): (Clip | null)[] {
+  const before = clips.find((a) => a !== c && skipped(a, c, PLACES) !== null), after = joinAfter(clips, c, PLACES);
+  const gaps = [[before, c], [c, after]].flatMap(([a, b]) => (a && b ? [{ a, from: num(b.in || 0) - skipped(a, b, PLACES)!, to: num(b.in || 0) }] : []));
+  return words.map((w) => gaps.find((g) => (w.start + w.end) / 2 > g.from && (w.start + w.end) / 2 < g.to)?.a ?? null);
 }
 
 /** the words remove_fillers would cut from clip c and those it would hear but leave in (places in words): the op's own rule over the same stretch of the media */

@@ -584,6 +584,28 @@ console.log("separate_audio");
   check("attach_audio brings stem back to the video", (await clipOf(S, "vid2")).stem === "music");
   const ex: any = await api.exportTimeline(S, { out: join(tmp, "stems.fcpxml") });
   check("interchange export reports the stem as skipped", JSON.stringify(ex.skipped).includes("voice/music separation"), ex.skipped);
+  // cuts in a stem clip are joins like any other: the stem file is read at the pieces' times, faded at each join, closed up on a free track and restored
+  {
+    const J = join(tmp, "stem-joins"), src = join(m, "quarter.wav");
+    ff("-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*200*t):s=48000:d=4", src);
+    api.create(J, { preset: "reels" });
+    await apply(J, [{ op: "set_settings", loudness: null }, { op: "add_clip", track: "voice", src, id: "s", duration: 3 }, { op: "separate_audio", id: "s", stem: "music" }]);
+    await api.prepare(J);
+    const mix = async (out: string) => { const r: any = await api.render(J, { out: join(tmp, out) }); const b = spawnSync("ffmpeg", ["-v", "error", "-i", r.output, "-ac", "1", "-f", "f32le", "-"]).stdout; return new Float32Array(b.buffer, b.byteOffset, b.length / 4); };
+    const click = (x: Float32Array, a: number, b: number) => { let worst = 0; for (let i = a; i < b; i++) worst = Math.max(worst, Math.abs(x[i + 1] - 2 * x[i] + x[i - 1])); return worst; };
+    const pieces = async () => (await api.info(J, "json")).timeline.tracks.find((t: any) => t.id === "voice").clips;
+    const whole = await mix("stem-whole.wav");
+    await apply(J, [{ op: "remove_range", id: "s", start: 2, end: 2.00125 }]);
+    await apply(J, [{ op: "remove_range", id: "s", start: 1, end: 1.00125 }]);
+    const left = await pieces(), got = await mix("stem-cut.wav"), own = click(whole, 4800, 90000);
+    const joins = left.slice(0, -1).map((c: any) => Math.round((c.start + c.duration) * 48000));
+    check("cuts in a stem clip close up and keep the stem", left.length === 3 && left.every((c: any, i: number) => c.stem === "music" && (!i || Math.abs(c.start - left[i - 1].start - left[i - 1].duration) < 1e-4)), left);
+    check("  and the stem does not click at either join", joins.length === 2 && joins.every((j: number) => click(got, j - 500, j + 500) < 3 * own), joins.map((j: number) => click(got, j - 500, j + 500) / own));
+    await apply(J, [{ op: "restore_range", id: "s" }]);
+    await apply(J, [{ op: "restore_range", id: "s" }]);
+    const back = await pieces();
+    check("  and restore_range gives back the one stem clip", back.length === 1 && back[0].stem === "music" && back[0].duration === 3 && nCalls("separate") === 2, { back, calls: nCalls("separate") });
+  }
 }
 
 // ---------------------------------------------------------------- separate_audio model=roformer

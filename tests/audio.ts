@@ -2,7 +2,7 @@
 // Measures rendered audio with FFmpeg. Run: bun tests/audio.ts [--keep]          (needs ffmpeg on PATH)
 import { ChildProcess, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { ARGS, fakeBin, fakePath, passThrough, realBin } from "./fake-bin.ts";
 import { VIDEO_FACTS as VF } from "./video-facts.ts";
 import { applyLatest, check, clipOf, failures, ff, isAlive, makeTmp, probeJson, probeValue, removeTmp, settled, sleep, undoLatest, until } from "./harness.ts";
@@ -1393,6 +1393,78 @@ console.log("sound effects");
   check("  and refuses an unknown kind, a missing output and a project file as output", refusedCli[0] === "bad_value" && refusedCli[1] === "missing_input" && !!refusedCli[2] && !existsSync(join(tmp, "x.wav")), refusedCli);
   const found = ["sound effect", "whoosh", "swoosh", "riser"].map((search) => Object.keys(api.opsDoc({ search }))[0]);
   check("an op search for sound effect, whoosh, swoosh or riser puts add_sound_effect first", found.every((n) => n === "add_sound_effect"), found);
+}
+
+console.log("where a stretch was cut out, the sound does not click");
+{
+  // 200 Hz (5 ms a period) with a 3 kHz marker from 2 s to 3 s: removing 2..3.00125 takes the marker out and leaves the two ends a quarter period apart
+  const src = join(m, "joins.wav");
+  ff("-f", "lavfi", "-i", "aevalsrc=exprs='if(between(t\\,2\\,2.9999)\\,0.4*sin(2*PI*3000*t)\\,0.4*sin(2*PI*200*t))':s=48000:d=8", "-c:a", "pcm_f32le", src);
+  let n = 0;
+  const project = async (ops: Dict[]) => {
+    const dir = join(tmp, `joins-${++n}`);
+    api.create(dir, { width: 64, height: 64, fps: 100 });
+    await applyLatest(dir, [{ op: "set_settings", loudness: null }, ...ops]);
+    return dir;
+  };
+  const mix = async (dir: string, o: Dict = {}) => { const out = join(tmp, `joins-${++n}.wav`); await api.render(dir, { out, ...o }); return pcmOf(out); };
+  const add = { op: "add_clip", track: "voice", src, id: "a", duration: 5 };
+  const cut = { op: "remove_range", id: "a", start: 2, end: 3.00125 };
+  /** the largest second difference of [a, b) in samples: what a click is */
+  const click = (x: Float32Array, a: number, b: number) => { let worst = 0; for (let i = Math.max(1, a); i < Math.min(b, x.length - 1); i++) worst = Math.max(worst, Math.abs(x[i + 1] - 2 * x[i] + x[i - 1])); return worst; };
+  const diff = (x: Float32Array, y: Float32Array, a: number, b: number) => { let worst = 0; for (let i = a; i < b; i++) worst = Math.max(worst, Math.abs(x[i] - y[i])); return worst; };
+
+  const whole = await mix(await project([{ ...add, duration: 6 }]));
+  const own = click(whole, 4800, 90000);
+  const dir = await project([add, cut]), got = await mix(dir);
+  check("remove_range: the join is as smooth as the tone itself, where a hard cut steps by its whole amplitude", click(got, 95000, 97000) < 2 * own, { at: click(got, 95000, 97000) / own });
+  check("  no clip moves and no sample shifts: the tone before the join and after it is the file's, to the sample",
+    diff(got, whole, 4800, 96000 - 241) < 1e-4 && got.length === 191940 && Math.max(...Array.from({ length: 4000 }, (_, i) => Math.abs(got[96240 + i] - whole[144060 + 240 + i]))) < 1e-4,
+    { before: diff(got, whole, 4800, 96000 - 241), length: got.length });
+  check("  and nothing of the removed stretch is read", click(got, 95000, 97000) < 2 * own && Math.max(...Array.from(got.subarray(95000, 97000), Math.abs)) <= Math.max(...Array.from(whole.subarray(4800, 9600), Math.abs)) + 1e-4);
+
+  const split = await mix(await project([add, { op: "split_clip", id: "a", at: 2 }]));
+  check("a plain split skips nothing, so it is not faded", diff(split, whole, 0, 5 * 48000 - 100) < 1e-4, diff(split, whole, 0, 5 * 48000 - 100));
+  const faded = await mix(await project([add, cut, { op: "update_clip", id: "a", set: { fade_out: 0.5 } }]));
+  check("a fade the person set on a side wins over the join's", Math.abs(faded[84060]) < 0.6 * Math.abs(got[84060]) && click(faded, 95000, 97000) < 2 * own, [faded[84060], got[84060]]);
+
+  // close cuts, pieces shorter than two fades and than one
+  const many = await mix(await project([add, { op: "remove_range", id: "a", start: 4, end: 4.00125 }, { op: "remove_range", id: "aud1", start: 4.00625, end: 4.0075 }, { op: "remove_range", id: "aud2", start: 4.02, end: 4.02125 }]));
+  check("close cuts and pieces shorter than the fades leave no click", click(many, 190000, 195000) < 3 * own, click(many, 190000, 195000) / own);
+
+  // detached audio and a compound go the same way
+  const pic = { op: "add_clip", track: "main", src: join(m, "joins.mp4"), id: "v", duration: 5 };
+  ff("-f", "lavfi", "-i", "color=c=black:size=64x64:rate=100:duration=8", "-i", src, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "flac", "-strict", "-2", join(m, "joins.mp4"));
+  const vcut = { op: "remove_range", id: "v", start: 2, end: 3.00125 };
+  for (const [name, ops] of [
+    ["a video's own sound", [pic, vcut]],
+    ["detached audio", [pic, { op: "detach_audio", id: "v" }, vcut]],
+    ["denoised sound", [pic, vcut, { op: "update_clip", id: "v", set: { denoise: true } }, { op: "update_clip", id: "vid1", set: { denoise: true } }]],
+    ["a cut inside a compound", [pic, vcut, { op: "make_compound", ids: ["v", "vid1"], id: "cmp" }]],
+  ] as [string, Dict[]][]) {
+    const x = await mix(await project(ops));
+    check(`${name}: the join does not click`, click(x, 95000, 97000) < 2 * own && rms(src, 0.5, 1) > -20, click(x, 95000, 97000) / own);
+  }
+  const part = await mix(dir, { start: 1.9, duration: 0.3 });
+  check("a mix of just the range round the join has the whole mix's samples", diff(part, got.subarray(91200), 0, part.length - 100) < 1e-4, diff(part, got.subarray(91200), 0, part.length - 100));
+
+  /** how much of a `hz` tone [a, b) holds: the marker's is 0.4 where it is read */
+  const tone = (x: Float32Array, a: number, b: number, hz: number) => { let re = 0, im = 0; for (let i = a; i < b; i++) { re += x[i] * Math.cos(2 * Math.PI * hz * i / 48000); im += x[i] * Math.sin(2 * Math.PI * hz * i / 48000); } return 2 * Math.hypot(re, im) / (b - a); };
+  // slowing down, atempo leaves single samples of its own (about 30 times the tone); a hard step is over 1000 times
+  for (const speed of [0.5, 1.5, 2]) {
+    // the piece before the join plays the file up to 2 s: 2/speed seconds of timeline
+    const at = 2 / speed, x = await mix(await project([{ ...add, speed, duration: 5 / speed }, { op: "remove_range", id: "a", start: at, end: at + 1.00125 / speed }]));
+    const j = Math.round(at * 48000), high = tone(x, j - 2400, j + 2400, 3000);
+    check(`speed ${speed}: no click at the join, and the removed sound is not read to fill the end`, click(x, j - 1000, j + 1000) < (speed < 1 ? 60 : 3) * own && high < 0.02, { click: click(x, j - 1000, j + 1000) / own, high });
+  }
+
+  const out = join(tmp, "joins.fcpxml");
+  const hand: any = await api.exportTimeline(dir, { out });
+  check("the plain hand-off keeps the hard cut and says the fades are not carried", hand.approximated.some((a: any) => a.type === "join_fade" && a.id === "a"), hand.approximated);
+  const baked: any = await api.exportTimeline(dir, { out: join(tmp, "joins-baked.fcpxml"), bake: true });
+  const sounds = baked.baked.filter((f: any) => f.file.endsWith(".wav")).map((f: any) => pcmOf(isAbsolute(f.file) ? f.file : join(tmp, f.file)));
+  check("  bake=true renders the sound of both sides, faded as the render fades it", !baked.approximated.some((a: any) => a.type === "join_fade") && sounds.length === 2
+    && sounds.every((x: Float32Array) => click(x, 1, x.length - 1) < 2 * own), { baked: baked.baked, approximated: baked.approximated, clicks: sounds.map((x: Float32Array) => click(x, 1, x.length - 1) / own) });
 }
 
 const el = ((performance.now() - t0) / 1000).toFixed(1);

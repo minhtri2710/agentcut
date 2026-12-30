@@ -12,6 +12,7 @@ import { AUDIO_FX_KEYS } from "./audiofx.ts";
 import { basename, extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { INTERCHANGE_FORMATS, type InterchangeFormat, interchangeDoc } from "./formats.ts";
+import { joinAfter, type Places } from "./joins.ts";
 import { own } from "./own.ts";
 import { allClips, clipDur, clipStart, type Clip, type Dict, EditError, type Issue, isSpeech, parseColor, parseTime, pastEnd, type Role, sourceLen, type Timeline, type Track, transitionOf } from "./model.ts";
 import { refuseSource } from "./project.ts";
@@ -286,6 +287,16 @@ function buildPlan(tl: Timeline, fmt: InterchangeFormat): Plan {
     else if (k === "motion_blur" && v === true) skipped.push({ id: "settings", type: "motion_blur", reason: "motion blur is not exported (turn it on in the NLE)" });
   // track settings matter only on a track that feeds the mix: an empty, muted or silent track's duck or audio processing changes nothing
   const used = tracks.filter((tr) => audioSources({ ...tl, tracks: [tr] }).length);
+  const at: Places<Clip> = { start: clipStart, dur: clipDur, src: (c) => parseTime(c.in ?? 0) };
+  for (const tr of used) { // the render fades both sides of a join; the hand-off keeps the hard cut and says so
+    const heard = tr.clips.filter((c) => exported.has(c.id) && c.enabled !== false && !c.muted && (c.type === "audio" || !!assets[c.asset]?.has_audio));
+    for (const a of heard) {
+      const b = joinAfter(heard, a, at);
+      if (!b || (a.fade_out && b.fade_in)) continue;
+      approximated.push({ id: a.id, type: "join_fade", reason: `the render's short fades where it meets '${b.id}' are not exported: that cut is hard` });
+      for (const x of [a, b]) part(x.id, "sound", "join fade"); // bake=true renders their sound
+    }
+  }
   // the mix ducks only under voice/dialogue clips, and never a voice or dialogue track
   const voiced = voiceSpans(tl).length > 0;
   for (const tr of used) if (tr.duck && voiced && !isSpeech(tr.role)) { skipped.push({ id: tr.id, type: "duck", reason: "auto-ducking is not exported (set volume keyframes in the NLE)" }); part(tr.id, "sound", "ducking"); }
