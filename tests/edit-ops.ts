@@ -1383,6 +1383,89 @@ console.log("restore_range: a cut stretch comes back without undo");
     JSON.stringify(codes) === JSON.stringify(["not_a_join", "not_a_join", "not_a_join", "not_a_join", "restore_overlap", "audio_misaligned", "locked"]), codes);
 }
 
+console.log("a cut on a free track closes up, in any order");
+{
+  const t = () => {
+    const x = newTimeline(640, 360, 30);
+    x.assets.v = { path: "/none.mp4", kind: "video", duration: 30, has_audio: true, ...VF };
+    x.assets.a = { path: "/none.wav", kind: "audio", duration: 30, has_audio: true };
+    return x;
+  };
+  const run = async (x: any, ops: any[]) => (await applyOps(null as any, x, ops))[0];
+  const code = async (x: any, ops: any[]) => { try { await run(x, ops); return "no error"; } catch (e: any) { return e.code; } };
+  const all = (x: any) => x.tracks.flatMap((tr: any) => tr.clips);
+  const at = (x: any, id: string) => all(x).find((c: any) => c.id === id);
+  /** the timeline without the ids, which say in which order the pieces were made */
+  const shape = (x: any) => {
+    const names = new Map(x.tracks.flatMap((tr: any) => tr.clips.map((c: any, i: number) => [c.id, `${tr.id}#${i}`])));
+    return x.tracks.map((tr: any) => [tr.id, tr.clips.map((c: any) => {
+      const o: any = {};
+      for (const k of Object.keys(c).sort()) if (k !== "id" && k !== "name") o[k] = k === "attach_to" ? names.get(c[k]) : typeof c[k] === "number" ? Math.round(c[k] * 1e4) / 1e4 : c[k];
+      return o;
+    })]);
+  };
+  const same = (a: any, b: any) => JSON.stringify(shape(a)) === JSON.stringify(shape(b));
+  const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  /** the stretches to cut, in media seconds of a clip that reads from 1 s */
+  const stretches = [[2, 2.5], [4, 5], [6, 6.5]];
+  const pieces = (x: any, id: string) => { const tr = x.tracks.find((r: any) => r.clips.some((c: any) => c.id === id)); return tr.clips.filter((c: any) => c.asset === at(x, id).asset && c.type === at(x, id).type); };
+  const speedOf = (c: any) => c.speed ?? 1;
+  const cutAt = (x: any, id: string, [from, to]: number[]) => {
+    const c = pieces(x, id).find((p: any) => p.in < from && from < p.in + p.duration * speedOf(p))!;
+    const time = (s: number) => c.start + (s - c.in) / speedOf(c);
+    return run(x, [{ op: "remove_range", id: c.id, start: time(from), end: time(to) }]);
+  };
+  const restoreAt = (x: any, id: string, [from]: number[]) => run(x, [{ op: "restore_range", id: pieces(x, id).find((p: any) => Math.abs(p.in + p.duration * speedOf(p) - from) < 1e-4)!.id }]);
+
+  for (const track of ["overlay", "main"]) for (const kind of ["own sound", "detached audio", "audio clip"]) for (const speed of [1, 2]) {
+    const sound = kind === "audio clip";
+    if (sound && track === "main") continue;
+    const on = sound ? "voice" : track;
+    const clip = { op: "add_clip", track: on, asset: sound ? "a" : "v", id: "c", in: 1, duration: 8 / speed, speed, ...(on !== "main" && { at: 2 }) };
+    const before = await run(t(), [clip, ...(kind === "detached audio" ? [{ op: "detach_audio", id: "c" }] : [])]);
+    const cuts: any[] = [], restores: any[] = [];
+    for (const order of orders) { let x = structuredClone(before); for (const i of order) x = await cutAt(x, "c", stretches[i]); cuts.push(x); }
+    for (const made of cuts) for (const order of orders) { let x = structuredClone(made); for (const i of order) x = await restoreAt(x, "c", stretches[i]).catch(() => x); restores.push(x); }
+    const name = `${kind} on ${on}, speed ${speed}`, left = pieces(cuts[0], "c");
+    check(`${name}: the pieces stay back to back and last as long as what is kept`, left.length === 4 && near(left[0].start, on === "main" ? 0 : 2)
+      && left.every((p: any, i: number) => !i || near(p.start, left[i - 1].start + left[i - 1].duration, 1e-4)) && near(left.reduce((s: number, p: any) => s + p.duration, 0), 6 / speed), left);
+    check(`${name}: any order of the cuts gives the same timeline`, cuts.every((x) => same(x, cuts[0])), cuts.map(shape));
+    check(`${name}: cut in any order and restored in any order, the timeline is as before`, restores.every((x) => same(x, before)), { before: shape(before), after: shape(restores.find((x) => !same(x, before)) ?? before) });
+  }
+
+  // one run with what is pinned to it, beside clips that are not of it
+  const talk = { op: "add_clip", track: "overlay", asset: "v", id: "v", at: 0, duration: 10 };
+  const two = [talk, { op: "remove_range", id: "v", start: 3, end: 4 }];
+  const built = await run(t(), [...two, { op: "detach_audio", id: "vid1" }, { op: "j_cut", id: "vid1", seconds: 0.5 },
+    { op: "add_clip", track: "text", text: "pinned", id: "pin", attach_to: "vid1", offset: 1, duration: 1 },
+    { op: "add_clip", track: "overlay", asset: "v", id: "far", in: 20, at: 12, duration: 1 }, { op: "add_clip", track: "music", asset: "a", id: "bed", at: 3, duration: 4 }]);
+  const cut = await run(structuredClone(built), [{ op: "remove_range", id: "v", start: 1, end: 2 }]);
+  const lead = all(cut).find((c: any) => c.type === "audio" && c.attach_to === "vid1");
+  check("the later piece closes up with its J-cut sound and pinned title; other clips and tracks stay",
+    near(at(cut, "vid1").start, 2) && near(lead.start, 1.5) && near(lead.offset, -0.5) && near(at(cut, "pin").start, 3) && near(at(cut, "far").start, 12) && near(at(cut, "bed").start, 3), [at(cut, "vid1"), lead, at(cut, "pin")]);
+  const undone = await run(structuredClone(cut), [{ op: "restore_range", id: "v" }]);
+  check("  and restore_range takes them back to where they were", near(at(undone, "vid1").start, 3) && near(at(undone, "pin").start, 4) && near(at(undone, "far").start, 12), shape(undone));
+
+  const hung = await run(t(), [{ op: "add_clip", track: "main", asset: "v", id: "m", duration: 12 }, { ...talk, at: undefined, attach_to: "m", offset: 1 }, { op: "remove_range", id: "v", start: 4, end: 5 }, { op: "remove_range", id: "v", start: 2, end: 3 }]);
+  const held = hung.tracks.find((tr: any) => tr.id === "overlay")!.clips;
+  check("pieces of an attached clip keep the attachment, their offsets closed up", held.length === 3 && held.every((c: any) => c.attach_to === "m") && near(held[1].offset, 2) && near(held[2].offset, 3) && near(held[2].start, 3), held);
+
+  const split = await run(t(), [{ op: "add_clip", track: "overlay", asset: "v", id: "v", at: 0, duration: 8 }, { op: "detach_audio", id: "v" }, { op: "split_clip", id: "v", at: 4 }]);
+  const soundOnly = await run(structuredClone(split), [{ op: "remove_range", id: "aud1", start: 1, end: 2 }]);
+  const sounds = all(soundOnly).filter((c: any) => c.type === "audio");
+  check("a cut of one picture's sound alone leaves the next picture's sound with its picture", sounds.length === 3 && near(sounds[1].start, 1) && near(sounds[2].start, 4) && near(at(soundOnly, "vid1").start, 4), sounds);
+  const soundBack = await run(structuredClone(soundOnly), [{ op: "restore_range", id: "aud1" }]);
+  check("  and restoring it leaves that sound there too", all(soundBack).filter((c: any) => c.type === "audio").map((c: any) => [c.start, c.duration]).join(";") === "0,4;4,4", all(soundBack));
+
+  const early = await run(t(), [...two, { op: "add_clip", track: "text", text: "lead", id: "lead", attach_to: "vid1", offset: -2.5, duration: 1 }]);
+  const inTheWay = await run(t(), [...two, { op: "add_clip", track: "overlay", asset: "v", id: "z", in: 20, at: 2, duration: 0.5 }]);
+  const titles = await run(t(), [...two, { op: "add_clip", track: "text", text: "a", id: "ta", at: 1.5, duration: 1 }, { op: "add_clip", track: "text", text: "b", id: "tb", attach_to: "vid1", offset: 0, duration: 1 }]);
+  const again = [{ op: "remove_range", id: "v", start: 1, end: 2 }];
+  const codes = [await code(early, again), await code(inTheWay, again), await code(titles, again)];
+  check("refused before anything changes: a pinned title that would start before 0, and pieces or titles that would run into another clip",
+    JSON.stringify(codes) === JSON.stringify(["cannot_move", "cut_overlap", "cut_overlap"]), codes);
+}
+
 console.log("filler words");
 {
   const { DEFAULT_FILLERS, planFillerCuts } = await import("../src/fillers.ts");
