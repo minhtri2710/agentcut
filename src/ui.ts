@@ -11,6 +11,7 @@ import { gzipSync } from "node:zlib";
 import { fillerRuns, peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
+import { transcriptToken } from "./ops-words.ts";
 import { inp, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
 import { parseScope, parseSelection, type Scope, selectionNote } from "./changes.ts";
@@ -563,7 +564,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (typeof id !== "string") throw new EditError("transcript takes {asset: id}", "bad_request");
     const a = asset(id);
     const { language, words } = await wordsFor(p, a.abs, signal);
-    return { language, words };
+    return { language, words, transcript: transcriptToken(p.root, a.abs, words) }; // the token cut_words takes
   }
 
   async function speechRuns(id: unknown, signal: AbortSignal) {

@@ -22,6 +22,7 @@ import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
 import * as SHORTS from "./shorts.ts";
+import { listWords, transcriptToken, wordClip } from "./ops-words.ts";
 import * as ING from "./ingest.ts";
 import * as BANK from "./soundbank.ts";
 import { makeLimiter, turn } from "./proc.ts";
@@ -932,6 +933,20 @@ export async function importFiles(project: string | undefined, o: { paths: strin
     go.forEach((i, k) => { i.status = "imported"; i.asset = r!.results[k].asset; });
   }
   return { ok: true, project: p.root, revision: r?.revision ?? o.revision, imported: go.length, items, counts: ING.counts(items), ...(r?.history_dropped ? { history_dropped: r.history_dropped, history_hint: r.history_hint } : {}) };
+}
+
+/** The words of a video/audio clip's file with their place in the transcript and on the timeline, and the takes said again (ops-words.ts): what cut_words takes.
+ *  Transcribes and saves the transcript when none is saved; the timeline is not changed. */
+export async function words(project: string | undefined, id: string, signal?: AbortSignal) {
+  const p = openProject(project);
+  const tl = p.load();
+  p.requireValid(tl);
+  M.resolve(tl);
+  const { c } = wordClip(tl, id, "words"); // refused before anything is transcribed
+  const abs = p.abs(tl.assets[c.asset!].path);
+  if (c.type === "video" && !(await probeMedia(abs)).has_audio) throw new M.EditError(`'${id}' plays a file with no sound, so it has no words`, "no_audio", "pick a clip whose file has sound, e.g. the one its audio came from");
+  const said = await MOM.wordsFor(p, abs, signal), { speech } = await AN.fillerRuns(abs, signal);
+  return { project: p.root, revision: tl.revision, language: said.language, transcript: transcriptToken(p.root, abs, said.words), ...listWords(tl, id, said.words, speech, said.language) };
 }
 
 /** The moment catalog (moments.ts): index measures the project's media once per file version (a background job: one file at a time, low priority); find searches it. */

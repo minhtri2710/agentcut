@@ -1,5 +1,6 @@
 import { planFillerCuts } from "../fillers.ts";
-import { joinAfter, type Places, skipped } from "../joins.ts";
+import { headOf, joinAfter, type Places, run, skipped } from "../joins.ts";
+import type { readClip } from "../takes.ts";
 import { near, packKf, pts } from "./keyframes.ts";
 import { dur, num, start } from "./time.ts";
 import type { Clip, Dict, Op, Track } from "./types.ts";
@@ -105,23 +106,28 @@ export function fieldValue(types: string[], raw: string): unknown {
   throw { code: "bad_value", message: `expected ${types.join(" or ")}, got ${JSON.stringify(s)}` };
 }
 
-/** a transcript word on the timeline: its media times mapped through clip c (start + (media - in) / speed), and whether c plays it */
-export type TlWord = { text: string; t0: number; t1: number; on: boolean };
-export function clipWords(c: Clip, words: { text: string; start: number; end: number }[]): TlWord[] {
-  const s = start(c), d = dur(c), cin = num(c.in || 0), sp = Number(c.speed || 1) || 1;
-  return words.map((w) => {
-    const t0 = s + (w.start - cin) / sp, t1 = s + (w.end - cin) / sp;
-    return { text: w.text, t0, t1, on: t1 > s + 1e-3 && t0 < s + d - 1e-3 };
-  });
-}
-
 const PLACES: Places<Clip> = { start, dur, src: (c) => num(c.in || 0) };
-/** For each word, the piece restore_range takes to bring it back: the word lies in a stretch cut out right before or right after clip c (joins.ts), and the
- *  piece is the one before that cut. clips: the clips of c's track. */
-export function cutOut(clips: Clip[], c: Clip, words: { start: number; end: number }[]): (Clip | null)[] {
+/** how many words past an end of a clip are offered back: a whole take, not the rest of a long file the clip was taken from */
+const OFFER = 30;
+/** seconds: a silent end of a file this short is not kept by a cut (ops-words.ts), so a restore takes it back with the word */
+const END = 0.2;
+/** For each word, the restore_range that brings it back: the word lies in a stretch cut out right before or right after clip c (joins.ts), or, where no
+ *  piece goes on from that end of c, just past its head or tail (the clip then grows back to it). clips: the clips of c's track; length: the file's seconds. */
+export function cutOut(clips: Clip[], c: Clip, { said, cutOf }: Pick<ReturnType<typeof readClip>, "said" | "cutOf">, length: number): (Op | null)[] {
   const before = clips.find((a) => a !== c && skipped(a, c, PLACES) !== null), after = joinAfter(clips, c, PLACES);
   const gaps = [[before, c], [c, after]].flatMap(([a, b]) => (a && b ? [{ a, from: num(b.in || 0) - skipped(a, b, PLACES)!, to: num(b.in || 0) }] : []));
-  return words.map((w) => gaps.find((g) => (w.start + w.end) / 2 > g.from && (w.start + w.end) / 2 < g.to)?.a ?? null);
+  const mid = (w: { start: number; end: number }) => (w.start + w.end) / 2;
+  const cin = num(c.in || 0), cout = cin + dur(c) * (Number(c.speed || 1) || 1);
+  const head = headOf(clips, c, PLACES) === c ? said.flatMap((w, i) => (w.end <= cin + 1e-3 ? [i] : [])).slice(-OFFER) : [];
+  const tail = run(clips, c, PLACES).length === 1 ? said.flatMap((w, i) => (w.start >= cout - 1e-3 ? [i] : [])).slice(0, OFFER) : [];
+  const snap = (t: number) => +(t <= END ? 0 : t >= length - END ? length : t).toFixed(3);
+  return said.map((w, i) => {
+    const gap = gaps.find((g) => mid(w) > g.from && mid(w) < g.to);
+    if (gap) return { op: "restore_range", id: gap.a.id };
+    if (head.includes(i)) return { op: "restore_range", id: c.id, from: snap(Math.min(cutOf(i, i).from, w.start)) };
+    if (tail.includes(i)) return { op: "restore_range", id: c.id, to: snap(Math.max(cutOf(i, i).to, w.end)) };
+    return null;
+  });
 }
 
 /** the words remove_fillers would cut from clip c and those it would hear but leave in (places in words): the op's own rule over the same stretch of the media */
@@ -129,10 +135,4 @@ export function fillerMarks(c: Clip, words: { text: string; start: number; end: 
   const cin = num(c.in || 0), sp = Number(c.speed || 1) || 1;
   const r = planFillerCuts(words, speech, cin, cin + dur(c) * sp);
   return { cut: r.removed.map((w) => w.index), left: r.left.map((w) => w.index) };
-}
-
-/** cutting words i..j (in either order) out of clip c: one remove_range of their span, kept inside the clip */
-export function cutWords(c: Clip, ws: TlWord[], i: number, j: number): Op {
-  const a = Math.min(i, j), b = Math.max(i, j), s = start(c), e = s + dur(c);
-  return { op: "remove_range", id: c.id, start: +Math.max(s, ws[a].t0).toFixed(3), end: +Math.min(e, ws[b].t1).toFixed(3) };
 }

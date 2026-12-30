@@ -30,6 +30,17 @@ export function skipped<C extends Piece>(a: C, b: C, at: Places<C>): number | nu
 /** The piece among `clips` that `a` joins, if any. */
 export const joinAfter = <C extends Piece>(clips: C[], a: C, at: Places<C>): C | undefined => clips.find((b) => skipped(a, b, at) !== null);
 
+/** The first of the pieces that go on into `c`: `c` itself when none does. */
+export function headOf<C extends Piece>(clips: C[], c: C, at: Places<C>): C {
+  const seen = [c];
+  for (let a: C | undefined = c; a;) {
+    const b: C = a;
+    a = clips.find((x) => !seen.includes(x) && follows(x, b, at) && gap(x, b, at) >= -TOUCH);
+    if (a) seen.push(a);
+  }
+  return seen[seen.length - 1];
+}
+
 /** `first` and the pieces that go on from it, each touching the one before and reading the file from there on (joins and plain splits). */
 export function run<C extends Piece>(clips: C[], first: C, at: Places<C>): C[] {
   const out = [first];

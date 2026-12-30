@@ -2,7 +2,8 @@
 // without undo, so later edits stay.
 import { joinAfter, type Places, run, skipped } from "./joins.ts";
 import { lengthRuled, retarget } from "./layout.ts";
-import { type Clip, clipDur, clipEnd, clipStart, detachedFrom, type Dict, EditError, findClip, iterClips, linkedAudio, parseTime, resolve, round6, type Timeline, type Track } from "./model.ts";
+import { type Clip, clipDur, clipEnd, clipStart, detachedFrom, type Dict, EditError, findClip, iterClips, linkedAudio, parseTime, resolve, round6, sourceLen, type Timeline, type Track } from "./model.ts";
+import { playsForward } from "./playback.ts";
 import { shiftKfs } from "./ops-edit.ts";
 import type { OpHelpers } from "./ops.ts";
 
@@ -86,17 +87,54 @@ function grow(tl: Timeline, tr: Track, l: Clip, r: Clip, t: number, join = true)
 }
 
 export function registerRestoreOps(h: OpHelpers) {
-  h.op("restore_range", "Put back the stretch a cut left out right after a clip (remove_range, remove_silence, remove_fillers or a hand cut), without undo: the clip must be followed, touching, by a later piece of the same file at the same speed. The clip grows over the stretch and the two become one again, unless a later edit set them apart; a video's detached audio follows. On a free track the later pieces of the run move right to make room, with what is pinned to them (refused: cannot_move, restore_overlap).",
-    { id: "clip id: the piece before the cut" }, (p, tl, a): Dict => {
+  /** Room for `t` more seconds of `l` on a track that keeps its own starts: `moving`, the pieces after it, move right. */
+  const makeRoom = (tl: Timeline, tr: Track, l: Clip, moving: Clip[], also: Clip | null, t: number) => {
+    const end = clipEnd(l);
+    const o = tr.clips.find((x) => x !== l && !moving.includes(x) && x.attach_to !== l.id && (!also || x.attach_to !== also.id) && clipStart(x) > end - EPS && clipStart(x) < end + t - EPS);
+    if (o) throw new EditError(`restoring ${round6(t)} s would run '${l.id}' into '${o.id}' on track '${tr.id}'`, "restore_overlap", `move_clip id=${o.id} out of the way first`);
+    shiftPieces(tl, moving, t, "restore");
+  };
+  const ruledRefusal = (c: Clip) => new EditError(`the length of '${c.id}' follows something else (until_end, end_at or match_duration), so it cannot take a stretch back`, "unsupported", `trim_clip id=${c.id} to give it a length of its own first`);
+
+  /** `from` / `to`: the clip's own head or tail grows back to that time of its file, where no later piece is there to close a hole with (a cut at an end of a clip). */
+  function regrow(tl: Timeline, tr: Track, c: Clip, head: boolean, at: unknown): Dict {
+    const name = head ? "from" : "to", speed = speedOf(c), cin = parseTime(c.in ?? 0), out = cin + clipDur(c) * speed, want = parseTime(at as string);
+    // what the piece that goes on into it, or from it, plays is not grown over; another use of the file beside it is no such piece
+    const near = head ? tr.clips.find((x) => x !== c && run(tr.clips, x, AT)[1] === c) : run(tr.clips, c, AT)[1];
+    const limit = head ? (near ? Math.min(cin, parseTime(near.in ?? 0) + clipDur(near) * speedOf(near)) : 0) : (near ? parseTime(near.in ?? 0) : sourceLen(tl.assets[c.asset], c.type));
+    if (head ? !(want < cin - EPS && want >= limit - EPS) : !(want > out + EPS && want <= limit + 1e-3))
+      throw new EditError(`'${c.id}' plays ${round6(cin)} to ${round6(out)} s of its file: '${name}' ${round6(want)} is not a time ${head ? "before" : "after"} that which the clip can grow to`, "bad_value",
+        head ? `from ${round6(limit)} up to ${round6(cin)}` : `to above ${round6(out)}, up to ${round6(limit)}`);
+    const t = (head ? cin - want : want - out) / speed;
+    if (lengthRuled(c)) throw ruledRefusal(c);
+    const sounds = linkedAudio(tl, c);
+    const meets = sounds.filter(([, x]) => Math.abs(head ? clipStart(x) - clipStart(c) : clipEnd(x) - clipEnd(c)) <= EPS && speedOf(x) === speed && !lengthRuled(x) && (!head || parseTime(x.in ?? 0) - t * speed >= -EPS));
+    if (sounds.length && !meets.length) throw new EditError(`the detached audio of '${c.id}' does not ${head ? "start" : "end"} where the picture does`, "audio_misaligned", `attach_audio or remove_clip id=${sounds[0][1].id}, then restore; undo also takes the cut back`);
+    if (!tr.magnetic) makeRoom(tl, tr, c, piecesAfter(tl, tr, c), null, t);
+    for (const x of [c, ...meets.map(([, x]) => x)]) {
+      if (head) { x.in = round6(Math.max(0, parseTime(x.in ?? 0) - t * speed)); shiftKfs(x, t); }
+      x.duration = round6(clipDur(x) + t);
+    }
+    resolve(tl);
+    return { id: c.id, restored_seconds: round6(t), merged: false };
+  }
+
+  h.op("restore_range", "Put back the stretch a cut left out right after a clip (remove_range, remove_silence, remove_fillers, cut_words or a hand cut), without undo: the clip must be followed, touching, by a later piece of the same file at the same speed. For a stretch cut from an end of a clip give from (its head grows back to that second of the file) or to (its tail). The clip grows over the stretch and the two become one again, unless a later edit set them apart; a video's detached audio follows. On a free track the later pieces of the run move right to make room, with what is pinned to them (refused: cannot_move, restore_overlap).",
+    { id: "clip id: the piece before the cut, or the piece whose own head or tail grows back", from: "s of the file, before the clip's in: the head grows back to it", to: "s of the file, after what the clip plays: the tail grows back to it" }, (p, tl, a): Dict => {
       if (a.id === undefined || a.id === null || a.id === "") throw new EditError("missing 'id'", "missing_arg", "pass a clip id or a ref like 'main#1' (track#index, -1 = last)");
       const [tr, , l] = findClip(tl, h.resolveRef(tl, String(a.id)));
       if (l.type !== "video" && l.type !== "audio") throw new EditError("restore_range needs a video or audio clip", "bad_type");
       resolve(tl);
+      if (a.from !== undefined && a.to !== undefined) throw new EditError("restore_range takes from or to, not both", "bad_value", "one call for the head, another for the tail");
+      if (a.from !== undefined || a.to !== undefined) {
+        if (!playsForward(l)) throw new EditError(`restore_range cannot grow '${l.id}': it does not play forward at one speed`, "unsupported", "update_clip to remove reverse, freeze, loop or the speed ramp first");
+        return regrow(tl, tr, l, a.from !== undefined, a.from ?? a.to);
+      }
       const r = joinAfter(tr.clips, l, AT);
       if (!r) throw new EditError(`no stretch was cut out right after '${l.id}': no later piece of the same file, at the same speed, touches its end`, "not_a_join",
-        "for the head or tail of a clip use trim_clip with a negative trim_start or trim_end (or update_clip in/duration); move_clip pieces together to close a hole; remove a transition into the next piece");
+        "for the head or tail of a clip give restore_range from= or to= (seconds of the file); move_clip pieces together to close a hole; remove a transition into the next piece");
       const ruled = [l, r].find(lengthRuled);
-      if (ruled) throw new EditError(`the length of '${ruled.id}' follows something else (until_end, end_at or match_duration), so it cannot take a stretch back`, "unsupported", `trim_clip id=${ruled.id} to give it a length of its own first`);
+      if (ruled) throw ruledRefusal(ruled);
       const g = skipped(l, r, AT)!, t = g / speedOf(l);
       // the sound pieces of two pictures: the pictures were cut, so they are restored, and their sound with them
       if (l.type === "audio" && l.attach_to !== r.attach_to) {
@@ -116,10 +154,7 @@ export function registerRestoreOps(h: OpHelpers) {
 
       // on a track that keeps its own starts, the piece before the cut needs room, and the later pieces make it
       if (!tr.magnetic) {
-        const moving = [r, ...piecesAfter(tl, tr, r)], end = clipEnd(l);
-        const o = tr.clips.find((x) => !moving.includes(x) && x.attach_to !== l.id && x.attach_to !== r.id && clipStart(x) > end - EPS && clipStart(x) < end + t - EPS);
-        if (o) throw new EditError(`restoring ${round6(t)} s would run '${l.id}' into '${o.id}' on track '${tr.id}'`, "restore_overlap", `move_clip id=${o.id} out of the way first`);
-        shiftPieces(tl, moving, t, "restore");
+        makeRoom(tl, tr, l, [r, ...piecesAfter(tl, tr, r)], r, t);
       }
       const merged = grow(tl, tr, l, r, t);
       for (const [atr, al, ar] of sounds) grow(tl, atr, al, ar, t, merged);

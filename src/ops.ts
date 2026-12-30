@@ -20,6 +20,7 @@ import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan }
 import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { piecesAfter, registerRestoreOps, shiftPieces } from "./ops-restore.ts";
+import { registerWordOps } from "./ops-words.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
@@ -1100,12 +1101,13 @@ op("replace_timeline", "Replace the whole timeline JSON (validated, undoable). T
 });
 
 // ---------------------------------------------------------------- pro editing ops (separate modules, registered here)
-export interface OpHelpers { op: typeof op; parseAt: typeof parseAt; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic; call: (name: string, p: Project, tl: Timeline, a: Dict) => Promise<Dict> }
+export interface OpHelpers { op: typeof op; cuttable: typeof cuttable; keepSegments: typeof keepSegments; parseAt: typeof parseAt; PREFIX: typeof PREFIX; resolveRef: typeof resolveRef; ensureTrack: typeof ensureTrack; refuseAttachedMagnetic: typeof refuseAttachedMagnetic; call: (name: string, p: Project, tl: Timeline, a: Dict) => Promise<Dict> }
 /** run another op by name on the timeline being edited (an op built from ops: each keeps its own rules) */
 const call = async (name: string, p: Project, tl: Timeline, a: Dict) => OPS[name].fn(p, tl, a);
-const helpers: OpHelpers = { op, parseAt, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
+const helpers: OpHelpers = { op, cuttable, keepSegments, parseAt, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
 registerEditOps(helpers);
 registerRestoreOps(helpers);
+registerWordOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerColorOps(helpers);
