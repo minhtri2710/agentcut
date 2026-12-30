@@ -13,7 +13,7 @@ import {
   allClips, ANIMATABLE, ASSET_FIELDS, ASSET_KINDS, ASSET_NUMBERS, BLENDS, CAPTION_STYLES, type Clip, CLIP_RANGES, CLIP_TYPES,
   EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
-  SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEMS, subTimeline, suggest, T,
+  SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEM_SEPARATORS, STEMS, subTimeline, suggest, T,
   TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES, VOLUME_MAX,
 } from "./schema.ts";
 
@@ -321,6 +321,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         checkName(c.remove_background.model, MATTE_MODELS, `${p}.remove_background.model`, issues, "matte model");
       }
       if (c.type === "video" || c.type === "audio") checkName(c.stem, STEMS, `${p}.stem`, issues, "stem");
+      if (c.type === "video" || c.type === "audio") checkName(c.stem_model, STEM_SEPARATORS, `${p}.stem_model`, issues, "stem model");
       if (c.type === "video" && c.smooth_slow_motion === true && tl.assets[c.asset]) {
         const why = smoothRefusal(c, tl.assets[c.asset]), idle = why ? null : smoothIdle(c, tl.assets[c.asset], Number(tl.settings.fps));
         if (why) issues.push({ level: "error", path: `${p}.smooth_slow_motion`, message: `smooth slow motion cannot be used here: ${SMOOTH_REFUSALS[why]}`, hint: `update_clip id=${c.id} set={smooth_slow_motion:null}` });

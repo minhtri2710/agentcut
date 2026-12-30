@@ -73,9 +73,9 @@ const DROPPED: Record<string, string> = {
   effects: "effects", filters: "filters", color: "colour grade", keyframes: "keyframes", mask: "mask", motion: "motion", enter: "enter animation",
   exit: "exit animation", border: "border", shadow: "shadow", radius: "rounded corners", reverse: "reverse", freeze: "freeze",
   loop: "loop", remove_background: "background removal", gradient: "gradient", glow: "glow", background: "text background",
-  motion_blur: "motion blur", smooth_slow_motion: "smooth slow motion", stem: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
+  motion_blur: "motion blur", smooth_slow_motion: "smooth slow motion", stem: "voice/music separation", stem_model: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",
 };
-const SOUND_ONLY = new Set(["stem", "denoise", "eq", "compressor", "pan", "pitch", "normalize"]);
+const SOUND_ONLY = new Set(["stem", "stem_model", "denoise", "eq", "compressor", "pan", "pitch", "normalize"]);
 const BOTH = new Set(["reverse", "loop", "freeze"]);
 /** The clip fields a hand-off does carry, or that say nothing about picture or sound (timing, names, and what is judged apart: fit, blend, opacity,
  *  fades, transitions, pending). Every other field a clip holds is not carried, so a field added later is baked or reported, never silently lost. */

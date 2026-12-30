@@ -57,6 +57,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"add_clip","track":"music","src":"/abs/song.mp3","until_end":true,"fade_out":1.5}
 {"op":"add_sequence","track":"main","items":["/a.jpg","/b.jpg"],"defaults":{"duration":2,"transition":"crossfade","motion":"ken_burns"}}
 {"op":"add_captions","transcribe":"/abs/talk.mp4","preset":"tiktok"}                    or words=[...] / srt="..." (see guide captions)
+{"op":"separate_audio","id":"vid1","stem":"voice"}                                      only speech (or music); model="roformer": cleaner, big download, slow (guide audio)
 {"op":"add_voiceover","text":"Xin chào","voice":"Linh","captions":"tiktok"}             OS / piper / openai:nova (see guide audio)
 {"op":"add_sound_effect","kind":"whoosh","at":4.2}                                        synthesized: whoosh peaks / riser tops out / pop, hit start at 'at'
 {"op":"snap_to_beats","track":"main","beats":"/abs/song.mp3","every":2}                 retime magnetic cuts to beats

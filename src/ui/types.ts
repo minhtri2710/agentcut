@@ -5,7 +5,7 @@ export type Dict = Record<string, any>;
 export type Op = Dict;
 export type Clip = { id: string; type: string; [field: string]: any };
 export type Track = { id: string; kind?: string; magnetic?: boolean; muted?: boolean; hidden?: boolean; locked?: boolean; denoise?: unknown; clips: Clip[] };
-export type Asset = { kind: string; path?: string; duration?: number };
+export type Asset = { kind: string; path?: string; duration?: number; has_audio?: boolean };
 export type Timeline = {
   name?: string;
   settings: { width: number; height: number; fps: number; motion_blur?: boolean };
@@ -22,6 +22,7 @@ export type State = {
   warnings?: number;
   issues?: Issue[]; // the first errors, then warnings (at most 15)
   timeline: Timeline;
+  voice: { gpu: boolean; load_s: number; rate: number; memory_gb: number; mb_per_s: number; blocked: "platform" | "memory" | null }; // the roformer voice model on the server's machine (vision.ts voiceFacts)
   history: { undo: HistoryEntry[]; redo: HistoryEntry[]; total: { undo: number; redo: number }; cap: number };
 };
 export type ApiError = {
@@ -29,7 +30,7 @@ export type ApiError = {
   message?: string;
   hint?: string;
   issues?: { path: string; message: string; hint?: string }[];
-  models?: { model: string; approx_mb: number }[];
+  models?: { model: string; approx_mb: number; python_packages?: { download_mb: number; disk_mb: number } }[];
   note?: Note;
 };
 export type Download = { model: string; bytes: number; total_bytes: number };

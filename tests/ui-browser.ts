@@ -4184,6 +4184,63 @@ ${passThrough(realBin("ffprobe"))}`);
     await js(`${sw}.click()`);
     check("  switching it off is saved", await untilFile((tl) => !clipIn(tl, clipId).smooth_slow_motion));
   }
+  console.log("voice separation");
+  {
+    const V = await import("../src/vision.ts");
+    const real = { ...V.machine };
+    // a capable machine, whatever runs the suite: the page shows what the server's machine can do
+    Object.assign(V.machine, { platform: "darwin", arch: "arm64", release: "25.0.0", memory: () => 16e9 });
+    try {
+      ff("-f", "lavfi", "-i", "sine=frequency=440:duration=20", join(media, "talk.wav"));
+      await applyLatest(dir, [{ op: "add_clip", track: "music", src: join(media, "talk.wav"), at: 0, duration: 3, id: "talk1" }]);
+      await viewport(1440); await reload(); await lang("en");
+      const box = `$("stem")`, combo = (k: string) => `document.querySelector('#stem [data-prop="${k}"] [aria-haspopup]')`;
+      await clickClip("talk1");
+      await click("#itab-audio");
+      await untilPage("the control", `!!${box}`);
+      check("a clip with sound offers voice or music only; the model is not asked about before one is chosen", await js(`!!${combo("stem")} && !${combo("stem_model")}`), await js(`${box}.innerText`));
+      check("  choosing Voice is one edit of the clip, with the default model", await pick(combo("stem"), "Voice") && await untilFile((tl) => clipIn(tl, "talk1").stem === "voice" && !("stem_model" in clipIn(tl, "talk1"))));
+      await untilPage("model choice", `!!${combo("stem_model")} && ${atRev(load().revision)}`);
+      check("  and then RoFormer can be chosen", await pick(combo("stem_model"), "RoFormer") && await untilFile((tl) => clipIn(tl, "talk1").stem_model === "roformer"));
+      check("  where it is chosen: when it is worth it, time, memory and disk for this file, and the licence", await untilPage("the facts",
+        `/not for a quick draft/.test(${box}.textContent) && /about 26 s here, up to 5 GB of memory, about 8 MB of disk/.test(${box}.textContent) && /MIT.*not published/.test(${box}.textContent)`), await js(`${box}.textContent`));
+      for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+        await lang(l); await viewport(w, h);
+        await js(`${box}.scrollIntoView({ block: "center" }); $("main").scrollLeft = $("main").scrollWidth`);
+        check(`  the choice and its notes are on screen (${l}, ${w} px)`, await js(`(function(){ var n = ${box}, b = n.getBoundingClientRect(); return b.width > 100 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })()`),
+          await js(`JSON.stringify({ b: ${box}.getBoundingClientRect(), sw: ${box}.scrollWidth, cw: ${box}.clientWidth, w: innerWidth })`));
+        await shot(`voice-${l}-${w}`);
+        await js(`$("main").scrollLeft = 0`);
+      }
+      // consent names the model, its size and the packages' size; Cancel fetches nothing
+      for (const [l, w, want] of [["en", 1440, /mel_band_roformer \(~913\.11 MB \+ Python packages: ~218 MB to download, ~850 MB on disk\)/], ["vi", 360, /mel_band_roformer \(~913\.11 MB \+ gói Python: tải ~218 MB, chiếm ~850 MB đĩa\)/]] as const) {
+        await lang(l); await viewport(w, w === 360 ? 768 : 900);
+        await js(`$("prepare").style.display = ""; $("prepare").click()`);
+        await untilPage("consent dialog", `$("consent").open`);
+        check(`  Prepare asks first, naming the model, its size and the packages (${l}, ${w} px)`, want.test(await js(`$("clist").textContent`) as string), await js(`$("clist").textContent`));
+        await shot(`voice-consent-${l}-${w}`);
+        await click("#cno");
+        await untilPage("closed", `!$("consent").open && !__off("prepare")`);
+      }
+      await lang("en"); await viewport(1440);
+      Object.assign(V.machine, { memory: () => 4e9 });
+      await reload(); await clickClip("talk1"); await click("#itab-audio");
+      check("  on a computer with too little memory the reason and the way back are shown", await untilPage("refusal", `!!${box} && /too little memory.*Choose Spleeter/.test(${box}.textContent)`), await js(`${box} && ${box}.textContent`));
+      await shot("voice-nomemory-en-1440");
+      check("  going back to Spleeter removes the field", await pick(combo("stem_model"), "Spleeter") && await untilFile((tl) => !("stem_model" in clipIn(tl, "talk1"))));
+      // a video whose sound is detached: the choice belongs to the audio clips that are heard, as separate_audio puts it
+      Object.assign(V.machine, { memory: () => 16e9 });
+      ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-pix_fmt", "yuv420p", join(media, "talkv.mp4"));
+      await applyLatest(dir, [{ op: "add_track", id: "vtalk", kind: "video" }, { op: "add_clip", track: "vtalk", src: join(media, "talkv.mp4"), at: 0, id: "talkv" }, { op: "detach_audio", id: "talkv" }]);
+      const heard = (tl: any) => tl.tracks.flatMap((t: any) => t.clips).find((c: any) => c.attach_to === "talkv" && c.type === "audio");
+      await reload(); await clickClip("talkv"); await click("#itab-audio");
+      await untilPage("the control on the video", `!!${box}`);
+      check("on a video with detached audio, Voice goes to the audio clip that is heard", await pick(combo("stem"), "Voice") && await untilFile((tl) => heard(tl)?.stem === "voice" && !("stem" in clipIn(tl, "talkv"))), JSON.stringify([clipIn(load(), "talkv"), heard(load())]));
+      check("  and so does the model, which the video's control then shows", await untilPage("model choice", `!!${combo("stem_model")} && ${atRev(load().revision)}`) && await pick(combo("stem_model"), "RoFormer")
+        && await untilFile((tl) => heard(tl)?.stem_model === "roformer" && !("stem_model" in clipIn(tl, "talkv"))) && await untilPage("shown", `${atRev(load().revision)} && ${combo("stem_model")}.textContent.indexOf("RoFormer") >= 0`), JSON.stringify(heard(load())));
+      check("  clearing it there gives the whole sound back", await js(`(function(){ var b = document.querySelector('#stem [data-prop="stem"] button[aria-label^="Clear"]'); if (b) b.click(); return !!b; })()`) && await untilFile((tl) => [heard(tl), clipIn(tl, "talkv")].every((c) => !("stem" in c) && !("stem_model" in c))), JSON.stringify(heard(load())));
+    } finally { Object.assign(V.machine, real); }
+  }
   check("no page exceptions", consoleErrors.length === 0, consoleErrors);
   await shot("final");
   console.log("containment");

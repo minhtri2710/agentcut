@@ -171,6 +171,23 @@ agentcut prepare --allow-download --author me     # tải model (kiểm tra sha2
 
 Cho tới khi `prepare` chạy xong, preview và render video lỗi ngay với mã `not_prepared` (render chỉ audio thì không). Helper Python chạy qua `uv run`, không bao giờ tự tải gì; AgentCut tự tải model và kiểm tra sha256 + kích thước đã ghim. Model nằm ở `~/.cache/agentcut/models` (đổi bằng `AGENTCUT_CACHE`), kết quả cache trong `.agentcut/cache` của project; dọn bằng `agentcut cache prune`. Bảng màu HDR (LUT) và phân tích tạo khi không mở project nằm trong `~/.cache/agentcut`, dùng chung cho mọi project và được tạo lại khi cần; chỉ `agentcut cache prune --area shared` mới xoá chúng, còn model đã tải thì không bao giờ bị xoá. `cache info` cảnh báo khi tệp tạo ra của một project vượt 5 GB, không tự xoá gì. Lời thoại đã nhận dạng (`words-*.json`) và danh mục khoảnh khắc (`moments-*.json`) cũng nằm ở đó; dọn thường giữ lại những tệp thuộc media của timeline, và giữ tất cả khi có tệp media đang thiếu (rút ổ đĩa, đổi tên thư mục). Không cài uv thì các op này lỗi `missing_dependency`.
 
+## Tách giọng nói và nhạc
+
+`separate_audio` giữ lại chỉ giọng nói hoặc chỉ nhạc của một clip (trong giao diện web: tab Âm thanh, mục "Chỉ giữ"). Mặc định là Spleeter (2 model 39 MB, nhanh). Có thêm lựa chọn Mel-Band RoFormer, chậm và nặng hơn nhưng sạch hơn:
+
+```bash
+agentcut op separate_audio id=vid1 stem=voice model=roformer --author me --revision 3
+agentcut prepare --status                         # cần tải gì, ước tính thời gian, bộ nhớ, đĩa
+agentcut prepare --allow-download --author me     # tải (kiểm tra sha256) rồi tách
+```
+
+Nên dùng khi nhạc nghe rõ dưới hoặc đè lên một giọng nói quan trọng; không nên dùng cho bản nháp nhanh. Trên tiếng tổng hợp (giọng máy đọc trên nhạc), giọng tách ra gần bản gốc hơn Spleeter 10-14 dB (khoảng 5 dB khi nền là nhiễu); **chưa thử trên giọng người thật**.
+
+- Tải lần đầu: model 913 MB và các gói Python của PyTorch (tải 218 MB trên macOS, 250 MB trên Windows, 310-360 MB trên Linux; khoảng 0,85-1,3 GB sau khi giải nén). Chỉ tải khi có `--allow-download` hoặc bạn bấm xác nhận.
+- Bộ nhớ 4-5 GB; máy dưới 8 GB bị từ chối (dùng Spleeter). Không chạy được trên Mac Intel, macOS cũ hơn 14, Windows ARM.
+- Thời gian đo trên Apple M2: khoảng 50 giây cho mỗi phút âm thanh (GPU), khoảng 2,5 phút bằng CPU; máy đang bận có thể lâu gấp 3. Windows và Linux chạy bằng CPU và **chưa được thử với model thật**. Kết quả CPU và GPU khác đôi chút.
+- Giấy phép: thẻ model ghi MIT; dữ liệu huấn luyện không được công bố. Gói bs-roformer (MIT) được cài như thư viện, không sao chép mã.
+
 ## Vì sao thân thiện với agent
 
 | Tính năng | Lợi ích |

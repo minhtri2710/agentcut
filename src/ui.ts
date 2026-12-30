@@ -24,6 +24,7 @@ import { sfxRequest, sfxWav } from "./sfx.ts";
 import { playSessions } from "./play-session.ts";
 import { chatFrameName } from "./preview-names.ts";
 import { alphaDecoder, MEDIA_EXT, seekArgs } from "./media.ts";
+import { voiceFacts } from "./vision.ts";
 import { type Asset, EditError, PRESETS, refuseUnknown, resolve as resolveTimeline, totalDuration, type Dict, type Timeline, type VideoFacts } from "./model.ts";
 import { own } from "./own.ts";
 import { makeLimiter, run } from "./proc.ts";
@@ -153,7 +154,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   /** the waiting edit as every page shows it; seq counts its changes (shown, answered, expired) as modeSeq does the mode's */
   let proposalSeq = Date.now();
   const proposalNews = () => ({ seq: proposalSeq, proposal: pending?.view ?? null });
-  const state = async (): Promise<Dict> => ({ ...(await api.info(root, "json")), history: p.history() });
+  const state = async (): Promise<Dict> => ({ ...(await api.info(root, "json")), history: p.history(), voice: voiceFacts() });
   const send = (res: ServerResponse, event: string, data: unknown) => { if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
   const broadcast = (event: string, data: unknown) => { for (const c of clients) send(c, event, data); };
   const fileUrl = (abs: string) => "/files/" + relative(root, abs).split(sep).map(encodeURIComponent).join("/");

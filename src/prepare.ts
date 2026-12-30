@@ -81,9 +81,10 @@ function computeOnce(d: V.Derived, onFrames: (n: number) => void, signal?: Abort
 
 /** The one gate for model downloads (matte models and the face model): before any job runs, a model that is not in <user cache>/models needs `allow_download`:
  *  true, or the list of models the person agreed to (the UI's dialog); one missing model outside the list refuses them all, so a new consent names each */
-function requireModels(jobs: V.Derived[], allowed: boolean | readonly string[] = false) {
+async function requireModels(jobs: V.Derived[], allowed: boolean | readonly string[] = false, signal?: AbortSignal) {
+  V.requireVoiceMachine(jobs); // before any download: a machine that cannot run a model fetches nothing for it
   if (allowed === true) return;
-  const need = V.modelsToDownload(jobs);
+  const need = await V.downloadsFor(jobs, signal);
   if (need.some((n) => allowed === false || !allowed.includes(n.model))) throw V.modelNotCached(need);
 }
 
@@ -113,7 +114,7 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
       throw new EditError("prepare made no progress", "internal", "this is an AgentCut bug; please report_feedback(kind='bug')");
     }
     V.requireUv(jobs); // every job here must run, so uv comes before the model gate, as in compute
-    requireModels(jobs, o.allowDownload);
+    await requireModels(jobs, o.allowDownload, o.signal);
     const total = jobs.reduce((n, d) => n + d.frames, 0);
     let base = 0;
     for (const d of jobs) {
@@ -130,5 +131,8 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
 /** What prepare would do, without computing anything. */
 export async function prepareStatus(p: Project, signal?: AbortSignal) {
   const { ops, jobs } = await withHashes(() => missingFor(p, p.load()), signal);
-  return { ready: !jobs.length && !ops.length, models_to_download: V.modelsToDownload(jobs), missing: jobs.map((d) => ({ kind: d.kind, source: d.job.path, frames: d.frames })), pending: ops.map((o) => `${o.op} ${o.id}`) };
+  const why = V.voiceRefusal();
+  const missing = jobs.map((d) => ({ kind: d.kind, source: d.job.path, frames: d.frames,
+    ...(d.job.engine === "roformer" ? { model: d.job.engine, estimate: V.voiceEstimate(d.seconds!), ...(why ? { refused: why, hint: V.USE_SPLEETER } : {}) } : {}) }));
+  return { ready: !jobs.length && !ops.length, models_to_download: await V.downloadsFor(jobs, signal), missing, pending: ops.map((o) => `${o.op} ${o.id}`) };
 }
