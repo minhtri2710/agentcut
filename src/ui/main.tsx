@@ -26,7 +26,7 @@ import { Review } from "./review.tsx";
 import { History } from "./activity.tsx";
 import { Transcript } from "./transcript.tsx";
 import { browserKey, initKeyboard } from "./keyboard.ts";
-import { fail } from "./messages.ts";
+import { show } from "./messages.ts";
 import { $, changed, layoutChanged, onChange, st } from "./state.ts";
 import { connect } from "./stream.ts";
 import { Timeline } from "./timeline.tsx";
@@ -70,7 +70,8 @@ function Header() {
   );
 }
 
-/** the model download dialog: opened when st.consent is set; only its confirm button downloads (Escape and Cancel show the failure) */
+/** the model download dialog: opened when st.consent is set; only its confirm button downloads. The dialog is the answer to the
+ *  refusal: Escape and Cancel say that nothing was downloaded, never the refusal itself (it speaks of CLI flags and a file's path) */
 let consentGo = false;
 function Consent() {
   const err = st.consent;
@@ -78,7 +79,7 @@ function Consent() {
     if (open || !st.consent) return;
     const e = st.consent, go = consentGo;
     st.consent = null; consentGo = false; changed();
-    if (go) startPrepare((e.models || []).map((m) => m.model)); else fail(e);
+    if (go) startPrepare((e.models || []).map((m) => m.model)); else show("ok", t("consentDeclined"));
   };
   return (
     <Dialog id="consent" isOpen={!!err} onOpenChange={closed} width={440}>

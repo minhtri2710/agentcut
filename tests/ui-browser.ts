@@ -1339,9 +1339,12 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
   check("  the first request carried no flag", JSON.stringify(await bodies()) === "[{}]", await bodies());
   await page("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  check("Escape closes the dialog and shows the normal failure", await untilPage("escaped", `!$("consent").open && $("msg").textContent.indexOf("[model_not_cached]") === 0 && !__off("prepare") && $("prepare").textContent === "Prepare"`),
-    await js(`[$("consent").open, $("msg").textContent, $("prepare").textContent]`));
-  check("Cancel closes the dialog too", await ask() && (await click("#cno"), await untilPage("cancelled", `!$("consent").open && !__off("prepare")`)));
+  // the dialog answers the refusal: the person who says no reads a note in the page's words, never the raw refusal (flags, the model's path), then or behind the next dialog
+  const declined = `$("msg").className === "ok" && $("msg").textContent === "Nothing was downloaded. Prepare asks again."`;
+  const msg = () => js(`[$("consent").open, $("msg").className, $("msg").textContent, $("prepare").textContent]`);
+  check("Escape closes the dialog and says only that nothing was downloaded", await untilPage("escaped", `!$("consent").open && ${declined} && !__off("prepare") && $("prepare").textContent === "Prepare"`), await msg());
+  check("  no error stands behind the dialog when it opens again", await ask() && (await js(`$("msg").className`)) !== "err", await msg());
+  check("Cancel closes the dialog the same way", (await click("#cno"), await untilPage("cancelled", `!$("consent").open && ${declined} && !__off("prepare")`)), await msg());
   await sleep(500);
   check("neither Escape nor Cancel sent a second request", JSON.stringify(await bodies()) === "[{},{}]", await bodies());
   check("a new dialog is not remembered: it opens again and the flag is still unset", await ask() && JSON.stringify(await bodies()) === "[{},{},{}]", await bodies());
@@ -4237,11 +4240,13 @@ ${passThrough(realBin("ffprobe"))}`);
         await js(`$("main").scrollLeft = 0`);
       }
       // consent names the model, its size and the packages' size; Cancel fetches nothing
-      for (const [l, w, want] of [["en", 1440, /mel_band_roformer \(~913\.11 MB \+ Python packages: ~218 MB to download, ~850 MB on disk\)/], ["vi", 360, /mel_band_roformer \(~913\.11 MB \+ gói Python: tải ~218 MB, chiếm ~850 MB đĩa\)/]] as const) {
+      const enList = /mel_band_roformer \(~913\.11 MB \+ Python packages: ~218 MB to download, ~850 MB on disk\)/, viList = /mel_band_roformer \(~913\.11 MB \+ gói Python: tải ~218 MB, chiếm ~850 MB đĩa\)/;
+      for (const [l, w, want] of [["en", 1440, enList], ["vi", 360, viList], ["vi", 1440, viList]] as const) {
         await lang(l); await viewport(w, w === 360 ? 768 : 900);
         await js(`$("prepare").style.display = ""; $("prepare").click()`);
         await untilPage("consent dialog", `$("consent").open`);
         check(`  Prepare asks first, naming the model, its size and the packages (${l}, ${w} px)`, want.test(await js(`$("clist").textContent`) as string), await js(`$("clist").textContent`));
+        check(`    with no error behind the dialog (${l}, ${w} px)`, (await js(`$("msg").className`)) !== "err", await js(`$("msg").textContent`));
         await shot(`voice-consent-${l}-${w}`);
         await click("#cno");
         await untilPage("closed", `!$("consent").open && !__off("prepare")`);

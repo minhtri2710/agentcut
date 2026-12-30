@@ -192,7 +192,7 @@ function onJob(j: Job) {
   if (j.id === st.prepJob) {
     if (j.status === "running") { const first = st.prep === "starting"; st.prep = j; if (first) changed(); else progressed(); return; }
     st.prepJob = null; st.prep = null;
-    // a missing model is downloaded only after a click in the dialog (st.consent): Cancel and Escape show the failure instead, and nothing retries by itself
+    // a missing model is downloaded only after a click in the dialog (st.consent): Cancel and Escape only say so, and nothing retries by itself
     if (j.status === "cancelled") show("ok", t("taskCancelled", t("taskPrepare")));
     else if (j.status === "failed") { if (j.error!.code === "model_not_cached" && j.error!.models) st.consent = j.error!; else fail(j.error!); }
     else { st.needPrepare = false; show("ok", t("prepared") + droppedNote(j.result)); requestFrame(); }
