@@ -4228,6 +4228,17 @@ ${passThrough(realBin("ffprobe"))}`);
       check("  on a computer with too little memory the reason and the way back are shown", await untilPage("refusal", `!!${box} && /too little memory.*Choose Spleeter/.test(${box}.textContent)`), await js(`${box} && ${box}.textContent`));
       await shot("voice-nomemory-en-1440");
       check("  going back to Spleeter removes the field", await pick(combo("stem_model"), "Spleeter") && await untilFile((tl) => !("stem_model" in clipIn(tl, "talk1"))));
+      // a video whose sound is detached: the choice belongs to the audio clips that are heard, as separate_audio puts it
+      Object.assign(V.machine, { memory: () => 16e9 });
+      ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-pix_fmt", "yuv420p", join(media, "talkv.mp4"));
+      await applyLatest(dir, [{ op: "add_track", id: "vtalk", kind: "video" }, { op: "add_clip", track: "vtalk", src: join(media, "talkv.mp4"), at: 0, id: "talkv" }, { op: "detach_audio", id: "talkv" }]);
+      const heard = (tl: any) => tl.tracks.flatMap((t: any) => t.clips).find((c: any) => c.attach_to === "talkv" && c.type === "audio");
+      await reload(); await clickClip("talkv"); await click("#itab-audio");
+      await untilPage("the control on the video", `!!${box}`);
+      check("on a video with detached audio, Voice goes to the audio clip that is heard", await pick(combo("stem"), "Voice") && await untilFile((tl) => heard(tl)?.stem === "voice" && !("stem" in clipIn(tl, "talkv"))), JSON.stringify([clipIn(load(), "talkv"), heard(load())]));
+      check("  and so does the model, which the video's control then shows", await untilPage("model choice", `!!${combo("stem_model")} && ${atRev(load().revision)}`) && await pick(combo("stem_model"), "RoFormer")
+        && await untilFile((tl) => heard(tl)?.stem_model === "roformer" && !("stem_model" in clipIn(tl, "talkv"))) && await untilPage("shown", `${atRev(load().revision)} && ${combo("stem_model")}.textContent.indexOf("RoFormer") >= 0`), JSON.stringify(heard(load())));
+      check("  clearing it there gives the whole sound back", await js(`(function(){ var b = document.querySelector('#stem [data-prop="stem"] button[aria-label^="Clear"]'); if (b) b.click(); return !!b; })()`) && await untilFile((tl) => [heard(tl), clipIn(tl, "talkv")].every((c) => !("stem" in c) && !("stem_model" in c))), JSON.stringify(heard(load())));
     } finally { Object.assign(V.machine, real); }
   }
   check("no page exceptions", consoleErrors.length === 0, consoleErrors);

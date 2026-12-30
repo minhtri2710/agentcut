@@ -8,6 +8,7 @@ import { Diamond } from "lucide-react";
 import type { ReactNode } from "react";
 import { denoiseStrength } from "../audiofx.ts";
 import { LOOKS } from "../color.ts";
+import { linkedAudio } from "../schema.ts";
 import { smoothEstimate, smoothPlan } from "../smooth.ts";
 import { VISUAL_TYPES } from "../clip-types.ts";
 import { blendsFrom } from "../pair.ts";
@@ -129,14 +130,17 @@ function SmoothSlow({ c, ro }: { c: Clip; ro: boolean }) {
 function Stem({ c, ro }: { c: Clip; ro: boolean }) {
   const a = st.S?.timeline.assets[c.asset];
   if (!a?.has_audio && a?.kind !== "audio") return null;
-  const v = S().voice, hq = c.stem_model === "roformer", secs = a.duration ?? dur(c);
+  // the clips separate_audio changes: a video's detached audio is what is heard, so the choice is read from it and written through the op
+  const linked = c.type === "video" ? linkedAudio(...([st.S!.timeline, c] as unknown as Parameters<typeof linkedAudio>)) : [], { stem, stem_model } = linked[0]?.[1] ?? c;
+  const separate = (x: Dict) => ops([{ op: "separate_audio", id: c.id, ...x }], "update " + c.id);
+  const v = S().voice, hq = stem_model === "roformer", secs = a.duration ?? dur(c);
   const row = (k: string, label: string, list: ReactNode) => <div className="prop" data-prop={k}><label>{label}</label><div className="pval one">{list}</div><span /></div>;
   return <div id="stem">
-    {row("stem", t("pStem"), <Selector label={t("pStem")} isLabelHidden size="sm" hasClear value={c.stem ?? null} isDisabled={ro} width="100%"
-      options={[{ value: "voice", label: t("stemVoice") }, { value: "music", label: t("stemMusic") }]} onChange={(x) => set(c, x ? { stem: x } : { stem: null, stem_model: null })} />)}
-    {c.stem && row("stem_model", t("pStemModel"), <Selector label={t("pStemModel")} isLabelHidden size="sm" value={hq ? "roformer" : "spleeter"} isDisabled={ro} width="100%"
-      options={[{ value: "spleeter", label: t("stemSpleeter") }, { value: "roformer", label: t("stemRoformer") }]} onChange={(x) => set(c, { stem_model: x === "roformer" ? x : null })} />)}
-    {c.stem && hq && <>
+    {row("stem", t("pStem"), <Selector label={t("pStem")} isLabelHidden size="sm" hasClear value={stem ?? null} isDisabled={ro} width="100%"
+      options={[{ value: "voice", label: t("stemVoice") }, { value: "music", label: t("stemMusic") }]} onChange={(x) => separate(x ? { stem: x } : { off: true })} />)}
+    {stem && row("stem_model", t("pStemModel"), <Selector label={t("pStemModel")} isLabelHidden size="sm" value={hq ? "roformer" : "spleeter"} isDisabled={ro} width="100%"
+      options={[{ value: "spleeter", label: t("stemSpleeter") }, { value: "roformer", label: t("stemRoformer") }]} onChange={(x) => separate({ stem, model: x })} />)}
+    {stem && hq && <>
       <div className="mut">{t("voiceWhen")}</div>
       {v.blocked ? <div className="mut" role="alert">{t(v.blocked === "memory" ? "voiceNoMemory" : "voiceNoPlatform")}</div>
         : <div className="mut">{t("voiceCost", Math.round(v.load_s + secs * v.rate), v.memory_gb, Math.max(1, Math.round(secs * v.mb_per_s)))} {t(v.gpu ? "voiceGpu" : "voiceCpu")}</div>}
