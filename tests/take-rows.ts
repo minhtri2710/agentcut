@@ -168,6 +168,18 @@ export async function takesRows(tmp: string) {
     await restoreAll(G, r6);
     check("  and restored with it, head included", (await state(G)) === originalG, await tracks(G));
 
+    // another use of the same file beside the clip is not a later piece of it, and limits nothing
+    for (const track of ["main", "overlay"]) {
+      const twice = await project([{ op: "add_clip", track, src: talk, id: "talk", ...(track === "overlay" && { at: 0 }), duration: 6 }, { op: "add_clip", track, src: talk, id: "again", ...(track === "overlay" && { at: 6 }), duration: 6 }]);
+      const whole = await state(twice);
+      for (const [id, ranges, end] of [["talk", [[8, 15]], "tail"], ["again", [[0, 3]], "head"]] as const) {
+        const c = await cut(twice, ranges.map((r) => [...r]), id);
+        let error = "";
+        try { await restoreAll(twice, c); } catch (e: any) { error = e.message; }
+        check(`a ${end} cut beside another use of the same file (${track}) is restored by what it returned`, !error && (await state(twice)) === whole, { error, restore: c.restore, clips: await clips(twice, track) });
+      }
+    }
+
     // what stands in the way of growing a head or tail back
     const N = await project([{ op: "add_clip", track: "overlay", src: talk, id: "talk", at: 0 }]);
     await cut(N, [[0, 3]]);

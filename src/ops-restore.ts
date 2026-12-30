@@ -99,8 +99,8 @@ export function registerRestoreOps(h: OpHelpers) {
   /** `from` / `to`: the clip's own head or tail grows back to that time of its file, where no later piece is there to close a hole with (a cut at an end of a clip). */
   function regrow(tl: Timeline, tr: Track, c: Clip, head: boolean, at: unknown): Dict {
     const name = head ? "from" : "to", speed = speedOf(c), cin = parseTime(c.in ?? 0), out = cin + clipDur(c) * speed, want = parseTime(at as string);
-    const near = tr.clips.find((x) => x !== c && x.asset === c.asset && x.type === c.type && Math.abs(head ? clipEnd(x) - clipStart(c) : clipStart(x) - clipEnd(c)) <= EPS);
-    // what the piece beside it plays is not grown over
+    // what the piece that goes on into it, or from it, plays is not grown over; another use of the file beside it is no such piece
+    const near = head ? tr.clips.find((x) => x !== c && run(tr.clips, x, AT)[1] === c) : run(tr.clips, c, AT)[1];
     const limit = head ? (near ? Math.min(cin, parseTime(near.in ?? 0) + clipDur(near) * speedOf(near)) : 0) : (near ? parseTime(near.in ?? 0) : sourceLen(tl.assets[c.asset], c.type));
     if (head ? !(want < cin - EPS && want >= limit - EPS) : !(want > out + EPS && want <= limit + 1e-3))
       throw new EditError(`'${c.id}' plays ${round6(cin)} to ${round6(out)} s of its file: '${name}' ${round6(want)} is not a time ${head ? "before" : "after"} that which the clip can grow to`, "bad_value",
