@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // `agentcut` CLI. Prints exactly one JSON object on stdout; progress goes to stderr.
 // Exit codes: 0 ok · 1 edit/validation error · 2 usage error · 3 internal error.
-import { existsSync, readFileSync, writeSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeSync } from "node:fs";
 import { extname } from "node:path";
 import { recordCall } from "./feedback.ts";
 import { FEEDBACK_KINDS } from "./feedback-kinds.ts";
@@ -175,17 +175,27 @@ function fail(e: any) {
 }
 
 const isJsonOps = (s: string) => { try { const v = JSON.parse(s); return v !== null && typeof v === "object"; } catch { return false; } };
-async function readOps(file: string | undefined, inline: string | undefined) {
-  let data: any;
-  if (inline) data = JSON.parse(inline);
+async function readOps(pos: string[], inline: string | undefined) {
+  const [file] = pos, unread = inline ? pos : pos.slice(1); // an argument left unread would change what runs: a folder after FILE is not the project that gets edited
+  const RIGHT = "the project is named with -p DIR: agentcut apply ops.json -p DIR --revision N --author NAME";
+  if (file !== undefined && file !== "-" && existsSync(file) && statSync(file).isDirectory()) throw new EditError(`apply takes a file of ops, and ${file} is a folder`, "usage", RIGHT);
+  if (unread.length) throw new EditError(`apply reads one FILE, '-' or --ops, so it would not read ${JSON.stringify(unread[0])}`, "usage", RIGHT);
+  let text: string;
+  if (inline) text = inline;
   else if (!file) throw new EditError("apply needs its ops: agentcut apply FILE|- [--ops JSON]", "usage", "pass a JSON file, '-' to read them from stdin, or --ops '[...]'"); // never a silent wait on a terminal
-  else if (file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); data = JSON.parse(Buffer.concat(b).toString("utf8")); }
   else {
-    if (!existsSync(file) && isJsonOps(file)) throw new EditError("apply takes a file path, not JSON: the ops given in its place were not read", "usage", "pass them with --ops '[...]', as a JSON file, or on stdin with '-'");
-    if (!existsSync(file)) throw new EditError(`ops file not found: ${file}`, "not_found", "pass a JSON file, '-' for stdin, or --ops '[...]'");
-    data = JSON.parse(readFileSync(file, "utf8"));
+    if (file !== "-" && !existsSync(file) && isJsonOps(file)) throw new EditError("apply takes a file path, not JSON: the ops given in its place were not read", "usage", "pass them with --ops '[...]', as a JSON file, or on stdin with '-'");
+    if (file !== "-" && !existsSync(file)) throw new EditError(`ops file not found: ${file}`, "not_found", "pass a JSON file, '-' for stdin, or --ops '[...]'");
+    try {
+      if (file === "-") { const b: Buffer[] = []; for await (const c of process.stdin) b.push(c); text = Buffer.concat(b).toString("utf8"); }
+      else text = readFileSync(file, "utf8");
+    } catch (e: any) {
+      throw new EditError(`cannot read the ops from ${file === "-" ? "stdin" : file}: ${e.code ?? e.message}`, "bad_arg", "pass a JSON file you can read, '-' for stdin, or --ops '[...]'");
+    }
   }
-  return Array.isArray(data) ? data : data.ops ?? [data];
+  const data = JSON.parse(text), list = Array.isArray(data) ? data : data?.ops ?? [data];
+  if (!Array.isArray(list)) throw new EditError("the ops are not a list", "bad_arg", 'give [{"op": ...}, ...], {"ops": [...]} or one op object');
+  return list;
 }
 
 /** The report of a stop that did not wait for the command to clean up (a second signal, or the grace time): its temporary files may remain. */
@@ -267,7 +277,7 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.info(P, f.json ? "both" : "summary");
         if (f.text) { console.log(res.summary); return; }
         break;
-      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos[0], f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], allowLargeDelete: f["allow-large-delete"], revision, author, why: f.why, only: only(), signal }); break; }
+      case "apply": { const author = who(), revision = based(f["dry-run"]); res = await api.apply(P, await readOps(pos, f.ops).then((l) => { call.ops = l.map((o: any) => o?.op); return l; }), { dryRun: f["dry-run"], allowInvalid: f["allow-invalid"], allowLargeDelete: f["allow-large-delete"], revision, author, why: f.why, only: only(), signal }); break; }
       case "op": { const name = need(pos.shift(), "NAME", "op NAME key=value...", { hint: "e.g. agentcut op add_marker t=2, or op NAME --json '{...}'; a list of ops goes to apply --ops '[...]'" }); res = await api.apply(P, [named(name, { ...(typeof f.json === "string" ? JSON.parse(f.json) : {}), ...kv(pos) })], { dryRun: f["dry-run"], author: who(), why: f.why, revision: based(f["dry-run"]), only: only(), allowLargeDelete: f["allow-large-delete"], signal }); break; }
       case "add": res = await api.apply(P, [named("add_clip", kv(pos))], { author: who(), revision: based(), signal }); break;
       case "set": res = await api.apply(P, [{ op: "update_clip", id: need(pos.shift(), "ID", "set ID key=value...", { hint: clipHint("set ID key=value...", "update_clip", { set: { KEY: "VALUE" } }) }), set: kv(pos) }], { author: who(), revision: based(), signal }); break;
