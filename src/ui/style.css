@@ -190,7 +190,9 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #agentbusy{display:flex;gap:6px;align-items:center;color:var(--color-text-warning)}
 #issuelist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 #issuelist li{background:var(--raised);border-radius:6px;padding:8px 10px;cursor:pointer;display:flex;flex-direction:column;gap:4px}
-#findings.stale{opacity:.6}
+#findings.stale,#looppoints.stale{opacity:.6}
+#looppoints{display:flex;flex-direction:column;gap:8px}.looppoint{display:flex;flex-direction:column;gap:4px;background:var(--raised);border-radius:6px;padding:8px 10px;overflow-wrap:anywhere}
+.looppoint img{display:block;width:100%;height:auto;max-height:240px;object-fit:contain;background:#000}.loopgo{background:none;border:0;padding:0;color:var(--color-text-primary);font:inherit;font-weight:600;text-align:left;cursor:pointer;overflow-wrap:anywhere}
 #flash{position:absolute;z-index:3;pointer-events:none;border:2px solid #ffd166;border-radius:4px;box-sizing:border-box;background:#ffd16622}#flash[data-kind=removed]{border-style:dashed;border-color:#ff6b6b;background:#ff6b6b22}
 
 /* viewer: the player, then CapCut's control row (time left, transport centre, ratio and full screen right) */

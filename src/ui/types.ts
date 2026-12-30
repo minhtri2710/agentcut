@@ -8,7 +8,7 @@ export type Track = { id: string; kind?: string; magnetic?: boolean; muted?: boo
 export type Asset = { kind: string; path?: string; duration?: number; has_audio?: boolean };
 export type Timeline = {
   name?: string;
-  settings: { width: number; height: number; fps: number; motion_blur?: boolean };
+  settings: { width: number; height: number; fps: number; motion_blur?: boolean; loop_playback?: boolean };
   tracks: Track[];
   assets: Record<string, Asset>;
   markers?: { t: number | string; label?: string }[];

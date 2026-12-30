@@ -1495,6 +1495,42 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await applyLatest(edDir, [{ op: "add_marker", t: 0.1, label: "other" }]);
       const stale = await onUntil(`!!${el("rerunreview")} && !!${row} && (function (n) { return n.disabled === true || n.getAttribute("aria-disabled") === "true"; })(${row}.querySelector(".findfix"))`);
       check("  after another edit the list is kept and its fix is disabled until the review runs again", again && stale, await on(`[!!${row}, !!${el("rerunreview")}]`));
+      // the loop point: this cut starts dark and ends light, so the last frame back to the first jumps
+      const jump = `document.querySelector('#findings li[data-type="loop_picture_jump"]')`, point = `document.querySelector("#looppoints .looppoint")`;
+      const shown = `!!${jump} && !!${point} && (function (i) { return !!i && i.complete && i.naturalWidth > i.naturalHeight; })(${point}.querySelector("img"))`;
+      check("an ordinary review says nothing about the loop point", await on(`!document.querySelector("#looppoints") && !${jump}`));
+      await on(`${el("runloop")} && ${el("runloop")}.click()`);
+      check("Check loop point shows the last and first frames side by side, what was measured and the finding", await onUntil(shown), await on(`document.body.textContent.slice(0, 600)`));
+      // the page is at its new size once it has laid itself out for it: the narrow mark matches the width, and a frame later the re-render is drawn
+      const size = async (width: number, height: number) => {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sid);
+        await onUntil(`document.getElementById("app").hasAttribute("data-narrow") === ${width <= 1100}`);
+        await on(`new Promise(function (ok) { requestAnimationFrame(function () { requestAnimationFrame(function () { ok(true); }); }); })`);
+      };
+      for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 768]]) {
+        await size(w, h);
+        await on(`document.querySelector('#lang [data-value="${l}"]').click()`);
+        const words = l === "vi" ? "Trái: khung hình cuối" : "Left: the last frame";
+        await onUntil(`!!${point} && ${point}.textContent.indexOf("${words}") >= 0`);
+        await on(`${point}.scrollIntoView({ block: "start", inline: "end" })`);
+        const fits = `(function (p) { if (!p) return false; var r = p.getBoundingClientRect(), i = p.querySelector("img").getBoundingClientRect(); return p.textContent.indexOf("${words}") >= 0 && p.scrollWidth <= p.clientWidth + 1 && i.width > 100 && i.right <= r.right + 1 && r.right <= innerWidth + 1 && r.left >= -1; })(${point})`;
+        const fitted = await on(fits);
+        const { data } = await cdp("Page.captureScreenshot", { format: "png" }, sid), out = join(process.env.AGENTCUT_UI_SHOTS ?? tmp, `loop-${l}-${w}.png`);
+        writeFileSync(out, Buffer.from(data, "base64"));
+        console.log(`    screenshot: ${out}`);
+        check(`  the loop point fits its panel (${l}, ${w} px), in the picture too`, fitted && await on(fits), await on(`[innerWidth, document.getElementById("main").scrollLeft]`));
+      }
+      await on(`document.querySelector('#lang [data-value="en"]').click()`);
+      await size(1440, 900);
+      const sw = `document.querySelector('#loopplay input')`;
+      await onUntil(`!!${sw}`);
+      await on(`${sw} && ${sw}.click()`);
+      let set = false;
+      for (let i = 0; i < 100 && !set; i++) { await sleep(100); set = doc().settings.loop_playback === true; }
+      check("the Plays on repeat switch saves the setting", set, doc().settings);
+      await onUntil(`!!${el("rerunreview")}`);
+      await on(`${el("runreview")}.click()`);
+      check("  and Run review then checks the loop point by itself", await onUntil(`!${el("rerunreview")} && ${shown}`), await on(`${el("reviewfor")}.textContent`));
     } finally {
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
       ed.server.closeAllConnections?.();

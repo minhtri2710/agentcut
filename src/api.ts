@@ -567,7 +567,7 @@ export async function motion(project: string | undefined, o: { start?: number | 
 }
 
 /** Editorial lint with times: unsafe/short text, text over faces, shot lengths, off-beat cuts, black frames + validation warnings. */
-export async function review(project: string | undefined, o: { beats?: number[] | string; minShot?: number; maxShot?: number; cps?: number; black?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) {
+export async function review(project: string | undefined, o: { beats?: number[] | string; minShot?: number; maxShot?: number; cps?: number; black?: boolean; loop?: boolean; signal?: AbortSignal; progress?: (done: number, total: number) => void } = {}) {
   inRange("min_shot", o.minShot, 0);
   inRange("max_shot", o.maxShot, 0, Infinity, { open: true });
   inRange("cps", o.cps, 0, Infinity, { open: true });
@@ -578,7 +578,17 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   p.requireValid(tl);
   const { review: rv } = await inspectMod();
   const beats = typeof o.beats === "string" && o.beats !== "music" ? o.beats.split(",").map((x) => M.parseTime(x)) : o.beats as number[] | "music" | undefined;
-  return { revision: tl.revision, ...(await rv(await ready(p, M.resolve(tl), o.signal), p.root, { ...o, beats, issues })) }; // the revision of the timeline the findings were computed from
+  const { loop_points: points, ...res } = await rv(await ready(p, M.resolve(tl), o.signal), p.root, { ...o, beats, issues });
+  // revision: of the timeline the findings were computed from. Each loop point's two frames are written where the other pictures go
+  if (!points) return { revision: tl.revision, ...res };
+  const loop_points: (Omit<(typeof points)[number], "image"> & { image?: string })[] = [];
+  for (const [i, { image, ...point }] of points.entries()) {
+    if (!image) { loop_points.push(point); continue; }
+    const out = join(p.root, "previews", `loop-r${tl.revision}${point.id ? "-clip" + (i + 1) : ""}.jpg`);
+    await writeOut(p, out, image, o.signal);
+    loop_points.push({ ...point, image: out });
+  }
+  return { revision: tl.revision, ...res, loop_points };
 }
 
 /** Where each text and captions clip can sit (compose.ts): clear of the subject (cached subject analyses only; nothing runs), of the protected regions and

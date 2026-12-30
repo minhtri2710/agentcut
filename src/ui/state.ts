@@ -49,7 +49,7 @@ export const st = {
   kfDrag: null as { id: string; kt: number; dx: number } | null, // a keyframe tick being dragged
   tab: "media", // the left panel's tab
   inspTab: "basic", // the inspector's tab (props.tsx PROP_TABS, or "more": every field, the JSON and the keyframe list)
-  review: null as { busy: boolean; result?: Dict } | null, // the review panel's last run
+  review: null as { busy: boolean; loop?: boolean; result?: Dict } | null, // the review panel's last run
   actOpen: null as string | null, // the History entry opened (activity.tsx: stack, revision, neighbour)
   actT: null as number | null, // the time the opened entry's before/after pictures show
   flash: null as { id: string; kind: string; track: string; t: number; end: number } | null, // a change the History jumped to, marked on the timeline

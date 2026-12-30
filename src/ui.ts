@@ -328,7 +328,10 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
       // the pauses remove_fillers cuts by: the page marks with them what the op will cut (fillers.ts)
       if (path === "/api/speech-runs") return json(res, 200, { ok: true, speech: await compute(() => speechRuns(body.asset, gone.signal)) });
-      if (path === "/api/review") return json(res, 200, { ok: true, ...(await compute(() => api.review(root, { signal: gone.signal }))) });
+      if (path === "/api/review") {
+        const r = await compute(() => api.review(root, { loop: body.loop === true, signal: gone.signal }));
+        return json(res, 200, { ok: true, ...r, ...("loop_points" in r && { loop_points: r.loop_points!.map((x) => ({ ...x, ...(x.image && { url: fileUrl(x.image) }) })) }) });
+      }
       if (path === "/api/layout") { // the inspector's Placement: a suggestion for the selected text, applied by the page as one ops batch at its revision
         const r = await compute(() => api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...(r.previews && { previews: r.previews.map((x) => ({ ...x, url: fileUrl(x.image) })) }) });
