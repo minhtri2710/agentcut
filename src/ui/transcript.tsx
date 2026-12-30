@@ -2,12 +2,12 @@ import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { AudioLines, Eraser, Scissors } from "lucide-react";
 import { api, ops } from "./api.ts";
-import { clipWords, cutWords, fillerMarks } from "./edits.ts";
+import { clipWords, cutOut, cutWords, fillerMarks } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { browserKey } from "./keyboard.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
-import { changed, findClip, S, st, useChannel, V } from "./state.ts";
+import { changed, findClip, S, select, st, trackOf, useChannel, V } from "./state.ts";
 import type { ApiError, Clip } from "./types.ts";
 import { playsForward } from "../playback.ts";
 import { seek } from "./viewer.tsx";
@@ -43,6 +43,16 @@ function cut(c: Clip) {
   }, (e: ApiError) => fail(e));
 }
 
+/** Puts back the stretch after `left` with one restore_range, under the same rule as a cut: only while the words and the clips are the ones it was chosen from. */
+function restore(left: Clip, c: Clip) {
+  const k = keyOf(c), had = st.tx[k]!.words!, pieces = () => JSON.stringify([left, c].map((x) => timing(findClip(x.id)))), was = pieces();
+  api("/api/transcript", { asset: c.asset }).then((r) => {
+    if (JSON.stringify(r.words) !== JSON.stringify(had) || pieces() !== was) { st.tx[k] = { words: r.words }; st.txSel = null; loadRuns(c, k); fail({ code: "stale", message: t("txStale") }); return; }
+    // the two pieces may become one, under the id of the first
+    ops([{ op: "restore_range", id: left.id }], "restore words after " + left.id).then((x) => { if (x) { st.txSel = null; select(left.id); } });
+  }, (e: ApiError) => fail(e));
+}
+
 /** Removes what is marked, with one remove_fillers: only while the words, the pauses and the clip are still the ones the marks were made from, else they are refreshed. */
 function removeFillers(c: Clip) {
   const k = keyOf(c), tx = st.tx[k]!;
@@ -68,6 +78,7 @@ export function Transcript() {
   );
   const ws = clipWords(c, tx.words), x = st.txSel && st.txSel.id === c.id && ws[st.txSel.a] && ws[st.txSel.b] ? st.txSel : null, sel = x && [Math.min(x.a, x.b), Math.max(x.a, x.b)];
   const marks = tx.speech ? fillerMarks(c, tx.words, tx.speech) : null;
+  const back = cutOut(trackOf(c.id)!.clips, c, tx.words), cutCount = back.filter((x, i) => x && !ws[i]!.on).length;
   const mark = (i: number) => (marks?.cut.includes(i) ? "fill" : marks?.left.includes(i) ? "kept" : "");
   return (
     <div id="transcript" className="pbody" onKeyDown={(e) => { if ((e.key === "Delete" || e.key === "Backspace") && sel && !browserKey(e)) { e.preventDefault(); e.stopPropagation(); cut(c); } }}>
@@ -79,9 +90,12 @@ export function Transcript() {
           : <Button id="txfill" size="sm" variant="secondary" icon={ico(Eraser)} label={marks ? t("txFillers", marks.cut.length) : t("txRuns")} isDisabled={!marks?.cut.length} isLoading={!marks || !!tx.removing} onClick={() => removeFillers(c)} />}
       </div>
       {!!marks?.left.length && <div className="mut">{t("txLeftIn", marks.left.length)}</div>}
+      {!!cutCount && <div className="mut" id="txcutout">{t("txCutOut", cutCount)}</div>}
       <p id="words">
         {!ws.length && <span className="mut">{t("txNone")}</span>}
-        {ws.map((w, i) => { const m = mark(i), said = m ? t(m === "fill" ? "txFill" : "txKept") : ""; return (
+        {ws.map((w, i) => { const m = mark(i), said = m ? t(m === "fill" ? "txFill" : "txKept") : "", left = w.on ? null : back[i]; return left ? (
+          <button key={i} type="button" className="word cut" data-i={i} title={t("txRestore")} aria-label={w.text + ", " + t("txRestore")} onClick={() => restore(left, c)}>{w.text}</button>
+        ) : (
           <button key={i} type="button" title={said || undefined} aria-label={said ? w.text + ", " + said : undefined} className={"word" + (m && " " + m) + (w.on ? "" : " off") + (sel && i >= sel[0] && i <= sel[1] ? " pick" : "") + (w.on && st.t >= w.t0 && st.t < w.t1 ? " now" : "")} disabled={!w.on} data-i={i}
             onClick={(e) => { st.txSel = { id: c.id, a: e.shiftKey && x ? x.a : i, b: i }; seek(Math.max(w.t0, 0)); }}>{w.text}</button>
         ); })}

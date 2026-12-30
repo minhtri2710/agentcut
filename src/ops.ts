@@ -19,6 +19,7 @@ import { DEFAULT_FILLERS, fillerKey, planFillerCuts } from "./fillers.ts";
 import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
+import { registerRestoreOps } from "./ops-restore.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
@@ -1100,6 +1101,7 @@ export interface OpHelpers { op: typeof op; parseAt: typeof parseAt; PREFIX: typ
 const call = async (name: string, p: Project, tl: Timeline, a: Dict) => OPS[name].fn(p, tl, a);
 const helpers: OpHelpers = { op, parseAt, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
 registerEditOps(helpers);
+registerRestoreOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerColorOps(helpers);

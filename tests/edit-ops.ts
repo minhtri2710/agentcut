@@ -1312,6 +1312,64 @@ console.log("pieces of an attached clip keep their place and length");
   }
 }
 
+console.log("restore_range: a cut stretch comes back without undo");
+{
+  const t = () => {
+    const x = newTimeline(640, 360, 30);
+    x.assets.v = { path: "/none.mp4", kind: "video", duration: 20, has_audio: true, ...VF };
+    return x;
+  };
+  const clipsOf = (x: any) => x.tracks.flatMap((tr: any) => tr.clips);
+  const at = (x: any, id: string) => clipsOf(x).find((c: any) => c.id === id);
+  /** equal as timelines: the same fields, numbers to the microsecond rounding of two cuts */
+  const same = (a: any, b: any): boolean => typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1e-5
+    : !a || !b || typeof a !== "object" || typeof b !== "object" ? a === b
+    : [...new Set([...Object.keys(a), ...Object.keys(b)])].every((k) => same(a[k], b[k]));
+  const run = async (x: any, ops: any[]) => (await applyOps(null as any, x, ops));
+  const code = async (x: any, ops: any[]) => { try { await run(x, ops); return "no error"; } catch (e: any) { return e.code; } };
+  const back = async (name: string, build: any[], cut: any[], restore: any[]) => {
+    const [before] = await run(t(), build);
+    const [after] = await run(structuredClone(before), [...cut, ...restore]);
+    check(`cut, then restore_range: ${name} is as before the cut`, same(before.tracks, after.tracks), { before: before.tracks, after: after.tracks });
+  };
+  const main = { op: "add_clip", track: "main", asset: "v", id: "v", in: 1, duration: 6, fade_in: 0.2, fade_out: 0.3, keyframes: { opacity: [[0, 0.5], [6, 1]] } };
+  const next = { op: "add_clip", track: "main", asset: "v", id: "nx", in: 12, duration: 1 };
+  const cut = { op: "remove_range", id: "v", start: 2, end: 3 }, restore = { op: "restore_range", id: "v" };
+  await back("a magnetic clip with fades, keyframes, an effect, detached audio, an attached title and a clip after it",
+    [main, { op: "add_effect", id: "v", type: "glitch", start: 3, duration: 0.5 }, { op: "detach_audio", id: "v" }, { op: "add_clip", track: "text", text: "hi", id: "ti", attach_to: "v", offset: 4, duration: 1 }, next], [cut], [restore]);
+  await back("a clip at speed 2", [{ ...main, speed: 2, keyframes: undefined, duration: 6 }, next], [cut], [restore]);
+  await back("an overlay clip, with the piece after it moved back into place", [{ ...main, track: "overlay", at: 2 }], [{ ...cut, start: 4, end: 5 }], [restore]);
+  await back("a clip on an audio track", [{ ...main, track: "voice", at: 0, keyframes: undefined }], [cut], [restore]);
+  await back("two cuts restored one at a time, last first", [main, next], [{ ...cut, start: 1, end: 2 }, { op: "remove_range", id: "vid1", start: 2, end: 3 }], [{ ...restore, id: "vid1" }, restore]);
+  await back("two cuts restored first one first", [main, next], [{ ...cut, start: 1, end: 2 }, { op: "remove_range", id: "vid1", start: 2, end: 3 }], [restore, restore]);
+
+  const [c1] = await run(t(), [main, next, cut]);
+  const [c2, r2] = await run(structuredClone(c1), [{ op: "add_clip", track: "text", text: "late", id: "late", attach_to: "vid1", offset: 0.5, duration: 1 }, restore]);
+  check("a title pinned to the later piece after the cut stays over the same content", at(c2, "late").attach_to === "v" && near(at(c2, "late").start, 3.5) && r2[1].merged === true && near(r2[1].restored_seconds, 1), at(c2, "late"));
+  const [c3, r3] = await run(structuredClone(c1), [{ op: "update_clip", id: "vid1", set: { volume: 0.5 } }, restore]);
+  check("a later edit of the piece after the cut is kept: it stays a clip of its own behind the restored stretch",
+    r3[1].merged === false && near(at(c3, "v").duration, 3) && near(at(c3, "vid1").start, 3) && at(c3, "vid1").volume === 0.5 && near(at(c3, "vid1").in, 4) && near(at(c3, "nx").start, 6), [at(c3, "v"), at(c3, "vid1")]);
+  const [c4] = await run(structuredClone(c1), [{ op: "update_clip", id: "v", set: { volume: 0.5 } }, { op: "update_clip", id: "vid1", set: { volume: 0.5 } }, restore]);
+  check("the same edit on both pieces merges and is kept", clipsOf(c4).length === 2 && at(c4, "v").volume === 0.5 && near(at(c4, "v").duration, 6), clipsOf(c4));
+
+  await back("detached audio, restored through its sound piece", [main, { op: "detach_audio", id: "v" }, next], [cut], [{ ...restore, id: "aud1" }]);
+  const [c5, r5] = await run(t(), [main, { op: "detach_audio", id: "v" }, cut, { op: "update_clip", id: "vid1", set: { fit: "contain" } }, restore]);
+  const sounds = clipsOf(c5).filter((c: any) => c.type === "audio");
+  check("pictures a later edit keeps apart keep a sound each, attached to their own", r5[4].merged === false && sounds.length === 2 && sounds.map((c: any) => c.attach_to).join() === "v,vid1" && near(sounds[0].duration, 3) && near(sounds[1].start, 3), sounds);
+  const overlay = { op: "add_clip", track: "overlay", asset: "v", id: "o", at: 0, duration: 4 };
+  const codes = [
+    await code(t(), [main, restore]),
+    await code(t(), [main, { op: "split_clip", id: "v", at: 2 }, restore]),
+    await code(structuredClone(c1), [{ op: "add_transition", to: "vid1", type: "crossfade", duration: 0.5 }, restore]),
+    await code(t(), [{ ...main, reverse: true, keyframes: undefined }, restore]),
+    await code(t(), [overlay, { op: "remove_range", id: "o", start: 1, end: 2 }, { op: "add_clip", track: "overlay", asset: "v", id: "z", at: 3, duration: 1 }, { ...restore, id: "o" }]),
+    await code(t(), [{ op: "add_clip", track: "main", asset: "v", id: "v", duration: 6 }, { op: "detach_audio", id: "v" }, cut, { op: "slip_clip", id: "aud2", by: 0.5 }, restore]),
+    await code(structuredClone(c1), [{ op: "update_track", id: "main", set: { locked: true } }, restore]),
+  ];
+  check("refused: no cut after the clip, a plain split, a transition into the next piece, a reversed clip, no room on a free track, detached sound that no longer meets, a locked track",
+    JSON.stringify(codes) === JSON.stringify(["not_a_join", "not_a_join", "not_a_join", "not_a_join", "restore_overlap", "audio_misaligned", "locked"]), codes);
+}
+
 console.log("filler words");
 {
   const { DEFAULT_FILLERS, planFillerCuts } = await import("../src/fillers.ts");

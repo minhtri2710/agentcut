@@ -6,6 +6,7 @@ import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { ease } from "./ease.ts";
 import { inp } from "./ffinput.ts";
+import { JOIN_FADE, joinAfter, type Places } from "./joins.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { ffmpegVersion, filterGraphFileArgs, needFfmpeg } from "./media.ts";
@@ -187,7 +188,7 @@ function mapClip(c: Clip, w?: Win): Clip | null {
 
 /** A transition's sound: the clip it plays into fades in, and the clip it plays from fades out, over the same window, at equal power (quarter sine in, its
  *  cosine out: the powers sum to one; the FCPXML hand-off's Audio Crossfade). t0: the timeline second it starts, d: its length; after a fade out the clip is silent. */
-type Fade = { dir: "in" | "out"; t0: number; d: number };
+type Fade = { dir: "in" | "out"; t0: number; d: number; join?: boolean };
 /** The fades of the clips on one level of tracks. A pair is the renderer's (layout.ts visualPlan: pair.ts playsFrom, transitionSpan), and it crossfades its sound only
  *  when the outgoing clip ends within the transition: a storyline pair always does, nested in a compound too (make_compound keeps the times), so the rule reads
  *  the times alone. An outgoing clip that plays on past the transition (a free-track insert) keeps its whole sound, and the incoming one its own: they sum.
@@ -208,17 +209,40 @@ function crossfades(tracks: Track[]): Map<Clip, Fade[]> {
   }
   return out;
 }
+/** At a join (joins.ts: a stretch of the file was cut out between two touching pieces) the piece before fades out and the piece after fades in, JOIN_FADE
+ *  each and never more than half a piece, so the step does not click. Nothing of the file that was cut out is read and no clip moves. A side with a fade of its
+ *  own, or a transition's, keeps that one; a J or L lead makes the sounds overlap, so it is no join. */
+function joinFades(tracks: Track[], out: Map<Clip, Fade[]>) {
+  const at: Places<Clip> = { start: clipStart, dur: clipDur, src: (c) => parseTime(c.in ?? 0) };
+  const add = (c: Clip, dir: Fade["dir"]) => {
+    const own = out.get(c) ?? [];
+    if (Number(c[`fade_${dir}`] ?? 0) > 0 || own.some((x) => x.dir === dir)) return;
+    const d = Math.min(JOIN_FADE, clipDur(c) / 2);
+    out.set(c, [...own, { dir, t0: dir === "in" ? clipStart(c) : clipStart(c) + clipDur(c) - d, d, join: true }]);
+  };
+  for (const t of tracks) {
+    const heard = t.clips.filter((c) => c.enabled !== false);
+    for (const a of heard) {
+      const b = joinAfter(heard, a, at);
+      if (b) { add(a, "out"); add(b, "in"); }
+    }
+  }
+}
 /** A fade as filters of a clip that starts at `start` (seconds from its own start, as the chain runs); a clip that starts inside the fade takes its curve from there */
 function fadeFilters(x: Fade, start: number): string[] {
   const st = x.t0 - start;
-  if (st >= -1e-9) return [`afade=t=${x.dir}:st=${Math.max(0, st)}:d=${x.d}:curve=qsin`];
+  // a transition crossfades at equal power (quarter sine); a join is a raised cosine, flat at both ends, which clicks least
+  if (st >= -1e-9) return [`afade=t=${x.dir}:st=${Math.max(0, st)}:d=${x.d}:curve=${x.join ? "hsin" : "qsin"}`];
   if (-st >= x.d) return x.dir === "in" ? [] : ["volume=0"];
-  return [EVAL_FRAME, `volume='${x.dir === "in" ? "sin" : "cos"}(PI/2*min(1,(t+${-st})/${x.d}))':eval=frame`, REFRAME];
+  const u = `min(1,(t+${-st})/${x.d})`;
+  const gain = x.join ? `(1${x.dir === "in" ? "-" : "+"}cos(PI*${u}))/2` : `${x.dir === "in" ? "sin" : "cos"}(PI/2*${u})`;
+  return [EVAL_FRAME, `volume='${gain}':eval=frame`, REFRAME];
 }
 
 /** Every enabled clip on an unmuted track, compound clips flattened into parent-time clips (audio needs speed 1). */
 function* flatClips(tracks: Track[], w?: Win): Generator<{ track: Track; clip: Clip; gain: number; owner: string }> {
   const xf = crossfades(tracks);
+  joinFades(tracks, xf);
   for (const t of tracks) {
     if (t.muted) continue;
     const track = w ? { ...w.track, ...t } : t, gain = (w?.gain ?? 1) * Number(t.volume ?? 1);
@@ -402,7 +426,11 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
     const wrap = per > 0 && cin + span > period! + 1e-6 ? [`aresample=${sr}`, `atrim=end_sample=${per}`, `apad=whole_len=${per}`, `aloop=loop=-1:size=${per}`, "asetpts=PTS-STARTPTS"] : [];
     // first_pts=0: a sound that starts after 0 s in its file keeps that lead-in as silence (atrim + the rebase below would play it early); the separated stems are made the same way
     const base = ["aresample=first_pts=0", ...wrap, `atrim=start=${cin}:duration=${span}`, "asetpts=PTS-STARTPTS", ...(c.reverse ? ["areverse"] : [])];
-    const head = [...base, ...(runs ? [] : atempo(speed)), `aresample=${sr}`, STEREO]; // the plain source span: what denoise and normalize measure (a ramp changes neither level nor noise floor)
+    // atempo gives back less than it was asked when it slows down, so a fade out at a join would miss the last sound: it is flushed with silence (never with
+    // more of the file, which would be heard) and cut to the clip's exact length. Only a piece at a join: every other sound stays as it was
+    const flush = !runs && speed !== 1 && ((c._xf ?? []) as Fade[]).some((x) => x.join && x.dir === "out");
+    const tempo = runs ? [] : flush ? ["apad=pad_dur=0.25", ...atempo(speed)] : atempo(speed);
+    const head = [...base, ...tempo, `aresample=${sr}`, STEREO, ...(flush ? [`atrim=end_sample=${Math.round(dur * sr)}`] : [])]; // the plain source span: what denoise and normalize measure (a ramp changes neither level nor noise floor)
     const ch = [...head];
     if (fx("pitch")) ch.push("apad=pad_dur=0.1", ...FX.pitchFilters(fx("pitch"), sr), `atrim=duration=${dur}`); // padding lets atempo flush the clip's last samples
     const dn = FX.denoiseStrength(fx("denoise"));
