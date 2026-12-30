@@ -11,7 +11,7 @@ import { EditError, PRESETS, setDotted } from "./model.ts";
 import { notice } from "./notice.ts";
 import { compiled, installComplete } from "./proc.ts";
 import { VERSION } from "./version.ts";
-const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview", "clear-hit", "bake"]);
+const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "allow-large-delete", "guides", "draft", "no-sheet", "quiet", "markers", "full", "empty", "fast", "help", "version", "ripple", "alpha", "keep-attached", "subtitles", "spectrogram", "no-black", "allow-download", "copy", "plan", "include-unused", "words", "subjects", "include-excluded", "preview", "clear-hit", "bake", "loop"]);
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
@@ -35,7 +35,7 @@ Import:      import PATH... [--plan] [--select a,b] [--copy]  (files and folders
              --plan lists every file and what would happen to it (new, in_project, duplicate, unsupported with the reason) and writes nothing; without it the new
              files (or --select, names from the plan) are probed and imported as one undo step; needs --revision and --author)
 Look:        frame T [-o out.jpg|.png] [--scale 0.5 | --region x,y,w,h] [--guides] (--region: that part of the canvas, px or %, from full-scale pixels) · sheet [--every 1|--times a,b|--count 12] [--guides] (default: hook, shots, text and transitions; check tiles and uncovered) · scopes T [-o out.jpg] (waveform/vectorscope/histogram + stats)
-Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--quiet]
+Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cps 15] [--no-black] [--loop] [--quiet]
              layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
              the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
@@ -280,7 +280,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "scopes": res = await api.scopes(P, pos[0] ?? 0, { out: f.output, scale: num(f.scale, "--scale"), signal }); break;
       case "sheet": res = await api.sheet(P, { times: f.times, every: num(f.every, "--every"), count: num(f.count, "--count"), cols: num(f.cols, "--cols"), out: f.output, tileWidth: num(f["tile-width"], "--tile-width"), guides: f.guides, signal }); break;
       case "captions": case "export-captions": res = await api.exportCaptions(P, { out: f.output, format: f.format, ids: f.ids ? String(f.ids).split(",") : undefined, signal }); break;
-      case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], signal,
+      case "review": res = await api.review(P, { beats: f.beats, minShot: num(f["min-shot"], "--min-shot"), maxShot: num(f["max-shot"], "--max-shot"), cps: num(f.cps, "--cps"), black: !f["no-black"], loop: f.loop, signal,
         progress }); break;
       case "audio": res = await api.audioCheck(P, { source: f.source ?? pos[0], spectrogram: f.spectrogram, start: f.start, end: f.end, width: num(f.width, "--width"), minSilence: num(f["min-silence"], "--min-silence"), out: f.output, signal }); break;
       case "layout": {

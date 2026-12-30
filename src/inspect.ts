@@ -11,6 +11,7 @@ import {
 import { hwDecodeWorks, type Layer, refuseJpegSize, Renderer, renderTiles, tileSize } from "./render.ts";
 import { playsFrom, transitionSpan } from "./pair.ts";
 import { editorial } from "./editorial.ts";
+import { clipLoopPoint, judge, type LoopPoint, loopedClips, type Mix, renderedMix, videoLoopPoint } from "./loop.ts";
 import { cachedSubject } from "./ops-vision.ts";
 import { withHashes } from "./file-hash.ts";
 import { overFace, reviewScale, safeCentredWidth, safeZones, TITLE_INSET } from "./safe-area.ts";
@@ -67,6 +68,7 @@ export async function motionStrips(tl: Timeline, windows: Window[], o: { frames?
 interface ReviewOpts {
   beats?: number[] | "music"; minShot?: number; maxShot?: number; cps?: number; black?: boolean; issues?: Issue[]; signal?: AbortSignal;
   progress?: (done: number, total: number) => void; // black-frame samples taken of all to take
+  loop?: boolean; // check the finished video's loop point too; looped clips are checked either way
   stats?: ScanStats; // filled with how the black-frame samples were answered
 }
 interface Finding { type: string; t: number; end?: number; id?: string; text_ids?: string[]; message: string; hint?: string; confidence?: number; basis?: Record<string, number | string>; limits?: string; fix?: { ops: Record<string, unknown>[]; label: string } } // text_ids: black_frames only, the text and captions clips over the stretch
@@ -75,12 +77,18 @@ interface Finding { type: string; t: number; end?: number; id?: string; text_ids
 async function timelineBeats(tl: Timeline, b: ReviewOpts["beats"], signal?: AbortSignal): Promise<{ beats: number[]; from: string }> {
   if (Array.isArray(b)) return { beats: b.map(Number).sort((x, y) => x - y), from: "option" };
   if (b === "music") {
-    const out: number[] = [];
-    for (const c of musicClips(tl)) out.push(...beatsOnTimeline(c, (await AN.cachedBeats(tl.assets[c.asset].path, signal)).beats));
+    const out = await musicBeats(tl, signal);
     if (!out.length) throw new EditError("no beats found on music tracks", "no_beats", "add music (track role=music) or pass beats as a list of timeline seconds");
-    return { beats: out.sort((x, y) => x - y), from: "music" };
+    return { beats: out, from: "music" };
   }
   return { beats: (tl.markers ?? []).filter((m) => /^beat/i.test(String(m.label ?? ""))).map((m) => Number(m.t)).sort((x, y) => x - y), from: "markers" };
+}
+
+/** Beats of the music that plays, on the timeline */
+async function musicBeats(tl: Timeline, signal?: AbortSignal): Promise<number[]> {
+  const out: number[] = [];
+  for (const c of musicClips(tl)) out.push(...beatsOnTimeline(c, (await AN.cachedBeats(tl.assets[c.asset].path, signal)).beats));
+  return out.sort((x, y) => x - y);
 }
 
 /** Review a resolved, absolutized timeline. Returns findings sorted by time. */
@@ -162,10 +170,29 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
   const ed = editorial(tl, root, { beats, tol: Math.max(1.5 / fps, 0.05), signal: o.signal });
   out.push(...ed.findings);
 
+  // loop points: the finished video's when asked or when the project is meant to loop, a looped clip's own join always (only a bad one is reported unless asked)
+  const loops: LoopPoint[] = [];
+  const asked = o.loop || tl.settings.loop_playback === true;
+  let rendered: Promise<Mix | null> | undefined;
+  const mix = () => (rendered ??= renderedMix(tl, root, o.signal));
+  if (asked && T > 0) {
+    const p = await videoLoopPoint(tl, await mix(), o.signal);
+    loops.push(p);
+    out.push(...judge(p, tl, T, p.sound ? await musicBeats(tl, o.signal) : []));
+  }
+  let looped = 0;
+  for (const c of loopedClips(tl)) {
+    o.signal?.throwIfAborted();
+    const p = await clipLoopPoint(tl, root, mix, c, asked, o.signal), found = judge(p, tl, T);
+    looped++;
+    if (asked || found.length || p.unchecked) loops.push(p);
+    out.push(...found);
+  }
+
   out.sort((a, b) => a.t - b.t);
   const counts: Record<string, number> = {};
   for (const f of out) counts[f.type] = (counts[f.type] ?? 0) + 1;
-  return { clean: !out.length, findings: out, counts, checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false, faces: faceChecks, editorial: { catalogs: ed.indexed, unindexed: ed.unindexed, ...(ed.unchecked_speech.length && { speech_unchecked: ed.unchecked_speech }) } } };
+  return { clean: !out.length, findings: out, counts, ...(loops.length && { loop_points: loops }), checked: { duration: r3(T), shots: shots.length, beats: beats.length ? `${beats.length} (${from})` : "none known", black_frames: o.black !== false, ...(looped && { looped_clips: looped }), faces: faceChecks, editorial: { catalogs: ed.indexed, unindexed: ed.unindexed, ...(ed.unchecked_speech.length && { speech_unchecked: ed.unchecked_speech }) } } };
 }
 
 

@@ -148,6 +148,10 @@ export function Side() {
         <div className="isec" id="videoblur">
           <Switch label={t("blurVideo")} description={t("blurHint")} size="sm" value={S().timeline.settings.motion_blur === true}
             onChange={(x) => { ops([{ op: "set_settings", motion_blur: x }], "motion blur " + (x ? "on" : "off")); }} />
+          <div id="loopplay">
+            <Switch label={t("loopSetting")} description={t("loopSettingHint")} size="sm" value={S().timeline.settings.loop_playback === true}
+              onChange={(x) => { ops([{ op: "set_settings", loop_playback: x }], "plays on repeat " + (x ? "on" : "off")); }} />
+          </div>
         </div>
       )}
       {c && tab !== "more" && <PropTab key={c.id + ":" + tab} c={c} tab={tab} ro={nested} />}

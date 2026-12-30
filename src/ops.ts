@@ -147,7 +147,7 @@ op("remove_asset", "Remove an asset (force=true also removes clips using it).", 
 
 // ---------------------------------------------------------------- settings / tracks
 op("set_settings", "Change canvas/output settings. effects: whole-frame effects (letterbox, grain, vignette...).",
-  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", motion_blur: "true|false (off by default): 180 degree shutter blur of what the edit moves", sample_rate: "Hz (48000)", effects: "list", name: "project name" },
+  { preset: Object.keys(PRESETS).join("|"), width: "px", height: "px", fps: "n", background: "colour", duration: "s|null", loudness: "LUFS|null", motion_blur: "true|false (off by default): 180 degree shutter blur of what the edit moves", loop_playback: "true|false (off by default): meant to play on repeat, so review checks the loop point", sample_rate: "Hz (48000)", effects: "list", name: "project name" },
   (p, tl, a) => {
     const st = tl.settings;
     if (a.preset) [st.width, st.height] = presetSize(a.preset); // width and height given with it are set below and win

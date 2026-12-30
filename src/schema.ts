@@ -520,7 +520,7 @@ export const TRACK_FIELDS: FieldTable = {
 export const SETTINGS_FIELDS: FieldTable = {
   width: [T("number"), "canvas width px"], height: [T("number"), "canvas height px"], fps: [T("number"), "frames per second"],
   background: [T("string"), "canvas colour"], duration: [T("number", "null"), "force total duration"],
-  loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], motion_blur: [T("boolean"), "blur what the edit moves, as a camera with a 180 degree shutter would (default off; a clip's motion_blur wins)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],
+  loudness: [T("number", "null"), "target LUFS (default -14, null = off)"], motion_blur: [T("boolean"), "blur what the edit moves, as a camera with a 180 degree shutter would (default off; a clip's motion_blur wins)"], loop_playback: [T("boolean"), "the finished video is meant to play on repeat: review checks where it starts over (default off)"], sample_rate: [T("number"), `Hz, an integer ${SAMPLE_RATE_MIN}..${SAMPLE_RATE_MAX} (default 48000)`],
   effects: [T("array"), "whole-frame effects, times relative to the timeline: " + Object.keys(EFFECTS).join(",")],
 };
 
