@@ -56,6 +56,8 @@ Export:      render [-o out${RENDER_EXTS.join("|")}] [--start S --end S] [--draf
 Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else the first 64) · scenes F · silence F · loudness F · transcribe F [--language vi] [--model M] [--start S --end S] · subject F [--fps 6] [--allow-download]
              (subject: a face found by YuNet, with a confidence score, else the most salient region; its 0.23 MB model is fetched only with --allow-download;
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
+Words:       words ID  (a video/audio clip's words with their place in the transcript and on the timeline, and takes said again with which would stay; transcribes
+             when nothing is saved. Cut with op cut_words, no timeline seconds: op cut_words id=ID transcript=HASH ranges='[[4,7]]')
 Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the project's media once per file version: shots, sharpness, motion, light, sound, duplicates;
              --words transcribes, --subjects finds faces) · moments find ["words"] [--tags face,static] [--asset ID] [--limit 20] [--include-excluded]
              (searches labels from annotate_moment, transcript words, file names and the measured tags; there is no visual concept model)
@@ -314,6 +316,7 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       case "history": res = api.history(P); break;
+      case "words": res = await api.words(P, need(pos[0], "ID", "words ID"), signal); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "import": {
         const paths = [need(pos[0], "PATH", "import PATH... (files or folders)", { file: true }), ...pos.slice(1)];

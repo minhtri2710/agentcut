@@ -146,7 +146,11 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 .word{border:0;background:transparent;color:var(--color-text-primary);padding:1px 3px;border-radius:4px;font:inherit;font-size:13px;cursor:pointer}
 .word:hover{background:var(--color-overlay-hover)}.word.off{color:var(--mut);opacity:.5}.word.now{background:#0f3a40}.word.pick{background:var(--accent);color:var(--color-on-accent)}
 .word.cut{border:1px dashed var(--mut);padding:0 2px;color:var(--mut)}
+.word.again{text-decoration:underline wavy 1.5px;text-underline-offset:4px}.word[data-take]::before{content:attr(data-take);font-size:9px;vertical-align:super;margin-right:2px}
+#takes ol{list-style:none;margin:4px 0 8px;padding:0}.takegroup{border-top:1px solid var(--line);padding:6px 0}.take{padding:2px 0}
+.takesay{border:0;background:transparent;color:var(--color-text-primary);padding:2px 3px;font:inherit;font-size:13px;text-align:left;overflow-wrap:anywhere;cursor:pointer;border-radius:4px}.takesay:hover{background:var(--color-overlay-hover)}
 .word.fill{text-decoration:line-through 2px}.word.kept{text-decoration:underline dashed 2px;text-underline-offset:4px}
+.word.fill.again,.word.kept.again{text-decoration-line:underline line-through}
 
 /* chat */
 #clog{flex:1;overflow:auto;display:flex;flex-direction:column;gap:6px;min-height:80px}

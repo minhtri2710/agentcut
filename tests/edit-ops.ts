@@ -2939,6 +2939,8 @@ console.log("large deletion");
   }
 }
 
+await (await import("./take-rows.ts")).takesRows(tmp);
+
 console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
 process.exit(failures() ? 1 : 0);

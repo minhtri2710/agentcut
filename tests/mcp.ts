@@ -1240,6 +1240,37 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   check("remove_fillers cuts the same through the CLI and MCP", JSON.stringify(got(viaCli.results?.[0])) === JSON.stringify(want) && JSON.stringify(got(viaMcp.results?.[0])) === JSON.stringify(want), { viaCli, viaMcp });
 }
 
+{ // words and cut_words: the same words, takes and cut through the CLI and through MCP
+  const dir = join(tmp, "takes"), bin = join(dir, "bin"), heard = join(dir, "heard.json"), model = join(dir, "model.bin"), media = join(dir, "talk.wav");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(model, "");
+  const said = (text: string, from: number, to: number) => text.split(" ").map((w, i, all) => ({ text: ` ${w}`, offsets: { from: Math.round(from + ((to - from) * i) / all.length), to: Math.round(from + ((to - from) * (i + 1)) / all.length) } }));
+  writeFileSync(heard, JSON.stringify({ result: { language: "en" }, transcription: [...said("So the first thing", 200, 1400), ...said("so the first thing is light.", 2100, 3900)] }));
+  fakeBin(bin, "whisper-cli", `${ARGS}fs.copyFileSync(${JSON.stringify(heard)}, after("-of") + ".json");`);
+  // one stretch of sound from 0.2 s to the end of the last word, but for the pause between the two takes: the words come back at these times
+  spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0.2,1.4)+between(t,2.1,3.9))':s=48000:d=4", media]);
+  const wenv: Record<string, string> = { ...env, PATH: `${bin}${delimiter}${process.env.PATH}`, AGENTCUT_WHISPER_MODEL: model, AGENTCUT_AUTHOR: "cli" };
+  const cli = (args: string[]) => JSON.parse(spawnSync(SRC_CLI[0], [...SRC_CLI.slice(1), ...args], { encoding: "utf8", env: wenv }).stdout);
+  const C = join(dir, "cli"), M = join(dir, "mcp");
+  for (const P of [C, M]) {
+    cli(["init", P, "--preset", "square"]);
+    cli(["op", "add_clip", "track=voice", `src=${media}`, "id=talk", "-p", P, "--revision", "0"]);
+  }
+  const c = new Client({ name: "agentcut-words-test", version: "1" });
+  await c.connect(new StdioClientTransport({ command: cmd[0], args: cmd.slice(1), env: wenv }));
+  const callF = callOn(c), viaCli = cli(["words", "talk", "-p", C]), viaMcp: any = (await callF("clip_words", { project: M, id: "talk" })).json;
+  const read = (r: any) => r && { words: r.words?.map((w: any) => w.text).join(" "), takes: r.takes?.map((g: any) => ({ cut: g.cut, stays: g.stays, say: g.takes.map((x: any) => x.text), reason: g.takes[0].reason })) };
+  const want = { words: "So the first thing so the first thing is light.", takes: [{ cut: [[0, 3]], stays: 1, say: ["So the first thing", "so the first thing is light."], reason: "restart" }] };
+  check("words and clip_words give the same words and takes", JSON.stringify(read(viaCli)) === JSON.stringify(want) && JSON.stringify(read(viaMcp)) === JSON.stringify(want) && !!viaCli.transcript && !!viaMcp.transcript, { viaCli, viaMcp });
+  const cutCli = cli(["op", "cut_words", "id=talk", `transcript=${viaCli.transcript}`, "ranges=[[0,3]]", "-p", C, "--revision", "1"]);
+  const cutMcp: any = (await callF("apply_ops", { project: M, revision: 1, ops: [{ op: "cut_words", id: "talk", transcript: viaMcp.transcript, ranges: [[0, 3]] }] })).json;
+  const got = (r: any) => r?.results?.[0] && { cut: r.results[0].cut?.map((x: any) => x.text), removed: r.results[0].removed_seconds, restore: r.results[0].restore?.map((x: any) => [x.op, x.from]) };
+  check("cut_words cuts the same through the CLI and MCP, with the call that puts it back", JSON.stringify(got(cutCli)) === JSON.stringify(got(cutMcp)) && JSON.stringify(got(cutCli)) === JSON.stringify({ cut: ["So the first thing"], removed: 2, restore: [["restore_range", 0]] }), { cutCli, cutMcp });
+  const stale: any = (await callF("apply_ops", { project: M, revision: cutMcp.revision, ops: [{ op: "cut_words", id: "talk", transcript: "0".repeat(16), ranges: [[4, 5]] }] })).json;
+  check("words that are not the ones read are refused with a hint through MCP", stale.ok === false && stale.error?.code === "stale_transcript" && !!stale.error.hint, stale);
+  await c.close();
+}
+
 // ---------------------------------------------------------------- large deletion guard: the agent entry points
 console.log("large deletion");
 {

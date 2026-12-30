@@ -8,7 +8,7 @@
 import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake-bin.ts";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, undoLatest, until } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
@@ -3991,6 +3991,60 @@ ${passThrough(realBin("ffprobe"))}`);
       await js(`window.fetch = window.__fetch`);
       await click("#txruns");
       check("  with no filler the button is unavailable", await untilPage("no fillers", `${words} === "plain,talk" && JSON.stringify(${button}) === ${JSON.stringify(JSON.stringify([t("txFillers", 0), true]))}`, 30_000), await js(button));
+
+      // repeated takes: a sentence begun three times, a second one twice, a filler, and a long stretch of ordinary speech after them
+      {
+        const { asrIdentity } = await import("../src/analyze.ts"), { transcriptFile } = await import("../src/catalog.ts");
+        const lines: [string, number, number][] = [["Hôm nay mình", 0.2, 1.4], ["Hôm nay mình sẽ", 2.1, 3.5], ["Hôm nay mình sẽ nấu phở bò.", 4.2, 6.4], ["ờ", 7.1, 7.5],
+          ["Nước dùng phải trong và", 8.2, 9.8], ["nước dùng phải trong và ngọt.", 10.5, 12.5],
+          ...["Xương ống được rửa thật sạch.", "Hành tím nướng cho thơm.", "Gừng đập dập thả vào nồi.", "Lửa để nhỏ suốt sáu tiếng.", "Bọt nổi lên thì vớt đi.", "Bánh phở trụng vừa chín tới.", "Thịt bò thái lát thật mỏng.", "Rau thơm ăn kèm cho ngon."].map((x, i) => [x, 13.2 + i * 2.5, 15 + i * 2.5] as [string, number, number])];
+        const talking = join(media, "takes.mp4"), heard = lines.flatMap(([text, a, b]) => text.split(" ").map((w, i, all) => ({ text: w, start: +(a + ((b - a) * i) / all.length).toFixed(3), end: +(a + ((b - a) * (i + 1)) / all.length).toFixed(3) })));
+        ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=34", "-f", "lavfi", "-i", `aevalsrc='0.3*sin(2*PI*440*t)*(${lines.map(([, a, b]) => `between(t,${a},${b})`).join("+")})':s=48000:d=34`, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", talking);
+        const kept = transcriptFile(dir, talking);
+        mkdirSync(dirname(kept), { recursive: true });
+        writeFileSync(kept, JSON.stringify({ language: "vi", words: heard, ...asrIdentity() }));
+        await open("takes", "takes.mp4", 60);
+        await applyLatest(dir, [{ op: "update_clip", id: "takes", set: { duration: 34 } }]);
+        await untilPage("takes whole", atRev(load().revision));
+        const asset = clipIn(load(), "takes").asset, mine = (tl: any) => tl.tracks.find((x: any) => x.id === "overlay").clips.filter((c: any) => c.asset === asset);
+        const showTakes = async () => { await clickClip("takes"); await click("#tab-transcript"); return untilPage("takes listed", `document.querySelectorAll("#takes .takegroup").length > 0`, 30_000); };
+        const rows = `[].map.call(document.querySelectorAll("#takes .takegroup"), function (g) { return [].map.call(g.querySelectorAll(".take"), function (n) { return [n.querySelector("b").textContent, n.querySelector(".takesay span:last-child").textContent, n.querySelector(".row .mut").textContent]; }); })`;
+        check("takes: each sentence said again is listed with what each take says, where it is and which stays", await showTakes() && JSON.stringify(await js(rows)) === JSON.stringify([
+          [["1.1", "Hôm nay mình", t("txRestart")], ["1.2", "Hôm nay mình sẽ", t("txRestart")], ["1.3", "Hôm nay mình sẽ nấu phở bò.", t("txStays")]],
+          [["2.1", "Nước dùng phải trong và", t("txRestart")], ["2.2", "nước dùng phải trong và ngọt.", t("txStays")]]]), await js(rows));
+        const look = `[].map.call(document.querySelectorAll("#words .word.again"), function (w) { return [w.textContent, getComputedStyle(w).textDecorationStyle, w.getAttribute("aria-label"), w.getAttribute("data-take")]; })`;
+        const spoiled = await js(look);
+        check("  their words are marked apart from fillers and cut words by more than colour: a wavy line, a number on the first and a name that says which take", spoiled.length === 12 && spoiled.every((x: any[]) => x[1] === "wavy" && x[2].startsWith(x[0] + ", ")) && spoiled.map((x: any[]) => x[3]).filter(Boolean).join() === "1.1,1.2,2.1"
+          && spoiled[0][2] === "Hôm, " + t("txTakeWord", "1.1") && (await js(`getComputedStyle(document.querySelector("#words .word.fill")).textDecorationStyle`)) === "solid", spoiled);
+        check("  a long transcript is all there", (await js(`document.querySelectorAll("#words .word").length`)) === heard.length, heard.length);
+        for (const l of ["en", "vi"]) for (const w of [1440, 360]) {
+          await js(`$("lang").querySelector('[data-value="${l}"]').click()`); await viewport(w);
+          await showTakes();
+          await js(`$("msg").textContent = ""; $("msg").className = ""`); // a message of an earlier row is not part of this picture
+          check(`  the takes fit the screen (${l}, ${w} px)`, await js(`[].every.call(document.querySelectorAll("#takes .takesay, #takes .takekeep, #takes .mut, #words .word.again"), function (n) { var b = n.getBoundingClientRect(); return b.width > 0 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })`));
+          await js(`$("takes").scrollIntoView({ block: "start" })`);
+          await shot(`takes-${l}-${w}`);
+        }
+        await js(`$("lang").querySelector('[data-value="en"]').click()`); await viewport(1440); await showTakes();
+        const rev = load().revision, keepButton = (i: number) => `document.querySelectorAll("#takes .takekeep")[${i}]`;
+        const ranges = (tl: any) => mine(tl).map((c: any) => [+(c.in ?? 0).toFixed(1), +((c.in ?? 0) + c.duration).toFixed(1)]);
+        await tabTo(`e.matches("#takes .takekeep") && e === ${keepButton(2)}`, 200);
+        await ENTER();
+        check("  Keep, from the keyboard, cuts the other takes of that sentence at their pauses in one revision", await untilFile((tl) => tl.revision === rev + 1 && JSON.stringify(ranges(tl)) === "[[4.1,34]]"), ranges(load()));
+        await untilPage("kept", atRev(load().revision));
+        check("    the other sentence is still listed, and the words cut from the head are offered back", await untilPage("after keep", `document.querySelectorAll("#takes .takegroup").length === 1 && document.querySelectorAll("#words .word.cut").length === 7`), await js(`$("transcript").textContent.slice(0, 600)`));
+        await js(`document.querySelector("#words .word.cut").focus()`);
+        await ENTER();
+        check("    and choosing the first of them gives the head back", await untilFile((tl) => tl.revision === rev + 2 && JSON.stringify(ranges(tl)) === "[[0,34]]"), ranges(load()));
+        await untilPage("head back", atRev(load().revision));
+        await showTakes();
+        await js(`${keepButton(0)}.click()`);
+        check("  an earlier take can be kept instead: the two others go", await untilFile((tl) => tl.revision === rev + 3 && JSON.stringify(ranges(tl)) === "[[0,2],[7,34]]"), ranges(load()));
+        await untilPage("first kept", atRev(load().revision));
+        await click("#undo");
+        check("  and one undo brings both back", await untilFile((tl) => tl.revision === rev + 4 && JSON.stringify(ranges(tl)) === "[[0,34]]"), ranges(load()));
+        await untilPage("takes undo seen", atRev(load().revision));
+      }
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
   }
