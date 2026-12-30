@@ -17,7 +17,9 @@ import { type Note, note } from "./notes.ts";
 import { commitWhenFree, createFile, ensureDir, liveTemp, notWritable, partSibling, removeTemp, sweepDeadParts, tmpSibling, writeFileWhenFree } from "./safe-write.ts";
 import { has, isExecutable, spawnChild, stopOnAbort } from "./proc.ts";
 import { HELPER_BAD_SHA, HELPER_LUT, HELPER_NO_JOB_OBJECT, HELPER_PROGRESS, type HelperCmd, VISION_PY } from "./vision-py.ts";
+import { release, totalmem } from "node:os";
 import { lutSha, lutText } from "./hdr-lut.ts";
+import { ROFORMER_PKGS, ROFORMER_PY, ROFORMER_PYTHON } from "./roformer-py.ts";
 import { own } from "./own.ts";
 import { userCache } from "./user-cache.ts";
 
@@ -30,7 +32,7 @@ const PYTHON = ">=3.12,<3.14";
 
 /** Models live only in `<user cache>/models/<name>/<name>.onnx`: the helper runs with U2NET_HOME = the user cache, and rembg 2.0.86 keeps a
  *  matte model at `<U2NET_HOME>/models/<name>/<name>.onnx`; the face model sits in the same layout. Nothing under ~/.u2net is read. */
-export const modelFile = (name: string) => join(userCache(), "models", name, `${name}.onnx`);
+export const modelFile = (name: string) => join(userCache(), "models", name, `${name}.${own(PINNED_MODELS, name)?.ext ?? "onnx"}`);
 export const modelCached = (name: string) => lstatSync(modelFile(name), { throwIfNoEntry: false })?.isFile() === true;
 
 /** The YuNet face detector (opencv_zoo, 2023mar), pinned to a commit and a hash. It is fetched by `downloadModel`, only when the caller allows
@@ -44,8 +46,48 @@ export const FACE_MODEL = {
 /** Deezer's Spleeter 2-stems (MIT), as sherpa-onnx exported it: one model per stem, magnitude spectrogram in, that stem's magnitude out. */
 const spleeter = (stem: string, sha256: string, bytes: number): ModelPin => ({ name: `spleeter_2stems_${stem}`, url: `https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/7001ba316a615cacddb3f9ef3ec416661a277e26/${stem}.onnx`, sha256, bytes });
 export const STEM_MODELS = [spleeter("vocals", "bdc16ab6bf6117ddd4842c19e80e40e2be188fc555295064d424616b0224ac97", 39318336), spleeter("accompaniment", "671ace17acd3720674a2bc14de32ac6292453dec20d9eb0ba4255d4ad8e3d8c0", 39318343)];
-/** Models that AgentCut fetches and verifies itself, by name: the face model, every matte model (MATTE_PINS) and the stem models. */
-const PINNED_MODELS: Record<string, ModelPin> = { [FACE_MODEL.name]: FACE_MODEL, ...MATTE_PINS, ...Object.fromEntries(STEM_MODELS.map((m) => [m.name, m])) };
+/** Kimberley Jensen's Mel-Band RoFormer vocal model: the author's own PyTorch checkpoint, run by roformer-py.ts (there is no official ONNX). */
+export const ROFORMER: ModelPin = { name: "mel_band_roformer", ext: "ckpt", bytes: 913106900, sha256: "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+  url: "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt", licence: "MIT (the model card); its training data is not published" };
+/** Models that AgentCut fetches and verifies itself, by name: the face model, every matte model (MATTE_PINS), the stem models and the voice model. */
+const PINNED_MODELS: Record<string, ModelPin> = { [FACE_MODEL.name]: FACE_MODEL, ...MATTE_PINS, ...Object.fromEntries([...STEM_MODELS, ROFORMER].map((m) => [m.name, m])) };
+
+/** What the voice model's Python packages add (ROFORMER_PKGS), by platform-arch: the wheels downloaded and their size unpacked. A platform not listed has
+ *  no wheels for them. */
+const VOICE_PACKAGES: Record<string, { download_mb: number; disk_mb: number }> = {
+  "darwin-arm64": { download_mb: 218, disk_mb: 850 }, "win32-x64": { download_mb: 250, disk_mb: 915 }, "linux-x64": { download_mb: 364, disk_mb: 1263 }, "linux-arm64": { download_mb: 311, disk_mb: 1110 },
+};
+/** The machine, as far as the voice model cares. memory: what this process may use (a container's limit counts). */
+export const machine = { platform: process.platform as string, arch: process.arch as string, release: release(), memory: () => Math.min(totalmem(), process.constrainedMemory?.() || Infinity) };
+/** Below this the voice model is refused: it holds several GB while it runs. A machine sold as 8 GB passes. */
+const VOICE_MIN_BYTES = 7.5e9;
+export const USE_SPLEETER = "use the default model instead: separate_audio model=spleeter (39 MB models, under 1 GB of memory)";
+// torch's macOS wheel is built for macOS 14 (Darwin 23) and newer
+const voicePackages = () => (machine.platform === "darwin" && parseInt(machine.release, 10) < 23 ? undefined : own(VOICE_PACKAGES, `${machine.platform}-${machine.arch}`));
+const voiceBlocked = () => (!voicePackages() ? "platform" as const : machine.memory() < VOICE_MIN_BYTES ? "memory" as const : null);
+/** Why the voice model cannot run on this machine, or null. */
+export function voiceRefusal(): string | null {
+  const why = voiceBlocked();
+  return !why ? null : why === "platform" ? `the roformer model's PyTorch packages do not exist for ${machine.platform} ${machine.arch}`
+    : `the roformer model needs a machine with 8 GB of memory; this one has ${(machine.memory() / 1e9).toFixed(1)} GB`;
+}
+export function requireVoiceMachine(jobs: Derived[]) {
+  const why = jobs.some(isVoiceModel) ? voiceRefusal() : null;
+  if (why) throw new EditError(why, "unsupported_machine", `nothing was downloaded or run; ${USE_SPLEETER}`);
+}
+/** What the voice model costs here: seconds to load plus seconds per second of sound, peak memory, stem MB per second of sound. Measured on an Apple M2
+ *  (its GPU, and its CPU); other machines differ. blocked: why it cannot run here. */
+export function voiceFacts() {
+  const gpu = machine.platform === "darwin" && machine.arch === "arm64";
+  return { gpu, load_s: 10, rate: gpu ? 0.8 : 2.5, memory_gb: gpu ? 5 : 4, mb_per_s: 0.4, blocked: voiceBlocked() };
+}
+export function voiceEstimate(seconds: number) {
+  const f = voiceFacts();
+  return { seconds: Math.max(1, Math.round(f.load_s + seconds * f.rate)), memory_gb: f.memory_gb, disk_mb: Math.max(1, Math.round(seconds * f.mb_per_s)), device: f.gpu ? "Apple GPU" : "CPU" };
+}
+const isVoiceModel = (d: Derived) => d.job.engine === "roformer";
+/** What uv runs a job with: the voice model has its own helper, Python and environment, so the other features keep theirs. */
+const runtimeOf = (d: Derived) => isVoiceModel(d) ? { script: ROFORMER_PY, python: ROFORMER_PYTHON, pkgs: ROFORMER_PKGS } : { script: VISION_PY, python: PYTHON, pkgs: helperSpec(d.kind)!.pkgs };
 /** A face counts from this detector score up; below FACE_SURE a result warns that it may not be a face. Fixed, not tuned. */
 export const FACE_MIN = 0.6, FACE_SURE = 0.9;
 const approxMb = (bytes: number) => +(bytes / 1e6).toFixed(2);
@@ -58,9 +100,22 @@ export function modelsToDownload(jobs: Derived[]) {
       if (!modelCached(model)) need.set(model, { model, approx_mb: own(MATTE_MB, model) ?? approxMb(PINNED_MODELS[model].bytes), path: modelFile(model) });
   return [...need.values()];
 }
+export type Download = ReturnType<typeof modelsToDownload>[number] & { python_packages?: { download_mb: number; disk_mb: number } };
+/** Everything these jobs still need fetched: the missing model files, and for the voice model the Python packages uv has not installed yet (asked for
+ *  like a model: they are hundreds of MB). approx_mb is 0 when only the packages are missing. */
+export async function downloadsFor(jobs: Derived[], signal?: AbortSignal): Promise<Download[]> {
+  const need: Download[] = modelsToDownload(jobs), voice = jobs.find(isVoiceModel), python_packages = voicePackages();
+  if (!voice || !python_packages || await installed(voice, signal)) return need;
+  const model = need.find((n) => n.model === ROFORMER.name);
+  if (model) model.python_packages = python_packages;
+  else need.push({ model: ROFORMER.name, approx_mb: 0, path: modelFile(ROFORMER.name), python_packages });
+  return need;
+}
+const downloadText = (n: Download) => `${n.model} (${[n.approx_mb ? `${sizeText(n.approx_mb)}${n.python_packages ? " model" : ""}` : "",
+  n.python_packages ? `Python packages ${sizeText(n.python_packages.download_mb)} download, ${sizeText(n.python_packages.disk_mb)} on disk` : ""].filter(Boolean).join(" + ")})`;
 /** The error for models that are missing while downloads are not allowed; `models` carries the list (model, approx_mb, path) for callers that ask for consent. */
-export const modelNotCached = (need: ReturnType<typeof modelsToDownload>) => new EditError(`a model is not downloaded: ${need.map((n) => `${n.model} (${sizeText(n.approx_mb)})`).join(", ")}`, "model_not_cached",
-  `nothing was downloaded or run; models are fetched only on request: run with allow_download=true (CLI: prepare --allow-download, subject --allow-download; MCP: allow_download=true on prepare or analyze_subject) to download ${need.map((n) => `${n.model} (${sizeText(n.approx_mb)}) to ${n.path}`).join("; ")}, or put the file there`, undefined, { models: need });
+export const modelNotCached = (need: Download[]) => new EditError(`a model is not downloaded: ${need.map(downloadText).join(", ")}`, "model_not_cached",
+  `nothing was downloaded or run; models are fetched only on request: run with allow_download=true (CLI: prepare --allow-download, subject --allow-download; MCP: allow_download=true on prepare or analyze_subject) to download ${need.map((n) => `${downloadText(n)} to ${n.path}`).join("; ")}, or put the file there`, undefined, { models: need });
 
 /** No bytes for this long ends a download: a 176 MB model may take as long as it needs while data keeps arriving. */
 const DOWNLOAD_IDLE_MS = 60_000;
@@ -142,14 +197,14 @@ function fileHash(path: string): string {
   return hashOf(path);
 }
 
-const helperSha = createHash("sha256").update(VISION_PY).digest("hex");
-const scriptHash = helperSha.slice(0, 12);
-export const cacheKey = (path: string, params: unknown) =>
-  createHash("sha256").update(`${fileHash(path)}|${scriptHash}|${JSON.stringify(params)}`).digest("hex").slice(0, 20);
+const scriptHash = createHash("sha256").update(VISION_PY).digest("hex").slice(0, 12);
+const voiceScriptHash = createHash("sha256").update(ROFORMER_PY).digest("hex").slice(0, 12);
+export const cacheKey = (path: string, params: unknown, script = scriptHash) =>
+  createHash("sha256").update(`${fileHash(path)}|${script}|${JSON.stringify(params)}`).digest("hex").slice(0, 20);
 
 /** A derived asset (analysis JSON or alpha matte) in the cache: `file` exists once it was computed. Ops only look it up;
  *  `compute` (run by prepare, never inside apply_ops) produces it. `frames` estimates the helper's work for progress. */
-export interface Derived { kind: Kind; file: string; job: Record<string, unknown>; root?: string; frames: number; w?: number; h?: number }
+export interface Derived { kind: Kind; file: string; job: Record<string, unknown>; root?: string; frames: number; w?: number; h?: number; seconds?: number }
 /** A stems job writes two files: `file` holds the voice and is committed last, beside it the music (stemFile). */
 export const stemFile = (d: Derived, stem: string) => d.file.replace(/\.voice\.flac$/, `.${stem}.flac`);
 
@@ -182,7 +237,7 @@ const KINDS = {
     },
   },
   stems: {
-    cmd: "separate", label: "separate_audio", pkgs: ORT, firstRun: "onnxruntime", ext: () => ".voice.flac", models: () => STEM_MODELS.map((m) => m.name),
+    cmd: "separate", label: "separate_audio", pkgs: ORT, firstRun: "onnxruntime (or PyTorch for the roformer model)", ext: () => ".voice.flac", models: (d) => (isVoiceModel(d) ? [ROFORMER.name] : STEM_MODELS.map((m) => m.name)),
     files: (d) => [stemFile(d, "music"), d.file], out: (tmp) => ({ out: tmp, out_music: `${tmp}.music` }),
     commit: async (d, tmp, r, signal) => {
       if (!(r?.samples >= 1)) throw new EditError(`separate_audio decoded no sound from ${d.job.path}`, "vision_failed", "check the media file has an audio stream (probe_media); nothing was cached");
@@ -249,10 +304,10 @@ function helperRoot(): string {
 
 /** The helper is only ever run from a private dir that this process just created under helperRoot(), never from a cache or project path.
  *  This check runs right before every spawn: the bytes on disk must be exactly the embedded script. */
-export function checkHelper(script: string) {
+export function checkHelper(script: string, embedded = VISION_PY) {
   let sha: string | undefined;
   try { sha = createHash("sha256").update(readFileSync(script)).digest("hex"); } catch { /* unreadable: refused below */ }
-  if (sha !== helperSha) throw new EditError("the vision helper script on disk is not the embedded script", "unsafe_helper", "AgentCut did not run it; retry, and check that nothing else writes to the temp dir");
+  if (sha !== createHash("sha256").update(embedded).digest("hex")) throw new EditError("the vision helper script on disk is not the embedded script", "unsafe_helper", "AgentCut did not run it; retry, and check that nothing else writes to the temp dir");
 }
 
 const PROGRESS = new RegExp(`^${HELPER_PROGRESS} (\\d+)$`);
@@ -293,17 +348,18 @@ async function runHelper(root: string, d: Derived, out: string, allowDownload: b
   const dir = mkdtempSync(join(root, `vision-${process.pid}-`));
   try {
     const script = join(dir, "helper.py");
-    createFile(script, VISION_PY, 0o600);
+    createFile(script, runtimeOf(d).script, 0o600);
     if (typeof d.job.convert === "string" && lutSha(d.job.convert)) createFile(join(dir, HELPER_LUT), lutText(d.job.convert), 0o600);
     return await spawnHelper(uv, dir, script, d, job, allowDownload, onFrames, signal, offline);
   } finally { await removeTemp(dir); }
 }
 
 function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: Record<string, unknown>, allowDownload: boolean, onFrames?: (n: number) => void, signal?: AbortSignal, offline = false): Promise<any> {
-  checkHelper(script);
+  const { python, pkgs, script: embedded } = runtimeOf(d);
+  checkHelper(script, embedded);
   const spec = helperSpec(d.kind)!, env = { ...process.env, ...ORT_ENV, ...spec.env, ...(offline ? { UV_OFFLINE: "1" } : {}) };
   return new Promise((res, rej) => {
-    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", "--python", PYTHON, ...(allowDownload ? [] : ["--no-python-downloads"]), ...spec.pkgs.flatMap((p) => ["--with", p]), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
+    const ch = spawnChild(uv, ["run", "--no-project", "--no-config", "--quiet", ...uvEnv(python, pkgs, allowDownload), "python", "-I", script, JSON.stringify(job)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], group: true }) as ChildProcessWithoutNullStreams; // group: uv starts python
     // stdin is the stop channel: the helper exits when it reads EOF (we close it on abort, and it closes when this process dies)
     ch.stdin.on("error", () => {});
     stopOnAbort(ch, signal);
@@ -326,7 +382,7 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
         const bad = (err + partial).split(HELPER_BAD_SHA)[1]?.split("\n")[0].trim();
         if (model && bad) return rej(new EditError(detail, "vision_failed", `the model file ${bad} is not the pinned file (its sha256 differs): delete it and run with allow_download=true to fetch it again`));
         if ((err + partial).includes(HELPER_NO_JOB_OBJECT)) return rej(new EditError(detail, "vision_failed", "Windows did not let the vision helper set up the kill-on-close job object it needs so its ffmpeg processes end with it (the Windows error code is in the message); most often AgentCut itself runs inside a job that forbids nested jobs (some sandboxes and service wrappers): run it outside that, and retry"));
-        if (/No interpreter found/.test(err + partial)) return rej(new EditError(detail, "vision_failed", `the vision helper needs a Python ${PYTHON}; install one with \`uv python install 3.12\` (or put one on PATH), or run with allow_download=true so uv may fetch one, and retry`));
+        if (/No interpreter found/.test(err + partial)) return rej(new EditError(detail, "vision_failed", `the vision helper needs a Python ${python}; install one with \`uv python install 3.12\` (or put one on PATH), or run with allow_download=true so uv may fetch one, and retry`));
         return rej(new EditError(detail, "vision_failed",
           "the first run needs network access for uv to download packages; check the media file decodes (probe_media)"
           + (model ? `; if the error is about loading the model, the model file ${model} may be damaged: delete it and run with allow_download=true` : "")));
@@ -334,6 +390,21 @@ function spawnHelper(uv: string, dir: string, script: string, d: Derived, job: R
       try { res(JSON.parse(stdout)); } catch { rej(new EditError(`vision helper printed no JSON: ${stdout.slice(0, 200)}`, "vision_failed")); }
     });
   });
+}
+
+const uvEnv = (python: string, pkgs: string[], allowDownload: boolean) => ["--python", python, ...(allowDownload ? [] : ["--no-python-downloads"]), ...pkgs.flatMap((p) => ["--with", p])];
+/** Can uv run d's environment without fetching anything? Asked offline, from the same kind of private run dir as the helper. */
+async function installed(d: Derived, signal?: AbortSignal): Promise<boolean> {
+  if (!uvFound()) return false;
+  const { python, pkgs } = runtimeOf(d), dir = mkdtempSync(join(helperRoot(), `vision-${process.pid}-`));
+  try {
+    return await new Promise((res, rej) => {
+      const ch = spawnChild(uvCommand(), ["run", "--offline", "--no-project", "--no-config", "--quiet", ...uvEnv(python, pkgs, false), "python", "-I", "-c", "pass"], { cwd: dir, stdio: "ignore", group: true });
+      stopOnAbort(ch, signal);
+      ch.on("error", () => res(false));
+      ch.on("close", (code) => (signal?.aborted ? rej(signal.reason) : res(code === 0)));
+    });
+  } finally { await removeTemp(dir); }
 }
 
 /** The trusted base of d.file: the project folder, or the user cache for an analysis without a project. */
@@ -355,14 +426,15 @@ export async function compute(d: Derived, onFrames?: (n: number) => void, signal
   }
   const root = helperRoot(); // refused before anything is written, the cache dir included
   requireUv([d]);
-  const need = modelsToDownload([d]);
+  requireVoiceMachine([d]);
+  const need = await downloadsFor([d], signal);
   if (need.length && !allowDownload) throw modelNotCached(need);
-  for (const n of need) { const pin = PINNED_MODELS[n.model]; await downloadModel(pin, signal, undefined, (bytes) => onBytes?.(pin.name, bytes, pin.bytes)); }
+  for (const n of need.filter((x) => x.approx_mb)) { const pin = PINNED_MODELS[n.model]; await downloadModel(pin, signal, undefined, (bytes) => onBytes?.(pin.name, bytes, pin.bytes)); }
   if (need.length) onFrames?.(0); // the download is over: a progress report with no download field, before the helper's first frame (a first uv install can take minutes)
   const tmp = liveTemp(tmpSibling(d.file, baseOf(d))); // listed until removed: a stems voice temp is still there while the music waits to be committed
   spec.setup?.();
   try {
-    await spec.commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal, offline), signal);
+    await spec.commit(d, tmp, await runHelper(root, d, tmp, allowDownload, onFrames, signal, offline || (isVoiceModel(d) && !allowDownload)), signal);
   } finally { await removeTemp(tmp); await removeTemp(`${tmp}.music`); }
   return { cached: false };
 }
@@ -392,7 +464,7 @@ function seekOf(start: number, o: { pre?: number; video_start?: number }) {
 const derived = (kind: Kind, path: string, job: Dict, root: string | undefined, frames: number, extra: Partial<Derived> = {}): Derived => {
   const spec = helperSpec(kind)!, params = { cmd: spec.cmd, ...job };
   checkJob({ ...params, frames });
-  return { kind, file: join(cacheDir(root), `${kind}-${cacheKey(path, params)}${spec.ext(params)}`), job: { ...params, path }, root, frames: Math.max(1, Math.round(frames)), ...extra };
+  return { kind, file: join(cacheDir(root), `${kind}-${cacheKey(path, params, "engine" in job ? voiceScriptHash : undefined)}${spec.ext(params)}`), job: { ...params, path }, root, frames: Math.max(1, Math.round(frames)), ...extra };
 };
 
 /** A recorded frame rate (rounded to 3 decimals by probe) as the fraction it came from: whole, NTSC (n*1000/1001), else thousandths. */
@@ -495,7 +567,15 @@ export function matteJob(path: string, o: { kind: string; fps?: number | null; d
 }
 
 /** Voice and music stems of a file's first audio stream, at 44.1 kHz stereo (Spleeter's rate), from 0 s on the clock the mix trims it by; they add up to that sound. */
-export function stemsJob(path: string, o: { duration?: number; root?: string }) {
+export function stemsJob(path: string, o: { duration?: number; root?: string; model?: string }) {
+  if (o.model === "roformer") { // the key names the model, the helper (its chunking) and every package version; CPU and GPU share a result
+    const params = { engine: "roformer", model: ROFORMER.sha256.slice(0, 12), packages: createHash("sha256").update(ROFORMER_PKGS.join("\n")).digest("hex").slice(0, 12) };
+    const d = derived("stems", path, params, o.root, 1 + Math.ceil((o.duration ?? 1) / 4));
+    d.seconds = o.duration ?? 0;
+    d.job.model_file = modelFile(ROFORMER.name);
+    d.job.model_sha256 = ROFORMER.sha256;
+    return d;
+  }
   const params = { models: STEM_MODELS.map((m) => m.sha256.slice(0, 12)) };
   const d = derived("stems", path, params, o.root, Math.ceil(((o.duration ?? 1) * 44100) / 1024 / 512));
   d.job.model_files = STEM_MODELS.map((m) => modelFile(m.name));

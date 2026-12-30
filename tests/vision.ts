@@ -45,6 +45,7 @@ const fake = fakePath(join(tmp, "fake-uv"));
 writeFake(fake, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+if (process.argv.at(-1) === "pass") process.exit(process.env.FAKE_NO_PACKAGES ? 1 : 0); // the probe for installed packages
 const job = JSON.parse(process.argv.at(-1));
 appendFileSync(${JSON.stringify(calls)}, job.cmd + "\\n");
 if (process.env.FAKE_JOB_LOG) appendFileSync(process.env.FAKE_JOB_LOG, JSON.stringify(job) + "\\n");
@@ -73,6 +74,7 @@ else if (job.cmd === "track" && process.env.FAKE_SHOTS) { // FAKE_SHOTS = {cuts:
 else if (job.cmd === "track") // box centre moves linearly from x 0.25 to 0.75 over the range, y fixed 0.5
   out = { samples: ts.map((t, i) => ({ t, x: 0.25 + (0.5 * i) / (n - 1), y: 0.5, w: job.box[2], h: job.box[3], ok: i !== 2 })) };
 else if (job.cmd === "separate") { // stems: voice is silence, music is the source, so a mix shows which stem it read
+  if (process.env.FAKE_HANG) { (await import("node:fs")).writeFileSync(process.env.FAKE_HANG, ""); await new Promise((r) => setInterval(r, 1000)); }
   for (const [out, gain] of [[job.out, 0], [job.out_music, 1]]) {
     const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", job.path, "-map", "0:a:0", "-af", "aresample=44100,volume=" + gain, "-ac", "2", "-c:a", "flac", "-f", "flac", out], { encoding: "utf8" });
     if (r.status) { process.stderr.write(r.stderr); process.exit(1); }
@@ -94,6 +96,8 @@ const modelFile = (name: string) => join(process.env.AGENTCUT_CACHE!, "models", 
 const seedModel = (name: string) => { mkdirSync(join(process.env.AGENTCUT_CACHE!, "models", name), { recursive: true }); writeFileSync(modelFile(name), ""); };
 const FACE = "face_detection_yunet_2023mar";
 for (const name of ["u2netp", "u2net", FACE, ...V.STEM_MODELS.map((x) => x.name)]) seedModel(name); // the models the suite's mattes and subject analyses use are cached
+/** a model that is not an ONNX file, where the product keeps it */
+const seedModel2 = (name: string) => { mkdirSync(join(V.modelFile(name), ".."), { recursive: true }); writeFileSync(V.modelFile(name), ""); };
 /** the face model in another user cache dir (an empty file: the fake uv never reads it) */
 const seedFaceIn = (cache: string) => { mkdirSync(join(cache, "models", FACE), { recursive: true }); writeFileSync(join(cache, "models", FACE, `${FACE}.onnx`), ""); };
 const nCalls =(cmd?: string) => (existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter((l) => l && (!cmd || l === cmd)).length : 0);
@@ -581,6 +585,204 @@ console.log("separate_audio");
   const ex: any = await api.exportTimeline(S, { out: join(tmp, "stems.fcpxml") });
   check("interchange export reports the stem as skipped", JSON.stringify(ex.skipped).includes("voice/music separation"), ex.skipped);
 }
+
+// ---------------------------------------------------------------- separate_audio model=roformer
+console.log("separate_audio model=roformer");
+{
+  const { createHash } = await import("node:crypto");
+  const { VISION_PY } = await import("../src/vision-py.ts");
+  const PIN = V.ROFORMER, NAME = "mel_band_roformer";
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+  // a capable machine, whatever runs the suite (a CI runner may have less than the model needs); the refusal rows set their own
+  const host = { ...V.machine };
+  Object.assign(V.machine, { platform: "darwin", arch: "arm64", release: "25.0.0", memory: () => 16e9 });
+  const R = join(tmp, "voice-model");
+  api.create(R, { preset: "reels" });
+  await apply(R, [{ op: "add_clip", track: "music", src: join(m, "tone.wav"), duration: 2 }, { op: "add_clip", track: "main", src: join(m, "av.mp4"), duration: 2 }]);
+  const clip = () => clipOf(R, "aud1");
+  const stemFiles = () => (existsSync(join(R, ".agentcut", "cache")) ? readdirSync(join(R, ".agentcut", "cache")).filter((f) => f.startsWith("stems-")).sort() : []);
+
+  // the default is what it was: no engine in the job, the cache name from the same formula, and naming spleeter changes nothing
+  const tone = join(m, "tone.wav");
+  await hashFile(tone);
+  const plain = V.stemsJob(tone, { duration: 2, root: R }), named = V.stemsJob(tone, { duration: 2, root: R, model: "spleeter" }), hq = V.stemsJob(tone, { duration: 2, root: R, model: "roformer" });
+  const oldName = sha(`${(await import("../src/file-hash.ts")).hashOf(tone)}|${sha(VISION_PY).slice(0, 12)}|{"cmd":"separate","models":["bdc16ab6bf61","671ace17acd3"]}`).slice(0, 20);
+  check("default stems job: same cache name as before, same two models, and naming spleeter is the same job",
+    plain.file.endsWith(`stems-${oldName}.voice.flac`) && named.file === plain.file && JSON.stringify(named.job) === JSON.stringify(plain.job) && !("engine" in plain.job), { plain, oldName });
+  check("roformer stems job: another cache name, the pinned checkpoint and its sha256, and an estimate of work in chunks",
+    hq.file !== plain.file && hq.job.engine === "roformer" && hq.job.model_sha256 === PIN.sha256 && String(hq.job.model_file).endsWith(join(NAME, NAME + ".ckpt")) && hq.frames === 2, hq);
+  check("the pin is the author's checkpoint at one revision",
+    PIN.bytes === 913106900 && PIN.sha256 === "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e" && PIN.url === "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt", PIN);
+
+  const set = (await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "roformer" }]))[0];
+  check("separate_audio model=roformer records the model and says time, memory and disk before anything runs",
+    (await clip()).stem_model === "roformer" && set.model === "roformer" && set.pending === true && set.estimate.seconds > 0 && set.estimate.memory_gb >= 3 && set.estimate.disk_mb > 0, set);
+  await apply(R, [{ op: "separate_audio", id: "aud1", stem: "music" }]);
+  check("separate_audio without model keeps the clip's model", (await clip()).stem === "music" && (await clip()).stem_model === "roformer");
+  await apply(R, [{ op: "separate_audio", id: "aud1", stem: "music", model: "spleeter" }]);
+  check("model=spleeter removes the field", (await clip()).stem_model === undefined);
+  await fails(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "demucs" }], "bad_value", "an unknown model is bad_value");
+  const bad: any = await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "demucs" }]).catch((e) => e);
+  check("  and the refusal lists the names", /spleeter, roformer/.test(bad.message), bad.message);
+  await fails(R, [{ op: "update_clip", id: "aud1", set: { stem_model: "demucs" } }], "validation_failed", "update_clip stem_model: an unknown model is a validation error");
+  await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "roformer" }]);
+  await apply(R, [{ op: "separate_audio", id: "aud1", off: true }]);
+  check("off=true removes stem and model", (await clip()).stem === undefined && (await clip()).stem_model === undefined);
+  await apply(R, [{ op: "update_clip", id: "vid1", set: { stem: "voice", stem_model: "roformer" } }, { op: "detach_audio", id: "vid1" }]);
+  const det = (await api.info(R, "json")).timeline.tracks.flatMap((t: any) => t.clips).find((c: any) => c.type === "audio" && c.attach_to === "vid1");
+  check("detach_audio moves the model with the stem", det?.stem_model === "roformer" && (await clipOf(R, "vid1")).stem_model === undefined, det);
+  await apply(R, [{ op: "attach_audio", id: "vid1" }]);
+  check("attach_audio brings it back", (await clipOf(R, "vid1")).stem_model === "roformer");
+  await apply(R, [{ op: "update_clip", id: "vid1", set: { stem: null, stem_model: null } }, { op: "separate_audio", id: "aud1", stem: "voice", model: "roformer" }]);
+
+  // consent: a missing model is named with its size and with what the Python packages add, and nothing runs
+  const n0 = nCalls("separate");
+  process.env.FAKE_NO_PACKAGES = "1"; // nothing of the model is here yet: neither its file nor its packages
+  const ps: any = await api.prepareStatus(R);
+  const need = ps.models_to_download[0];
+  check("prepare status names the model, its size, the packages' size and the estimate",
+    ps.models_to_download.length === 1 && need.model === NAME && need.approx_mb === 913.11 && need.python_packages.download_mb > 100 && need.python_packages.disk_mb > 500 && ps.missing[0].estimate.seconds > 0, ps);
+  const gate: any = await api.prepare(R).catch((e) => e);
+  check("prepare refuses with model_not_cached naming model, size and packages, and runs nothing",
+    gate.code === "model_not_cached" && /mel_band_roformer \(~913\.11 MB/.test(gate.message) && /Python packages/.test(gate.message) && nCalls("separate") === n0, gate.message);
+  seedModel2(NAME);
+  try {
+    const st: any = await api.prepareStatus(R), g: any = await api.prepare(R).catch((e) => e);
+    check("with the model there but the packages not installed, consent is still asked, naming the packages, and nothing runs",
+      st.models_to_download[0]?.approx_mb === 0 && st.models_to_download[0]?.python_packages.download_mb > 100 && g.code === "model_not_cached" && /Python packages/.test(g.message) && nCalls("separate") === n0, { st, g: g.message });
+  } finally { delete process.env.FAKE_NO_PACKAGES; }
+
+  // too little memory, or a machine the packages do not exist for: refused with the way back, before any download
+  const real = { ...V.machine };
+  for (const [what, fake] of [["4 GB of memory", { memory: () => 4e9 }], ["an Intel Mac", { platform: "darwin", arch: "x64" }], ["macOS 13", { platform: "darwin", arch: "arm64", release: "22.6.0" }]] as const) {
+    Object.assign(V.machine, fake);
+    try {
+      const g: any = await api.prepare(R, { allowDownload: true }).catch((e) => e);
+      check(`${what}: prepare refuses with unsupported_machine, names spleeter as the way back, and runs nothing`, g.code === "unsupported_machine" && /model=spleeter/.test(g.hint) && nCalls("separate") === n0, { code: g.code, message: g.message, hint: g.hint });
+      const s: any = (await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice" }]))[0];
+      check(`${what}: the op says so when the model is chosen`, typeof s.warning === "string" && /spleeter/.test(s.warning), s);
+    } finally { Object.assign(V.machine, real); }
+  }
+
+  // a run that is cancelled leaves nothing
+  process.env.FAKE_HANG = join(tmp, "hang.marker");
+  try {
+    const ac = new AbortController(), run = api.prepare(R, { signal: ac.signal }).then(() => "done", (e: any) => e.name ?? e.code);
+    let early: unknown;
+    run.then((x) => { early = x; });
+    while (!existsSync(process.env.FAKE_HANG) && early === undefined) await sleep(20);
+    if (early !== undefined) console.log("run ended early:", early);
+    ac.abort();
+    const how = await run;
+    check("cancel stops the run and nothing is cached", how === "AbortError" && stemFiles().length === 0, { how, files: stemFiles() });
+  } finally { delete process.env.FAKE_HANG; }
+
+  const pr: any = await api.prepare(R);
+  check("prepare runs the helper once for the chosen model and writes both stems", pr.computed[0]?.kind === "stems" && nCalls("separate") === n0 + 2 && stemFiles().length === 2, { pr, files: stemFiles() });
+  const hqFiles = stemFiles();
+  await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "spleeter" }]);
+  await api.prepare(R);
+  check("spleeter on the same file is a second pair beside it", stemFiles().length === 4 && hqFiles.every((f) => stemFiles().includes(f)));
+  await apply(R, [{ op: "separate_audio", id: "aud1", stem: "voice", model: "roformer" }]);
+  const out: any = await api.packageProject(R, { out: join(tmp, "voice-model-pack") });
+  check("package_project carries the chosen model's stems", hqFiles.every((f) => existsSync(join(tmp, "voice-model-pack", ".agentcut", "cache", f))), out.omitted);
+  await api.cache.prune(R);
+  check("cache prune keeps the chosen model's stems and takes the other pair", JSON.stringify(stemFiles()) === JSON.stringify(hqFiles), stemFiles());
+  await api.cache.prune(undefined as any).catch(() => null);
+  check("the checkpoint is a downloaded model: cleanups keep it", existsSync(V.modelFile(NAME)));
+  const ex: any = await api.exportTimeline(R, { out: join(tmp, "voice-model.fcpxml") });
+  check("interchange export reports the separation as skipped", JSON.stringify(ex.skipped).includes("voice/music separation"), ex.skipped);
+
+  // the download: a wrong body and a cancelled one leave no file that is later taken for the model
+  rmSync(V.modelFile(NAME));
+  const pinned = { ...PIN }, body = Buffer.from("not a real model: a small body for the voice model rows"), realFetch = globalThis.fetch;
+  Object.assign(PIN, { sha256: sha(String(body)), bytes: body.length });
+  const dir = () => (existsSync(join(V.modelFile(NAME), "..")) ? readdirSync(join(V.modelFile(NAME), "..")) : []);
+  try {
+    const wrong = Buffer.from(body); wrong[0] ^= 1;
+    globalThis.fetch = (async () => new Response(wrong)) as unknown as typeof fetch;
+    const h: any = await V.downloadModel(PIN).catch((e) => e);
+    check("a body with another hash is model_download_failed and leaves nothing", h.code === "model_download_failed" && /sha256/.test(h.message) && dir().length === 0, { h: h.message, dir: dir() });
+    const ac = new AbortController();
+    globalThis.fetch = (async (_u: any, init: any) => new Response(new ReadableStream({ start(c) { c.enqueue(body.subarray(0, 10)); init.signal.addEventListener("abort", () => c.error(init.signal.reason)); } }))) as typeof fetch;
+    const c: any = await V.downloadModel(PIN, ac.signal, undefined, (n) => { if (n) queueMicrotask(() => ac.abort()); }).catch((e) => e);
+    check("a cancelled download leaves nothing", c.name === "AbortError" && dir().length === 0, { c: c.name, dir: dir() });
+  } finally { globalThis.fetch = realFetch; Object.assign(PIN, pinned); }
+
+  // the real helper text under system python3 with stand-ins for torch and bs_roformer: the chunking, the sums and the lengths are its own
+  const py = spawnSync("python3", ["-B", "-c", "pass"]);
+  if (py.status !== 0) check("python3 available for the voice helper rows (skipped: not found)", true);
+  else {
+    const { ROFORMER_PY } = await import("../src/roformer-py.ts");
+    const stubs = join(tmp, "voice-stubs"), run = join(tmp, "voice-run");
+    mkdirSync(stubs); mkdirSync(run);
+    writeFileSync(join(stubs, "torch.py"), `import json, os
+float32 = "f32"
+class T:
+    def __init__(s, b): s.b = bytes(b)
+    def same(s, *a, **k): return s
+    reshape = t = contiguous = cpu = to = numpy = same
+    def __getitem__(s, i): return s
+    def tobytes(s): return s.b
+def frombuffer(b, dtype): return T(b)
+def load(path, map_location=None, weights_only=False):
+    open(os.environ["STUB_OUT"], "a").write(json.dumps({"weights_only": weights_only}) + "\\n")
+    return {}
+class inference_mode:
+    def __enter__(s): pass
+    def __exit__(s, *a): pass
+class backends:
+    class mps:
+        is_available = staticmethod(lambda: False)
+`);
+    // voice = a quarter of the chunk; STUB_EDGE spoils the chunk's first and last 1000 frames, as a model that knows less there
+    writeFileSync(join(stubs, "bs_roformer.py"), `import array, os, torch
+class MelBandRoformer:
+    def __init__(s, **kw): pass
+    def load_state_dict(s, d): pass
+    def eval(s): return s
+    def to(s, d): return s
+    def __call__(s, x):
+        a = array.array("f", (v * 0.25 for v in array.array("f", x.b)))
+        if os.environ.get("STUB_EDGE"):
+            for i in range(2000): a[i] += 0.5; a[-1 - i] += 0.5
+        return torch.T(a.tobytes())
+`);
+    const ckpt = join(run, "fixture.ckpt");
+    writeFileSync(ckpt, "small checkpoint fixture");
+    const script = join(run, "helper.py");
+    writeFileSync(script, ROFORMER_PY);
+    const boot = "import sys, runpy; sys.path.insert(0, sys.argv[1]); s = sys.argv[2]; sys.argv = sys.argv[2:]; runpy.run_path(s, run_name='__main__')";
+    const floats = (f: string) => { const b = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-f", "f32le", "-ac", "2", "-ar", "44100", "-"], { maxBuffer: 1 << 28 }).stdout; return new Float32Array(Uint8Array.from(b).buffer); };
+    const separate = (name: string, src: string[], env: Record<string, string> = {}, sum = sha("small checkpoint fixture")) => {
+      const input = join(run, name + ".wav"), v = join(run, name + ".voice.flac"), mu = join(run, name + ".music.flac");
+      ff(...src, "-ar", "44100", "-c:a", "pcm_f32le", input);
+      const r = spawnSync("python3", ["-I", "-S", "-B", "-c", boot, stubs, script, JSON.stringify({ cmd: "separate", path: input, model_file: ckpt, model_sha256: sum, out: v, out_music: mu })],
+        { cwd: run, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: join(run, "home"), STUB_OUT: join(run, "load.log"), ...env } });
+      if (r.status !== 0) return { status: r.status, stderr: r.stderr.slice(-400) };
+      const x = floats(input), a = floats(v), b = floats(mu);
+      let gain = 0, sumErr = 0;
+      for (let i = 0; i < x.length; i++) { gain = Math.max(gain, Math.abs(a[i] - 0.25 * x[i])); sumErr = Math.max(sumErr, Math.abs(a[i] + b[i] - x[i])); }
+      return { status: 0, stderr: r.stderr, res: JSON.parse(r.stdout), n: x.length / 2, voice: a.length / 2, music: b.length / 2, gain, sumErr };
+    };
+    const noise = (s: number, ch = 2) => ["-f", "lavfi", "-i", `anoisesrc=d=${s}:a=0.5:r=44100:seed=7`, "-ac", String(ch)];
+    const exact = (o: any, n: number) => o.status === 0 && o.n === n && o.voice === n && o.music === n && o.gain < 1e-4 && o.sumErr < 1e-4;
+    const long: any = separate("long", noise(21));
+    check("helper: over several chunks the voice is sample for sample the model's, at the same start and length, and voice + music is the input",
+      exact(long, 21 * 44100) && long.res.samples === 21 * 44100 && (long.stderr.match(/AGENTCUT_PROGRESS/g) ?? []).length === 7, long);
+    check("helper: the checkpoint is loaded weights-only", readFileSync(join(run, "load.log"), "utf8").trim().split("\n").every((l) => JSON.parse(l).weights_only === true));
+    const edge: any = separate("edge", noise(21), { STUB_EDGE: "1" });
+    check("helper: what a model gets wrong at a chunk's edges is faded out by the neighbouring chunk (no seam at the borders)", edge.status === 0 && edge.gain < 0.01, edge);
+    for (const [name, src, n] of [["exact-hop", noise(4), 176400], ["short", noise(100 / 44100), 100], ["mono", noise(5, 1), 220500], ["silent", ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "5"], 220500]] as const) {
+      const o: any = separate(name, [...src]);
+      check(`helper: ${name} input gives stems of the input's length that add up to it`, exact(o, n), o);
+    }
+    const other: any = separate("other-sha", noise(1), {}, sha("other bytes"));
+    check("helper: a checkpoint that is not the pinned file is refused before it is loaded", other.status !== 0 && /does not match its pinned sha256/.test(other.stderr), other);
+  }
+  Object.assign(V.machine, host);
+}
+
 
 // ---------------------------------------------------------------- helper location
 // A recording uv: logs where the helper script lives (and its hash), the spawn's cwd and argv, then hands over to the fake above.

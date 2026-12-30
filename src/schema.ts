@@ -70,6 +70,8 @@ export type Motion = (typeof MOTIONS)[number];
 export const EASINGS = Object.keys(EASE);
 export const FITS = ["cover", "contain", "fill", "none", "blur"];
 export const STEMS = ["voice", "music"];
+/** the models separate_audio can use; a clip with no stem_model uses the first */
+export const STEM_SEPARATORS = ["spleeter", "roformer"];
 export const BLENDS = ["normal", "multiply", "screen", "add", "overlay", "darken", "lighten", "color_dodge", "soft_light", "difference"] as const;
 export type Blend = (typeof BLENDS)[number];
 export const POSITIONS = ["center", "top", "bottom", "left", "right", "top_left", "top_right", "bottom_left", "bottom_right"];
@@ -305,7 +307,7 @@ export const ASSET_NUMBERS: Record<string, readonly [(n: number) => boolean, str
 export interface VideoFacts { container_start: number; video_start: number; format: string; reorder: number; color_space: string; color_primaries: string; color_transfer: string; key_gap?: number; pix_fmt?: string }
 
 /** A model file AgentCut fetches and verifies itself: where it comes from, and the sha256 and byte size the fetched file must have. */
-export interface ModelPin { name: string; url: string; sha256: string; bytes: number; licence?: string }
+export interface ModelPin { name: string; url: string; sha256: string; bytes: number; licence?: string; ext?: string }
 const rembgAsset = (name: string, sha256: string, bytes: number): ModelPin => ({ name, url: `https://github.com/danielgatis/rembg/releases/download/v0.0.0/${name}.onnx`, sha256, bytes });
 export const MATTE_PINS: Record<string, ModelPin> = Object.fromEntries([
   rembgAsset("u2netp", "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8", 4574861),
@@ -392,6 +394,7 @@ export const MEDIA_FIELDS: FieldTable = {
   volume: ranged("volume", "linear gain"), muted: [T("boolean"), "drop audio"],
   fade_in: ranged("fade_in", "audio fade-in s"), fade_out: ranged("fade_out", "audio fade-out s"),
   stem: [T("string"), `${STEMS.join("|")}: play only that part of the sound, separated by AI (Spleeter 2 stems, cached; needs uv; prepare computes it, the two models, 39 MB each, are downloaded only with allow_download; see op separate_audio)`],
+  stem_model: [T("string"), `${STEM_SEPARATORS.join("|")}: which model separates the sound for stem (default spleeter). roformer is Mel-Band RoFormer: cleaner when music is clearly heard under or over a voice that matters, but a 913 MB download, several GB of memory and about a minute or more per minute of sound`],
   fit: [T("string"), FITS.join("|") + " (blur = contain over a blurred cover background, CapCut style)"],
   size: [T("array"), "[w, h] box px or % (default canvas)"],
   focus: [T("array"), "[fx, fy] the source point (0..1 of the picture after crop) that cover keeps at the centre of the view, clamped at the picture edges; [0.5, 0.5] = centre (reframe 16:9 -> 9:16); keyframes.focus_x/focus_y pan it (op auto_reframe)"],
@@ -487,7 +490,7 @@ function composeFields(t: string): FieldTable {
     for (const k of ["fit", "size", "focus", "crop", "filters", "color", "freeze", "remove_background"]) delete f[k];
     f.keyframes = [T("object"), "{volume: [[t, gain]]}"];
   }
-  if (t === "image") for (const k of ["in", "speed", "volume", "muted", "fade_in", "fade_out", "stem", "loop", "reverse", "freeze"]) delete f[k];
+  if (t === "image") for (const k of ["in", "speed", "volume", "muted", "fade_in", "fade_out", "stem", "stem_model", "loop", "reverse", "freeze"]) delete f[k];
   if (t === "text" || t === "captions") Object.assign(f, TEXT_FIELDS);
   if (t === "captions") Object.assign(f, CAPTION_FIELDS);
   if (t === "shape") Object.assign(f, SHAPE_FIELDS);
@@ -740,7 +743,7 @@ export function schemaDoc(type?: string) {
     clip_types: Object.fromEntries(CLIP_TYPES.map((t) => [t, f(Object.fromEntries(Object.entries(fieldsFor(t)).filter(([k]) => !(k in COMMON_FIELDS))))])),
     common_clip_fields: f(COMMON_FIELDS),
     units: { time: "seconds (2.5, '2.5s', '1500ms', '00:02.5')", length: "px or '10%' of canvas", color: "#RRGGBB / #RRGGBBAA / rgba() / basic names" },
-    enums: { enter_exit: ENTER_EXIT, transitions: TRANSITIONS, motions: MOTIONS, easings: EASINGS, fit: FITS, blend: BLENDS, stem: STEMS, position: POSITIONS, caption_styles: CAPTION_STYLES, shapes: SHAPES, masks: MASKS, effects: EFFECTS, filters: FILTERS, color_grade: f(GRADE_FIELDS), looks: Object.keys(LOOKS), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])) },
+    enums: { enter_exit: ENTER_EXIT, transitions: TRANSITIONS, motions: MOTIONS, easings: EASINGS, fit: FITS, blend: BLENDS, stem: STEMS, stem_model: STEM_SEPARATORS, position: POSITIONS, caption_styles: CAPTION_STYLES, shapes: SHAPES, masks: MASKS, effects: EFFECTS, filters: FILTERS, color_grade: f(GRADE_FIELDS), looks: Object.keys(LOOKS), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, [w, h]]) => [k, `${w}x${h}`])) },
   };
   if (type === undefined) return all;
   const has = fieldsFor(type);

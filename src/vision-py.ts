@@ -16,7 +16,8 @@ export const HELPER_PROGRESS = "AGENTCUT_PROGRESS";
 export const HELPER_BAD_SHA = "model file does not match its pinned sha256: ";
 export const HELPER_NO_JOB_OBJECT = "could not put the helper in a kill-on-close job object";
 
-export const VISION_PY = String.raw`
+/** What every helper starts with: the kill-on-close job on Windows, the children it kills when it is stopped, and the stop channel. */
+export const HELPER_PRELUDE = String.raw`
 import json, os, signal, stat, subprocess, sys, tempfile, threading
 
 # A hard kill of this process (TerminateProcess) runs no handler, so on Windows we join a kill-on-close job: its only handle dies with us and takes our
@@ -65,7 +66,20 @@ try: _m = os.fstat(0).st_mode
 except OSError: _m = 0
 if stat.S_ISFIFO(_m) or stat.S_ISSOCK(_m): threading.Thread(target=_stop_on_eof, daemon=True).start()
 
-_MATRICES = ${JSON.stringify(COLOR_SPACES)}  # the project's COLOR_SPACES
+`;
+
+/** A model is hashed by the helper that loads it. */
+export const HELPER_VERIFY = String.raw`def _verify(path, sha):  # every model is hashed right before it is loaded; a job with no sha256 is refused
+    if not sha: raise SystemExit("the job has no sha256 for the model file: " + path)
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+    if h.hexdigest() != sha: raise SystemExit("${HELPER_BAD_SHA}" + path)
+
+`;
+
+export const VISION_PY = HELPER_PRELUDE + String.raw`_MATRICES = ${JSON.stringify(COLOR_SPACES)}  # the project's COLOR_SPACES
 
 _CONVERT = ${JSON.stringify(Object.fromEntries(CONVERSIONS.map((k) => [k, conversionChain(k, usesLut(k) ? HELPER_LUT : undefined).join(",")])))}  # the project's conversion to BT.709 for each key (conversionChain in color.ts): the filters FrameSource runs, a PQ or HLG LUT read from the run dir
 
@@ -111,15 +125,7 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
         with open("cuts.txt") as f:  # one "frame:N pts:P pts_time:T" line per shot change; P is exact (microseconds, settb), the printed times are rounded to 6 digits
             cuts.extend(t for t in (int(l.split("pts:")[1].split()[0]) / 1e6 for l in f if l.startswith("frame:")) if t > 0)
 
-def _verify(path, sha):  # every model is hashed right before it is loaded; a job with no sha256 is refused
-    if not sha: raise SystemExit("the job has no sha256 for the model file: " + path)
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
-    if h.hexdigest() != sha: raise SystemExit("${HELPER_BAD_SHA}" + path)
-
-def subject(j):
+` + HELPER_VERIFY + String.raw`def subject(j):
     import cv2, numpy as np
     w, h = j["w"], j["h"]
     face_min = float(j["face_min"])

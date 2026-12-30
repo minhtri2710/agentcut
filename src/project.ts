@@ -707,7 +707,7 @@ export function summarize(tl: Timeline): string {
       for (const k of ["reverse", "freeze", "loop", "until_end"]) if (c[k]) x.push(k);
       if (c.pending) x.push(`pending=${Object.keys(c.pending).join(",")}`);
       if (c.remove_background) x.push("remove_background");
-      if (c.stem) x.push(`stem=${c.stem}`);
+      if (c.stem) x.push(`stem=${c.stem}${c.stem_model === "roformer" ? " (roformer)" : ""}`);
       for (const k of REF_FIELDS) { const id = refOf(c, k); if (id) x.push(REF_SUMMARY[k](id, c)); }
       if (c.enabled === false) x.push("DISABLED");
       L.push(`      ${s.toFixed(2).padStart(7)}–${(s + d).toFixed(2).padStart(7)}  ${String(c.id ?? "?").padEnd(8)} ${desc}${x.length ? `  [${x.join(" ")}]` : ""}`);

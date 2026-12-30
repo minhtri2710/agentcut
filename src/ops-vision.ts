@@ -4,7 +4,7 @@
 // separate_audio just set their field), and `prepare` (prepare.ts) computes the missing assets and re-runs the pending ops.
 import { eachHashed, NeedsHash } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll, TIE_BIAS } from "./media.ts";
-import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, type Timeline, type VideoFacts } from "./model.ts";
+import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, STEM_SEPARATORS, type Timeline, type VideoFacts } from "./model.ts";
 import { type Note, note } from "./notes.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
@@ -261,19 +261,26 @@ export function registerVisionOps(h: OpHelpers) {
       return { id: c.id, ...smoothReport(p, tl, c) };
     });
 
-  h.op("separate_audio", "Play only the voice or only the music of a clip's sound (sets field stem; fast): AI source separation (Spleeter 2 stems) computed by prepare into the project cache (.agentcut/cache, keyed by file hash; both stems at once, 44.1 kHz) and mixed in place of the source sound; the two stems add up to the original. Preview, render and audio_check fail with code not_prepared until it exists. Needs uv (downloads onnxruntime on first use); the two models (39 MB each) are downloaded only by prepare with allow_download=true. For both parts: duplicate_clip the audio clip (or detach_audio the video first), then stem voice on one and music on the other, and lower or duck the music. A video with detached audio sets it on its audio clips. off=true removes it.",
-    { id: "video/audio clip", stem: "voice|music", off: "true to turn it off" },
+  h.op("separate_audio", "Play only the voice or only the music of a clip's sound (sets field stem; fast): AI source separation (Spleeter 2 stems, or Mel-Band RoFormer with model=roformer) computed by prepare into the project cache (.agentcut/cache, keyed by file hash; both stems at once, 44.1 kHz) and mixed in place of the source sound; the two stems add up to the original. Preview, render and audio_check fail with code not_prepared until it exists. Needs uv (downloads onnxruntime on first use); the two models (39 MB each) are downloaded only by prepare with allow_download=true. For both parts: duplicate_clip the audio clip (or detach_audio the video first), then stem voice on one and music on the other, and lower or duck the music. A video with detached audio sets it on its audio clips. off=true removes it.",
+    { id: "video/audio clip", stem: "voice|music", model: "spleeter (default) | roformer (cleaner when music is clearly heard under or over a voice that matters; 913 MB download, several GB of memory, about a minute or more per minute of sound; not for a quick draft); omitted keeps the clip's", off: "true to turn it off" },
     (p, tl, a) => {
       const c = get(tl, a.id);
       if (c.type !== "video" && c.type !== "audio") throw new EditError(`'${c.id}' is a ${c.type} clip; needs a video or audio clip`, "bad_type", "pass the id of a video/audio clip with sound");
       const targets = c.type === "video" && linkedAudio(tl, c).length ? linkedAudio(tl, c).map(([, x]) => x) : [c];
-      if (a.off) { for (const x of targets) delete x.stem; return { ids: targets.map((x) => x.id), stem: false }; }
+      if (a.off) { for (const x of targets) { delete x.stem; delete x.stem_model; } return { ids: targets.map((x) => x.id), stem: false }; }
       if (a.stem !== "voice" && a.stem !== "music") throw new EditError(`stem must be voice or music, got ${JSON.stringify(a.stem)}`, "bad_value", "stem=voice keeps the speech, stem=music the rest");
+      if (a.model !== undefined && !STEM_SEPARATORS.includes(a.model)) throw new EditError(`model must be one of ${STEM_SEPARATORS.join(", ")}, got ${JSON.stringify(a.model)}`, "bad_value", "leave model out (or model=spleeter) for the default; model=roformer is the slower, cleaner one");
       const at = tl.assets[c.asset];
       if (!at?.has_audio && at?.kind !== "audio") throw new EditError(`'${c.id}' (asset '${c.asset}') has no audio stream`, "no_audio", "pick a clip whose source has sound");
-      for (const x of targets) x.stem = a.stem;
-      const d = V.stemsJob(absPath(p, at.path), { duration: at.duration, root: p?.root });
-      return V.isReady(d) ? { ids: targets.map((x) => x.id), stem: a.stem, file: V.stemFile(d, a.stem) } : { ids: targets.map((x) => x.id), stem: a.stem, ...pendingResult(c.id) };
+      for (const x of targets) {
+        x.stem = a.stem;
+        if (a.model === "roformer") x.stem_model = a.model; else if (a.model !== undefined) delete x.stem_model; // no field is the default model
+      }
+      const model = targets[0].stem_model;
+      const d = V.stemsJob(absPath(p, at.path), { duration: at.duration, root: p?.root, model });
+      const why = model === "roformer" ? V.voiceRefusal() : null;
+      const out = { ids: targets.map((x) => x.id), stem: a.stem, ...(model === "roformer" ? { model, licence: V.ROFORMER.licence, ...(why ? { warning: `prepare will refuse this here: ${why}; ${V.USE_SPLEETER}` } : {}) } : {}) };
+      return V.isReady(d) ? { ...out, file: V.stemFile(d, a.stem) } : { ...out, ...(model === "roformer" ? { estimate: V.voiceEstimate(Number(at.duration ?? 0)) } : {}), ...pendingResult(c.id) };
     });
 
   h.op("track_to", "Make an overlay/text clip follow an object in a video clip (motion tracking): box [x, y, w, h] in canvas px (or %) around the object at timeline time 'at' is tracked (OpenCV CSRT) through the target's source; writes keyframes x/y on the clip and attaches it to the target. The box is tracked only through the shot of the source on screen at 'at': across a shot change the object is not searched for again, the follower stays where the tracking started or ended, and the result lists those stretches (untracked: [{start, end}] in timeline seconds, plus a warning). On a freeze frame the follower stays on the box. Without box it follows the subject (a YuNet face with a confidence score, else the most salient region) and the result carries subject/warnings as auto_reframe does; that needs the face model, downloaded only by prepare with allow_download=true. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare tracks and writes the keyframes.",
@@ -410,7 +417,7 @@ export function smoothReport(p: Project | null, tl: Timeline, c: Clip): Dict {
 /** Stem jobs of every enabled clip with a stem whose sound is heard (compounds included) of an absolutized timeline. */
 export function stemsFor(tl: Timeline, root: string) {
   return eachHashed([...allClips(tl.tracks)].filter((c) => c.stem && c.enabled !== false && hasSound(c, tl.assets)),
-    (c) => ({ clip: c, job: V.stemsJob(tl.assets[c.asset].path, { duration: tl.assets[c.asset].duration, root }) }));
+    (c) => ({ clip: c, job: V.stemsJob(tl.assets[c.asset].path, { duration: tl.assets[c.asset].duration, root, model: c.stem_model }) }));
 }
 
 /** Sound prep on an absolutized copy: point every clip with a stem at its stem file (`_stem`, never saved; any other `_stem` is dropped). Returns the ids still missing one

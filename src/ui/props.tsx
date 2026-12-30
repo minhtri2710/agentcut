@@ -5,6 +5,7 @@ import { Slider } from "@astryxdesign/core/Slider";
 import { Switch } from "@astryxdesign/core/Switch";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { Diamond } from "lucide-react";
+import type { ReactNode } from "react";
 import { denoiseStrength } from "../audiofx.ts";
 import { LOOKS } from "../color.ts";
 import { smoothEstimate, smoothPlan } from "../smooth.ts";
@@ -124,6 +125,26 @@ function SmoothSlow({ c, ro }: { c: Clip; ro: boolean }) {
   </div>;
 }
 
+/** voice or music only (separate_audio's field), which model separates it, and for roformer what that costs on this computer */
+function Stem({ c, ro }: { c: Clip; ro: boolean }) {
+  const a = st.S?.timeline.assets[c.asset];
+  if (!a?.has_audio && a?.kind !== "audio") return null;
+  const v = S().voice, hq = c.stem_model === "roformer", secs = a.duration ?? dur(c);
+  const row = (k: string, label: string, list: ReactNode) => <div className="prop" data-prop={k}><label>{label}</label><div className="pval one">{list}</div><span /></div>;
+  return <div id="stem">
+    {row("stem", t("pStem"), <Selector label={t("pStem")} isLabelHidden size="sm" hasClear value={c.stem ?? null} isDisabled={ro} width="100%"
+      options={[{ value: "voice", label: t("stemVoice") }, { value: "music", label: t("stemMusic") }]} onChange={(x) => set(c, x ? { stem: x } : { stem: null, stem_model: null })} />)}
+    {c.stem && row("stem_model", t("pStemModel"), <Selector label={t("pStemModel")} isLabelHidden size="sm" value={hq ? "roformer" : "spleeter"} isDisabled={ro} width="100%"
+      options={[{ value: "spleeter", label: t("stemSpleeter") }, { value: "roformer", label: t("stemRoformer") }]} onChange={(x) => set(c, { stem_model: x === "roformer" ? x : null })} />)}
+    {c.stem && hq && <>
+      <div className="mut">{t("voiceWhen")}</div>
+      {v.blocked ? <div className="mut" role="alert">{t(v.blocked === "memory" ? "voiceNoMemory" : "voiceNoPlatform")}</div>
+        : <div className="mut">{t("voiceCost", Math.round(v.load_s + secs * v.rate), v.memory_gb, Math.max(1, Math.round(secs * v.mb_per_s)))} {t(v.gpu ? "voiceGpu" : "voiceCpu")}</div>}
+      <div className="mut">{t("voiceLicence")}</div>
+    </>}
+  </div>;
+}
+
 /** a transition plays into a clip from the clip pair.ts names, on a track the renderer draws (view.ts PAIR: pair.ts with the page's clip times);
  *  a transition already there can always be cleared */
 const pairsWithPrevious = (c: Clip) => {
@@ -215,6 +236,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
       <Denoise c={c} label={t("pDenoise")} ro={ro} />
       <Choice c={c} k="eq" label="EQ" list={FORM.enums.eq} ro={ro} read={named} />
       <Choice c={c} k="compressor" label={t("pCompressor")} list={FORM.enums.compressor} ro={ro} read={named} />
+      <Stem c={c} ro={ro} />
     </Group>
   );
   if (tab === "speed") return (
