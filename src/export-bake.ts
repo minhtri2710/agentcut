@@ -276,7 +276,7 @@ export function planBake(tl: Timeline, format: "fcpxml" | "otio", media: string,
       if (c.type === "compound" && !out.includes("compound")) out.push("compound");
       if (format === "otio" && (mastered || heard(c.volume) * heard(tr.volume) !== 1)) out.push(mastered ? "loudness master (OTIO carries no gain)" : "volume (OTIO carries no gain)");
       const spots = placed.get(c.id), inPlace = !!spots && !tr.hidden && c.type !== "audio" && spots.length === 1 && spots[0].whole;
-      if (!inPlace && sources.some((s) => s.owner === c.id && s.clip._xf)) out.push("crossfade");
+      if (!inPlace && sources.some((s) => s.owner === c.id && s.clip._xf?.some((x: { join?: boolean }) => !x.join))) out.push("crossfade");
       const a = c.asset ? tl.assets[c.asset] : undefined;
       if (a && UNREAD.test(a.path ?? "")) out.push("a file type editors do not import");
       return { reasons: [...new Set(out)], inPlace };

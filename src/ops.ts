@@ -19,6 +19,7 @@ import { DEFAULT_FILLERS, fillerKey, planFillerCuts } from "./fillers.ts";
 import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
+import { piecesAfter, registerRestoreOps, shiftPieces } from "./ops-restore.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
@@ -940,6 +941,7 @@ function cuttable(tl: Timeline, c: Clip, opName: string) {
  *  same runs. The first run keeps the clip's id, transition and enter; the last its exit and fade-out. Returns the runs' clip ids. */
 function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnType<typeof soleAudio>, segs: number[][]): string[] {
   const speed = Number(c.speed ?? 1) || 1, cin = parseTime(c.in ?? 0);
+  const later = tr.magnetic ? [] : piecesAfter(tl, tr, c), end = clipEnd(c), before = new Set([...allClips(tl.tracks)].map((x) => x.id));
   tr.clips.splice(ci, 1);
   let t = clipStart(c);
   const ids: string[] = [];
@@ -983,10 +985,13 @@ function keepSegments(tl: Timeline, tr: Track, ci: number, c: Clip, la: ReturnTy
       atr.clips.splice(at++, 0, ap);
     });
   }
+  // on a free track the rest of the run closes up, as a magnetic track does by itself
+  resolve(tl);
+  shiftPieces(tl, later, round6(t - end), "cut", (o) => o.id === c.id || o.id === la?.[1].id || !before.has(o.id));
   return ids;
 }
 
-op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapCut 'remove pauses'): the clip becomes its speech segments; a video's detached audio is cut into the same segments.",
+op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapCut 'remove pauses'): the clip becomes its speech segments; a video's detached audio is cut into the same segments. On a free track the later pieces of the run close up, with what is pinned to them; other clips stay (refused: cannot_move, cut_overlap).",
   { id: "clip id", noise_db: "-35", min_silence: "s (0.4)", padding: "s kept around speech (0.1)" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_silence needs a video or audio clip", "bad_type");
@@ -1007,7 +1012,7 @@ op("remove_silence", "Cut dead air out of a video/audio clip (Auto-Editor / CapC
     return { segments: ids, kept_seconds: +(kept / speed).toFixed(3), removed_seconds: +((cout - cin - kept) / speed).toFixed(3) };
   });
 
-op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/audio clip: its word transcript says which they are, and each is cut where its sound begins and ends, between two pauses; a video's detached audio is cut the same way. Two limits: speech engines often leave fillers out of a transcript, and those cannot be found; a filler run into the word before or after it is left in and listed in left_in, with only an approximate time to listen near (the speech engine's, not a place to cut).",
+op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/audio clip: its word transcript says which they are, and each is cut where its sound begins and ends, between two pauses; a video's detached audio is cut the same way. Two limits: speech engines often leave fillers out of a transcript, and those cannot be found; a filler run into the word before or after it is left in and listed in left_in, with only an approximate time to listen near (the speech engine's, not a place to cut). On a free track the later pieces of the run close up, with what is pinned to them; other clips stay (refused: cannot_move, cut_overlap).",
   { id: "clip id", words: `words to cut instead of the default list (${DEFAULT_FILLERS.join(", ")})`, language: "transcript language, e.g. vi or en (auto)" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_fillers needs a video or audio clip", "bad_type");
@@ -1040,7 +1045,7 @@ op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/au
     return { segments: ids, removed: said, left_in, removed_seconds: +((cout - cin - kept) / speed).toFixed(3), ...(note && { note }) };
   });
 
-op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing: the time span of words): the clip becomes what is before and after it, back to back from its start; a video's detached audio is cut the same way.",
+op("remove_range", "Cut a stretch out of a video/audio clip (text-based editing: the time span of words): the clip becomes what is before and after it, back to back from its start; a video's detached audio is cut the same way. On a free track the later pieces of the run close up, with what is pinned to them; other clips stay (refused: cannot_move, cut_overlap).",
   { id: "clip id", start: "timeline seconds", end: "timeline seconds" }, (p, tl, a) => {
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_range needs a video or audio clip", "bad_type");
@@ -1100,6 +1105,7 @@ export interface OpHelpers { op: typeof op; parseAt: typeof parseAt; PREFIX: typ
 const call = async (name: string, p: Project, tl: Timeline, a: Dict) => OPS[name].fn(p, tl, a);
 const helpers: OpHelpers = { op, parseAt, PREFIX, resolveRef, ensureTrack, refuseAttachedMagnetic, call };
 registerEditOps(helpers);
+registerRestoreOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerColorOps(helpers);

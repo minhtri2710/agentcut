@@ -169,10 +169,11 @@ const seekTo = async (sec: number) => {
   const rb = await js(`(function(){var r=$("ruler").getBoundingClientRect();return {x:r.left,y:r.top+r.height/2,pps:${zoomPps}}})()`);
   for (const type of ["mousePressed", "mouseReleased"]) await page("Input.dispatchMouseEvent", { type, x: rb.x + sec * rb.pps, y: rb.y, button: "left", clickCount: 1 });
 };
-/** a real click on the clip with this id (scrolled into view first: many lanes can push it out of the timeline's box) */
+/** a real click on the clip with this id (scrolled to the middle first: many lanes can push it out of the timeline's box, and a lane left at the lower edge
+ *  lies under the horizontal scrollbar, which headless Chrome draws over the content, invisibly, and still hit-tests) */
 const clickClip = async (id: string) => {
   await still(node(id));
-  const b = await js(`(function(){var n=${node(id)}; n.scrollIntoView({block:"nearest"}); var r=n.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+  const b = await js(`(function(){var n=${node(id)}; n.scrollIntoView({block:"center",inline:"nearest"}); var r=n.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
   await page("Input.dispatchMouseEvent", { type: "mousePressed", x: b.x, y: b.y, button: "left", clickCount: 1 });
   await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button: "left", clickCount: 1 });
 };
@@ -3831,16 +3832,77 @@ ${passThrough(realBin("ffprobe"))}`);
       await click("#undo");
       check("  and undo restores the whole clip", await untilFile((tl) => tl.revision === revCut + 2 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await untilPage("undo seen", atRev(load().revision));
+      // the words cut out beside a clip are offered back: choosing one restores that stretch; a word cut further off is only outside the clip
+      await js(`document.querySelectorAll("#words .word")[1].click()`);
+      await click("#txcut");
+      await untilFile((tl) => tl.revision === revCut + 3);
+      await untilPage("cut again seen", atRev(load().revision));
+      await clickClip("talk");
+      const offered = `[].map.call(document.querySelectorAll("#words .word"), function (w) { return [w.textContent, w.classList.contains("cut"), w.disabled, w.getAttribute("aria-label")]; })`;
+      check("  the word cut out beside the clip is offered back, by name and by outline, and the panel says how many", await untilPage("offered", `!!$("txcutout") && !!document.querySelector("#words .word.cut")`)
+        && JSON.stringify(await js(offered)) === JSON.stringify([["one", false, false, null], ["two", true, false, "two, " + t("txRestore")], ["three", false, true, null]])
+        && (await js(`$("txcutout").textContent`)) === t("txCutOut", 1) && (await js(`getComputedStyle(document.querySelector("#words .word.cut")).borderTopStyle`)) === "dashed", await js(offered));
+      for (const l of ["en", "vi"]) for (const w of [1440, 360]) {
+        await js(`$("lang").querySelector('[data-value="${l}"]').click()`); await viewport(w);
+        await clickClip("talk"); await click("#tab-transcript");
+        await untilPage("words at " + w, `!!document.querySelector("#words .word.cut")`);
+        check(`  the offer fits the screen (${l}, ${w} px)`, await js(`[$("txcutout"), document.querySelector("#words .word.cut")].every(function (n) { var b = n.getBoundingClientRect(); return b.width > 0 && b.left >= 0 && b.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1; })`));
+        await shot(`restore-${l}-${w}`);
+      }
+      await js(`$("lang").querySelector('[data-value="en"]').click()`); await viewport(1440);
+      await clickClip("talk"); await click("#tab-transcript");
+      await untilPage("words back", `!!document.querySelector("#words .word.cut")`);
+      await js(`document.querySelector("#words .word.cut").focus()`);
+      await ENTER();
+      check("  choosing it (from the keyboard) restores the stretch in one revision: one whole clip again", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
+      await untilPage("restore seen", atRev(load().revision));
       // plain Delete on picked words is the page's: it cuts the same stretch as the button
       await js(`document.querySelectorAll("#words .word")[1].click()`);
       await js(`document.querySelectorAll("#words .word")[2].dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true }))`);
       const plainDel = await js(`(function(){ var w = document.querySelectorAll("#words .word")[2]; w.focus(); var e = new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }); w.dispatchEvent(e); return e.defaultPrevented; })()`);
-      check("  plain Delete on picked words cuts them, as Cut does", plainDel === true && await untilFile((tl) => tl.revision === revCut + 3)
+      check("  plain Delete on picked words cuts them, as Cut does", plainDel === true && await untilFile((tl) => tl.revision === revCut + 5)
         && JSON.stringify(parts(load()).map((c: any) => [c.in ?? 0, c.duration, c.start])) === JSON.stringify([[0, 1, 20], [2.4, 0.6, 21]]), { plainDel, parts: parts(load()) });
       await untilPage("delete cut seen", atRev(load().revision));
       await click("#undo");
-      check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 4 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
+      check("  and undo restores the clip the Delete cut", await untilFile((tl) => tl.revision === revCut + 6 && parts(tl).length === 1 && parts(tl)[0].duration === 3), parts(load()));
       await untilPage("undo seen", atRev(load().revision));
+      // several cuts in one voice clip: the pieces close up, and every stretch cut out is offered back beside its piece and restores
+      {
+        const memo = join(media, "memo.wav");
+        ff("-f", "lavfi", "-i", "sine=frequency=250:duration=5", memo);
+        asr(JSON.stringify({ transcription: ["one", "two", "three", "four", "five"].map((w, i) => ({ text: " " + w, offsets: { from: i * 1000 + 200, to: i * 1000 + 600 } })) }));
+        await applyLatest(dir, [{ op: "add_clip", track: "voice", src: memo, id: "memo", at: 20, duration: 5 }]);
+        await untilPage("memo seen", atRev(load().revision));
+        const memoAsset = clipIn(load(), "memo").asset, rev = load().revision;
+        const pieces = (tl: any) => tl.tracks.find((t: any) => t.id === "voice").clips.filter((c: any) => c.asset === memoAsset);
+        const unbroken = (list: any[]) => list.every((c, i) => !i || Math.abs(c.start - list[i - 1].start - list[i - 1].duration) < 1e-4);
+        await clickClip("memo"); await click("#tab-transcript");
+        await untilPage("memo can be transcribed", `!!$("txgo")`);
+        await click("#txgo");
+        await untilPage("memo words", `${words} === "one,two,three,four,five"`, 30_000);
+        for (const [n, i] of [3, 1].entries()) {
+          await clickClip("memo"); await click("#tab-transcript");
+          await js(`document.querySelectorAll("#words .word")[${i}].click()`);
+          await click("#txcut");
+          await untilFile((tl) => tl.revision === rev + n + 1);
+          await untilPage("memo cut " + n, atRev(load().revision));
+        }
+        const left = pieces(load());
+        check("  two cuts in one voice clip leave three pieces with no hole between them", left.length === 3 && unbroken(left) && left[2].start + left[2].duration < 24.5, left);
+        const cutWordsShown = `[].map.call(document.querySelectorAll("#words .word.cut"), function (w) { return w.textContent; }).join()`;
+        await clickClip(left[1].id); await click("#tab-transcript");
+        check("  the piece between them offers both stretches back", await untilPage("both", `${cutWordsShown} === "two,four"`) && (await js(`$("txcutout").textContent`)) === t("txCutOut", 2), await js(cutWordsShown));
+        await js(`document.querySelectorAll("#words .word.cut")[1].click()`);
+        await untilFile((tl) => tl.revision === rev + 3);
+        await untilPage("first restore", atRev(load().revision));
+        check("  restoring the later one leaves two pieces, still with no hole, the second playing 1.6..5 s of its media", pieces(load()).length === 2 && unbroken(pieces(load())) && Math.abs(pieces(load())[1].in - 1.6) < 1e-3 && Math.abs(pieces(load())[1].duration - 3.4) < 1e-3, pieces(load()));
+        check("  and the other stretch is still offered", await untilPage("one left", `${cutWordsShown} === "two"`), await js(cutWordsShown));
+        await js(`document.querySelector("#words .word.cut").click()`);
+        check("  restoring it gives back the whole clip", await untilFile((tl) => tl.revision === rev + 4 && pieces(tl).length === 1 && pieces(tl)[0].duration === 5 && pieces(tl)[0].start === 20), pieces(load()));
+        await untilPage("second restore", atRev(load().revision));
+        await clickClip("talk"); await click("#tab-transcript");
+        await untilPage("talk words again", `${words} === "one,two,three"`);
+      }
       // the source is replaced in place (another recording, other words): a cut with the words loaded before is refused and the words are refreshed
       asr('{"transcription":[{"text":" four","offsets":{"from":300,"to":700}},{"text":" five","offsets":{"from":1500,"to":1900}}]}');
       ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=500:duration=3", "-shortest", "-pix_fmt", "yuv420p", talk);
