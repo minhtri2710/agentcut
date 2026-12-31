@@ -338,7 +338,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); newConversation(); return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
-      // the pauses remove_fillers cuts by: the page marks with them what the op will cut (fillers.ts)
+      // the measured pauses: the page tells repeated takes apart with them (takes.ts)
       if (path === "/api/speech-runs") return json(res, 200, { ok: true, speech: await compute(() => speechRuns(body.asset, gone.signal)) });
       if (path === "/api/review") {
         const r = await compute(() => api.review(root, { loop: body.loop === true, signal: gone.signal }));
