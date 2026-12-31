@@ -22,9 +22,10 @@ const WHY: Record<Kind, string> = { typing: "text is typed here", opened: "somet
 function inPicture(c: Clip, [x, y, w, h]: Event["box"]): number[] | null {
   const crop = c.crop ?? {}, [l, r, t, b] = ["left", "right", "top", "bottom"].map((k) => Number(crop[k] ?? 0));
   const flips = (c.filters ?? []).map((f: any) => (typeof f === "string" ? f : f?.type));
-  if (flips.filter((f: string) => f === "hflip").length % 2) x = 1 - x - w;
-  if (flips.filter((f: string) => f === "vflip").length % 2) y = 1 - y - h;
-  const x0 = Math.max(0, (x - l) / (1 - l - r)), y0 = Math.max(0, (y - t) / (1 - t - b)), x1 = Math.min(1, (x + w - l) / (1 - l - r)), y1 = Math.min(1, (y + h - t) / (1 - t - b));
+  // the renderer crops, then mirrors what is left
+  let x0 = Math.max(0, (x - l) / (1 - l - r)), y0 = Math.max(0, (y - t) / (1 - t - b)), x1 = Math.min(1, (x + w - l) / (1 - l - r)), y1 = Math.min(1, (y + h - t) / (1 - t - b));
+  if (flips.filter((f: string) => f === "hflip").length % 2) [x0, x1] = [1 - x1, 1 - x0];
+  if (flips.filter((f: string) => f === "vflip").length % 2) [y0, y1] = [1 - y1, 1 - y0];
   return (x1 - x0) * (y1 - y0) > 0.5 * ((w * h) / ((1 - l - r) * (1 - t - b))) ? [x0, y0, x1 - x0, y1 - y0] : null;
 }
 

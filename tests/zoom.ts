@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { record } from "../scripts/zoom-recordings.ts";
+import { plan } from "../src/zoom-suggest.ts";
 import { applyLatest, check, cliEnv, failures, ff, makeTmp, removeTmp, runCli, undoLatest } from "./harness.ts";
 
 const tmp = makeTmp("zoom");
@@ -119,6 +120,15 @@ console.log("the same picture everywhere; attached and trimmed clips");
   await applyLatest(d, [{ op: "add_clip", track: "main", id: "bg", src: movie, duration: 10 }, { op: "add_clip", track: "overlay", id: "v", src: movie, attach_to: "bg", offset: 2, duration: 8 }]);
   await applyLatest(d, [zoom("v", RED, 4, 8)]);
   check("an attached clip: start and end are timeline times", at(await square(d, 6), 960, 540, 288) && at(await square(d, 3), 1344, 324, 96));
+}
+
+{
+  const d = await mk("mirrored", { crop: { left: 0.25 }, filters: [{ type: "hflip" }] });
+  // the red square's own place in the source file, as if something happened there: the renderer crops, then mirrors
+  const [z] = plan(await info(d), await clipOf(d), [{ box: [864 / 1280, 184 / 720, 64 / 1280, 64 / 720], t0: 3, t1: 4, kind: "changed", confidence: 1 }]);
+  if (z) await applyLatest(d, [z.op]);
+  const s = await square(d, 4);
+  check("a cropped and mirrored clip: the suggestion shows the place where the change is drawn", !!z && !!s && near(s.x, 960, 20) && near(s.y, 540, 20), { z, s });
 }
 
 console.log("a move goes straight and one way; close zooms chain");
