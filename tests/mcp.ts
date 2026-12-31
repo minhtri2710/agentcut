@@ -1268,6 +1268,24 @@ if (out) fs.copyFileSync(${JSON.stringify(join(tmp, "talk.wav"))}, out);`);
   check("cut_words cuts the same through the CLI and MCP, with the call that puts it back", JSON.stringify(got(cutCli)) === JSON.stringify(got(cutMcp)) && JSON.stringify(got(cutCli)) === JSON.stringify({ cut: ["So the first thing"], removed: 2, restore: [["restore_range", 0]] }), { cutCli, cutMcp });
   const stale: any = (await callF("apply_ops", { project: M, revision: cutMcp.revision, ops: [{ op: "cut_words", id: "talk", transcript: "0".repeat(16), ranges: [[4, 5]] }] })).json;
   check("words that are not the ones read are refused with a hint through MCP", stale.ok === false && stale.error?.code === "stale_transcript" && !!stale.error.hint, stale);
+
+  // the rough cut of the same file: the same list, arguments and cut through both
+  const C2 = join(dir, "cli-rough"), M2 = join(dir, "mcp-rough");
+  for (const P of [C2, M2]) {
+    cli(["init", P, "--preset", "square"]);
+    cli(["op", "add_clip", "track=voice", `src=${media}`, "id=talk", "-p", P, "--revision", "0"]);
+  }
+  const listCli = cli(["suggest-cuts", "talk", "--min-silence", "0.5", "--keep-silence", "0.3", "--fillers", "light", "-p", C2]);
+  const listMcp: any = (await callF("suggest_cuts", { project: M2, id: "talk", min_silence: 0.5, keep_silence: 0.3, fillers: ["light"] })).json;
+  const listed2 = (r: any) => r && { list: typeof r.list, cuts: r.cuts?.map((x: any) => [x.cut, x.kind, x.text, x.saves_seconds]), not: r.not_proposed?.map((x: any) => [x.kind, x.text]), saves: r.saves_seconds };
+  check("suggest-cuts and suggest_cuts give the same list for the same settings", JSON.stringify(listed2(listCli)) === JSON.stringify(listed2(listMcp)) && listCli.cuts?.map((x: any) => x.kind).join() === "take,silence" && listCli.not_proposed?.[0]?.text === "light.", { listCli, listMcp });
+  const settings = { min_silence: 0.5, keep_silence: 0.3, fillers: ["light"] };
+  const roughCli = cli(["op", "rough_cut", "id=talk", `list=${listCli.list}`, "cuts=[1,2]", "min_silence=0.5", "keep_silence=0.3", 'fillers=["light"]', "-p", C2, "--revision", "1"]);
+  const roughMcp: any = (await callF("apply_ops", { project: M2, revision: 1, ops: [{ op: "rough_cut", id: "talk", list: listMcp.list, cuts: [1, 2], ...settings }] })).json;
+  const done = (r: any) => r?.results?.[0] && { cut: r.results[0].cut?.map((x: any) => [x.cut, x.kind]), removed: r.results[0].removed_seconds, restore: r.results[0].restore?.map((x: any) => [x.op, x.from]) };
+  check("  and rough_cut cuts them the same", !!done(roughCli) && JSON.stringify(done(roughCli)) === JSON.stringify(done(roughMcp)), { roughCli, roughMcp });
+  const badCli = cli(["suggest-cuts", "talk", "--keep-silence", "5", "-p", C2]), badMcp: any = (await callF("suggest_cuts", { project: M2, id: "talk", keep_silence: 5 })).json;
+  check("  and both refuse the same settings the same way", badCli.error?.code === "bad_value" && !!badCli.error.hint && JSON.stringify(badCli.error) === JSON.stringify(badMcp.error), { badCli, badMcp });
   await c.close();
 }
 

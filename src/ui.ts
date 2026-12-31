@@ -264,13 +264,15 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       waves.set(key, Promise.resolve(wave));
       return json(res, 200, { ok: true, rate: PEAK_RATE, peaks: wave });
     }
-    if (req.method === "GET" && path.startsWith("/api/listen/")) { // a moment's sound to audition: the range [s, e) of the asset's first audio stream as 16-bit WAV
-      const a = asset(path.slice("/api/listen/".length)), s = Number(url.searchParams.get("s")), e = Number(url.searchParams.get("e"));
-      if (!(s >= 0 && e > s && e - s <= LISTEN_MAX)) throw new EditError(`s and e must be source seconds, 0 <= s < e, at most ${LISTEN_MAX} s apart`, "bad_request");
+    if (req.method === "GET" && path.startsWith("/api/listen/")) { // sound to audition: ranges [s, e) of the asset's first audio stream, one after the other (a moment; a cut as it would sound), as 16-bit WAV
+      const a = asset(path.slice("/api/listen/".length)), ends = url.searchParams.getAll("e").map(Number), ranges = url.searchParams.getAll("s").map((v, i) => [Number(v), ends[i] ?? NaN]);
+      if (!(ranges.length && ranges.length === ends.length && ranges.every(([s, e]) => s >= 0 && e > s) && ranges.reduce((n, [s, e]) => n + e - s, 0) <= LISTEN_MAX))
+        throw new EditError(`s and e must be source seconds, 0 <= s < e, in pairs, at most ${LISTEN_MAX} s altogether`, "bad_request");
       if (a.kind !== "audio" && a.has_audio !== true) throw new EditError("this asset has no sound", "no_audio");
       const gone = new AbortController();
       res.once("close", () => gone.abort());
-      const r = await run("ffmpeg", ["-v", "error", "-nostdin", "-ss", String(s), "-t", String(e - s), ...inp(a.abs), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ranges.flatMap(([s, e]) => ["-ss", String(s), "-t", String(e - s), ...inp(a.abs)]),
+        "-filter_complex", ranges.map((_, i) => `[${i}:a:0]`).join("") + `concat=n=${ranges.length}:v=0:a=1`, "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
         { binary: true, maxBuffer: 1 << 26, signal: gone.signal });
       if (r.status !== 0) throw new EditError(`cannot read the sound: ${r.stderr.trim().split("\n").pop()}`, "decode_failed");
       res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
@@ -336,12 +338,13 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/chat/reset") { if (chat.ctl) throw new EditError("the agent is still answering", "busy", "stop it first"); newConversation(); return json(res, 200, { ok: true }); }
       const compute = <T>(f: () => Promise<T>) => limitCompute(() => (gone.signal.throwIfAborted(), f())); // a request whose page went away while it queued does not start
       if (path === "/api/transcript") return json(res, 200, { ok: true, ...(await compute(() => transcript(body.asset, gone.signal))) });
-      // the pauses remove_fillers cuts by: the page marks with them what the op will cut (fillers.ts)
+      // the measured pauses: the page tells repeated takes apart with them (takes.ts)
       if (path === "/api/speech-runs") return json(res, 200, { ok: true, speech: await compute(() => speechRuns(body.asset, gone.signal)) });
       if (path === "/api/review") {
         const r = await compute(() => api.review(root, { loop: body.loop === true, signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...("loop_points" in r && { loop_points: r.loop_points!.map((x) => ({ ...x, ...(x.image && { url: fileUrl(x.image) }) })) }) });
       }
+      if (path === "/api/suggest-cuts") return json(res, 200, { ok: true, ...(await compute(() => api.suggestCuts(root, String(body.id ?? ""), {}, gone.signal))) }); // reads only (rough.tsx)
       if (path === "/api/zoom-suggest") return json(res, 200, { ok: true, ...(await compute(() => api.suggestZooms(root, String(body.id ?? ""), gone.signal))) }); // reads only
       if (path === "/api/ops-frame") { // the frame a batch would draw, before it is applied (zoom.tsx): nothing is saved
         const data = await compute(() => api.opsFrame(root, body.ops, Number(body.t), { revision: rev, signal: gone.signal }));

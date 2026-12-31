@@ -1,4 +1,3 @@
-import { planFillerCuts } from "../fillers.ts";
 import { headOf, joinAfter, type Places, run, skipped } from "../joins.ts";
 import type { readClip } from "../takes.ts";
 import { near, packKf, pts } from "./keyframes.ts";
@@ -107,6 +106,8 @@ export function fieldValue(types: string[], raw: string): unknown {
 }
 
 const PLACES: Places<Clip> = { start, dur, src: (c) => num(c.in || 0) };
+/** the clip with the pieces that go on into it and from it (what earlier cuts left of one clip), in the order they play */
+export const piecesOf = (clips: Clip[], c: Clip): Clip[] => run(clips, headOf(clips, c, PLACES), PLACES);
 /** how many words past an end of a clip are offered back: a whole take, not the rest of a long file the clip was taken from */
 const OFFER = 30;
 /** seconds: a silent end of a file this short is not kept by a cut (ops-words.ts), so a restore takes it back with the word */
@@ -128,11 +129,4 @@ export function cutOut(clips: Clip[], c: Clip, { said, cutOf }: Pick<ReturnType<
     if (tail.includes(i)) return { op: "restore_range", id: c.id, to: snap(Math.max(cutOf(i, i).to, w.end)) };
     return null;
   });
-}
-
-/** the words remove_fillers would cut from clip c and those it would hear but leave in (places in words): the op's own rule over the same stretch of the media */
-export function fillerMarks(c: Clip, words: { text: string; start: number; end: number }[], speech: number[][]): { cut: number[]; left: number[] } {
-  const cin = num(c.in || 0), sp = Number(c.speed || 1) || 1;
-  const r = planFillerCuts(words, speech, cin, cin + dur(c) * sp);
-  return { cut: r.removed.map((w) => w.index), left: r.left.map((w) => w.index) };
 }

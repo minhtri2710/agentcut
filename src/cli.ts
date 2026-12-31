@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "all
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch", "brightness", "min-seconds", "max-seconds", "min-bpm", "max-bpm", "min-lufs", "max-lufs"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch", "brightness", "min-seconds", "max-seconds", "min-bpm", "max-bpm", "min-lufs", "max-lufs", "keep-silence", "fillers"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -58,6 +58,8 @@ Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else t
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
 Words:       words ID  (a video/audio clip's words with their place in the transcript and on the timeline, and takes said again with which would stay; transcribes
              when nothing is saved. Cut with op cut_words, no timeline seconds: op cut_words id=ID transcript=HASH ranges='[[4,7]]')
+Rough cut:   suggest-cuts ID [--min-silence 1] [--keep-silence 0.5] [--fillers um,uh]  (filler words, long silences and takes said again as one list; changes nothing.
+             Cut the ones you pick in one undo step: op rough_cut id=ID list=HASH cuts='[1,3]', with the same settings)
 Zooms:       suggest-zooms ID  (where a screen recording clip is worth zooming in: typing, a menu or dialog opening; changes nothing. Apply the ones
              you want as their add_zoom ops in one batch: apply ops.json)
 Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the project's media once per file version: shots, sharpness, motion, light, sound, duplicates;
@@ -269,7 +271,8 @@ export async function main(argv = process.argv.slice(2)) {
   const who = () => declaredAuthor(f.author ?? process.env.AGENTCUT_AUTHOR);
   // the revision the edit is based on (--revision N): required like the author, read before any work (a stdin read, an analysis); only a dry run may leave it out
   const based = (dry?: boolean) => { const r = num(f.revision, "--revision"); if (!dry) requireRevision(r); return r; };
-  const only = () => (f.only === undefined ? undefined : String(f.only).split(",").map((s) => s.trim()).filter(Boolean));
+  const list = (v: unknown) => (v === undefined ? undefined : String(v).split(",").map((s) => s.trim()).filter(Boolean));
+  const only = () => list(f.only);
   const signal = cmd === "ui" ? undefined : onSignals(); // ui is a server: a signal ends it the default way
   let last = 0;
   const progress = f.quiet ? undefined : (d: number, n: number, download?: DownloadProgress) => { const now = Date.now(); if (now - last > 400 || d === n || (download && download.bytes === download.total_bytes)) { last = now; notice(JSON.stringify({ progress: +(d / n).toFixed(3), frame: d, frames: n, ...(download && { download }) })); } }; // render, prepare, review: one line per 0.4 s on stderr
@@ -329,6 +332,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "history": res = api.history(P); break;
       case "words": res = await api.words(P, need(pos[0], "ID", "words ID"), signal); break;
+      case "suggest-cuts": res = await api.suggestCuts(P, need(pos[0], "ID", "suggest-cuts ID"), { min_silence: num(f["min-silence"], "--min-silence"), keep_silence: num(f["keep-silence"], "--keep-silence"), fillers: list(f.fillers) }, signal); break;
       case "suggest-zooms": res = await api.suggestZooms(P, need(pos[0], "ID", "suggest-zooms ID"), signal); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "import": {
@@ -360,7 +364,7 @@ export async function main(argv = process.argv.slice(2)) {
         res = await api.analyze.subject(file, num(f.fps, "--fps"), f["allow-download"], root, signal); break;
       }
       case "moments": {
-        const sub = pos.shift() ?? "find", list = (v: unknown) => (v === undefined ? undefined : String(v).split(",").map((s) => s.trim()).filter(Boolean));
+        const sub = pos.shift() ?? "find";
         if (sub === "index") res = await api.moments.index(P, { assets: list(f.ids), words: f.words, subjects: f.subjects, signal, progress });
         else if (sub === "find") res = api.moments.find(P, { query: pos.join(" ") || undefined, tags: list(f.tags), asset: f.asset, limit: num(f.limit, "--limit"), includeExcluded: f["include-excluded"] });
         else return emit({ ok: false, error: { code: "usage", message: `unknown moments command '${sub}'`, hint: "moments index [--ids a,b] [--words] [--subjects] | moments find [words] [--tags face] [--asset ID] [--limit N] [--include-excluded]" } }, 2);

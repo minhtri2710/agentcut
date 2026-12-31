@@ -217,8 +217,13 @@ const ui = await startUi(P, { port: 0 });
 try {
   const res = await fetch(ui.url + "api/listen/ev?s=1.85&e=2.35"), body = Buffer.from(await res.arrayBuffer());
   check("the UI plays a moment's range as WAV (16-bit, 48 kHz, 0.5 s)", res.status === 200 && res.headers.get("content-type") === "audio/wav" && body.subarray(0, 4).toString() === "RIFF" && Math.abs(body.length - 44 - 0.5 * 48000 * 4) < 4800, { status: res.status, n: body.length });
+  const pcm = async (q: string) => Buffer.from(await (await fetch(ui.url + "api/listen/ev?" + q)).arrayBuffer()).subarray(-Math.round(0.25 * 48000 * 4));
+  const two = await fetch(ui.url + "api/listen/ev?s=1.85&e=2.35&s=3&e=3.25"), joined = Buffer.from(await two.arrayBuffer());
+  check("  several ranges play one after the other, as a cut between them would sound", two.status === 200 && Math.abs(joined.length - 44 - 0.75 * 48000 * 4) < 4800 && joined.subarray(-Math.round(0.25 * 48000 * 4)).equals(await pcm("s=3&e=3.25")), { status: two.status, n: joined.length });
   const bad = await fetch(ui.url + "api/listen/ev?s=0&e=60");
   check("  a range longer than 30 s is refused", bad.status === 400);
+  const long = await fetch(ui.url + "api/listen/ev?s=0&e=20&s=30&e=50"), unpaired = await fetch(ui.url + "api/listen/ev?s=0&e=1&s=2");
+  check("  as are ranges that are longer than that together, and a start with no end", long.status === 400 && unpaired.status === 400, [long.status, unpaired.status]);
 } finally { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
 
 const failed = failures();

@@ -86,10 +86,12 @@ function Consent() {
   return (
     <Dialog id="consent" isOpen={!!err} onOpenChange={closed} width={440}>
       <DialogHeader title={t("consentTitle")} subtitle={t("consentNote")} />
+      <div className="eform">
       <ul id="clist">{(err?.models || []).map((m) => <li key={m.model}>{m.model + " (" + [m.approx_mb ? "~" + m.approx_mb + " MB" : "", m.python_packages ? t("consentPackages", m.python_packages.download_mb, m.python_packages.disk_mb) : ""].filter(Boolean).join(" + ") + ")"}</li>)}</ul>
       <div className="dactions">
         <Button id="cno" label={t("cancel")} onClick={() => closed(false)} />
         <Button id="cgo" data-autofocus variant="primary" label={t("consentGo")} onClick={() => { consentGo = true; closed(false); }} />
+      </div>
       </div>
     </Dialog>
   );

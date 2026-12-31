@@ -6,11 +6,6 @@ Features are in the order to take them; the owner may change it. The old PRs nam
 
 ## Features
 
-- [ ] rough-cut - one reviewable list of cuts (from old PR #163; Sous Chef has it)
-  For: cleaning up a talking video in one pass instead of three.
-  Today: remove_fillers, remove_silence and clip_words / cut_words exist apart from each other, each its own undo step. The web transcript panel removes fillers and cuts words or takes; remove_silence has no web control.
-  Missing: one list made of filler words, long silences and repeated takes, each with its time and reason.
-  Done when: each cut in the list can be accepted or rejected, and the accepted ones apply as one undo step.
 - [ ] passage-picks - choose passages by what is said (from old PR #163; AutoClip has it)
   For: building an edit from the best parts of a long talk.
   Today: index_moments words=true, suggest_shorts and make_shorts cover part of it: picks are {start, end, title?} in source seconds, each becomes its own new project, and the web editor has a shorts dialog. clip_words reads the words of a clip already on a timeline.
@@ -38,8 +33,6 @@ Worth fixing some day.
 
 - [ ] zoom-suggestions - suggest_zooms is measured only on synthetic screen recordings (scripts/zoom-recordings.ts). It misses a menu that opens over a playing video, and on footage that is not a screen recording its suggestions are not to be trusted.
   Done when: measured on real screen recordings, and the misses and false zooms that matter are found.
-- [ ] match-short-window - in a window about 600 px high, Apply in the "Pick areas to compare" dialog is cut off and cannot be scrolled to (the dialog hides what is past its height; other dialogs not checked).
-  Done when: every dialog's buttons stay in view in a short window.
 - [ ] zoom-preview - the web dialog previews a zoom as one still of its middle, not the movement.
   Done when: the move can be watched before it is applied.
 - [ ] review-messages-vi - the messages of the review panel's findings are English in the Vietnamese UI.
@@ -48,6 +41,10 @@ Worth fixing some day.
   Done when: such a join does not click, and the stretch can be restored or the refusal is no longer needed.
 - [ ] color-match-areas - the web picker ("Pick areas to compare") measures one moment per clip, where match_color by default measures five, and it refuses a box under about 1.8% of the picture; an open picker does not notice a media file replaced in place; a match that changes nothing still adds a history entry.
   Done when: a small or noisy box is measured reliably, a replaced file is noticed, and a no-change match leaves history alone.
+- [ ] rough-cut-pauses - the rough cut proposes a pause meant for effect like dead air (2 of 16 silences proposed on its held-out set); a filler with no pause beside it is not proposed, and listening plays the file's own sound without the clip's speed, level or effects.
+  Done when: real material shows which of these matter, and those are fixed.
+- [ ] rough-cut-settings - the web list always uses the default pause lengths and filler words; only the CLI and MCP change them.
+  Done when: a person who needs other values can set them where the list is.
 - [ ] takes-recall - take detection misses a restart that goes on differently, most two-word stutters and an abandoned second attempt; Whisper often writes a sentence said twice only once, which leaves nothing to find.
   Done when: measured on real speech, and the misses that matter are found.
 - [ ] loop-check-misses - the loop check does not tell one skipped frame from motion, or see a small object that jumps on a still picture.
@@ -67,6 +64,8 @@ Each was built or measured on synthetic material only, or could not be tried by 
 
 - [ ] real-slow-motion - smooth slow motion with a person moving, shot at 120 / 240 fps.
 - [ ] real-voice-separation - voice separation on 30-60 s of someone talking over music.
+- [ ] real-rough-cut - the rough cut and its default pause lengths (1 s, shortened to 0.5 s) on real talking videos; measured so far on hand-written labelled lines and system voices.
+  Done when: real recordings have been listened to after cutting, and the defaults are kept or changed for a stated reason.
 - [ ] real-takes - take detection and cuts on real speech that has repeated takes.
 - [ ] real-color-match - colour matching by areas on real footage.
 - [ ] real-fcp - open the baked FCPXML in Final Cut Pro.
