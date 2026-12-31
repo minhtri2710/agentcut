@@ -20,7 +20,8 @@ type Row = { key: number; on: boolean; start: string; end: string; region: Regio
 const HAND = 4;
 
 const refusal = (e: ApiError) => (e.code === "zoom_conflict" ? t("zmConflict") : e.code === "conflict" ? t("zmStale") : errText(e));
-const round = (x: number) => +x.toFixed(2);
+/** to the millisecond: add_zoom takes a time up to 1 ms past the clip, so a coarser rounding can put a zoom that ends with the clip outside it */
+const round = (x: number) => +x.toFixed(3);
 
 function Editor({ c, row, seen, set }: { c: Clip; row: Row; seen: number; set: (patch: Partial<Row>) => void }) {
   const from = startOf(c), long = dur(c), fps = S().timeline.settings.fps;

@@ -1755,6 +1755,15 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await click("zmclose");
       await applyLatest(nDir, [{ op: "update_track", id: "main", set: { locked: false } }]);
 
+      // 92 frames: the clip ends between two hundredths of a second, and a zoom by hand offered up to its end must still be taken
+      await applyLatest(nDir, [{ op: "set_keyframes", id: "shot", prop: "zoom", keyframes: null }, { op: "set_keyframes", id: "shot", prop: "focus_x", keyframes: null }, { op: "set_keyframes", id: "shot", prop: "focus_y", keyframes: null },
+        { op: "update_clip", id: "shot", set: { duration: 92 / 30 } }]);
+      await open(nDir);
+      await click("zmadd");
+      await click("zmlook");
+      check("a zoom by hand up to a clip's uneven end can be looked at", await onUntil("the preview", previewed, 10_000), await on(`(document.getElementById("zmproblem") || {}).textContent`));
+      await click("zmclose");
+
       await on(`localStorage.setItem("agentcut.lang", "vi")`);
       await go(nui.url, nDir);
       await open(nDir);
