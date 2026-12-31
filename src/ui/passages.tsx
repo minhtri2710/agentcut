@@ -192,7 +192,7 @@ export function PassagesDialog() {
   useChannel("jobs"); // the progress of the index
   const list = media(), d = view.data, code = view.error?.code, rows = d?.passages ?? [];
   const needsIndex = code === "not_indexed" || code === "no_transcript";
-  const stale = code === "stale_transcript", moved = !!d && !!st.S && st.S.revision > view.revision;
+  const stale = code === "stale_transcript", moved = !view.adding && !!d && !!st.S && st.S.revision > view.revision; // our own add is heard of before it answers
   const again = stale || code === "conflict" || moved;
   const indexing = view.indexJob === null ? null : task(view.indexJob);
   return (
@@ -202,7 +202,7 @@ export function PassagesDialog() {
         <div className="mut">{t("psgNote")}</div>
         <div className="sronly" id="psglive" role="status">{view.live}</div>
         {!list.length ? <div id="psgnomedia">{t("psgNoMedia")}</div> : (
-          <form className="shfind psgfind" onSubmit={(e) => { e.preventDefault(); search(); }}>
+          <form className="shfind psgfind" inert={view.adding} onSubmit={(e) => { e.preventDefault(); search(); }}>
             <Selector id="psgasset" size="sm" label={t("psgSource")} value={chosen()} options={list} onChange={(v) => show(v!)} width="100%" />
             <TextInput id="psgquery" type="search" size="sm" label={t("psgSearch")} value={view.query} onChange={(v) => { view.query = v; changed(); }} width="100%" />
             <Button type="submit" size="sm" id="psgquery-go" label={t("momFind")} isLoading={view.busy} />
@@ -221,7 +221,7 @@ export function PassagesDialog() {
           <Banner status="success" title={t("psgAdded", view.added.clips, view.added.seconds.toFixed(1))} collapsible={false} />
           {view.added.warnings.map((w, i) => <div key={i} className="shwarn">{t("psgPickWarn", w.pick, say(w))}</div>)}
         </div>}
-        {d && <div className="psgcols">
+        {d && <div className="psgcols" inert={view.adding}>
           <section aria-label={t("psgSpeech")}>
             <div className="row wrap">
               <span className="mut" id="psgcount" role="status">{d.found === undefined ? t("psgTotal", d.passages_total) : t("psgFound", d.found, d.passages_total)}</span>

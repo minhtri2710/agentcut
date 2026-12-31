@@ -4714,6 +4714,8 @@ ${passThrough(realBin("ffprobe"))}`);
       const saved = { ...indexed, words: heard.map((w) => ({ text: w.text.trim(), start: w.offsets.from / 1000, end: w.offsets.to / 1000 })) };
       writeFileSync(file, JSON.stringify(saved));
       await search("");
+      // the re-read drops the warnings the engine's times had, so the centred dialog shrinks: nothing is pressed before it is drawn
+      await untilPage("the saved words read", `${rows}.length === 6 && !document.querySelector("#psglist .shwarn") && document.querySelector("#psglist .mono").textContent.indexOf("0:00.5") >= 0 && /0:19\.5/.test($("psglist").textContent)`);
       check("  after it the sentences are listed with their numbers, times and words", await untilPage("sentences", `${rows}.length === 6`, 60_000)
         && await js(`[].map.call(${rows}, function (n) { return n.querySelector("[id^=psgtext]").textContent; }).join("|")`) === EN.join("|") && await js(`$("psgsum").textContent`) === t("psgSummary", 0, "0.0"), await js(`$("passages").textContent.slice(0, 600)`));
       check("  nothing is picked and Add to timeline is off", await js(`__off("psgaddall") && document.querySelectorAll("#psgpicks .psgpick").length === 0`));
@@ -4779,7 +4781,15 @@ ${passThrough(realBin("ffprobe"))}`);
       await click("#psgreread");
       check("  reading again keeps the picks and lets them be added", await untilPage("read again", `!!$("psgaddall") && !$("psgagain") && !__off("psgaddall")`) && await js(picks) === "1-2,4-4,6-6", await js(picks));
       const rev = onDisk().revision;
+      // the add's answer is held after the server has applied it, so the page hears of the new revision first
+      await js(`window.__release = null; var f = window.fetch; window.fetch = function (u) { var p = f.apply(this, arguments); if (String(u).indexOf("/api/ops") < 0) return p; window.fetch = f; return new Promise(function (ok, no) { window.__release = function () { p.then(ok, no); }; }); }`);
       await click("#psgaddall");
+      await untilPage("the page at the new revision", `!!window.__release && ${atRev(rev + 1)}`);
+      await click(row(3, "psgadd"));
+      await click("#psgpicks .psgremove");
+      await click("#psgquery-go");
+      check("while the add is pending no pick can be added or removed, and our own change is not reported as someone else's", await js(picks) === "1-2,4-4,6-6" && await js(`!$("psgagain") && ${rows}.length === 6 && !document.querySelector("#psgquery-go").matches(":focus")`), await js(`[${picks}, $("passages").textContent.slice(0, 300)]`));
+      await js(`window.__release()`);
       check("Add to timeline places the picks in their order", await untilPage("added", `!!$("psgdone")`) && main().length === 3 && main()[0].in < main()[1].in && main()[1].in < main()[2].in && onDisk().revision === rev + 1, main());
       check("  with the title and reason on the clip, the list emptied and no warning", main()[0].name === "Câu hỏi mở" && main()[0].note === "nêu vấn đề" && await js(picks) === "" && await js(`!document.querySelector("#psgdone .shwarn") && !$("psgagain")`), main()[0]);
       await shot("passages-done");
