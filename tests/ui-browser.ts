@@ -4803,11 +4803,15 @@ ${passThrough(realBin("ffprobe"))}`);
       await shot("passages-inspector");
       await undoLatest(psDir);
       check("  one undo takes all of them off", main().length === 0, main());
+      await untilPage("the page at the undone revision", atRev(onDisk().revision));
+      // the dialog shows the rows it had while it reads again: a pick made then must not keep the revision of before the undo
+      await js(`window.__release = null; var f = window.fetch; window.fetch = function (u) { var p = f.apply(this, arguments); if (String(u).indexOf("/api/speech") < 0) return p; window.fetch = f; return new Promise(function (ok, no) { window.__release = function () { p.then(ok, no); }; }); }`);
       await click("#mpassages");
-      await untilPage("open again", `${rows}.length === 6`);
-      check("  opened again after the undo, with nothing picked, it asks for no second read", await untilPage("fresh", `!$("psgagain") && ${rows}.length === 6`), await js(`$("passages").textContent.slice(0, 300)`));
+      await untilPage("open again", `!!window.__release && ${rows}.length === 6 && !!document.querySelector("#passages[open]")`);
       await click(row(3, "psgadd"));
       await untilPage("one pick", `${picks} === "3-3"`);
+      await js(`window.__release()`);
+      check("opened again after the undo, a pick made while it reads again can be added with no second read", await untilPage("fresh", `!$("psgagain") && !__off("psgaddall")`) && await js(picks) === "3-3", await js(`$("passages").textContent.slice(0, 300)`));
       writeFileSync(file, JSON.stringify({ ...saved, words: saved.words.map((w: any) => ({ ...w, start: w.start + 0.01 })) }));
       await click("#psgaddall");
       check("words changed meanwhile: nothing is added and the dialog says so", await untilPage("stale", `!!$("psgagain") && $("psgagain").textContent.indexOf(${JSON.stringify(t("psgStale"))}) >= 0`) && main().length === 0, await js(`$("passages").textContent.slice(0, 400)`));

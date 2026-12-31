@@ -57,14 +57,15 @@ function hear(what: string, start: number, end: number) {
 
 /** a page of passages from number `from`; a transcript other than the one the picks were made from drops them */
 function read(from: number, again = false) {
-  const seq = ++view.seq;
+  // picks keep the revision they were read at until the person reads again. Decided now: one made while this read is out is shown what it brings
+  const seq = ++view.seq, adopt = again || !view.picks.length;
   view.busy = true; view.error = null; view.from = from; changed();
   api("/api/speech", { asset: view.asset, from, limit: PAGE_SIZE, ...(view.asked && { query: view.asked }) }).then((r) => {
     if (seq !== view.seq) return;
     const d = r as unknown as Read;
     view.lost = view.picks.length > 0 && d.transcript !== view.transcript;
     if (d.transcript !== view.transcript) view.picks = [];
-    if (again || !view.picks.length) view.revision = d.revision; // picks keep the revision they were read at until the person reads again
+    if (adopt || d.transcript !== view.transcript) view.revision = d.revision;
     view.transcript = d.transcript; view.data = d;
   }, (e: ApiError) => { if (seq === view.seq) { view.data = null; view.error = e; } }).finally(() => { if (seq === view.seq) { view.busy = false; changed(); } });
 }
