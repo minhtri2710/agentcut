@@ -527,6 +527,17 @@ if (after("-f")) fs.copyFileSync(after("-f"), ${at("whisper.wav")});`);
     check("transcribe keeps a word with a sharp, a word with a music note glued on (without the note) and the words after an opener that never closes", wt(kept.words) === JSON.stringify([["C♯", 0.1, 0.4], ["la", 0.4, 0.7], ["(so", 0.7, 0.9], ["we", 0.9, 1.1], ["go", 1.1, 1.3]]) && kept.text === "C♯ la (so we go", { w: wt(kept.words), t: kept.text });
   }
 
+  // a sound that starts after its file does: the engine hears the lead as silence, so the word times are the file's
+  {
+    const json = readFileSync(join(tmp, "whisper.json"), "utf8"), late = join(tmp, "late-said.mov");
+    ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:d=6", "-itsoffset", "2", "-f", "lavfi", "-i", "sine=frequency=500:duration=4", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", late);
+    writeFileSync(join(tmp, "whisper.json"), JSON.stringify({ result: { language: "en" }, transcription: [tok(" word", 200, 500)] }));
+    const heard = await AN.transcribe(late, "en", join(tmp, "fake.bin")), ranged = await AN.transcribe(late, "en", join(tmp, "fake.bin"), [1, 5]);
+    writeFileSync(join(tmp, "whisper.json"), json);
+    const at = (r: any) => [r.words[0]?.start, r.words[0]?.end, r.skipped_leading];
+    check("transcribe: in a file whose sound starts 2 s in, word times are the file's, over the whole file and over a range", JSON.stringify([at(heard), at(ranged)]) === JSON.stringify([[2.1, 2.4, 1.9], [2.1, 2.4, 0.9]]), [at(heard), at(ranged)]);
+  }
+
   // transcribe range: only [start, end] of the media goes to the engine, and the word times stay in media seconds
   {
     const src = join(tmp, "range.wav"), given = join(tmp, "whisper.wav"), fake = join(tmp, "fake.bin"), calls = () => readFileSync(join(tmp, "whisper.calls"), "utf8").split("\n").filter(Boolean).length;
