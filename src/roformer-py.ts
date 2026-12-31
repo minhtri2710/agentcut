@@ -1,5 +1,6 @@
 // The helper of separate_audio's optional voice model (Mel-Band RoFormer): PyTorch, in an environment uv builds for this model alone (the default
 // helper in vision-py.ts has neither). It shares that helper's prelude (the stop channel and the children it kills) and its model check.
+import { FIRST_PTS } from "./ffinput.ts";
 import { HELPER_PRELUDE, HELPER_PROGRESS, HELPER_VERIFY } from "./vision-py.ts";
 
 /** Python of the environment: the packages below were resolved and run with it. */
@@ -51,8 +52,8 @@ def separate(j):
         return out
 
     errf = tempfile.TemporaryFile()
-    dec = _spawn(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", j["path"], "-map", "0:a:0", "-vn", "-sn",
-                  "-af", "aresample=%d:first_pts=0" % SR, "-ac", "2", "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=errf)
+    dec = _spawn(["ffmpeg", "-v", "error", "-nostdin", "-discard", "none", "-protocol_whitelist", "file,pipe", "-i", j["path"], "-map", "0:a:0", "-vn", "-sn",
+                  "-af", "aresample=%d:${FIRST_PTS}" % SR, "-ac", "2", "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=errf)
     enc = [_spawn(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0", "-c:a", "flac", "-sample_fmt", "s32",
                    "-map_metadata", "-1", "-fflags", "+bitexact", "-f", "flac", out], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) for out in (j["out"], j["out_music"])]
     ramp = array.array("f", ((i // 2 + 0.5) / HOP for i in range(2 * HOP)))  # 0 -> 1 across a block, the same on both channels

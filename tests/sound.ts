@@ -226,6 +226,57 @@ try {
   check("  as are ranges that are longer than that together, and a start with no end", long.status === 400 && unpaired.status === 400, [long.status, unpaired.status]);
 } finally { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
 
+{ // a range is heard as the mix has it: a sound that starts late in its file, or has a hole in its timestamps, keeps that time as silence
+  const C = join(tmp, "clock"), CM = join(C, "media");
+  api.create(C, { width: 320, height: 240, fps: 24 });
+  const tone = (file: string, delay: number, af: string[]) => { ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:duration=6", "-itsoffset", String(delay), "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0,1)+between(t,2.5,4))':s=48000:d=4", ...af, "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", join(CM, file)); return join(CM, file); };
+  // late: heard in [2,3] and [4.5,6]. holed: 2 s of nothing from 2 s of the stream on, so its second stretch is heard in [4.5,6]
+  const ts = join(CM, "late.ts");
+  ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:duration=6", "-itsoffset", "2", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*between(t,1,2)':s=48000:d=4", "-pix_fmt", "yuv420p", ts);
+  ff("-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:a", "libmp3lame", join(CM, "tone.mp3"));
+  ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:duration=6", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*between(t,3.5,4)':s=48000:d=6", "-c:v", "mpeg2video", "-c:a", "mp2", join(CM, "tone.mpg"));
+  await applyLatest(C, [{ op: "import_media", path: ts, id: "ts" }, { op: "import_media", path: join(CM, "tone.mp3"), id: "mp3" }, { op: "import_media", path: join(CM, "tone.mpg"), id: "mpg" }]);
+  await applyLatest(C, [{ op: "import_media", path: tone("late.mov", 2, []), id: "late" }, { op: "import_media", path: tone("holed.mkv", 0, ["-af", "asetpts=PTS+gte(T\\,2)*2/TB"]), id: "holed" }]);
+  const ui = await startUi(C, { port: 0 });
+  try {
+    /** what a listen request plays: its length and the stretches with sound, seconds */
+    const heard = async (id: string, q: string) => {
+      const wav = Buffer.from(await (await fetch(ui.url + "api/listen/" + id + "?" + q)).arrayBuffer()), x = wav.subarray(wav.indexOf("data") + 8), sound: number[][] = [];
+      for (let i = 0; i < x.length / 4; i += 48) if (Math.abs(x.readInt16LE(i * 4)) > 1000) { const l = sound.at(-1), t = i / 48000; if (l && t - l[1] < 0.05) l[1] = t + 0.001; else sound.push([t, t + 0.001]); }
+      return { seconds: x.length / 4 / 48000, sound };
+    };
+    const is = (g: { seconds: number; sound: number[][] }, seconds: number, want: number[][]) => Math.abs(g.seconds - seconds) < 0.03 && g.sound.length === want.length && g.sound.every((r, i) => Math.abs(r[0] - want[i][0]) < 0.03 && Math.abs(r[1] - want[i][1]) < 0.03);
+    for (const [name, id, q, seconds, want] of [
+      ["a sound that starts late is heard after its lead", "late", "s=0&e=6", 6, [[2, 3], [4.5, 6]]],
+      ["  also from inside the lead", "late", "s=1&e=2.5", 1.5, [[1, 1.5]]],
+      ["  and in ranges one after the other, each as long as asked", "late", "s=0&e=1&s=4&e=5.5", 2.5, [[1.5, 2.5]]],
+      ["a transport stream's late sound is heard where a player has it", "ts", "s=0&e=6", 6, [[3, 4]]],
+      ["  also from inside its lead", "ts", "s=1&e=5", 4, [[2, 3]]],
+      ["a range from the middle of an MP3 is heard from its first moment", "mp3", "s=4&e=5", 1, [[0, 1]]],
+      ["a range from the third second of a program stream is not moved by the seek", "mpg", "s=3&e=4", 1, [[0.5, 1]]],
+      ["a hole is heard as silence", "holed", "s=0&e=6", 6, [[0, 1], [4.5, 6]]],
+      ["  also when the read is sought into the hole", "holed", "s=4&e=6", 2, [[0.5, 2]]],
+      ["  also from inside the hole", "holed", "s=3&e=5", 2, [[1.5, 2]]],
+    ] as const) {
+      const got = await heard(id, q);
+      check("listen: " + name, is(got, seconds, want as unknown as number[][]), got);
+    }
+  } finally { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
+}
+
+{ // a catalogued sound is heard the same way: here one whose timestamps jump 2 s half way
+  const lib = join(tmp, "holed-library");
+  mkdirSync(lib, { recursive: true });
+  ff("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-af", "asetpts=PTS+gte(T\\,2)*2/TB", "-c:a", "aac", join(lib, "gap.m4a"));
+  await api.sounds.add(lib);
+  const found = (await api.sounds.find({ limit: 100 })).results.find((r: any) => r.name === "gap.m4a");
+  const ui = await startUi(P, { port: 0 });
+  try {
+    const wav = Buffer.from(await (await fetch(ui.url + "api/sounds/audio?id=" + found?.id)).arrayBuffer()), seconds = (wav.length - wav.indexOf("data") - 8) / 4 / 48000;
+    check("a catalogued sound with a hole is auditioned with the hole in it", Math.abs(seconds - 6) < 0.1, { seconds, found });
+  } finally { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
+}
+
 const failed = failures();
 console.log(failed ? `FAILED - ${failed} check(s) failed` : `OK - all checks passed in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
 if (!process.argv.includes("--keep") && !failed) await removeTmp(tmp);

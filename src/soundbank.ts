@@ -32,7 +32,7 @@ const BLIP = 1.5;
 const SHORT = 10, ONE_SHOT_MAX = 30;
 /** spectral centroid (Hz, median of the audible windows) under LOW is low, over HIGH high */
 const LOW = 800, HIGH = 3000;
-const VERSION = 2, WORKERS = 4;
+const VERSION = 3, WORKERS = 4;
 /** a search starts no more files after this long, so that it answers well inside the minute an agent host gives a tool call */
 const SCAN_MS = 20_000;
 
