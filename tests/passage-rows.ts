@@ -34,6 +34,10 @@ export async function passageRows(o: { Q: string; EN: string[]; VI: string[]; sa
   check("a one-word sentence before a pause keeps its word, and the edge with no pause says so", short.map((x) => x.text).join("|") === "That is all.|Really.|Then we stop."
     && one.start.t <= 2.03 && one.end.t >= 2.47 && !one.start.measured && one.end.measured && short[0].end.t <= 2.03, short);
 
+  // a sound that stops loud 3.7 s before its picture: the level list ends there, and the time past it has no sound
+  const cutOff = passagesOf({ words: said, env: Array.from({ length: 85 }, (_, i) => tone((i + 0.5) / 16)), duration: 9 }).passages.at(-1)!;
+  check("a sound that stops before its picture: the last passage ends just after it, in measured silence", cutOff.end.measured && cutOff.end.t >= 5.3 && cutOff.end.t <= 5.65, cutOff);
+
   // two hours with no punctuation and every pause alike: each part is divided near its middle, never a word or two at a time (which also ran out of
   // stack under Node)
   const beat = Array.from({ length: 7200 * 16 }, (_, i) => (i % 16 < 12 ? -18 : -80));
@@ -119,6 +123,22 @@ export async function passageRows(o: { Q: string; EN: string[]; VI: string[]; sa
   const tracks = JSON.parse(readFileSync(join(A, "project.json"), "utf8")).tracks as any[], laid = tracks.find((t) => t.id === "voice").clips as any[];
   check("a sound file's passages go on the voice track one after another, a later call after the earlier", laid.length === 3 && tracks.find((t) => t.id === "main").clips.length === 0
     && laid.every((c, i) => i === 0 || Math.abs(c.start - laid[i - 1].start - laid[i - 1].duration) < 2e-3), laid);
+
+  console.log("passages: a sound that ends before its picture");
+  // the same speech as en.mp4, whose last 0.8 s are recorded silence, with no samples at all from 22.8 s to the picture's end at 23.6
+  const E = join(Q, "..", "passages-short-sound"), ends = join(E, "media", "ends.mov");
+  api.create(E, { width: 320, height: 180, fps: 12 });
+  ff("-i", join(Q, "..", "shorts", "media", "en.mp4"), "-filter_complex", "[0:a]atrim=0:22.8[a]", "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "pcm_s16le", ends);
+  await applyLatest(E, [{ op: "import_media", path: ends, id: "ends" }]);
+  await api.moments.index(E);
+  writeFileSync(transcriptFile(E, ends), readFileSync(transcriptFile(Q, join(Q, "media", "en.mp4"))));
+  const cutsOf = (x: any) => x.map((y: any) => [y.start, y.end]), near = (a: number[][], b: number[][]) => a.length === b.length && a.every((v, i) => Math.abs(v[0] - b[i][0]) < 0.07 && Math.abs(v[1] - b[i][1]) < 0.07);
+  const cut = api.speech(E) as any, last = cut.passages.at(-1);
+  check("time with no sound is silence: the last passage ends in it, measured, as where the silence is recorded", !last.unmeasured && quietAt(last.end) && near(cutsOf(cut.passages), cutsOf(read({ asset: "en" }).passages)), [last, read({ asset: "en" }).passages.at(-1)]);
+  // short stretches, and one that reaches the last sentence
+  const stretches = [{ min: 6, max: 12 }, { min: 20, max: 30 }].map((range) => [api.shorts.suggest(E, range), api.shorts.suggest(Q, { asset: "en", ...range })] as any[]);
+  check("  and suggest_shorts ranks the same stretches, none unmeasured", stretches.every(([there, whole]) => there.candidates.length > 0 && near(cutsOf(there.candidates), cutsOf(whole.candidates))
+    && there.candidates.every((c: any) => c.signals.start_in_pause && c.signals.end_in_pause)), stretches.map(([there, whole]) => [cutsOf(there.candidates), cutsOf(whole.candidates), there.candidates.map((c: any) => c.warnings)]));
 
   console.log("passages: CLI and MCP");
   const cli = runCli(["-p", Q, "read-speech", "--asset", "en", "--query", "grows faster", "--from", 1, "--limit", 5], { author: "cli" });

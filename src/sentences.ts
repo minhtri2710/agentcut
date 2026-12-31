@@ -48,7 +48,10 @@ export function pausesOf(env: readonly number[], duration: number): Pauses {
   const level = Math.min(loud - SPAN, Math.max(floor + ABOVE, loud - UNDER)), runs: Pause[] = [];
   for (let i = 0, from = -1; i <= env.length; i++) {
     if (i < env.length && env[i] < level) { if (from < 0) from = i; continue; }
-    if (from >= 0 && (i - from) * ENV >= PAUSE - 1e-9) runs.push({ a: from * ENV, b: i === env.length ? duration : Math.min(duration, i * ENV) });
+    const last = i === env.length;
+    // the levels end where the sound does: the time from there to the file's end has no sound, so it is quiet too, and joins a quiet run that ends there
+    if (last && from < 0 && duration - i * ENV >= PAUSE - 1e-9) from = i;
+    if (from >= 0 && (last ? Math.max(duration, i * ENV) : i * ENV) - from * ENV >= PAUSE - 1e-9) runs.push({ a: from * ENV, b: last ? duration : Math.min(duration, i * ENV) });
     from = -1;
   }
   return { level, loud, runs };
