@@ -4,10 +4,12 @@ import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Play, Scissors, Square } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { api } from "./api.ts";
+import { piecesOf } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { ico } from "./kit.tsx";
 import { droppedNote, fail, show } from "./messages.ts";
 import { changed, S, trackOf } from "./state.ts";
+import { dur, num, start } from "./time.ts";
 import type { ApiError, Clip } from "./types.ts";
 import { seek } from "./viewer.tsx";
 
@@ -64,9 +66,9 @@ function saved(cuts: readonly Cut[]) {
 
 /** the source ranges the clip and its pieces play between these timeline seconds */
 function sources(c: Clip, from: number, to: number): [number, number][] {
-  return trackOf(c.id)!.clips.filter((x) => x.asset === c.asset).flatMap((x): [number, number][] => {
-    const speed = Number(x.speed ?? 1) || 1, start = Number(x.start) || 0, a = Math.max(from, start), b = Math.min(to, start + Number(x.duration));
-    const src = (at: number) => (Number(x.in) || 0) + (at - start) * speed;
+  return piecesOf(trackOf(c.id)!.clips, c).flatMap((x): [number, number][] => {
+    const speed = Number(x.speed ?? 1) || 1, a = Math.max(from, start(x)), b = Math.min(to, start(x) + dur(x));
+    const src = (at: number) => num(x.in || 0) + (at - start(x)) * speed;
     return b - a > 1e-3 ? [[src(a), src(b)]] : [];
   });
 }

@@ -106,6 +106,8 @@ export function fieldValue(types: string[], raw: string): unknown {
 }
 
 const PLACES: Places<Clip> = { start, dur, src: (c) => num(c.in || 0) };
+/** the clip with the pieces that go on into it and from it (what earlier cuts left of one clip), in the order they play */
+export const piecesOf = (clips: Clip[], c: Clip): Clip[] => run(clips, headOf(clips, c, PLACES), PLACES);
 /** how many words past an end of a clip are offered back: a whole take, not the rest of a long file the clip was taken from */
 const OFFER = 30;
 /** seconds: a silent end of a file this short is not kept by a cut (ops-words.ts), so a restore takes it back with the word */

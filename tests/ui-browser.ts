@@ -4564,6 +4564,17 @@ ${passThrough(realBin("ffprobe"))}`);
         await click("#undo");
         check("  and one undo brings everything back", await untilFile((tl) => tl.revision === r1 + 2 && JSON.stringify(ranges(tl)) === "[[0,34]]"), ranges(load()));
         await untilPage("rough undone", atRev(load().revision));
+        // one clip in two pieces, their in-points written as times and the later piece first in the track: what is heard follows the timeline
+        await applyLatest(dir, [{ op: "add_track", kind: "video", id: "split" }, { op: "add_clip", track: "split", src: talking, id: "tailPiece", at: 67, in: "00:07", duration: 10 }, { op: "add_clip", track: "split", src: talking, id: "headPiece", at: 64, in: "4s", duration: 3 }]);
+        await untilPage("pieces seen", atRev(load().revision));
+        const split = await api.suggestCuts(dir, "headPiece"), over = split.cuts.findIndex((x) => x.kind === "filler");
+        await suggest("headPiece");
+        await js(`window.__played = []; window.__play = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { window.__played.push(this.src); return Promise.resolve(); }`);
+        const across = await hearing("rcnow", over), f = split.cuts[over]!;
+        await js(`HTMLMediaElement.prototype.play = window.__play`);
+        check("  listening across two pieces plays them in timeline order, from in-points written as times", f.start - 1.5 < 67 && f.end + 1.5 > 67 && across.length === 2
+          && near(across[0]![0]!, 4 + f.start - 1.5 - 64) && near(across[0]![1]!, 7) && near(across[1]![0]!, 7) && near(across[1]![1]!, 7 + f.end + 1.5 - 67), [across, f]);
+        await click("#rcclose");
       }
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
