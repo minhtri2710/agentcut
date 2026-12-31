@@ -127,7 +127,7 @@ export function listCuts(tl: Timeline, id: unknown, token: string, words: readon
   return {
     id: c.id, list,
     cuts: cuts.map((x) => ({ ...shown(x, words), why: why(x), ...(x.reason && { reason: x.reason }), ...(x.pause !== undefined && { pause_seconds: round6(x.pause) }), confidence: x.confidence, ...(x.approximate && { approximate: true }), ...(x.within && { within: x.within }), saves_seconds: round6(x.saves) })),
-    not_proposed: not.map((x) => ({ kind: x.kind, start: round6(x.start), end: round6(x.end), ...(x.words.length && { text: x.words.map((i) => words[i].text).join(" ") }), why: x.why })),
+    not_proposed: not.map((x) => ({ kind: x.kind, start: round6(x.start), end: round6(x.end), ...(x.words.length && { text: x.words.map((i) => words[i].text).join(" ") }), code: x.code, why: x.why })),
     saves_seconds: round6(all),
   };
 }

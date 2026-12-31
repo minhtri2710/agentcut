@@ -1,12 +1,13 @@
 import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { AudioLines, Eraser, Scissors } from "lucide-react";
+import { AudioLines, ListChecks, Scissors } from "lucide-react";
 import { api, ops } from "./api.ts";
-import { cutOut, fillerMarks } from "./edits.ts";
+import { cutOut } from "./edits.ts";
 import { t } from "./i18n.ts";
 import { browserKey } from "./keyboard.ts";
 import { ico } from "./kit.tsx";
 import { fail } from "./messages.ts";
+import { RoughCut, roughOf, suggestCuts } from "./rough.tsx";
 import { changed, findClip, S, select, st, trackOf, useChannel, V } from "./state.ts";
 import type { ApiError, Clip, Op } from "./types.ts";
 import { playsForward } from "../playback.ts";
@@ -28,7 +29,7 @@ const REASONS: Record<Reason, "txRestart" | "txRepeat" | "txCorrection" | "txStu
 const clock = (s: number) => Math.floor(s / 60) + ":" + (s % 60).toFixed(1).padStart(4, "0");
 const timing = (x: Clip | null) => x && JSON.stringify([x.asset, x.in, x.start, x.duration, x.speed]);
 
-/** the pauses the filler marks need: read after the words, so the transcript works while they are read and when they cannot be */
+/** the pauses that tell takes apart: read after the words, so the transcript works while they are read and when they cannot be */
 function loadRuns(c: Clip, k = keyOf(c)) {
   const tx = st.tx[k]!; // k: the key the words are kept under; a relinked asset has another one
   tx.speech = undefined; changed();
@@ -67,19 +68,6 @@ function restore(op: Op, c: Clip) {
   }, (e: ApiError) => fail(e));
 }
 
-/** Removes what is marked, with one remove_fillers: only while the words, the pauses and the clip are still the ones the marks were made from, else they are refreshed. */
-function removeFillers(c: Clip) {
-  const k = keyOf(c), tx = st.tx[k]!;
-  tx.removing = true; changed();
-  const done = () => { tx.removing = false; changed(); };
-  Promise.all([api("/api/transcript", { asset: c.asset }), api("/api/speech-runs", { asset: c.asset })]).then(([r, p]) => {
-    if (JSON.stringify([r.transcript, p.speech]) !== JSON.stringify([tx.transcript, tx.speech]) || timing(findClip(c.id)) !== timing(c)) {
-      st.tx[k] = { ...kept(r), speech: p.speech }; st.txSel = null; changed(); fail({ code: "stale", message: t("txStaleFill") }); return;
-    }
-    return ops([{ op: "remove_fillers", id: c.id }], "remove fillers from " + c.id).then((x) => { if (x) st.txSel = null; done(); });
-  }).catch((e: ApiError) => { done(); fail(e); });
-}
-
 export function Transcript() {
   useChannel("t"); // the word under the playhead is marked
   const c = txClip(), tx = c ? st.tx[keyOf(c)] : undefined;
@@ -90,13 +78,13 @@ export function Transcript() {
         actions={<Button id="txgo" size="sm" variant="primary" label={tx ? t("txBusy") : t("txGo")} isLoading={!!tx} onClick={() => load(c)} />} />
     </div>
   );
+  const rough = roughOf(c.id);
+  if (rough) return <div id="transcript" className="pbody"><RoughCut v={rough} clip={c} /></div>;
   // takes are told apart by the pauses, so they are marked once those are read (or cannot be)
   const read = readClip(trackOf(c.id)!.clips, c, tx.words, tx.speech ?? NO_RUNS, tx.language ?? null), ws = clipWords(c, read.said);
   const groups = tx.speech === undefined ? [] : read.groups;
   const x = st.txSel && st.txSel.id === c.id && ws[st.txSel.a] && ws[st.txSel.b] ? st.txSel : null, sel = x && [Math.min(x.a, x.b), Math.max(x.a, x.b)];
-  const marks = tx.speech ? fillerMarks(c, tx.words, tx.speech) : null;
   const asset = S().timeline.assets[c.asset], back = cutOut(trackOf(c.id)!.clips, c, read, sourceLen(asset, c.type)), cutCount = back.filter((b, i) => b && !ws[i]!.on).length;
-  const mark = (i: number) => (marks?.cut.includes(i) ? "fill" : marks?.left.includes(i) ? "kept" : "");
   // the words of every attempt but the last of its sentence: "sentence.attempt", which the word carries as a number and a name
   const spoiled = new Map<number, { g: number; n: number; first: boolean }>();
   groups.forEach((g, k) => g.slice(0, -1).forEach((a, n) => { for (let i = a.first; i <= a.last; i++) spoiled.set(i, { g: k + 1, n: n + 1, first: i === a.first }); }));
@@ -105,11 +93,9 @@ export function Transcript() {
       <div className="mut">{t("txHint")}</div>
       <div className="row wrap">
         <Button id="txcut" size="sm" variant="destructive" icon={ico(Scissors)} label={t("txCut")} isDisabled={!sel} onClick={() => cut(c, [sel!])} />
-        {tx.speech === null
-          ? <Button id="txruns" size="sm" variant="secondary" label={t("txRunsRetry")} onClick={() => loadRuns(c)} />
-          : <Button id="txfill" size="sm" variant="secondary" icon={ico(Eraser)} label={marks ? t("txFillers", marks.cut.length) : t("txRuns")} isDisabled={!marks?.cut.length} isLoading={!marks || !!tx.removing} onClick={() => removeFillers(c)} />}
+        <Button id="txrough" size="sm" variant="primary" icon={ico(ListChecks)} label={t("rcOpen")} onClick={() => suggestCuts(c.id)} />
+        {tx.speech === null && <Button id="txruns" size="sm" variant="secondary" label={t("txRunsRetry")} onClick={() => loadRuns(c)} />}
       </div>
-      {!!marks?.left.length && <div className="mut">{t("txLeftIn", marks.left.length)}</div>}
       {!!cutCount && <div className="mut" id="txcutout">{t("txCutOut", cutCount)}</div>}
       {!!groups.length && (
         <section id="takes" aria-label={t("txTakes", groups.length)}>
@@ -139,13 +125,13 @@ export function Transcript() {
       <p id="words">
         {!ws.length && <span className="mut">{t("txNone")}</span>}
         {ws.map((w, i) => {
-          const m = mark(i), take = spoiled.get(i), left = w.on ? null : back[i];
-          const said = [m && t(m === "fill" ? "txFill" : "txKept"), take && t("txTakeWord", take.g + "." + take.n)].filter(Boolean).join(", ");
+          const take = spoiled.get(i), left = w.on ? null : back[i];
+          const said = take && t("txTakeWord", take.g + "." + take.n);
           return left ? (
             <button key={i} type="button" className="word cut" data-i={i} title={t("txRestore")} aria-label={w.text + ", " + t("txRestore")} onClick={() => restore(left, c)}>{w.text}</button>
           ) : (
             <button key={i} type="button" title={said || undefined} aria-label={said ? w.text + ", " + said : undefined} data-take={take?.first && w.on ? take.g + "." + take.n : undefined}
-              className={"word" + (m && " " + m) + (take ? " again" : "") + (w.on ? "" : " off") + (sel && i >= sel[0]! && i <= sel[1]! ? " pick" : "") + (w.on && st.t >= w.t0 && st.t < w.t1 ? " now" : "")} disabled={!w.on} data-i={i}
+              className={"word" + (take ? " again" : "") + (w.on ? "" : " off") + (sel && i >= sel[0]! && i <= sel[1]! ? " pick" : "") + (w.on && st.t >= w.t0 && st.t < w.t1 ? " now" : "")} disabled={!w.on} data-i={i}
               onClick={(e) => { st.txSel = { id: c.id, a: e.shiftKey && x ? x.a : i, b: i }; seek(Math.max(w.t0, 0)); }}>{w.text}</button>
           );
         })}

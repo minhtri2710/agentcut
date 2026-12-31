@@ -766,9 +766,8 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
   } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
 }
 
-// the transcript panel's filler marks: the page's function over the server's words and speech runs names what remove_fillers cuts and leaves in
+// the transcript panel's suggested cuts: the server's answer is the one suggest_cuts gives, and its fillers are the ones remove_fillers cuts and leaves in
 {
-  const { fillerMarks } = await import("../src/ui/edits.ts");
   const bin = join(tmp, "fill-bin"), model = join(tmp, "fill.bin"), talk = join(media, "fill-talk.mov"), proj = join(tmp, "fill-proj");
   writeFileSync(model, "");
   // tone bursts between pauses; the word times are off the sound, as engines' are
@@ -792,17 +791,22 @@ if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify('{"r
     writeFileSync(saved, JSON.stringify({ ...JSON.parse(readFileSync(saved, "utf8")), words: said.map(([text, from, to]) => ({ text, start: from / 1000, end: to / 1000 })) }));
     const words = (await post("/api/transcript", { asset })).j.words, runs = await post("/api/speech-runs", { asset });
     check("/api/speech-runs: the stretches of sound between the pauses of an asset", runs.status === 200 && runs.j.speech?.length === bursts.length && runs.j.speech.every((r: number[], i: number) => Math.abs(r[0] - bursts[i][0]) < 0.01 && Math.abs(r[1] - bursts[i][1]) < 0.01), runs);
-    const rows: unknown[] = [];
-    let same = true;
+    const rows: any[] = [];
+    let same = true, parity = true;
     for (const c of clips) {
-      const marks = fillerMarks(c, words ?? [], runs.j.speech ?? []);
+      const page = await post("/api/suggest-cuts", { id: c.id });
+      const { project: _, ...mine } = await api.suggestCuts(proj, c.id), { ok, project: __, ...theirs } = page.j;
+      same &&= page.status === 200 && ok === true && JSON.stringify(theirs) === JSON.stringify(mine);
       const r = (await api.apply(proj, [{ op: "remove_fillers", id: c.id }], { dryRun: true, author: "ui-test" })).results[0] as any;
-      const page = { cut: marks.cut.map((i) => words[i].text), left: marks.left.map((i) => words[i].text) };
-      const op = { cut: r.removed.map((w: any) => w.text), left: r.left_in.map((w: any) => w.text) };
-      rows.push({ id: c.id, page, op });
-      same &&= JSON.stringify(page) === JSON.stringify(op);
+      const fillers = (l: any[]) => l.filter((x) => x.kind === "filler").flatMap((x) => x.text.split(" "));
+      const shown = { cut: fillers(theirs.cuts ?? []), left: fillers(theirs.not_proposed ?? []) }, op = { cut: r.removed.map((w: any) => w.text), left: r.left_in.map((w: any) => w.text) };
+      rows.push({ id: c.id, shown, op });
+      parity &&= JSON.stringify(shown) === JSON.stringify(op);
     }
-    check("the words the page marks are the ones remove_fillers cuts and leaves in: a whole clip, a trimmed one, one at speed 2", same && (rows[0] as any).page.cut.join() === "um,uh,ờ" && (rows[0] as any).page.left.join() === "hmm" && (rows[1] as any).page.cut.join() !== (rows[0] as any).page.cut.join(), rows);
+    check("/api/suggest-cuts answers what suggest_cuts answers: a whole clip, a trimmed one, one at speed 2", same, rows);
+    check("  and the fillers it lists are the ones remove_fillers cuts and leaves in", parity && rows[0].shown.cut.join() === "um,uh,ờ" && rows[0].shown.left.join() === "hmm" && rows[1].shown.cut.join() !== rows[0].shown.cut.join(), rows);
+    const none = await post("/api/suggest-cuts", { id: "nope" });
+    check("  a clip that is not there is refused by name", none.status >= 400 && none.j.ok === false && none.j.error?.code === "not_found", none);
     const bad = await post("/api/speech-runs", { asset: 5 });
     check("  a speech-runs request without an asset id is bad_request", bad.status === 400 && bad.j.error?.code === "bad_request", bad);
   } finally {

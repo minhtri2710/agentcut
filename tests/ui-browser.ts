@@ -201,6 +201,14 @@ const zoomTo = async (pps: number) => {
   await press("End", "End", 35);
   for (let i = 400; i > pps; i -= 10) await press("PageDown", "PageDown", 34);
 };
+/** the dialog as drawn hides nothing: what is past its height is in a box that scrolls, and the buttons at its foot are in view */
+const uncut = (id: string) => `(function(){var d=document.getElementById("${id}"),b=d.firstElementChild,r=d.getBoundingClientRect();return b.scrollHeight<=b.clientHeight+1&&r.bottom<=innerHeight+1&&[].every.call(d.querySelectorAll(".dactions button"),function(n){var q=n.getBoundingClientRect();return q.top>=r.top-1&&q.bottom<=r.bottom+1})})()`;
+const dialogShort = async (id: string) => {
+  const bad: number[] = [];
+  for (const h of [600, 420]) { await viewport(1440, h); if (!(await untilPage(id + " uncut at " + h, uncut(id), 5_000))) bad.push(h); }
+  check(`  the #${id} dialog cuts nothing off in a window 600 px or 420 px high`, !bad.length, bad);
+  await viewport(1440);
+};
 const shot = async (name: string) => {
   const { data } = await page("Page.captureScreenshot", { format: "png" });
   const out = join(process.env.AGENTCUT_UI_SHOTS ?? tmp, `${name}.png`);
@@ -864,6 +872,7 @@ try {
     await js(`[JSON.stringify($("render-video").getBoundingClientRect()), innerHeight, $("render-player").scrollHeight, $("render-player").clientHeight]`));
   await viewport(1440);
   await press("Escape", "Escape", 27);
+  await dialogShort("render-player");
   check("  Escape closes the player and unloads the video", await untilPage("draft player closed", `!$("render-player").open && !$("render-video")`), await js(`[$("render-player").open, !!$("render-video")]`));
   { // the player has its full size before the video's metadata: its bytes are held (the DevTools Fetch domain) while the dialog is measured
     const held: string[] = [];
@@ -1498,6 +1507,11 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
         && await on(`${pane("change")}.textContent.indexOf(${JSON.stringify(t("mpChange", "shot"))}) === 0 && ${pane("ref")}.textContent.indexOf(${JSON.stringify(t("mpRef", "ref"))}) === 0`));
       check("  a clip's picture is its own after the crop, not the canvas's scaled and rotated one", await on(`(function(){var i=${pane("change")}.querySelector("img");return i.naturalWidth+"x"+i.naturalHeight})()`) === "640x480");
       check("  nothing can be applied before both boxes are chosen", !(await on(applyOn)));
+      for (const height of [600, 420]) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height, deviceScaleFactor: 1, mobile: false }, sid);
+        check(`  in a window ${height} px high the match dialog cuts nothing off: Apply is in view`, await onUntil("uncut", uncut("match"), 5_000), await on(`[document.getElementById("mapply").getBoundingClientRect().bottom, document.getElementById("match").getBoundingClientRect().bottom]`));
+      }
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
       // speed 2: the clip's second 1.0 (the middle, the playhead being outside it) is source second 2, where the object stands right
       check("  the picture shown is the moment's at the clip's speed", await shownAt("change") === t("mpAt", "3.00") && await orange("change", 0.6875) && !(await orange("change", 0.19)), await shownAt("change"));
       await on(`${pane("change")}.querySelector('[role="slider"]').focus()`);
@@ -2312,6 +2326,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       check(`  the dialog fits (${l}, ${w} px)`, await untilPage(`fits ${l} ${w}`, `(function(){ var d = $("export"), b = d.getBoundingClientRect(), f = d.querySelector("form"); return b.left >= -1 && b.right <= innerWidth + 1 && f.scrollWidth <= f.clientWidth + 1 && $("ego").getBoundingClientRect().right <= innerWidth + 1; })()`), await js(`JSON.stringify($("export").getBoundingClientRect())`));
       await shot(`bake-${l}-${w}`);
     }
+    await dialogShort("export");
     await press("Escape", "Escape", 27);
     await viewport(1440); await lang("en");
     await click("#exportb");
@@ -2384,6 +2399,7 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
     await key("?", "Slash", 191, 8);
     check("  in Vietnamese the list reads in Vietnamese", await untilPage("vi help", `$("keyhelp").open && $("keyhelp").textContent.indexOf("Phím tắt") >= 0 && $("keyhelp").textContent.indexOf("Phát lùi") >= 0`),
       await js(`$("keyhelp").textContent.slice(0, 300)`));
+    await dialogShort("keyhelp");
     await press("Escape", "Escape", 27);
     await untilPage("vi help closed", `!$("keyhelp").open`);
     // the palette: Ctrl+K (Cmd on a Mac) opens it with the query focused; a search finds a command by its name in the page's language; Enter runs it
@@ -3112,6 +3128,11 @@ ${passThrough(realBin("ffmpeg"))}`);
       check("A5: Retry of a prepare that had download consent asks again (no flag sent), and the dialog names the model the project needs now; a stale consent fetches nothing",
         failedDl && askedAgain && JSON.stringify(await on(`window.__preps`)) === '[{},{"allow_download":["silueta"]},{}]' && asked.length === 1 && /silueta/.test(asked[0]) && !!stale.id,
         { preps: await on(`window.__preps`), asked, stale });
+      for (const height of [600, 420]) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height, deviceScaleFactor: 1, mobile: false }, sid);
+        check(`  the consent dialog cuts nothing off in a window ${height} px high`, await onUntil("uncut", uncut("consent"), 5_000));
+      }
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
       await on(`$("cno").click()`);
       globalThis.fetch = realFetch;
       await applyLatest(rrDir, [{ op: "remove_clip", id: "rbx" }, { op: "remove_clip", id: "fg" }]);
@@ -4072,6 +4093,7 @@ ${passThrough(realBin("ffprobe"))}`);
     await click("#tgo");
     check("  Build without a required arg is refused by name inside the dialog, changes nothing and keeps it open", await untilPage("refused", `!!$("terr") && $("tpl").contains($("terr")) && $("terr").textContent.indexOf("text") >= 0 && $("tpl").open`)
       && load().revision === revQ, await js(`$("terr") && $("terr").textContent`));
+    await dialogShort("tpl");
     await js(`__set($("tpl").querySelector('[name="text"]'), "Stay hungry")`);
     const endQ = ends(resolved(load())); // before Build: the end of main the section follows
     const tplFillers = fillUndo(dir); // Build at a full undo stack: its message says the oldest entry went
@@ -4123,6 +4145,7 @@ ${passThrough(realBin("ffprobe"))}`);
     await js(`__set($("mot").querySelector('[name="name"]'), "Nguyễn Thị Hương")`);
     await js(`__set($("mot").querySelector('[name="role"]'), "Huấn luyện viên")`);
     await shot("motion-dialog-en");
+    await dialogShort("mot");
     await click("#mgo");
     check("  with a name it adds one composition at the playhead in one step and closes the dialog", await untilFile((tl) => tl.revision === rev0 + 1 && comps(tl).length === 1 && comps(tl)[0].composition.params.name === "Nguyễn Thị Hương") && await untilPage("closed", `!$("mot").open`), comps(load()));
     const id = comps(load())[0].id, layers0 = JSON.stringify(comps(load())[0].tracks[0].clips.map((c: any) => c.id));
@@ -4319,50 +4342,100 @@ ${passThrough(realBin("ffprobe"))}`);
       await click("#txcut");
       check("  after the source was replaced, Cut changes nothing: it says so and shows the new words", await untilPage("stale", `${words} === "four,five" && $("msg").className === "err"`, 30_000)
         && load().revision === revStale, [await js(words), await js(`$("msg").textContent`), load().revision, revStale]);
-      // filler words: marked from the words and the sound's pauses, removed in one click
+      // the rough cut: filler words, long pauses and takes said again as one list; nothing is cut until it is applied
       const speak = (said: [string, number, number][]) => asr(JSON.stringify({ transcription: said.map(([text, from, to]) => ({ text: " " + text, offsets: { from, to } })) }));
       const bursts = [[0.2, 0.6], [0.9, 1.2], [1.5, 1.9], [2.2, 2.9], [3.2, 3.5]];
-      const record = (name: string, gate: number[][]) => ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=4", "-f", "lavfi", "-i", `aevalsrc='0.3*sin(2*PI*440*t)*(${gate.map(([a, b]) => `between(t,${a},${b})`).join("+")})':s=48000:d=4`, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(media, name));
-      const open = async (id: string, name: string, at: number) => {
-        await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: join(media, name), id, at, duration: 4 }]);
+      const record = (name: string, gate: number[][], seconds = 4) => ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=" + seconds, "-f", "lavfi", "-i", `aevalsrc='0.3*sin(2*PI*440*t)*(${gate.map(([a, b]) => `between(t,${a},${b})`).join("+")})':s=48000:d=${seconds}`, "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", join(media, name));
+      const open = async (id: string, name: string, at: number, duration = 4) => {
+        await applyLatest(dir, [{ op: "add_clip", track: "overlay", src: join(media, name), id, at, duration }]);
         await untilPage(id + " seen", atRev(load().revision));
         await clickClip(id);
         await click("#txgo");
       };
-      const marked = (cls: string) => `[].map.call(document.querySelectorAll("#words .word.${cls}"), function (w) { return w.textContent; }).join()`;
-      const button = `$("txfill") && [$("txfill").textContent, $("txfill").disabled || $("txfill").getAttribute("aria-disabled") === "true"]`;
+      const piecesOf = (tl: any, asset: string) => tl.tracks.find((x: any) => x.id === "overlay").clips.filter((c: any) => c.asset === asset);
+      const listed = `[].map.call(document.querySelectorAll("#rough .rccut"), function (n) { return [n.getAttribute("data-kind"), n.querySelector("input").checked]; })`;
+      const apply = `$("rcapply") && [$("rcapply").textContent, $("rcapply").disabled || $("rcapply").getAttribute("aria-disabled") === "true"]`;
+      const tick = (i: number) => js(`document.querySelectorAll("#rough .rccut input")[${i}].click()`);
+      const suggest = async (id: string) => { await clickClip(id); await click("#tab-transcript"); await untilPage("suggest offered", `!!$("txrough")`); await click("#txrough"); return untilPage("list", `!!$("rough") && !!($("rcapply") || $("rcnone"))`, 30_000); };
+
       speak([["so", 200, 400], ["uhm", 400, 600], ["um", 900, 1200], ["uh", 1500, 1900], ["hmm", 2200, 2550], ["yes", 2550, 2900], ["ờm", 3200, 3500]]);
       record("fillers.mp4", bursts);
       await open("fillers", "fillers.mp4", 30);
-      check("  fillers between pauses are marked for removal, one run into the next word as left in", await untilPage("marks", `${marked("fill")} === "um,uh,ờm" && ${marked("kept")} === "uhm,hmm"`, 30_000), [await js(marked("fill")), await js(marked("kept")), await js(`$("transcript").textContent`)]);
-      const said = await js(`[].map.call(document.querySelectorAll("#words .word.fill, #words .word.kept"), function (w) { return [w.getAttribute("aria-label"), getComputedStyle(w).textDecorationLine]; })`);
-      check("  a mark is more than a colour: a line through or under the word and a name that says it", said.length === 5 && said.every(([label, line]: string[]) => { const kept = /^(uhm|hmm),/.test(label); return label.includes(t(kept ? "txKept" : "txFill")) && line === (kept ? "underline" : "line-through"); }), said);
-      check("  the button says how many it removes, and the panel how many are left in", JSON.stringify(await js(button)) === JSON.stringify([t("txFillers", 3), false]) && (await js(`$("transcript").textContent`)).includes(t("txLeftIn", 2)), [await js(button), await js(`$("transcript").textContent`)]);
-      check("  and every button label is whole", await js(`["txcut", "txfill"].every(function (id) { return [].every.call($(id).querySelectorAll("*"), function (n) { return n.scrollWidth <= n.clientWidth || !n.clientWidth; }); })`));
-      await js(`$("msg").textContent = ""; $("msg").className = ""`);
-      await shot("fillers");
-      const before = load().revision, mine = (tl: any) => tl.tracks.find((t: any) => t.id === "overlay").clips.filter((c: any) => c.asset === clipIn(tl, "fillers").asset);
-      await click("#txfill");
-      check("  one click removes them all in one revision", await untilFile((tl) => tl.revision === before + 1 && mine(tl).length === 4), mine(load()));
-      await untilPage("fillers cut seen", atRev(load().revision));
+      check("  once the words are there the panel offers to suggest cuts, in place of a filler button and its marks", await untilPage("offer", `!!$("txrough")`, 30_000) && await js(`!$("txfill") && !document.querySelector("#words .word.fill, #words .word.kept")`), await js(`$("transcript").textContent`));
+      const asset = clipIn(load(), "fillers").asset, before = load().revision;
+      const said = await api.suggestCuts(dir, "fillers");
+      check("  asking lists what the server suggests, every plain cut ticked, and changes nothing", await suggest("fillers") && said.cuts.length === 2 && JSON.stringify(await js(listed)) === JSON.stringify(said.cuts.map((x) => [x.kind, true]))
+        && JSON.stringify(await js(apply)) === JSON.stringify([t("rcApply", 2), false]) && load().revision === before, [said.cuts, await js(listed), await js(`$("transcript").textContent`)]);
+      check("  each cut says its kind, where it is, its words and why", (await js(`[].map.call(document.querySelectorAll("#rough .rccut"), function (n) { return n.textContent; })`)).every((x: string, i: number) => x.includes(t("rcWhy_filler")) && x.includes(said.cuts[i]!.text!) && /\d:\d\d\.\d/.test(x)), await js(`$("rough").textContent`));
+      check("  what was found but is not proposed is there too, with why", (await js(`$("rcnot").textContent`)).includes(t("rcNot_no_pause")) && said.not_proposed.length === 2, await js(`$("rcnot") && $("rcnot").textContent`));
+      await tick(0);
+      check("  unticking one takes it out of the count", JSON.stringify(await js(apply)) === JSON.stringify([t("rcApply", 1), false]), await js(apply));
+      const left = 4 - said.cuts[1]!.saves_seconds, total = (tl: any) => piecesOf(tl, asset).reduce((n: number, c: any) => n + c.duration, 0);
+      await click("#rcapply");
+      check("  Apply cuts the ticked ones only, in one revision, and the list closes", await untilFile((tl) => tl.revision === before + 1 && piecesOf(tl, asset).length === 2 && Math.abs(total(tl) - left) < 0.01) && await untilPage("closed", `!$("rough")`), piecesOf(load(), asset));
+      await untilPage("rough applied seen", atRev(load().revision));
       await click("#undo");
-      check("  and one undo restores the clip", await untilFile((tl) => tl.revision === before + 2 && mine(tl).length === 1 && mine(tl)[0].duration === 4), mine(load()));
-      await untilPage("fillers undo seen", atRev(load().revision));
-      // the source replaced after the words were marked
+      check("  and one undo restores the clip", await untilFile((tl) => tl.revision === before + 2 && piecesOf(tl, asset).length === 1 && piecesOf(tl, asset)[0].duration === 4), piecesOf(load(), asset));
+      await untilPage("rough undo seen", atRev(load().revision));
+      // the source replaced while the list is open: the revision is the same, the words are not
+      await suggest("fillers");
       speak([["new", 200, 600], ["um", 900, 1200], ["words", 1500, 1900]]);
       record("fillers.mp4", bursts.slice(0, 3));
       const stale = load().revision;
-      await js(`$("msg").textContent = ""; $("msg").className = ""`);
-      await click("#txfill");
-      check("  after the source was replaced, removing changes nothing: it says so and shows the new words and marks", await untilPage("stale fillers", `${words} === "new,um,words" && ${marked("fill")} === "um" && $("msg").className === "err"`, 30_000) && load().revision === stale, [await js(words), await js(`$("msg").textContent`), load().revision, stale]);
+      await click("#rcapply");
+      check("  after the source was replaced, Apply changes nothing and says so", await untilPage("stale list", `!!$("rcstale") && $("rcapply").getAttribute("aria-disabled") === "true"`, 30_000) && load().revision === stale, [await js(`$("transcript").textContent`), load().revision, stale]);
+      await click("#rcagain");
+      check("    and looking again lists the new recording's cuts", await untilPage("new list", `!$("rcstale") && JSON.stringify(${listed}) === '[["filler",true],["silence",true]]'`, 30_000), await js(listed));
+      await click("#rcclose");
+
       speak([["plain", 200, 600], ["talk", 900, 1200]]);
-      record("plain.mp4", bursts.slice(0, 2));
+      record("plain.mp4", bursts.slice(0, 2), 1.3);
       await js(`window.__fetch = window.fetch; window.fetch = function (url, o) { return url === "/api/speech-runs" ? Promise.reject(new Error("held")) : window.__fetch(url, o); }`);
-      await open("plain", "plain.mp4", 36);
-      check("  pauses that cannot be read leave the words usable and offer to look again", await untilPage("runs failed", `${words} === "plain,talk" && !!$("txruns") && !$("txfill")`, 30_000), await js(`$("transcript").textContent`));
+      await open("plain", "plain.mp4", 36, 1.3);
+      check("  pauses that cannot be read leave the words usable and offer to look again, with the suggestions still there", await untilPage("runs failed", `${words} === "plain,talk" && !!$("txruns") && !!$("txrough")`, 30_000), await js(`$("transcript").textContent`));
       await js(`window.fetch = window.__fetch`);
       await click("#txruns");
-      check("  with no filler the button is unavailable", await untilPage("no fillers", `${words} === "plain,talk" && JSON.stringify(${button}) === ${JSON.stringify(JSON.stringify([t("txFillers", 0), true]))}`, 30_000), await js(button));
+      await untilPage("runs read", `!$("txruns")`, 30_000);
+      for (const l of ["en", "vi"]) {
+        await js(`$("lang").querySelector('[data-value="${l}"]').click()`);
+        await suggest("plain");
+        check(`  with nothing worth cutting it says so and offers nothing to apply (${l})`, await js(`!!$("rcnone") && !$("rcapply") && !document.querySelector("#rough .rccut") && !!$("rcclose")`), await js(`$("transcript").textContent`));
+        await js(`$("msg").textContent = ""; $("msg").className = ""`); // the refused pause read above is not part of this picture
+        if (l === "vi") await shot("rough-none-vi");
+        await click("#rcclose");
+      }
+      await js(`$("lang").querySelector('[data-value="en"]').click()`);
+
+      // no pause between the two tries: the cut is a doubtful one
+      speak([["Nước", 200, 500], ["dùng", 500, 800], ["phải", 800, 1100], ["trong", 1100, 1400], ["và", 1400, 1700], ["nước", 1700, 2000], ["dùng", 2000, 2300], ["phải", 2300, 2600], ["trong", 2600, 2900], ["và", 2900, 3200], ["ngọt.", 3200, 3500]]);
+      record("doubt.mp4", [[0.2, 3.5]]);
+      await open("doubt", "doubt.mp4", 40);
+      await untilPage("doubt words", `!!$("txrough")`, 30_000);
+      const unsure = await api.suggestCuts(dir, "doubt");
+      check("  a cut with no pause around it starts unticked, marked apart from the others in words", await suggest("doubt") && unsure.cuts.length === 1 && unsure.cuts[0]!.approximate === true
+        && JSON.stringify(await js(listed)) === JSON.stringify([["take", false]]) && await js(`!!document.querySelector("#rough .rccut[data-doubt] .rcdoubt")`) && (await js(`document.querySelector("#rough .rcdoubt").textContent`)).includes(t("rcDoubt"))
+        && JSON.stringify(await js(apply)) === JSON.stringify([t("rcApply", 0), true]), [unsure.cuts, await js(listed), await js(`$("transcript").textContent`)]);
+      await click("#rcclose");
+
+      // a filler inside a take: it goes with the take while that is ticked, and stands alone when the take is left in
+      const inside: [number, number, string][] = [[0.3, 1.1, "Hôm nay mình"], [1.7, 2.1, "ờ"], [2.7, 3.3, "sẽ nói"], [3.9, 5.9, "hôm nay mình sẽ nói về cà phê."]];
+      record("inside.mp4", inside.map(([a, z]) => [a, z]), 6.5);
+      {
+        const { asrIdentity } = await import("../src/analyze.ts"), { transcriptFile } = await import("../src/catalog.ts");
+        const at = transcriptFile(dir, join(media, "inside.mp4"));
+        mkdirSync(dirname(at), { recursive: true });
+        writeFileSync(at, JSON.stringify({ language: "vi", words: inside.flatMap(([a, z, text]) => text.split(" ").map((word, i, list) => ({ text: word, start: a + ((z - a) * i) / list.length, end: a + ((z - a) * (i + 1)) / list.length }))), ...asrIdentity() }));
+      }
+      await open("inside", "inside.mp4", 48, 6.5);
+      await untilPage("inside words", `!!$("txrough")`, 30_000);
+      const held = await api.suggestCuts(dir, "inside");
+      const second = `(function(){var n=document.querySelectorAll("#rough .rccut")[1],i=n.querySelector("input");return [i.checked, i.disabled || i.getAttribute("aria-disabled") === "true", n.textContent.indexOf(${JSON.stringify(t("rcWithin", 1))}) >= 0]})()`;
+      const totalled = (n: number, s: number) => `$("rctotal").textContent === ${JSON.stringify(t("rcSaves", n, s.toFixed(1)))}`;
+      check("  a filler inside a ticked take shows as going with it, and its time is counted once", await suggest("inside") && held.cuts.length === 2 && held.cuts[1]!.within === 1
+        && JSON.stringify(await js(second)) === "[true,true,true]" && await js(totalled(2, held.cuts[0]!.saves_seconds)), [held.cuts, await js(`$("transcript").textContent`)]);
+      await tick(0);
+      check("    with the take left in, the filler is the person's own choice and is all that would go", JSON.stringify(await js(second)) === "[true,false,false]" && await js(totalled(1, held.cuts[1]!.saves_seconds)), [await js(second), await js(`$("rctotal").textContent`)]);
+      await click("#rcclose");
 
       // repeated takes: a sentence begun three times, a second one twice, a filler, and a long stretch of ordinary speech after them
       {
@@ -4386,8 +4459,8 @@ ${passThrough(realBin("ffprobe"))}`);
           [["2.1", "Nước dùng phải trong và", t("txRestart")], ["2.2", "nước dùng phải trong và ngọt.", t("txStays")]]]), await js(rows));
         const look = `[].map.call(document.querySelectorAll("#words .word.again"), function (w) { return [w.textContent, getComputedStyle(w).textDecorationStyle, w.getAttribute("aria-label"), w.getAttribute("data-take")]; })`;
         const spoiled = await js(look);
-        check("  their words are marked apart from fillers and cut words by more than colour: a wavy line, a number on the first and a name that says which take", spoiled.length === 12 && spoiled.every((x: any[]) => x[1] === "wavy" && x[2].startsWith(x[0] + ", ")) && spoiled.map((x: any[]) => x[3]).filter(Boolean).join() === "1.1,1.2,2.1"
-          && spoiled[0][2] === "Hôm, " + t("txTakeWord", "1.1") && (await js(`getComputedStyle(document.querySelector("#words .word.fill")).textDecorationStyle`)) === "solid", spoiled);
+        check("  their words are marked apart from cut words by more than colour: a wavy line, a number on the first and a name that says which take", spoiled.length === 12 && spoiled.every((x: any[]) => x[1] === "wavy" && x[2].startsWith(x[0] + ", ")) && spoiled.map((x: any[]) => x[3]).filter(Boolean).join() === "1.1,1.2,2.1"
+          && spoiled[0][2] === "Hôm, " + t("txTakeWord", "1.1"), spoiled);
         check("  a long transcript is all there", (await js(`document.querySelectorAll("#words .word").length`)) === heard.length, heard.length);
         for (const l of ["en", "vi"]) for (const w of [1440, 360]) {
           await js(`$("lang").querySelector('[data-value="${l}"]').click()`); await viewport(w);
@@ -4416,6 +4489,81 @@ ${passThrough(realBin("ffprobe"))}`);
         await click("#undo");
         check("  and one undo brings both back", await untilFile((tl) => tl.revision === rev + 4 && JSON.stringify(ranges(tl)) === "[[0,34]]"), ranges(load()));
         await untilPage("takes undo seen", atRev(load().revision));
+
+        // the same clip's rough cut: all three kinds in one list
+        await clickClip("takes"); await click("#tab-transcript");
+        await untilPage("takes back", `!!$("txrough")`);
+        const all = await api.suggestCuts(dir, "takes"), kinds = all.cuts.map((x) => x.kind), r0 = load().revision;
+        const kindBox = (k: string) => `document.querySelector('#rough .rckind[data-kind="${k}"] input')`;
+        const ticked = `[].map.call(document.querySelectorAll("#rough .rccut"), function (n) { return n.querySelector("input").checked; })`;
+        check("rough cut: fillers, long pauses and takes said again in one list, in time order", await suggest("takes") && ["filler", "silence", "take"].every((k) => kinds.includes(k as any))
+          && JSON.stringify(await js(listed)) === JSON.stringify(all.cuts.map((x) => [x.kind, true])), [kinds, await js(listed), await js(`$("transcript").textContent`)]);
+        // hearing one: what the file sounds like around it, and what would play across it once cut
+        await js(`window.__played = []; window.__play = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { window.__played.push(this.src); return Promise.resolve(); }`);
+        const hearing = async (cls: string, i: number) => {
+          await js(`window.__played = []; document.querySelectorAll("#rough .rccut")[${i}].querySelector(".${cls}").click()`);
+          await untilPage("played", `window.__played.length === 1`);
+          const u = new URL((await js(`window.__played[0]`)) as string), e = u.searchParams.getAll("e").map(Number);
+          return u.searchParams.getAll("s").map((x, k) => [Number(x), e[k]!]);
+        };
+        const mid = kinds.indexOf("filler"), cut = all.cuts[mid]!; // the clip starts its own file at timeline 60
+        const now = await hearing("rcnow", mid), after = await hearing("rcafter", mid), at = (x: number) => x - 60;
+        const near = (a: number, b: number) => Math.abs(a - b) < 0.01;
+        check("  'as it is' plays the moment with the cut's stretch in it", now.length === 1 && near(now[0]![0]!, at(cut.start) - 1.5) && near(now[0]![1]!, at(cut.end) + 1.5), [now, cut]);
+        check("  'with the cut' plays what would be heard: up to the cut, then on from after it", after.length === 2 && near(after[0]![0]!, at(cut.start) - 1.5) && near(after[0]![1]!, at(cut.start)) && near(after[1]![0]!, at(cut.end)) && near(after[1]![1]!, at(cut.end) + 1.5), [after, cut]);
+        await js(`HTMLMediaElement.prototype.play = window.__play`);
+        await js(`${kindBox("take")}.click()`);
+        check("  one click leaves every take in, and only takes", JSON.stringify(await js(ticked)) === JSON.stringify(kinds.map((k) => k !== "take")) && (await js(`document.querySelector('#rough .rckind[data-kind="take"]').textContent`)).includes(t("rcKindCount", t("rcKind_take"), 0, 3)), await js(ticked));
+        await tick(kinds.indexOf("take"));
+        check("    and a kind with some ticked shows as neither all nor none", await js(`${kindBox("take")}.indeterminate || ${kindBox("take")}.getAttribute("aria-checked") === "mixed"`), await js(`${kindBox("take")}.outerHTML`));
+        await tick(kinds.indexOf("take"));
+        await click("#rcclose");
+        check("  closing the list changes nothing and brings the words back", await untilPage("closed", `!$("rough") && !!$("words")`) && load().revision === r0);
+        for (const l of ["en", "vi"]) for (const w of [1440, 360]) {
+          await js(`$("lang").querySelector('[data-value="${l}"]').click()`); await viewport(w);
+          await suggest("takes");
+          await js(`$("msg").textContent = ""; $("msg").className = ""`);
+          check(`  the list fits the screen (${l}, ${w} px)`, await js(`[].every.call(document.querySelectorAll("#rough *"), function (n) { var b = n.getBoundingClientRect(); return !b.width || b.left >= -1 && b.right <= innerWidth + 1; })`));
+          await js(`$("rough").scrollIntoView({ block: "start" })`);
+          await shot(`rough-${l}-${w}`);
+          await click("#rcclose");
+        }
+        await js(`$("lang").querySelector('[data-value="en"]').click()`);
+        // in a short window Apply is reachable without the list being scrolled to its end
+        await viewport(1440, 600);
+        await suggest("takes");
+        const inView = `(function(){var b=$("rcapply"),r=b.getBoundingClientRect();return r.bottom<=innerHeight&&b.contains(document.elementFromPoint(r.left+r.width/2,r.bottom-3))})()`;
+        await js(`$("rough").scrollIntoView({ block: "start" })`);
+        check("  in a window 600 px high Apply is in view with a long list", await untilPage("apply in view", inView, 5_000), await js(`JSON.stringify([$("rcapply").getBoundingClientRect(), innerHeight])`));
+        await click("#rcclose");
+        await viewport(1440);
+        // the project changes while the list is open: nothing is applied to what was not looked at
+        await suggest("takes");
+        await applyLatest(dir, [{ op: "add_marker", t: 1, label: "elsewhere" }]);
+        const r1 = load().revision;
+        check("  when the project changes, the list says so and Apply is off", await untilPage("notice", `!!$("rcstale") && $("rcapply").getAttribute("aria-disabled") === "true"`) && load().revision === r1, await js(`$("transcript").textContent`));
+        await click("#rcagain");
+        check("    looking again reads the new state", await untilPage("fresh", `!$("rcstale") && !!$("rcapply") && $("rcapply").getAttribute("aria-disabled") !== "true"`, 30_000));
+        await click("#rcclose");
+        // the keyboard alone: ask, leave one kind in, apply, one undo
+        await clickClip("takes"); await click("#tab-transcript");
+        await js(`window.__sent = []; window.__fetch = window.fetch; window.fetch = function (u, o) { if (u === "/api/ops") window.__sent.push(JSON.parse(o.body)); return window.__fetch(u, o); }; document.activeElement.blur()`);
+        await tabTo(`e.id === "txrough"`, 300);
+        await ENTER();
+        await untilPage("list by keyboard", `!!$("rcapply")`, 30_000);
+        check("  by keyboard: the list takes the focus when it opens", await untilPage("focus", `!!document.activeElement.closest("#rough")`), await js(`document.activeElement.outerHTML.slice(0, 120)`));
+        await tabTo(`e === ${kindBox("silence")}`, 100);
+        await SPACE();
+        await tabTo(`e.id === "rcapply"`, 200);
+        await ENTER();
+        const wanted = all.cuts.filter((x) => x.kind !== "silence").map((x) => x.cut);
+        check("  by keyboard: a kind left in and the rest applied as one revision, at the revision the list was read at", await untilFile((tl) => tl.revision === r1 + 1)
+          && await untilPage("sent", `window.__sent.length === 1`) && JSON.stringify((await js(`window.__sent[0]`) as any).ops.map((o: any) => [o.op, o.cuts])) === JSON.stringify([["rough_cut", wanted]]) && (await js(`window.__sent[0].revision`)) === r1, [await js(`window.__sent`), wanted]);
+        await js(`window.fetch = window.__fetch`);
+        await untilPage("rough seen", atRev(load().revision));
+        await click("#undo");
+        check("  and one undo brings everything back", await untilFile((tl) => tl.revision === r1 + 2 && JSON.stringify(ranges(tl)) === "[[0,34]]"), ranges(load()));
+        await untilPage("rough undone", atRev(load().revision));
       }
     } finally { process.env.PATH = env.PATH; if (env.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = env.model; }
     await click("#tab-media");
@@ -4446,6 +4594,7 @@ ${passThrough(realBin("ffprobe"))}`);
       check("Make shorts: the Moments view offers it", await untilPage("moments of the shorts project", `!!$("mshorts")`), await js(`$("moments") ? $("moments").textContent.slice(0, 200) : "no moments view"`));
       await click("#mshorts");
       await untilPage("shorts dialog", `!!$("shfind") && $("shfind").offsetParent !== null`);
+      await dialogShort("shorts");
       await js(`__set($("shmin"), "3"); __set($("shmax"), "10")`);
       await click("#shfind");
       check("Make shorts: a video that is not indexed says so, with a button that transcribes and indexes it", await untilPage("not indexed", `!!$("shindex") && $("sherror").textContent.indexOf("not_indexed") >= 0`), await js(`$("shorts").textContent.slice(0, 400)`));

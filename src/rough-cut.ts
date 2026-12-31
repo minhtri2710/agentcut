@@ -28,7 +28,7 @@ export type Cut = {
   within?: number;
   reason?: Reason; pause?: number;
 };
-export type NotProposed = { kind: CutKind; start: number; end: number; words: number[]; why: string };
+export type NotProposed = { kind: CutKind; start: number; end: number; words: number[]; code: "no_pause" | "words_in_quiet" | "whole_clip"; why: string };
 export type RoughOptions = { minSilence?: number; keepSilence?: number; fillers?: readonly string[] };
 
 type Placed = { [k: string]: any };
@@ -67,7 +67,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
   const long = (o.minSilence ?? MIN_SILENCE) * speed, keep = (o.keepSilence ?? KEEP_SILENCE) * speed;
 
   type Found = { kind: CutKind; span: Span; words: number[]; confidence: Cut["confidence"]; approximate?: boolean; reason?: Reason; pause?: number; holder?: Found };
-  const found: Found[] = [], not: { kind: CutKind; span: Span; words: number[]; why: string }[] = [];
+  const found: Found[] = [], not: { kind: CutKind; span: Span; words: number[]; code: NotProposed["code"]; why: string }[] = [];
 
   // takes: every attempt but the last of each sentence, among the attempts the pieces still play in full
   const played = new Set(placed.map((w) => w.i));
@@ -94,7 +94,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
     if (last && !sounds.some(([x, y]) => x > end - EPS && y < a + EPS) && !placed.some((w) => (w.a + w.b) / 2 > end && (w.a + w.b) / 2 < a)) { last.core[1] = Math.max(end, b); if (!last.words.includes(index)) last.words.push(index); }
     else clusters.push({ core: [a, b], words: [index] });
   }
-  for (const [index, span] of stuck) not.push({ kind: "filler", span, words: [index], why: "no pause separates it from the sound around it" });
+  for (const [index, span] of stuck) not.push({ kind: "filler", span, words: [index], code: "no_pause", why: "no pause separates it from the sound around it" });
   for (const { core, words: fillers } of clusters) {
     const holder = takes.find((t) => core[0] >= t.span[0] - 1e-3 && core[1] <= t.span[1] + 1e-3);
     // the pauses on both sides join when it goes: take the excess of the short ones along, so no long pause is left behind; a long one has its own cut
@@ -123,7 +123,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
     if (!holder) for (const t of takes) span = [t.span[0] <= span[0] ? Math.max(span[0], t.span[1]) : span[0], t.span[0] > span[0] ? Math.min(span[1], t.span[0]) : span[1]];
     if (span[1] - span[0] <= 1e-3) continue;
     const spoken = inside(span);
-    if (spoken.length) not.push({ kind: "silence", span, words: spoken, why: "quiet, but the transcript puts words in it" });
+    if (spoken.length) not.push({ kind: "silence", span, words: spoken, code: "words_in_quiet", why: "quiet, but the transcript puts words in it" });
     else found.push({ kind: "silence", span, words: [], confidence: "high", pause: (p1 - p0) / speed, ...(holder && { holder }) });
   }
 
@@ -131,7 +131,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
   const whole = (f: Found) => spans.find((s) => f.span[0] <= s.off + 1e-3 && f.span[1] >= s.off + s.cout - s.cin - 1e-3);
   const kept = found.filter((f) => {
     const s = whole(f);
-    if (s) not.push({ kind: f.kind, span: f.span, words: f.words, why: `it takes all of clip '${s.p.id}': remove_clip does that` });
+    if (s) not.push({ kind: f.kind, span: f.span, words: f.words, code: "whole_clip", why: `it takes all of clip '${s.p.id}': remove_clip does that` });
     return !s;
   }).sort((x, y) => x.span[0] - y.span[0] || y.span[1] - x.span[1]);
 
@@ -139,7 +139,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
     cut: k + 1, kind: f.kind, parts: parts(f.span), start: clock(f.span[0]), end: clock(f.span[1]), saves: (f.span[1] - f.span[0]) / speed, words: f.words, confidence: f.confidence,
     ...(f.approximate && { approximate: true }), ...(f.holder && kept.includes(f.holder) && { within: kept.indexOf(f.holder) + 1 }), ...(f.reason && { reason: f.reason }), ...(f.pause !== undefined && { pause: f.pause }),
   }));
-  return { pieces, said, cuts, not: not.sort((x, y) => x.span[0] - y.span[0]).map(({ kind, span, words: w, why }): NotProposed => ({ kind, start: clock(span[0]), end: clock(span[1]), words: w, why })) };
+  return { pieces, said, cuts, not: not.sort((x, y) => x.span[0] - y.span[0]).map(({ kind, span, words: w, code, why }): NotProposed => ({ kind, start: clock(span[0]), end: clock(span[1]), words: w, code, why })) };
 }
 
 /** The media stretches of the picked cuts, per piece, merged: what goes, whatever the order they were picked in. */
