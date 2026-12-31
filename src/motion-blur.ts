@@ -14,7 +14,7 @@ const SPACING_PX = 2, MOST = 32;
 /** How many instants to average for a movement of `travel` output px: 1 (sharp) or a power of two. */
 export const instants = (travel: number) => (travel < STILL_PX ? 1 : Math.min(MOST, 2 ** Math.ceil(Math.log2(Math.ceil(travel / SPACING_PX) + 1))));
 
-const PLACED = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "focus_x", "focus_y"];
+const PLACED = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "focus_x", "focus_y", "zoom"];
 
 /** A clip-local time where a picture jumps: it shows the new place from `at` on, or (`after`: two keyframes at one time) only past it. */
 export interface Jump { at: number; after: boolean }

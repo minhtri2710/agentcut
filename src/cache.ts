@@ -45,7 +45,7 @@ type Current = ReturnType<typeof current>;
 const KINDS: { area: Area; kind: string; at: RegExp; asked?: (name: string, now: Current) => boolean; needed?: true; again?: string }[] = [
   { area: "cache", kind: "words", at: /(^|\/)words-[^/]*$/, asked: (n, now) => now.away || now.words!.has(n), needed: true, again: "transcripts: open the Transcript panel or run index_moments words=true (needs a transcription engine)" },
   { area: "cache", kind: "moments", at: /(^|\/)moments-[^/]*$/, asked: (n, now) => now.away || now.catalogs!.has(n), needed: true, again: "moment catalogs: run index_moments" },
-  ...["matte", "smooth", "stems", "subject", "track", "dark"].map((kind) => ({ area: "cache" as const, kind, at: new RegExp(`(^|/)${kind}-[^/]*$`) })),
+  ...["matte", "smooth", "stems", "subject", "track", "screen", "dark"].map((kind) => ({ area: "cache" as const, kind, at: new RegExp(`(^|/)${kind}-[^/]*$`) })),
   { area: "cache", kind: "other", at: /^/ },
   { area: "previews", kind: "play", at: /^ui\/play-[^/]*$/, asked: (n, now) => !now.namer || !playStale(n, now.namer) },
   { area: "previews", kind: "library", at: /^ui\/library(\/|$)/, asked: (n) => !libraryStale(n) },

@@ -28,6 +28,7 @@ import { registerDirectionOps } from "./ops-direction.ts";
 import { registerVisionOps, smoothReport } from "./ops-vision.ts";
 import { digestOf } from "./motion.ts";
 import { registerMotionOps } from "./ops-motion.ts";
+import { registerZoomOps } from "./zoom.ts";
 
 const PREFIX: Record<string, string> = CLIP_PREFIX;
 type OpFn = (p: Project, tl: Timeline, a: Dict) => Dict | Promise<Dict>;
@@ -123,7 +124,7 @@ op("relink_asset", "Point an asset at another file (it moved, or was replaced) a
     const clips = [...allClips(tl.tracks)], mine = new Set(clips.filter((c) => c.asset === a.id).map((c) => c.id)), why = new Map<string, string[]>();
     const flag = (c: Clip, reason: string) => why.set(c.id, [...(why.get(c.id) ?? []), reason]);
     for (const c of clips) {
-      if (mine.has(c.id) && (c.focus || c.keyframes?.focus_x || c.keyframes?.focus_y)) flag(c, "focus may come from the old picture (auto_reframe)");
+      if (mine.has(c.id) && (c.focus || c.keyframes?.focus_x || c.keyframes?.focus_y)) flag(c, "focus may come from the old picture (auto_reframe, add_zoom)");
       if (c.attach_to && mine.has(c.attach_to) && (c.keyframes?.x || c.keyframes?.y)) flag(c, "x/y keyframes may follow the old picture (track_to)");
     }
     const recheck = [...why].map(([id, r]) => ({ id, reason: r.join("; ") }));
@@ -1114,6 +1115,7 @@ registerColorOps(helpers);
 registerDirectionOps(helpers);
 registerVisionOps(helpers);
 registerMotionOps(helpers);
+registerZoomOps(helpers);
 
 // ---------------------------------------------------------------- runner
 /** The stored clips of each locked track, without what resolve computes (a start on a magnetic track or an attached clip; a length that follows the timeline's end or another clip).

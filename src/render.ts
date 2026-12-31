@@ -19,6 +19,7 @@ import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords
 import { revealIssues } from "./schema.ts";
 import { sheetCoverage, sheetFrameIndex } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
+import { ZOOM_MAX } from "./zoom.ts";
 import * as MB from "./motion-blur.ts";
 
 setCanvas(Skia);
@@ -64,6 +65,8 @@ export class Layer {
   words: CWord[] = []; pages: number[][] = []; spans: [number, number][] = [];
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
   private pan = false; private panBuf?: Buffer;
+  /** keyframes.zoom as the part of the view it shows (1 / zoom), which is what moves evenly */
+  private part?: [number, number, unknown?][]; private zoomed?: Canvas; private zoomSrc?: Canvas;
   private ramp?: any[]; private sampler?: (t: number) => number; private staticFr?: Frame; private child?: Renderer;
   constructor(public r: Renderer, public track: Track, public c: Clip, start: number, duration: number) {
     this.type = c.type; this.start = start; this.dur = duration; this.end = this.start + this.dur;
@@ -77,10 +80,19 @@ export class Layer {
       let mx = Number(c.scale ?? 1) * (sk ? Math.max(...sk.map((x: any) => A.parseKfs([x])[0][1])) : 1);
       if (c.motion) mx *= 1.15;
       this.q = Math.min(1.5, Math.max(1, mx > 1.06 ? mx : 1)); // oversample only for real zoom-ins
+      const zk = c.keyframes?.zoom;
+      if (zk) {
+        const pts = A.parseKfs(zk);
+        this.part = pts.map(([t, v, e]) => [t, 1 / Math.min(ZOOM_MAX, Math.max(1, v)), e]);
+        // decode as many source pixels as the closest zoom can use, at most twice the box: a zoom into a 4K recording stays sharp
+        const crop = c.crop ?? {}, cw = this.asset!.width! * (1 - Number(crop.left ?? 0) - Number(crop.right ?? 0)), ch = this.asset!.height! * (1 - Number(crop.top ?? 0) - Number(crop.bottom ?? 0));
+        const spare = 1 / Math.max(this.box[0] / cw, this.box[1] / ch);
+        this.q = Math.max(this.q, Math.min(2, spare, ...[Math.max(...pts.map(([, v]) => v))]));
+      }
       const fit = c.fit ?? "cover";
       this.opaque = isOpaqueClip(r.tl, c);
       if (c.keyframes?.speed) this.ramp = c.keyframes.speed;
-      this.pan = fit === "cover" && this.type !== "lottie" && !!(c.keyframes?.focus_x || c.keyframes?.focus_y);
+      this.pan = fit === "cover" && this.type !== "lottie" && !!(c.keyframes?.focus_x || c.keyframes?.focus_y || zk);
     }
     if (this.type === "captions") {
       this.words = captionWords(c);
@@ -286,9 +298,10 @@ export class Layer {
   /** animated focus (keyframes.focus_x/focus_y): crop the visible window out of the cover-scaled source frame */
   private panFrame(buf: Buffer, s: FrameSource, tl: number, span?: [number, number]): Frame {
     const kf = this.c.keyframes, [vw, vh] = s.view, f0 = this.c.focus ?? [0.5, 0.5];
+    const focus = (at: number): [number, number] => [Math.min(1, Math.max(0, kf.focus_x ? A.kfValue(kf.focus_x, at) : Number(f0[0]))), Math.min(1, Math.max(0, kf.focus_y ? A.kfValue(kf.focus_y, at) : Number(f0[1])))];
+    if (this.part && this.zoomAt(tl, span) > 1) return this.zoomFrame(buf, s, focus, tl, span);
     const corner = (at: number): [number, number] => {
-      const fx = Math.min(1, Math.max(0, kf.focus_x ? A.kfValue(kf.focus_x, at) : Number(f0[0])));
-      const fy = Math.min(1, Math.max(0, kf.focus_y ? A.kfValue(kf.focus_y, at) : Number(f0[1])));
+      const [fx, fy] = focus(at);
       return [Math.round(coverOffset(fx, s.w, vw)), Math.round(coverOffset(fy, s.h, vh))];
     };
     if (span) {
@@ -300,6 +313,35 @@ export class Layer {
     const out = (this.panBuf ??= Buffer.alloc(vw * vh * 4)); // consumed before the next frame of this layer
     for (let y = 0; y < vh; y++) buf.copy(out, y * vw * 4, ((y0 + y) * s.w + x0) * 4, ((y0 + y) * s.w + x0 + vw) * 4);
     return { buf: out, w: vw, h: vh };
+  }
+
+  /** the largest zoom at clip-local time tl, or within the shutter */
+  private zoomAt(tl: number, span?: [number, number]) {
+    return Math.max(...(span ? [span[0], (span[0] + span[1]) / 2, span[1], tl] : [tl]).map((t) => 1 / Math.min(1, Math.max(1 / ZOOM_MAX, A.kfValue(this.part!, t)))));
+  }
+
+  /** keyframes.zoom: the part of the view around the focus, enlarged to the view; averaged over the shutter when it moves under motion blur */
+  private zoomFrame(buf: Buffer, s: FrameSource, focus: (at: number) => [number, number], tl: number, span?: [number, number]): Frame {
+    const [vw, vh] = s.view;
+    const window = (at: number) => {
+      const part = Math.min(1, Math.max(1 / ZOOM_MAX, A.kfValue(this.part!, at))), w = vw * part, h = vh * part, [fx, fy] = focus(at);
+      return [coverOffset(fx, s.w, w), coverOffset(fy, s.h, h), w, h];
+    };
+    let at = [window(tl)];
+    if (span) {
+      const [a, b] = span, [p, q, r] = [a, (a + b) / 2, b].map(window), grown = (x: number[]) => vw / x[2];
+      const travel = (x: number[], y: number[]) => Math.max(Math.hypot(y[0] - x[0], y[1] - x[1]), Math.hypot(y[0] + y[2] - x[0] - x[2], y[1] + y[3] - x[1] - x[3])) * grown(y);
+      const n = MB.instants((travel(p, q) + travel(q, r)) / this.q);
+      if (n > 1) at = Array.from({ length: n }, (_, i) => window(a + (b - a) * (i + 0.5) / n));
+    }
+    const photo = (this.zoomSrc ??= createCanvas(s.w, s.h));
+    photo.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf.buffer, buf.byteOffset, s.w * s.h * 4), s.w, s.h), 0, 0);
+    const out = (this.zoomed ??= createCanvas(vw, vh)), ctx = out.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.clearRect(0, 0, vw, vh);
+    at.forEach(([x, y, w, h], i) => { ctx.globalAlpha = 1 / (i + 1); ctx.drawImage(photo, x, y, w, h, 0, 0, vw, vh); }); // a running average
+    ctx.globalAlpha = 1;
+    return { canvas: out, w: vw, h: vh };
   }
 
   /** the window averaged over the places it holds during the shutter (a power of two of them), sampled from the source picture around them */
