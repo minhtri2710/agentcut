@@ -96,6 +96,31 @@ console.log("the asked part is what the frame shows at the hold");
   check("a still picture zooms too", at(await square(d, 4), 960, 540, 288), await square(d, 4));
 }
 
+console.log("the same picture everywhere; attached and trimmed clips");
+{
+  const d = await mk("everywhere");
+  await applyLatest(d, [zoom()]);
+  const small = join(tmp, "small.png"), video = join(tmp, "out.mp4"), shot = join(tmp, "shot.png");
+  await api.frame(d, 4, { out: small, scale: 0.25 });
+  await api.render(d, { out: video });
+  ff("-ss", "4", "-i", video, "-frames:v", "1", shot);
+  /** the fraction of a row and a column through the middle that is red */
+  const red = (file: string, w: number, h: number) => {
+    const rgb = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], { maxBuffer: 1 << 26 }).stdout;
+    const is = (x: number, y: number) => { const i = (y * w + x) * 3; return rgb[i] > 180 && rgb[i + 1] < 80 && rgb[i + 2] < 80; };
+    return [Array.from({ length: w }, (_, x) => is(x, h >> 1)).filter(Boolean).length / w, Array.from({ length: h }, (_, y) => is(w >> 1, y)).filter(Boolean).length / h];
+  };
+  const [a, b] = [red(shot, 1920, 1080), red(small, 480, 270)];
+  check("the render and a quarter-size preview show the same zoom", [a, b].every(([x, y]) => near(x * 1000, 150, 6) && near(y * 1000, 267, 10)), { render: a, preview: b });
+}
+{
+  const d = join(tmp, "attached");
+  api.create(d, { preset: "youtube" });
+  await applyLatest(d, [{ op: "add_clip", track: "main", id: "bg", src: movie, duration: 10 }, { op: "add_clip", track: "overlay", id: "v", src: movie, attach_to: "bg", offset: 2, duration: 8 }]);
+  await applyLatest(d, [zoom("v", RED, 4, 8)]);
+  check("an attached clip: start and end are timeline times", at(await square(d, 6), 960, 540, 288) && at(await square(d, 3), 1344, 324, 96));
+}
+
 console.log("a move goes straight and one way; close zooms chain");
 {
   const d = await mk("move");
@@ -160,6 +185,11 @@ console.log("suggestions for a screen recording");
   await applyLatest(d, [{ op: "add_clip", track: "main", id: "v", src: file }]);
   const before = readFileSync(join(d, "project.json"), "utf8");
   const s = await api.suggestZooms(d, "v"), [z] = s.zooms, [x, y, w, h] = rec.labels[0].box;
+  const cut = join(tmp, "trimmed");
+  api.create(cut, { preset: "youtube" });
+  await applyLatest(cut, [{ op: "add_clip", track: "main", id: "v", src: file, in: 1 }]);
+  const [early] = (await api.suggestZooms(cut, "v")).zooms;
+  check("a trimmed clip: the same moment, a second earlier", !!early && near(early.start, z.start - 1, 0.21) && near(early.end, z.end - 1, 0.21), { early, z });
   check("suggest changes nothing", readFileSync(join(d, "project.json"), "utf8") === before);
   const r = z?.region.map((v) => parseFloat(v) / 100);
   check("it finds the typing, shows it and starts before it", s.zooms.length === 1 && z.reason === "typing" && z.start <= rec.labels[0].t0 && z.zoom >= 1.25 && r[0] <= x + 0.02 && r[1] <= y && r[1] + r[3] >= y + h && Math.min(x + w, r[0] + r[2]) - x >= 0.8 * w, { z, label: rec.labels[0] });
