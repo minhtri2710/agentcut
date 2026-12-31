@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli } from "./harness.ts";
+import { passageRows } from "./passage-rows.ts";
 
 const tmp = makeTmp("moments");
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -137,7 +138,7 @@ console.log("a container that starts late");
 
 console.log("shorts: suggest");
 {
-  const SH = await import("../src/shorts.ts"), { transcriptFile } = await import("../src/catalog.ts");
+  const SH = await import("../src/shorts.ts"), SE = await import("../src/sentences.ts"), { transcriptFile } = await import("../src/catalog.ts");
   /** a warning's readable text, as CLI and MCP show it, matches */
   const told = (warnings: { message: string }[], re: RegExp) => warnings.some((w) => re.test(w.message));
   const { writeFileSync, mkdirSync, copyFileSync } = await import("node:fs"), { dirname } = await import("node:path");
@@ -173,6 +174,8 @@ console.log("shorts: suggest");
   const quietAt = (t: number) => Array.from({ length: 6 }, (_, i) => [0.8 + i * 3.8, 3.8 + i * 3.8]).every(([a, b]) => t < a - 0.06 || t > b + 0.06);
   const cutsOk = (r: any) => r.candidates.length > 0 && r.candidates.every((c: any) => quietAt(c.start) && quietAt(c.end) && !told(c.warnings, /pause/));
   const apart = (r: any) => r.candidates.every((c: any, i: number) => r.candidates.every((d: any, k: number) => i === k || c.end <= d.start + 1e-3 || d.end <= c.start + 1e-3));
+
+  await passageRows({ Q, EN, VI, say, quietAt });
 
   const en = sug({ asset: "en" });
   check("suggest: ranked candidates that do not overlap, each inside the asked lengths, with its opening words, text and measured reasons", en.candidates.length >= 2 && apart(en)
@@ -236,7 +239,7 @@ console.log("shorts: suggest");
   const short = SH.rankStretches({ words: [{ text: "Stop.", start: 0.8, end: 1.3 }, { text: "Go.", start: 1.5, end: 1.8 }, { text: "Wait.", start: 2.8, end: 4.8 }], env: level, duration: 6, min: 0.2, max: 1.2, limit: 10 });
   const cut = Object.fromEntries(short.candidates.map((c) => [c.text, [c.start, c.end]]));
   check("short sentences are cut at their own pauses, in order", cut["Stop."]?.[1] >= 1.3 && cut["Stop."][1] <= 1.5 && cut["Go."]?.[0] >= 1.3 && cut["Go."][0] <= 1.5 && cut["Go."][1] >= 1.8 && cut["Go."][1] <= 2.8, cut);
-  const rare = SH.pausesOf(Array.from({ length: 1600 }, (_, i) => (i % 400 >= 200 && i % 400 < 210 ? -80 : -18)), 100);
+  const rare = SE.pausesOf(Array.from({ length: 1600 }, (_, i) => (i % 400 >= 200 && i % 400 < 210 ? -80 : -18)), 100);
   check("a speaker who pauses under 3% of the time still has measured pauses", rare.runs.length === 4 && rare.level !== null, rare);
   // a very short sentence between two near pauses: the breaks never take them out of order, so no two candidates overlap
   const spokenAt = [[0.5, 2], [2.1875, 2.25], [2.4375, 4]], ev = Array.from({ length: 5 * 16 }, (_, i) => (spokenAt.some(([a, b]) => i / 16 >= a && i / 16 < b) ? -18 : -80));
@@ -266,8 +269,8 @@ console.log("shorts: suggest");
   const atLeast = still[0].end - still[0].start - 0.05;
   check("  the lengths hold for the moved edges", ranked([[4.104, 40]], atLeast).every((c) => c.duration >= atLeast && c.duration <= 4) && ranked([[4.104, 40]], atLeast).length < ranked([], atLeast).length, [atLeast, ranked([], atLeast)]);
 
-  check("  a shot change under half a frame inside an edge draws nothing of the other shot: no warning", JSON.stringify(SH.slivers?.(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame })) === '{"start":null,"end":null}'
-    && JSON.stringify(SH.slivers?.(1, 5, { cuts: [[1.2, 40], [4.8, 40]], frame })) === '{"start":0.2,"end":0.2}', SH.slivers?.(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame }));
+  check("  a shot change under half a frame inside an edge draws nothing of the other shot: no warning", JSON.stringify(SE.slivers(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame })) === '{"start":null,"end":null}'
+    && JSON.stringify(SE.slivers(1, 5, { cuts: [[1.2, 40], [4.8, 40]], frame })) === '{"start":0.2,"end":0.2}', SE.slivers(1, 5, { cuts: [[1.009, 40], [4.991, 40]], frame }));
 
   // through the moment catalog of a real file: the picture changes 0.2 s after each sentence
   talk("shots.mp4", 6, { cuts: true });
@@ -286,7 +289,7 @@ console.log("shorts: suggest");
 
   // an own pick that ends at a shot change just inside the sound: made at its times, and it says the word may lose its ending
   const { catalogFile } = await import("../src/catalog.ts"), file = catalogFile(Q, join(QM, "shots.mp4")), cat = JSON.parse(readFileSync(file, "utf8"));
-  const pause = SH.pausesOf(cat.audio.env, cat.duration).runs, shot = pause[1].a - 0.04, onset = pause[1].b + 0.04;
+  const pause = SE.pausesOf(cat.audio.env, cat.duration).runs, shot = pause[1].a - 0.04, onset = pause[1].b + 0.04;
   writeFileSync(file, JSON.stringify({ ...cat, cuts: [[shot, 40], [onset, 40]] }));
   process.env.AGENTCUT_UV = join(tmp, "no-uv");
   const clipped = (await api.shorts.make(Q, { asset: "shots", out: join(tmp, "shot-inside"), captions: "off", picks: [{ start: 0.5, end: shot - 1 / 24 }, { start: onset + 0.001, end: 11.8 }] })) as any;

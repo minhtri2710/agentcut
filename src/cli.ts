@@ -15,7 +15,7 @@ const BOOL = new Set(["pretty", "json", "text", "dry-run", "allow-invalid", "all
 // bare flag, or a value when the next argument is not a flag: `prepare --status` vs `feedback resolve ID --status wontfix`; `feedback summary --md [FILE]`
 const OPT = new Set(["md", "status"]);
 // value flags; any other --flag is a usage error (a dropped flag would silently change what runs)
-const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch", "brightness", "min-seconds", "max-seconds", "min-bpm", "max-bpm", "min-lufs", "max-lufs", "keep-silence", "fillers"]);
+const VALUE = new Set(["preset", "width", "height", "fps", "name", "ops", "revision", "scale", "times", "every", "count", "cols", "tile-width", "format", "ids", "beats", "min-shot", "max-shot", "cps", "source", "start", "end", "model", "frames", "pad", "quality", "workers", "codec", "threshold", "noise-db", "min-silence", "language", "port", "max-mb", "older-than", "voice", "rate", "lang", "days", "limit", "kind", "note", "title", "details", "area", "severity", "suggestion", "project", "output", "author", "why", "select", "tags", "asset", "protect", "region", "only", "min", "max", "picks", "captions", "search", "duration", "variation", "pitch", "brightness", "min-seconds", "max-seconds", "min-bpm", "max-bpm", "min-lufs", "max-lufs", "keep-silence", "fillers", "query", "from"]);
 
 const HELP = `agentcut ${VERSION} - agent-first video editor (JSON timeline · CLI + MCP)
 
@@ -65,6 +65,8 @@ Zooms:       suggest-zooms ID  (where a screen recording clip is worth zooming i
 Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the project's media once per file version: shots, sharpness, motion, light, sound, duplicates;
              --words transcribes, --subjects finds faces) · moments find ["words"] [--tags face,static] [--asset ID] [--limit 20] [--include-excluded]
              (searches labels from annotate_moment, transcript words, file names and the measured tags; there is no visual concept model)
+Passages:    read-speech [--asset ID] [--query "words"] [--from N] [--limit 50]  (a recording's speech as numbered sentences with times, from
+             moments index --words; changes nothing; op add_passages puts picks of them on the timeline, guide passages)
 Shorts:      shorts suggest [--asset ID] [--min 15] [--max 60] [--limit 10]  (ranked stretches of one source video that could stand alone, from
              moments index --words; heuristic; changes nothing)
              shorts make --picks '[{"start":12.5,"end":47,"title":"..."}]' -o DIR [--asset ID] [--preset shorts] [--captions PRESET|off]  (each pick as its own
@@ -333,6 +335,7 @@ export async function main(argv = process.argv.slice(2)) {
       case "history": res = api.history(P); break;
       case "words": res = await api.words(P, need(pos[0], "ID", "words ID"), signal); break;
       case "suggest-cuts": res = await api.suggestCuts(P, need(pos[0], "ID", "suggest-cuts ID"), { min_silence: num(f["min-silence"], "--min-silence"), keep_silence: num(f["keep-silence"], "--keep-silence"), fillers: list(f.fillers) }, signal); break;
+      case "read-speech": res = api.speech(P, { asset: f.asset, query: f.query, from: num(f.from, "--from"), limit: num(f.limit, "--limit") }); break;
       case "suggest-zooms": res = await api.suggestZooms(P, need(pos[0], "ID", "suggest-zooms ID"), signal); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "import": {

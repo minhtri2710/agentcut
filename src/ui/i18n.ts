@@ -257,6 +257,8 @@ const VI_NOTES: Record<NoteCode, string> = {
   no_saved_words_engine: "chưa có lời đã lưu từ công cụ chép lời hiện tại: hãy chép lời và lập chỉ mục video rồi tạo lại, hoặc thêm phụ đề ngay trong video ngắn",
   no_word_here: "đoạn này không có chữ nào đã lưu",
   no_video: "dự án chưa có video",
+  no_spoken_asset: "dự án chưa có video hay âm thanh",
+  passages_stale: "các đoạn lời của asset '{0}' không còn là bản đã đọc: tệp hoặc lời đã đổi",
   asset_file_missing: "thiếu tệp của asset '{0}': {1}",
   bad_lengths: "độ dài tính bằng giây phải thỏa 0 < ngắn nhất <= dài nhất <= {0}, đang là ngắn nhất {1}, dài nhất {2}",
   asset_silent: "asset '{0}' không có âm thanh nên không có lời nói để gợi ý",

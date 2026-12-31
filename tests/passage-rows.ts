@@ -1,0 +1,107 @@
+// The passages of a recording over real sound and a real index: read_speech (CLI and MCP) and op add_passages. Part of moments.ts, whose talking files
+// these rows read: sentence i is a tone in [0.8+3.8i, 3.8+3.8i] with words timed 0.25 s late.
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { applyLatest, check, ff, MCP_TS, runCli } from "./harness.ts";
+import { DEV } from "./passage-cases.ts";
+import { score, SEED } from "./passage-score.ts";
+
+const api = await import("./author-api.ts");
+const { transcriptFile } = await import("../src/catalog.ts");
+
+export async function passageRows(o: { Q: string; EN: string[]; VI: string[]; say: (file: string, texts: string[], shift?: number) => void; quietAt: (t: number) => boolean }) {
+  const { Q, EN, VI, say, quietAt } = o;
+  console.log("passages: the labelled lines");
+  // rough-score's kind of measure: see passage-score.ts for what counts
+  const dev = score(DEV, false, SEED);
+  check("the development lines, true word times: no passage loses a word or brings one in", dev.picks === 44 && dev.any === 0, dev);
+
+  console.log("passages: read_speech");
+  const read = (x: Record<string, unknown> = {}) => api.speech(Q, x) as any;
+  const code = (f: () => unknown) => { try { f(); return "no error"; } catch (e: any) { return e.code; } };
+  const onDisk = () => readFileSync(join(Q, "project.json"), "utf8");
+  const before = onDisk(), en = read({ asset: "en" });
+  check("one passage per sentence, numbered from 1, with its text and the token a pick must give", en.passages_total === 6 && en.next === null && /^[0-9a-f]{16}$/.test(en.transcript)
+    && en.passages.every((x: any, i: number) => x.n === i + 1 && x.text === EN[i] && Math.abs(x.end - x.start - x.seconds) < 2e-3), en);
+  check("  every edge lies in measured quiet although every word time is 0.25 s late, and none is called unmeasured", en.passages.every((x: any) => quietAt(x.start) && quietAt(x.end) && !x.unmeasured), en.passages);
+  check("  reading changes nothing", onDisk() === before);
+  const pages = [read({ asset: "en", limit: 4 })];
+  pages.push(read({ asset: "en", limit: 4, from: pages[0].next }));
+  check("a page at a time: next is passed back as from, and the pages are the whole list under one token", pages[0].next === 5 && pages[1].next === null
+    && JSON.stringify(pages.flatMap((x) => x.passages)) === JSON.stringify(en.passages) && pages.every((x) => x.transcript === en.transcript), pages);
+  const ns = (x: any) => x.passages.map((y: any) => y.n);
+  const found = read({ asset: "en", query: "grows FASTER" });
+  check("a query keeps the passages a phrase lies in, whatever its case", found.found === 1 && JSON.stringify(ns(found)) === "[2]" && found.passages_total === 6, found);
+  check("  a phrase that runs from one sentence into the next names both", JSON.stringify(ns(read({ asset: "en", query: "shade. A hormone" }))) === "[2,3]");
+  check("  only whole words match, and nothing found is an empty list", read({ asset: "en", query: "grow" }).found === 1 && read({ asset: "en", query: "gro" }).found === 0);
+  check("  typed without accents it finds accented Vietnamese; typed with accents only those accents", JSON.stringify(ns(read({ asset: "vi", query: "nuoc nong" }))) === "[3]"
+    && JSON.stringify(ns(read({ asset: "vi", query: "nước nóng" }))) === "[3]" && read({ asset: "vi", query: "nứoc nóng" }).found === 0 && JSON.stringify(ns(read({ asset: "vi", query: "dam" }))) === "[2]");
+  check("  unpunctuated Vietnamese is divided at its measured pauses", read({ asset: "vi" }).passages.map((x: any) => x.text).join("|") === VI.join("|"));
+  const loud = read({ asset: "loud" });
+  check("noise as loud as the speech: the read says no pause is measurable and marks the edges", loud.warnings?.[0]?.code === "no_pause_measurable"
+    && loud.passages.slice(1, -1).every((x: any) => x.unmeasured?.join() === "start,end"), loud);
+  check("refusals: no asset named among several, not indexed, silent file, bad page", [{}, { asset: "new" }, { asset: "mute" }, { asset: "zz" }, { asset: "en", limit: 0 }, { asset: "en", limit: 201 }, { asset: "en", from: 0 }, { asset: "en", query: " . " }]
+    .map((x) => code(() => read(x))).join() === "ambiguous_asset,not_indexed,no_speech,not_found,bad_value,bad_value,bad_value,bad_value");
+
+  console.log("passages: add_passages");
+  const picks = [{ first: 4, title: "Kết luận", reason: "nói thẳng ý chính" }, { first: 1, last: 2 }, { first: 6, reason: "lời kết" }];
+  const op = { op: "add_passages", asset: "en", transcript: en.transcript, picks };
+  const clips = () => JSON.parse(onDisk()).tracks.find((t: any) => t.id === "main").clips as any[];
+  const dry = await applyLatest(Q, [op], { dryRun: true }) as any;
+  check("a dry run shows the clips, their text and lengths and saves nothing", onDisk() === before && dry.results[0].clips.length === 3 && dry.results[0].clips[1].text === EN[0] + " " + EN[1]
+    && Math.abs(dry.results[0].total_seconds - dry.results[0].clips.reduce((n: number, c: any) => n + c.duration, 0)) < 2e-3 && !dry.results[0].warnings, dry.results);
+  const done = await applyLatest(Q, [op]) as any, placed = clips();
+  check("picks are placed back to back in the order given, one clip each, cut in quiet", placed.length === 3 && placed.every((c, i) => i === 0 || Math.abs(c.start - placed[i - 1].start - placed[i - 1].duration) < 2e-3)
+    && placed.every((c) => quietAt(c.in) && quietAt(c.in + c.duration)) && placed[0].in > placed[1].in && placed[2].in > placed[0].in
+    && Math.abs(placed[1].in - en.passages[0].start) < 2e-3 && Math.abs(placed[1].in + placed[1].duration - en.passages[1].end) < 2e-3, placed);
+  check("  title and reason are read back from the clip's name and note", placed[0].name === "Kết luận" && placed[0].note === "nói thẳng ý chính" && placed[1].name === undefined && placed[2].note === "lời kết", placed);
+  await applyLatest(Q, [{ op: "split_clip", id: done.results[0].clips[0].id, at: 1 }]);
+  check("  both halves of a split keep them", clips().slice(0, 2).every((c) => c.name === "Kết luận" && c.note === "nói thẳng ý chính"), clips());
+  const rev = () => JSON.parse(onDisk()).revision as number;
+  await api.undo(Q, 1, rev()); // the split
+  await api.undo(Q, 1, rev()); // the picks
+  check("  one undo takes all the picks off", clips().length === 0, clips());
+  const vi = read({ asset: "loud" });
+  const warned = await applyLatest(Q, [{ op: "add_passages", asset: "loud", transcript: vi.transcript, picks: [{ first: 2 }] }], { dryRun: true }) as any;
+  check("  a pick with no pause beside it says so for each edge, with its number", warned.results[0].warnings.map((w: any) => w.pick + ":" + w.code).join() === "1:start_unmeasured,1:end_unmeasured", warned.results);
+
+  const refusal = async (x: Record<string, unknown>) => { try { await applyLatest(Q, [{ ...op, ...x }]); return "no error"; } catch (e: any) { return e.code; } };
+  const kept = onDisk();
+  const bad: unknown[] = [undefined, [], [{ first: 0 }], [{ first: 7 }], [{ first: 3, last: 2 }], [{ first: 1.5 }], [{ first: 1, last: 7 }], [{ first: 1, text: "x" }], [{ first: 1, title: " " }], [{ first: 1, reason: 3 }], ["1"],
+    [{ first: 2 }, { first: 2 }], [{ first: 1, last: 3 }, { first: 5 }, { first: 3, last: 4 }]];
+  const codes: string[] = [];
+  for (const picks of bad) codes.push(await refusal({ picks }));
+  check("bad, empty, repeated and overlapping picks are refused whole", codes.every((c) => c === "bad_value") && onDisk() === kept, codes);
+  const stale = [await refusal({ transcript: "0000000000000000" }), await refusal({ transcript: undefined }), await refusal({ asset: "vi" })];
+  say("en.mp4", EN, 0.2); // the engine heard the file again and timed it otherwise
+  stale.push(await refusal({}));
+  say("en.mp4", EN);
+  check("another transcript or another file is refused as stale, not guessed", stale.every((c) => c === "stale_transcript") && onDisk() === kept, stale);
+  check("  the same words saved again are the same transcript", read({ asset: "en" }).transcript === en.transcript);
+
+  console.log("passages: a sound file");
+  const A = join(Q, "..", "passages-audio");
+  api.create(A, { width: 320, height: 180, fps: 12 });
+  ff("-i", join(Q, "..", "shorts", "media", "en.mp4"), "-vn", "-ac", "1", join(A, "media", "talk.wav"));
+  await applyLatest(A, [{ op: "import_media", path: join(A, "media", "talk.wav"), id: "talk" }]);
+  await api.moments.index(A);
+  writeFileSync(transcriptFile(A, join(A, "media", "talk.wav")), readFileSync(transcriptFile(Q, join(Q, "media", "en.mp4"))));
+  const heard = api.speech(A) as any;
+  await applyLatest(A, [{ op: "add_passages", transcript: heard.transcript, picks: [{ first: 3 }, { first: 1 }] }]);
+  await applyLatest(A, [{ op: "add_passages", transcript: heard.transcript, picks: [{ first: 5 }] }]);
+  const tracks = JSON.parse(readFileSync(join(A, "project.json"), "utf8")).tracks as any[], laid = tracks.find((t) => t.id === "voice").clips as any[];
+  check("a sound file's passages go on the voice track one after another, a later call after the earlier", laid.length === 3 && tracks.find((t) => t.id === "main").clips.length === 0
+    && laid.every((c, i) => i === 0 || Math.abs(c.start - laid[i - 1].start - laid[i - 1].duration) < 2e-3), laid);
+
+  console.log("passages: CLI and MCP");
+  const cli = runCli(["-p", Q, "read-speech", "--asset", "en", "--query", "grows faster", "--from", 1, "--limit", 5], { author: "cli" });
+  const client = new Client({ name: "agentcut-test", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [MCP_TS], env: process.env as Record<string, string> }));
+  const r: any = await client.callTool({ name: "read_speech", arguments: { project: Q, asset: "en", query: "grows faster", from: 1, limit: 5 } });
+  await client.close();
+  const mcp = JSON.parse(r.content[0].text);
+  check("read-speech and read_speech answer alike", cli.status === 0 && cli.json.passages.length === 1 && JSON.stringify(cli.json.passages) === JSON.stringify(mcp.passages)
+    && cli.json.transcript === mcp.transcript && cli.json.found === mcp.found && cli.json.next === mcp.next, [cli.json ?? cli.stderr, mcp]);
+}
