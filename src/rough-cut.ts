@@ -55,7 +55,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
 
   const said = settle(words, speech), cutOf = cutter(words, speech);
   /** the words the pieces play, each where it is heard */
-  const placed = said.flatMap((w, i) => spans.flatMap((s) => (Math.min(w.end, s.cout) - Math.max(w.start, s.cin) > 1e-3 ? [{ i, a: heard(s, w.start), b: heard(s, w.end) }] : [])));
+  const placed = said.flatMap((w, i) => spans.flatMap((s) => (w.end > s.cin + 1e-3 && w.start < s.cout - 1e-3 ? [{ i, a: heard(s, w.start), b: heard(s, w.end) }] : [])));
   const inside = ([a, b]: Span) => [...new Set(placed.filter((w) => (w.a + w.b) / 2 > a && (w.a + w.b) / 2 < b).map((w) => w.i))];
 
   const sounds: Span[] = [];
@@ -82,20 +82,20 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
   const takes = found.slice();
 
   // fillers: what remove_fillers would cut, piece by piece; runs with no sound between them are one cut
-  const runs: Span[] = [], stuck = new Map<number, Span>();
+  const runs: { span: Span; index: number }[] = [], stuck = new Map<number, Span>();
   for (const s of spans) {
     const plan = planFillerCuts(words, speech, s.cin, s.cout, o.fillers);
-    for (const w of plan.removed) runs.push([heard(s, w.start), heard(s, w.end)]);
+    for (const w of plan.removed) runs.push({ span: [heard(s, w.start), heard(s, w.end)], index: w.index });
     for (const w of plan.left) stuck.set(w.index, [heard(s, w.start), heard(s, w.end)]);
   }
-  const clusters: Span[] = [];
-  for (const [a, b] of runs.sort((x, y) => x[0] - y[0] || x[1] - y[1])) {
-    const last = clusters[clusters.length - 1];
-    if (last && !sounds.some(([x, y]) => x > last[1] - EPS && y < a + EPS) && !placed.some((w) => (w.a + w.b) / 2 > last[1] && (w.a + w.b) / 2 < a)) last[1] = Math.max(last[1], b);
-    else clusters.push([a, b]);
+  const clusters: { core: Span; words: number[] }[] = [];
+  for (const { span: [a, b], index } of runs.sort((x, y) => x.span[0] - y.span[0] || x.index - y.index)) {
+    const last = clusters[clusters.length - 1], end = last?.core[1];
+    if (last && !sounds.some(([x, y]) => x > end - EPS && y < a + EPS) && !placed.some((w) => (w.a + w.b) / 2 > end && (w.a + w.b) / 2 < a)) { last.core[1] = Math.max(end, b); if (!last.words.includes(index)) last.words.push(index); }
+    else clusters.push({ core: [a, b], words: [index] });
   }
   for (const [index, span] of stuck) not.push({ kind: "filler", span, words: [index], why: "no pause separates it from the sound around it" });
-  for (const core of clusters) {
+  for (const { core, words: fillers } of clusters) {
     const holder = takes.find((t) => core[0] >= t.span[0] - 1e-3 && core[1] <= t.span[1] + 1e-3);
     // the pauses on both sides join when it goes: take the excess of the short ones along, so no long pause is left behind; a long one has its own cut
     const before = sounds.filter(([, y]) => y <= core[0] + 1e-3).pop()?.[1] ?? 0, after = sounds.find(([x]) => x >= core[1] - 1e-3)?.[0] ?? total;
@@ -108,7 +108,7 @@ export function planRoughCut<C extends Placed>(clips: C[], c: C, words: readonly
     // never into a take from outside it, nor out of the take that holds it
     for (const t of takes) if (t !== holder) span = [t.span[1] <= core[0] + EPS ? Math.max(span[0], t.span[1]) : span[0], t.span[0] >= core[1] - EPS ? Math.min(span[1], t.span[0]) : span[1]];
     if (holder) span = [Math.max(span[0], holder.span[0]), Math.min(span[1], holder.span[1])];
-    found.push({ kind: "filler", span, words: inside(core), confidence: "high", ...(holder && { holder }) });
+    found.push({ kind: "filler", span, words: fillers, confidence: "high", ...(holder && { holder }) });
   }
 
   // long silences: the excess of each pause between two sounds (or before the first, after the last)

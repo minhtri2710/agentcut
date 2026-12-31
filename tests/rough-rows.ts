@@ -1,10 +1,10 @@
 // The rough cut over real sound: suggest_cuts, op rough_cut and restore_range, and the labelled lines of rough-cases.ts. Part of edit-ops.ts.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { applyLatest, check, ff } from "./harness.ts";
 import { fakeBin } from "./fake-bin.ts";
-import { DEV } from "./rough-cases.ts";
-import { score } from "./rough-score.ts";
+import { DEV, HELD } from "./rough-cases.ts";
+import { score, SEED } from "./rough-score.ts";
 
 /** one stretch of sound and its words, spread evenly over it */
 type Burst = [number, number, string];
@@ -17,11 +17,15 @@ const CLEAN: Burst[] = [[0.3, 1.5, "Xin chào các bạn."], [2.1, 3.3, "Hẹn g
 
 export async function roughRows(tmp: string) {
   console.log("rough cut: the labelled lines");
-  // the held-out set's first run, ${SEED} and these lines unchanged since: what the pull request states
-  for (const [name, cases] of [["development", DEV]] as const) {
-    const s = score(cases, false);
-    check(`the ${name} lines: no kept word is cut and no two cuts take the same stretch`, !s.clipped.length && !s.clashes.length, s);
+  // the labels are the author's (rough-cases.ts). The held-out lines were first run after the rule was committed (seed below): every label found, the two
+  // false cuts both pauses meant for effect. These figures are that run's, held so a change to the rules shows.
+  for (const [name, cases, planted] of [["development", DEV, [12, 14, 10]], ["held-out", HELD, [12, 14, 12]]] as const) {
+    const s = score(cases, false, SEED), kinds = [s.filler, s.silence, s.take];
+    check(`the ${name} lines: every labelled filler, long pause and take is found`, kinds.every((k, i) => k.planted === planted[i] && k.found === planted[i]), s);
+    check("  the only false cuts are two pauses meant for effect, no kept word is cut and no two cuts take the same stretch", !s.filler.false.length && !s.take.false.length && s.silence.false.length === 2 && s.silence.false.every((l) => /\|1\.\d/.test(l)) && !s.clipped.length && !s.clashes.length, s);
   }
+  const worst = score(HELD, true, SEED);
+  check("with every word before a pause timed after it, only takes marked approximate reach into kept words", worst.clipped.length === 2 && worst.silence.found === 14 && !worst.take.false.length && !worst.clashes.length, worst);
 
   console.log("rough cut: suggest_cuts, rough_cut and restore_range");
   const api = await import("./author-api.ts");
@@ -165,6 +169,12 @@ export async function roughRows(tmp: string) {
     check("detached audio is cut as its picture is", same(await sound(G), await played(G)), [await sound(G), await played(G)]);
     await restoreAll(G, rg);
     check("  and restored with it", (await state(G)) === originalG, await tracks(G));
+
+    // an engine can time a short word with no length, at the very time the next one starts (whisper.cpp did)
+    const Y = await project(), at = transcriptFile(Y, talk), saved = JSON.parse(readFileSync(at, "utf8"));
+    saved.words[6].start = saved.words[6].end = saved.words[7].start;
+    writeFileSync(at, JSON.stringify(saved));
+    check("a word with no length of its own does not drop the take it is in", of(await read(Y), "take").length === 1, (await read(Y)).cuts);
 
     const Q = await project(clean, CLEAN), none = await read(Q);
     check("a clip with nothing to cut says so with an empty list", none.cuts.length === 0 && none.not_proposed.length === 0 && none.saves_seconds === 0, none);
