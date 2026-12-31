@@ -145,6 +145,15 @@ console.log("a move goes straight and one way; close zooms chain");
   check("zooms far apart come back out in between", at(await square(d, 4.5), 1344, 324, 96));
 }
 
+{
+  const d = await mk("blurred");
+  await applyLatest(d, [zoom()]);
+  const picture = async (t: number) => { const out = join(tmp, "blur.png"); await api.frame(d, t, { out, scale: 1 }); return readFileSync(out); };
+  const [moving, held] = [await picture(2.3), await picture(4)];
+  await applyLatest(d, [{ op: "set_settings", motion_blur: true }]);
+  check("with motion blur a move is blurred and a hold stays sharp", !(await picture(2.3)).equals(moving) && (await picture(4)).equals(held) && at(await square(d, 4), 960, 540, 288));
+}
+
 console.log("nothing is overwritten or stacked; one batch is one undo step");
 {
   const d = await mk("refuse");

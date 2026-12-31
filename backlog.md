@@ -6,11 +6,6 @@ Features are in the order to take them; the owner may change it. The old PRs nam
 
 ## Features
 
-- [ ] auto-zoom - suggested zooms for screen recordings (being built; old PR #168)
-  For: a click, typing or a menu in a screen recording is too small to see in a short video.
-  Today: auto_reframe follows a subject to fit the canvas; a zoom on one moment is scale and focus keyframes set by hand.
-  Missing: suggestions of when and where to zoom, one op that makes a zoom, and a page to check them. Decided by the owner: the app suggests, the person reviews, only then is anything applied.
-  Done when: a person can get suggestions, drop or correct them and apply the rest as one undo step, in the web editor and by CLI/MCP.
 - [ ] rough-cut - one reviewable list of cuts (from old PR #163; Sous Chef has it)
   For: cleaning up a talking video in one pass instead of three.
   Today: remove_fillers, remove_silence and clip_words / cut_words exist apart from each other, each its own undo step. The web transcript panel removes fillers and cuts words or takes; remove_silence has no web control.
@@ -41,6 +36,10 @@ Features are in the order to take them; the owner may change it. The old PRs nam
 
 Worth fixing some day.
 
+- [ ] zoom-suggestions - suggest_zooms is measured only on synthetic screen recordings (scripts/zoom-recordings.ts). It misses a menu that opens over a playing video, and on footage that is not a screen recording its suggestions are not to be trusted.
+  Done when: measured on real screen recordings, and the misses and false zooms that matter are found.
+- [ ] zoom-preview - the web dialog previews a zoom as one still of its middle, not the movement.
+  Done when: the move can be watched before it is applied.
 - [ ] review-messages-vi - the messages of the review panel's findings are English in the Vietnamese UI.
   Done when: each finding reads in the page's language.
 - [ ] jl-at-removal - a J- or L-cut at a removed stretch keeps hard sound edges (no 5 ms fades), and restore_range then refuses with audio_misaligned.
