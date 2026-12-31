@@ -189,6 +189,6 @@ console.log("hand-off");
   check("baked, the zoom travels as rendered media", !baked.skipped.some((s: any) => s.id === "v"), baked);
 }
 
-console.log(`${failures.length ? failures.length + " FAILED" : "all passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-removeTmp(tmp);
-process.exit(failures.length ? 1 : 0);
+console.log(`\n${failures() ? `✗ ${failures()} check(s) failed` : "OK - all checks passed"} in ${((performance.now() - t0) / 1000).toFixed(1)}s  (${tmp})`);
+if (!process.argv.includes("--keep") && !failures()) await removeTmp(tmp);
+process.exit(failures() ? 1 : 0);
