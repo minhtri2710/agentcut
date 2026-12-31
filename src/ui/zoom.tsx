@@ -103,34 +103,36 @@ function Zooms({ id, close, busy, setBusy }: { id: string; close: () => void; bu
   };
   return (
     <div className="eform">
-      <div className="mut">{t("zmNote")}</div>
-      {state === "looking" && <div className="mut" role="status">{t("zmLooking")}</div>}
-      {state === "none" && !rows.length && !problem && <div id="zmnone" role="status"><Banner status="info" title={t("zmNone")} collapsible={false} /></div>}
-      {rows.length > 0 && (
-        <ul className="zmlist" aria-label={t("zmList")}>
-          {rows.map((r, i) => (
-            <li key={r.key} data-open={r.key === open || undefined}>
-              <CheckboxInput className="zmkeep" size="sm" label={t("zmKeep", i + 1)} isLabelHidden value={r.on} isDisabled={busy} onChange={(on: boolean) => set(r.key, { on })} />
-              <button type="button" className="zmrow" aria-expanded={r.key === open} onClick={() => { forget(); setOpen(r.key === open ? -1 : r.key); }}>
-                <span className="mono">{t("zmSpan", r.start, r.end)}</span> <span>{t(r.reason ? (("zmWhy_" + r.reason) as Key) : "zmByHand")}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {row && <Editor key={row.key} c={clip} row={row} seen={seen} set={(patch) => set(row.key, patch)} />}
-      {preview && <figure className="zmpreview"><img src={preview.url} alt={t("zmPreviewAlt", preview.time)} /><figcaption className="mut">{t("zmPreviewAlt", preview.time)}</figcaption></figure>}
-      {drawing && <div className="mut" role="status">{t("zmDrawing")}</div>}
-      {stale && (
-        <div id="zmstale" role="alert">
-          <Banner status="warning" title={t("zmStale")} collapsible={false} />
-          <Button id="zmreload" size="sm" label={t("zmReload")} onClick={() => { forget(); setSeen(S().revision); setRows([]); setOpen(-1); setProblem(""); setAsked((n) => n + 1); }} />
+      <div className="zmbody">
+        <div className="mut">{t("zmNote")}</div>
+        {state === "looking" && <div className="mut" role="status">{t("zmLooking")}</div>}
+        {state === "none" && !rows.length && !problem && <div id="zmnone" role="status"><Banner status="info" title={t("zmNone")} collapsible={false} /></div>}
+        {rows.length > 0 && (
+          <ul className="zmlist" aria-label={t("zmList")}>
+            {rows.map((r, i) => (
+              <li key={r.key} data-open={r.key === open || undefined}>
+                <CheckboxInput className="zmkeep" size="sm" label={t("zmKeep", i + 1)} isLabelHidden value={r.on} isDisabled={busy} onChange={(on: boolean) => set(r.key, { on })} />
+                <button type="button" className="zmrow" aria-expanded={r.key === open} onClick={() => { forget(); setOpen(r.key === open ? -1 : r.key); }}>
+                  <span className="mono">{t("zmSpan", r.start, r.end)}</span> <span>{t(r.reason ? (("zmWhy_" + r.reason) as Key) : "zmByHand")}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {row && <Editor key={row.key} c={clip} row={row} seen={seen} set={(patch) => set(row.key, patch)} />}
+        {preview && <figure className="zmpreview"><img src={preview.url} alt={t("zmPreviewAlt", preview.time)} /><figcaption className="mut">{t("zmPreviewAlt", preview.time)}</figcaption></figure>}
+        {drawing && <div className="mut" role="status">{t("zmDrawing")}</div>}
+        {stale && (
+          <div id="zmstale" role="alert">
+            <Banner status="warning" title={t("zmStale")} collapsible={false} />
+            <Button id="zmreload" size="sm" label={t("zmReload")} onClick={() => { forget(); setSeen(S().revision); setRows([]); setOpen(-1); setProblem(""); setAsked((n) => n + 1); }} />
+          </div>
+        )}
+        {problem && !stale && <div id="zmproblem" role="alert"><Banner status="error" title={problem} collapsible={false} /></div>}
+        <div className="zmtools">
+          <Button id="zmadd" size="sm" label={t("zmAdd")} isDisabled={busy || stale} onClick={add} />
+          <Button id="zmlook" size="sm" label={t("zmPreview")} isDisabled={busy || stale || drawing || !row?.on} onClick={look} />
         </div>
-      )}
-      {problem && !stale && <div id="zmproblem" role="alert"><Banner status="error" title={problem} collapsible={false} /></div>}
-      <div className="zmtools">
-        <Button id="zmadd" size="sm" label={t("zmAdd")} isDisabled={busy || stale} onClick={add} />
-        <Button id="zmlook" size="sm" label={t("zmPreview")} isDisabled={busy || stale || drawing || !row?.on} onClick={look} />
       </div>
       <div className="dactions">
         <Button id="zmclose" label={t("mpClose")} isDisabled={busy} onClick={close} />
@@ -146,7 +148,7 @@ export function ZoomDialog() {
   const close = () => { if (!busy) { st.zoom = null; changed(); } };
   const open = (o: boolean) => { if (!o) close(); };
   return (
-    <Dialog id="zoomdlg" isOpen={!!id} onOpenChange={open} purpose="form" width={720}>
+    <Dialog id="zoomdlg" isOpen={!!id} onOpenChange={open} purpose="form" width={720} maxHeight="90vh">
       {id && <DialogHeader title={t("zmTitle")} onOpenChange={open} />}
       {id && <Zooms key={id} id={id} close={close} busy={busy} setBusy={setBusy} />}
     </Dialog>

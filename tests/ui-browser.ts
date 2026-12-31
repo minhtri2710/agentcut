@@ -1686,6 +1686,14 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await type("zmend", "9.5");
       await click("zmlook");
       check("  a corrected end can be looked at before anything is applied", await onUntil("the preview", previewed) && (await sent()).length === 0 && readFileSync(join(zDir, "project.json"), "utf8") === before);
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 600, deviceScaleFactor: 1, mobile: false }, sid);
+      // the wheel is what a person has: scrollIntoView would also move a box that hides its overflow
+      const reached = `(function(){var b=document.getElementById("zmapply"),r=b.getBoundingClientRect(),d=document.getElementById("zoomdlg").getBoundingClientRect();return r.bottom<=d.bottom&&b.contains(document.elementFromPoint(r.left+r.width/2,r.bottom-2))})()`;
+      const at = await on(`(function(){var r=document.getElementById("zoomdlg").getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      check("  in a window 600 px high Apply is in view", await onUntil("Apply in view", reached, 5_000), await on(`[document.getElementById("zmapply").getBoundingClientRect().bottom, document.getElementById("zoomdlg").getBoundingClientRect().bottom]`));
+      for (let i = 0; i < 5; i++) await cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: 0, deltaY: 400 }, sid);
+      check("  and stays there when the form is scrolled to its end", await onUntil("Apply in view", reached, 5_000), await on(`[document.getElementById("zmapply").getBoundingClientRect().bottom, document.getElementById("zoomdlg").getBoundingClientRect().bottom]`));
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
       await click("zmadd");
       check("  a zoom added by hand is a second row", await onUntil("two rows", `${rows} === 2`) && await on(`document.querySelectorAll("#zoomdlg .zmrow")[1].textContent.indexOf(${JSON.stringify(t("zmByHand"))}) >= 0`));
       await on(`document.querySelectorAll("#zoomdlg .zmkeep input")[1].click()`);
