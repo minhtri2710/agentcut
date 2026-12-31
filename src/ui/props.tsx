@@ -1,5 +1,6 @@
 // The inspector's CapCut tabs: the fields people reach for, grouped (Basic, Audio, Speed, Animation, Colour), each a labelled slider with its number
 // and, for an animatable field, a keyframe diamond. Every edit is the update_clip (or set_keyframes) the JSON tab would send.
+import { Button } from "@astryxdesign/core/Button";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Slider } from "@astryxdesign/core/Slider";
 import { Switch } from "@astryxdesign/core/Switch";
@@ -21,7 +22,7 @@ import { kfAt, kfBase, near, packKf, pts, type Kf } from "./keyframes.ts";
 import { blurOnEnter, ico, Num } from "./kit.tsx";
 import { own } from "../own.ts";
 import { Placement } from "./placement.tsx";
-import { S, st, trackOf, useChannel, V } from "./state.ts";
+import { changed, S, st, trackOf, useChannel, V } from "./state.ts";
 import { FORM } from "./tables.ts";
 import { dur, start } from "./time.ts";
 import type { Clip, Dict } from "./types.ts";
@@ -291,7 +292,7 @@ export function BlurPick({ c, ro, label, id }: { c: Clip; ro: boolean; label: st
     onChange={(x) => set(c, { motion_blur: x === null ? null : x === "true" })} />;
 }
 
-/** match_color from the whole pictures (the inspector has no regions): picking the clip to look like applies it, and the answer says how far to trust it */
+/** match_color: picking the clip to look like applies it from the whole pictures, and the answer says how far to trust it; the button picks areas (match.tsx) */
 function MatchColor({ c, ro }: { c: Clip; ro: boolean }) {
   const others = V().tracks.flatMap((tr) => tr.clips).filter((x) => x.id !== c.id && (x.type === "video" || x.type === "image")).map((x) => x.id);
   const match = (to: string) => {
@@ -302,9 +303,12 @@ function MatchColor({ c, ro }: { c: Clip; ro: boolean }) {
     });
   };
   return (
-    <div className="prop"><label>{t("pMatch")}</label>
-      <div className="pval one"><Selector label={t("pMatch")} isLabelHidden size="sm" hasClear value={null} options={others} isDisabled={ro || !others.length} onChange={(x) => x && match(x)} width="100%" /></div><span />
-    </div>
+    <>
+      <div className="prop"><label>{t("pMatch")}</label>
+        <div className="pval one"><Selector label={t("pMatch")} isLabelHidden size="sm" hasClear value={null} options={others} isDisabled={ro || !others.length} onChange={(x) => x && match(x)} width="100%" /></div><span />
+      </div>
+      <div><Button id="matchparts" size="sm" label={t("matchParts")} isDisabled={ro || !others.length} onClick={() => { st.match = c.id; changed(); }} /></div>
+    </>
   );
 }
 

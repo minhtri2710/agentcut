@@ -2721,6 +2721,47 @@ ${passThrough(realBin("ffmpeg"))}`);
   check("  closing the editor closes the editors it opened", gone, opened.j.url);
 }
 
+// ---------------------------------------------------------------- the region picker's picture: a clip's own, at a moment, as match_color measures it
+console.log("match picture");
+{
+  const P = join(tmp, "picture"), file = join(media, "turn.mp4");
+  // red for the first source second, blue for the second
+  ff("-f", "lavfi", "-i", "color=c=red:size=320x180:rate=30:duration=1", "-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=30:duration=1", "-filter_complex", "[0][1]concat=n=2:v=1,format=yuv420p", file);
+  api.create(P, { preset: "square" });
+  await applyLatest(P, [
+    { op: "add_clip", track: "main", src: file, id: "plain" },
+    { op: "add_clip", track: "main", src: file, id: "back", reverse: true },
+    { op: "add_clip", track: "main", src: file, id: "held", in: 1.5, duration: 1, freeze: true },
+    { op: "add_clip", track: "main", src: file, id: "ramp", duration: 1 },
+    { op: "set_keyframes", id: "ramp", prop: "speed", keyframes: [[0, 2], [1, 2]] },
+    { op: "add_clip", track: "main", src: join(media, "p.jpg"), id: "still", duration: 1 },
+    { op: "add_clip", track: "text", text: "Hi", at: 0, duration: 1, id: "words" },
+  ]);
+  const srv = await startUi(P, { port: 0 });
+  try {
+    const tl = (await api.info(P, "json")) as any, rev = tl.revision as number;
+    const at = async (id: string, local: number, revision = rev) => {
+      const start = tl.timeline.tracks.flatMap((tr: any) => tr.clips).find((c: any) => c.id === id).start;
+      const r = await fetch(`${srv.url.replace(/\/$/, "")}/api/match-picture?id=${id}&t=${start + local}&revision=${revision}`);
+      if (!r.ok) return { status: r.status, code: ((await r.json()) as any).error.code as string };
+      const png = join(tmp, "picture.png");
+      writeFileSync(png, Buffer.from(await r.arrayBuffer()));
+      const px = spawnSync("ffmpeg", ["-v", "error", "-i", png, "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout;
+      return { status: r.status, type: r.headers.get("content-type"), size: (probeJson(png) as any).streams[0], colour: px[0] > px[2] + 100 ? "red" : px[2] > px[0] + 100 ? "blue" : "other" };
+    };
+    const plain = [await at("plain", 0.5), await at("plain", 1.5)];
+    check("it is a PNG of the clip's own picture, 640 px on its longest side", plain[0].status === 200 && plain[0].type === "image/png" && plain[0].size?.width === 640 && plain[0].size?.height === 360, plain[0]);
+    const colours = [plain[0].colour, plain[1].colour, (await at("back", 0.5)).colour, (await at("held", 0.1)).colour, (await at("held", 0.9)).colour, (await at("ramp", 0.25)).colour, (await at("ramp", 0.75)).colour];
+    check("  of the moment's source frame: forward, reversed, frozen and under a speed ramp", colours.join() === "red,blue,blue,blue,blue,red,blue", colours);
+    check("  and an image has one", (await at("still", 0.5)).status === 200);
+    const refused = [await at("plain", 0.5, rev - 1), await at("words", 0.5), await at("plain", 99)];
+    check("  a revision that is not the project's, a text clip and a time outside the clip are refused as match_color refuses them", refused.map((r) => r.code).join() === "conflict,bad_type,bad_value", refused);
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise((ok) => srv.server.close(ok));
+  }
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

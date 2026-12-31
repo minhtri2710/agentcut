@@ -40,6 +40,7 @@ export const st = {
   starved: false, // the playing video waits for frames the render has not written yet
   rendering: false,
   exporting: false, // the export dialog is open
+  match: null as string | null, // the clip whose colour match areas are being picked (match.tsx)
   template: null as string | null, // the template whose dialog is open
   motion: null as { name: string; id?: string } | null, // the motion composition whose dialog is open: to add it, or (id) to edit that clip's params
   sheeting: false,

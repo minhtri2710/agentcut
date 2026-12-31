@@ -221,6 +221,15 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (!warmed) { warmed = true; api.warmPlay().catch(() => { warmed = false; }); }
       return;
     }
+    if (req.method === "GET" && path === "/api/match-picture") { // the region picker's picture: a clip's own, as match_color measures it (api.matchPicture)
+      const id = url.searchParams.get("id") ?? "", t = Number(url.searchParams.get("t")), revision = Number(url.searchParams.get("revision"));
+      if (!id || !Number.isFinite(t) || !Number.isInteger(revision) || revision < 0) throw new EditError("id, t and revision are needed", "bad_request");
+      const gone = new AbortController();
+      res.once("close", () => gone.abort());
+      const png = await limitThumb(() => api.matchPicture(root, { id, t, revision, signal: gone.signal }));
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+      return res.end(png);
+    }
     if (req.method === "GET" && path === "/api/change") { // one history entry's change: read-only, from the history itself
       const stack = url.searchParams.get("stack"), revision = Number(url.searchParams.get("revision"));
       if ((stack !== "undo" && stack !== "redo") || !Number.isInteger(revision) || revision < 0) throw new EditError("stack must be undo or redo, revision a whole number >= 0", "bad_request");

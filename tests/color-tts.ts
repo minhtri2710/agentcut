@@ -1095,6 +1095,10 @@ console.log("match_color: exposure, temperature, tint toward a reference (measur
     const c = await code(op);
     check(`${label}: refused with the reason`, c.startsWith("unmeasurable|") && why.test(c), c);
   }
+  // the same refusals as a program reads them: the reason and the clip it is about (the page says them in its language)
+  const why = async (op: Record<string, unknown>) => api.apply(Q, [{ op: "match_color", ...op }], { dryRun: true }).then(() => "ok", (e: any) => `${e.toJSON().reason}:${e.toJSON().clip}`);
+  const reasons = [await why({ id: "black", to: "ref" }), await why({ id: "ref", to: "black" }), await why({ id: "grey", to: "ref" }), await why({ id: "shifted", to: "ref", region: [0, 0, 4, 4] })];
+  check("  and names it and the clip for a program", reasons.join() === "dark:black,dark:black,grey:grey,small:shifted", reasons);
   await applyLatest(Q, [{ op: "add_clip", track: "text", text: "hi", at: 0, duration: 1, id: "tx" }]);
   for (const [op, want] of [[{ id: "tx", to: "ref" }, "bad_type"], [{ id: "shifted", to: "tx" }, "bad_type"], [{ id: "ref", to: "ref" }, "bad_value"], [{ id: "shifted", to: "nope" }, "not_found"],
     [{ id: "shifted" }, "missing_arg"], [{ id: "shifted", to: "ref", region: [0, 0, 400, 10] }, "bad_value"], [{ id: "shifted", to: "ref", times: [0.5] }, "bad_value"], [{ id: "shifted", to: "ref", strength: 1 }, "bad_arg"]] as const) {
