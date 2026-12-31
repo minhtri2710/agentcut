@@ -21,6 +21,7 @@ import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { piecesAfter, registerRestoreOps, shiftPieces } from "./ops-restore.ts";
 import { fillerList, registerWordOps } from "./ops-words.ts";
+import { registerPassageOps } from "./passages.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
@@ -1108,6 +1109,7 @@ const helpers: OpHelpers = { op, cuttable, keepSegments, parseAt, PREFIX, resolv
 registerEditOps(helpers);
 registerRestoreOps(helpers);
 registerWordOps(helpers);
+registerPassageOps(helpers);
 registerCompoundOps(helpers);
 registerAudioOps(helpers);
 registerColorOps(helpers);

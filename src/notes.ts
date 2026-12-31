@@ -45,6 +45,8 @@ export const NOTES = {
   no_saved_words_engine: "no saved words to caption from that the current transcription engine made: run index_moments words=true, then make the short again, or add_captions in it",
   no_word_here: "no saved word falls in this stretch",
   // refusals
+  no_spoken_asset: "the project has no video or audio asset",
+  passages_stale: "the passages of asset '{0}' are not the ones read: its file or its words changed",
   no_video: "the project has no video asset",
   asset_file_missing: "the file of asset '{0}' is missing: {1}",
   bad_lengths: "lengths must be seconds with 0 < min <= max <= {0}, got min {1}, max {2}",

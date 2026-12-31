@@ -89,7 +89,7 @@ Nếu dùng binary thì đổi thành `{ "command": "/path/bin/agentcut", "args"
 
 **Agent chỉ có shell** (Codex CLI, Aider, script…): dùng thẳng CLI. Mỗi lệnh in ra đúng một object JSON. Bắt đầu bằng `agentcut guide`.
 
-MCP server chạy qua stdio, có **46 tool** (bằng với CLI): `guide`, `capabilities`, `ops_reference`, `timeline_schema`, project (`create_project`, `open_project`, `project_info`, `apply_ops`, `propose_alternatives`, `validate`, `undo`, `redo`, `import_files`, `package_project`), khoảnh khắc và video ngắn (`index_moments`, `find_moments`, `suggest_shorts`, `make_shorts`), xem và kiểm tra (`preview_frame`, `contact_sheet`, `scopes`, `review`, `audio_check`, `motion_strip`, `suggest_layout`, `view_image`), xuất (`render`, `render_status`, `cancel_job`, `export_timeline`, `export_captions`), vision (`prepare`, `analyze_subject`, `cache`), phân tích (`probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence`, `measure_loudness`, `transcribe`), giọng và font (`tts`, `list_voices`, `list_fonts`) và feedback (`report_feedback`, `feedback_summary`, `resolve_feedback`). Các tool preview trả về ảnh thật; `render` và `prepare` chạy nền, trả `job_id` để hỏi bằng `render_status`.
+MCP server chạy qua stdio, có **47 tool** (bằng với CLI): `guide`, `capabilities`, `ops_reference`, `timeline_schema`, project (`create_project`, `open_project`, `project_info`, `apply_ops`, `propose_alternatives`, `validate`, `undo`, `redo`, `import_files`, `package_project`), khoảnh khắc và video ngắn (`index_moments`, `find_moments`, `suggest_shorts`, `make_shorts`), xem và kiểm tra (`preview_frame`, `contact_sheet`, `scopes`, `review`, `audio_check`, `motion_strip`, `suggest_layout`, `view_image`), xuất (`render`, `render_status`, `cancel_job`, `export_timeline`, `export_captions`), vision (`prepare`, `analyze_subject`, `cache`), phân tích (`probe_media`, `analyze_beats`, `analyze_scenes`, `analyze_silence`, `measure_loudness`, `transcribe`), giọng và font (`tts`, `list_voices`, `list_fonts`) và feedback (`report_feedback`, `feedback_summary`, `resolve_feedback`). Các tool preview trả về ảnh thật; `render` và `prepare` chạy nền, trả `job_id` để hỏi bằng `render_status`.
 
 ## Ví dụ: video promo 9:16 chỉ với một lệnh
 
@@ -258,6 +258,7 @@ Nên dùng khi nhạc nghe rõ dưới hoặc đè lên một giọng nói quan 
 | Sửa | `apply FILE\|- [--dry-run]` · `op NAME key=value…` · `add key=value…` · `set ID key=value…` · `rm ID [--ripple]` |
 | Xem | `frame T [--guides] [--region x,y,w,h]` (phóng to một vùng) · `sheet [--every 1\|--times a,b\|--count 12] [--guides]` · `scopes T` |
 | Kiểm tra | `review [--beats music] [--loop]` · `audio [--spectrogram]` · `motion [--start S --end S]` |
+| Chọn đoạn theo lời | `moments index [--words]` · `read-speech [--query "lời"] [--from N]` · op `add_passages` |
 | Video ngắn | `moments index [--words]` · `shorts suggest [--min S] [--max S]` · `shorts make --picks JSON -o DIR` |
 | Vision | `prepare [--status] [--allow-download]` · `subject F` · `cache [info\|prune]` |
 | Xuất | `render [-o out.mp4…] [--draft] [--codec …] [--subtitles] [--start S --end S]` · `captions -o subs.srt` · `export -o edit.fcpxml\|edit.otio [--bake [--dry-run]]` |
@@ -269,6 +270,26 @@ Nên dùng khi nhạc nghe rõ dưới hoặc đè lên một giọng nói quan 
 | Feedback | `feedback add\|summary\|list\|resolve` |
 
 Cờ chung: `-p/--project DIR` (hoặc `AGENTCUT_PROJECT`, hoặc thư mục gần nhất có `project.json`), `--pretty`. Chi tiết từng cờ: `agentcut help`.
+
+## Dựng một video từ những câu đã chọn
+
+Để lấy các đoạn hay nhất của một buổi nói chuyện dài vào **một** timeline mà không phải tính giây:
+
+Trong trình sửa web (`agentcut ui`): **Media → Khoảnh khắc → Chọn đoạn lời**. Đọc và tìm trong lời, nghe từng câu, chọn một câu hoặc một dãy, đặt tiêu đề và lý do, đổi thứ tự rồi bấm **Thêm vào timeline** (một bước hoàn tác). Timeline không đổi trước đó. Bản ghi chưa có lời thì hộp thoại có nút chép lời.
+
+Bằng CLI:
+
+```bash
+agentcut moments index --words                 # một lần: chép lời và đo âm thanh
+agentcut read-speech --query "ghế lung lay"    # các câu được đánh số, tìm có dấu hoặc không dấu
+agentcut apply picks.json --revision N --author ban   # thêm --dry-run để xem lời, độ dài và cảnh báo trước
+```
+
+```json
+[{"op":"add_passages","asset":"talk","transcript":"<từ read-speech>","picks":[{"first":12,"last":14,"title":"Cách sửa","reason":"nói rõ nhất"},{"first":3}]}]
+```
+
+Mỗi lựa chọn thành một clip, đặt theo đúng thứ tự đã đưa, trong một bước hoàn tác; tiêu đề và lý do nằm trong `name` và `note` của clip. Mép cắt nằm trong khoảng lặng đo được; chỗ không đo được khoảng lặng (nhạc hoặc ồn to như giọng nói) sẽ có cảnh báo, hãy nghe lại chỗ đó. Lời và số câu lấy từ bản chép lời, nên engine nghe nhầm thì chữ cũng nhầm.
 
 ## Một video dài -> nhiều video ngắn (shorts)
 

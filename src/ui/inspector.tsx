@@ -137,6 +137,10 @@ export function Side() {
   return (
     <aside id="side">
       <div className="ihead" id="selinfo">{c ? t("selInfo", c.id, trackOf(c.id)!.id, c.type) + (nested ? t("insideCompound", st.path[st.path.length - 1]) : "") : t("selectClip")}</div>
+      {c && (c.name || c.note) && c.type !== "compound" && <div id="selnote">
+        {c.name && <div><span className="mut">{t("psgTitle")}: </span>{String(c.name)}</div>}
+        {c.note && <div><span className="mut">{t("psgReason")}: </span>{String(c.note)}</div>}
+      </div>}
       {c && (
         <TabList value={tab} size="sm" hasDivider onChange={(x) => { st.inspTab = x; changed(); }}>
           {tabs.map((x) => <Tab key={x.id} id={"itab-" + x.id} value={x.id} label={t(x.label)} />)}
