@@ -275,6 +275,10 @@ Cờ chung: `-p/--project DIR` (hoặc `AGENTCUT_PROJECT`, hoặc thư mục g�
 
 Để lấy các đoạn hay nhất của một buổi nói chuyện dài vào **một** timeline mà không phải tính giây:
 
+Trong trình sửa web (`agentcut ui`): **Media → Khoảnh khắc → Chọn đoạn lời**. Đọc và tìm trong lời, nghe từng câu, chọn một câu hoặc một dãy, đặt tiêu đề và lý do, đổi thứ tự rồi bấm **Thêm vào timeline** (một bước hoàn tác). Timeline không đổi trước đó. Bản ghi chưa có lời thì hộp thoại có nút chép lời.
+
+Bằng CLI:
+
 ```bash
 agentcut moments index --words                 # một lần: chép lời và đo âm thanh
 agentcut read-speech --query "ghế lung lay"    # các câu được đánh số, tìm có dấu hoặc không dấu

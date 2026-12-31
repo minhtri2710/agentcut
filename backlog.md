@@ -6,11 +6,6 @@ Features are in the order to take them; the owner may change it. The old PRs nam
 
 ## Features
 
-- [ ] passage-picks - choose passages by what is said (from old PR #163; AutoClip has it)
-  For: building an edit from the best parts of a long talk.
-  Today: index_moments words=true, suggest_shorts and make_shorts cover part of it: picks are {start, end, title?} in source seconds, each becomes its own new project, and the web editor has a shorts dialog. clip_words reads the words of a clip already on a timeline.
-  Missing: naming a passage by a stable reference into the transcript rather than by seconds, keeping a reason with each pick, and putting chosen passages together on one timeline.
-  Done when: an agent or a person can choose passages by reference, each with a title and reason, review them, and put them on a timeline in one undo step.
 - [ ] logo-pin - a logo or picture on a slanted plane in footage
   For: replacing or adding a sign, screen or box face that stays in place as the camera moves.
   Today: an overlay can be placed, scaled and rotated with keyframes, and track_to makes it follow an object's position. Nothing draws it in perspective.
@@ -50,6 +45,11 @@ Worth fixing some day.
 - [ ] loop-check-misses - the loop check does not tell one skipped frame from motion, or see a small object that jumps on a still picture.
   Done when: both are reported without new false findings.
 
+- [ ] passage-edges - where a passage's edge has no measurable pause (music or noise as loud as the voice, a beat that fills the pauses) it follows word times and may clip a word (said as a *_unmeasured warning); an unpunctuated line whose words are timed late can put the word before a pause in the next passage, with no warning. Seen once with whisper.cpp base on a Vietnamese system voice: the text moved, the sound did not.
+  Done when: real recordings show how often either happens, and those that matter are fixed.
+- [ ] passage-page - the web page plays a passage's source sound only (no picture, at most 30 s a press), and picks not yet added are lost when the page is reloaded.
+  Done when: a person says which of these gets in the way, and it is fixed.
+
 ## Not explained
 
 - [ ] smooth-off-again-win - the "off again" row of tests/smooth.ts failed once on Windows.
@@ -66,6 +66,7 @@ Each was built or measured on synthetic material only, or could not be tried by 
 - [ ] real-voice-separation - voice separation on 30-60 s of someone talking over music.
 - [ ] real-rough-cut - the rough cut and its default pause lengths (1 s, shortened to 0.5 s) on real talking videos; measured so far on hand-written labelled lines and system voices.
   Done when: real recordings have been listened to after cutting, and the defaults are kept or changed for a stated reason.
+- [ ] real-passages - passage picking on real people talking: where the edges fall, what the engine mishears, and whether the page is usable for choosing from a long talk; measured so far on written labelled lines and system voices.
 - [ ] real-takes - take detection and cuts on real speech that has repeated takes.
 - [ ] real-color-match - colour matching by areas on real footage.
 - [ ] real-fcp - open the baked FCPXML in Final Cut Pro.
