@@ -146,6 +146,8 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác). Tuỳ chọn **nướng** (`--bake`, tắt mặc định): những phần đó được render thành media ProRes/WAV cạnh tệp dự án để hình và tiếng giống bản render |
 | Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ, bỏ từ đệm một chạm và bấm vào từ đã cắt cạnh clip để khôi phục, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ, gửi kèm clip đang chọn và đoạn vào/ra làm ngữ cảnh) |
 
+Những gì dự định làm và các giới hạn đã biết: [backlog.md](backlog.md) (tiếng Anh).
+
 Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (mọi op).
 Chỉ cần một phần: `agentcut ops split_clip trim_clip` (đúng tên op) · `agentcut ops --search "cut silence"` (tìm theo từ tiếng Anh; in đầy đủ các op khớp nhất, các op còn lại chỉ ghi tên) · `agentcut schema video` (một loại clip). Với MCP: `ops_reference` nhận `names` hoặc `search`, `timeline_schema` nhận `type`.
 
