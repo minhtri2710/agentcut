@@ -1295,6 +1295,45 @@ console.log("pieces of an attached clip keep their place and length");
     ff("-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0,1)+between(t,2,3))':s=48000:d=4", sound);
     await hears("silence: an audio-only file is measured as before", sound, [[1, 2], [3, 4]], [[0, 1], [2, 3]]);
 
+    // every other reader of a file's sound places it on the same clock: the waveform, the beats and audio_check of a file
+    const holed = join(m, "holed-sound.mkv");
+    /** the stretches the drawn waveform shows sound in, seconds */
+    const drawn = async (file: string) => { const x = await AN.peaks(file, 50), out: number[][] = []; x.forEach((v, i) => { if (v <= 20) return; const l = out.at(-1); if (l && i / 50 - l[1] < 0.1) l[1] = (i + 1) / 50; else out.push([i / 50, (i + 1) / 50]); }); return out; };
+    for (const [name, file, want] of [["a sound that starts late", late, [[2, 3], [4, 6]]], ["a hole", holed, [[0, 2], [4, 6]]], ["a sound that ends early", short, [[0, 1], [2, 4]]]] as const) {
+      const got = await drawn(file);
+      check(`waveform: ${name} is drawn where it is heard`, about(got, want as unknown as number[][]), got);
+    }
+    /** a click every 0.5 s of the sound's own stream, 8 s of it, in a 10 s picture */
+    const clicks = (name: string, o: { delay?: number; af?: string } = {}) => {
+      const out = join(m, name);
+      ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:duration=10", "-itsoffset", String(o.delay ?? 0), "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t,0.5),0.04),0.6*sin(2*PI*1000*t),0)':s=48000:d=8",
+        ...(o.af ? ["-af", o.af] : []), "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", out);
+      return out;
+    };
+    const lateBeats = (await AN.beats(clicks("late-clicks.mov", { delay: 2 }))).beats, holedBeats = (await AN.beats(clicks("holed-clicks.mkv", { af: "asetpts=PTS+gte(T\\,4)*2/TB" }))).beats;
+    check("beats: a sound that starts 2 s late has its beats from 2 s on", near(lateBeats[0], 2, 0.05) && near(lateBeats.at(-1), 9.5, 0.05), lateBeats);
+    check("beats: after a hole the beats are where the clicks are heard", near(holedBeats.at(-1), 9.5, 0.05) && [6, 6.5, 7].every((t) => holedBeats.some((b: number) => near(b, t, 0.05))), holedBeats);
+    for (const [name, file, want] of [["a sound that starts late", late, [[0, 2], [3, 4]]], ["a hole", holed, [[2, 4]]]] as const) {
+      const got = ((await api.audioCheck(undefined, { source: file, out: join(tmp, "clock-check.png"), minSilence: 0.5 })) as any).findings.filter((f: any) => f.type === "silence").map((f: any) => [f.start, f.end]);
+      check(`audio_check of a file: ${name} leaves silence where the render has it`, about(got, want as unknown as number[][]), got);
+    }
+
+    // MPEG transport and program streams: ffmpeg counts their times from the first stream a command uses, so a read of the sound alone lost a late start
+    for (const [name, ext, codecs] of [["a transport stream", "ts", ["-c:v", "libx264", "-c:a", "aac"]], ["a program stream", "mpg", ["-c:v", "mpeg2video", "-c:a", "mp2"]]] as const) {
+      const src = join(m, "late-sound." + ext);
+      ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:duration=6", "-itsoffset", "2", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*between(t,1,2)':s=48000:d=4", "-pix_fmt", "yuv420p", ...codecs, src);
+      const T = join(tmp, "proj-clock-" + ext), out = join(tmp, "clock-" + ext + ".wav");
+      api.create(T, { preset: "720p" });
+      // a second clip from 1 s into the file: the mix reads it sought, or trimmed
+      await applyLatest(T, [{ op: "add_clip", track: "main", src, id: "a" }, { op: "add_clip", track: "main", src, id: "b", in: 1 }]);
+      await api.render(T, { out });
+      const mixed = (await api.analyze.silence(out)).speech, read = (await api.analyze.silence(src)).speech, shown = await drawn(src);
+      const first = (await api.info(T, "json")).timeline.tracks.flatMap((tr: any) => tr.clips)[0].duration; // where the second clip starts: the picture's length
+      check(`${name} whose sound starts 2 s late: the render, silence and the waveform have it where a player does`, about(mixed, [[3, 4], [first + 2, first + 3]]) && about(read, [[3, 4]]) && about(shown, [[3, 4]]), { mixed, read, shown });
+      const level = await (await import("../src/audio.ts")).noiseFloor(src, 3, 1);
+      check(`  and the level measured over a stretch of ${name} is that stretch's`, level !== null && level > -20, level);
+    }
+
     // remove_fillers' level: the missing sound is not the pause that says the deeper level works. Room noise above it leaves the shallower one to find the pauses
     const noisy = await AN.fillerRuns(talk("noisy-short.mov", 6, 4, [[0.5, 1.5], [2.5, 4]], { noise: 0.008 }));
     check("fillerRuns: in room noise, a file whose sound ends early keeps its pauses", about(noisy.speech, [[0.5, 1.5], [2.5, 4]]), noisy);

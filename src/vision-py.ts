@@ -2,7 +2,7 @@
 // same script ships with src/, dist/ and the compiled binary. It reads one JSON job from argv[1], prints one JSON result.
 // Frames are decoded by FFmpeg (same decoder as the renderer) and handed over as raw bytes; progress lines go to stderr.
 import { CUT_SCORE, CUT_SIDE, FPS_END } from "./media.ts";
-import { VIDEO_MAP } from "./ffinput.ts";
+import { FIRST_PTS, VIDEO_MAP } from "./ffinput.ts";
 import { COLOR_SPACES, CONVERSIONS, conversionChain } from "./model.ts";
 import { usesLut } from "./color.ts";
 
@@ -245,8 +245,8 @@ def separate(j):
     for f, sha in zip(j["model_files"], j.get("model_sha256") or [None] * 2): _verify(f, sha)
     SR, N, HOP, T, B = 44100, 4096, 1024, 512, 1024
     errf = tempfile.TemporaryFile()
-    p = _spawn(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", j["path"], "-map", "0:a:0", "-vn", "-sn",
-                "-af", "aresample=%d:first_pts=0" % SR, "-ac", "2", "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=errf)
+    p = _spawn(["ffmpeg", "-v", "error", "-nostdin", "-discard", "none", "-protocol_whitelist", "file,pipe", "-i", j["path"], "-map", "0:a:0", "-vn", "-sn",
+                "-af", "aresample=%d:${FIRST_PTS}" % SR, "-ac", "2", "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=errf)
     raw = p.stdout.read(); p.stdout.close(); p.wait(); errf.seek(0)
     if p.returncode != 0: raise SystemExit("ffmpeg exited %s: %s" % (p.returncode, errf.read().decode("utf8", "replace").strip()[:400]))
     x = np.frombuffer(raw, np.float32).reshape(-1, 2).T.copy(); del raw

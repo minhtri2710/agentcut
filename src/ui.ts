@@ -12,7 +12,7 @@ import { fillerRuns, peaks } from "./analyze.ts";
 import * as api from "./api.ts";
 import { wordsFor } from "./moments.ts";
 import { transcriptToken } from "./ops-words.ts";
-import { inp, VIDEO_MAP } from "./ffinput.ts";
+import { inp, ON_CLOCK, soundInp, soundSeek, VIDEO_MAP } from "./ffinput.ts";
 import { AUDIO_FORMATS, FORMATS, IMAGE_MIME, INTERCHANGE_FORMATS, PREVIEW_ENCODE, RENDER_EXTS } from "./formats.ts";
 import { parseScope, parseSelection, type Scope, selectionNote } from "./changes.ts";
 import { answeredBy, CHAT_CLIS, type ChatCli, chatEngine, type ChatEvent, defaultModel, type FrameNote, isChatCli, type ModelState, runChat } from "./chat.ts";
@@ -271,8 +271,12 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (a.kind !== "audio" && a.has_audio !== true) throw new EditError("this asset has no sound", "no_audio");
       const gone = new AbortController();
       res.once("close", () => gone.abort());
-      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ranges.flatMap(([s, e]) => ["-ss", String(s), "-t", String(e - s), ...inp(a.abs)]),
-        "-filter_complex", ranges.map((_, i) => `[${i}:a:0]`).join("") + `concat=n=${ranges.length}:v=0:a=1`, "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
+      // each range on the file's clock and as long as asked (up to the file's end), so the ones after it start where they would. It is sought as the mix
+      // seeks a feed (soundSeek), and atrim cuts the range out of what is read, the lead the clock put in included
+      const end = Number(a.duration) > 0 ? Number(a.duration) : Infinity, from = ranges.map(([s]) => soundSeek(s));
+      const each = ranges.map(([s, e], i) => { const k = from[i], len = Math.min(e, end) - k; return `[${i}:a:0]${ON_CLOCK}${len > 0 ? `,apad=whole_dur=${len.toFixed(6)}` : ""},atrim=start=${(s - k).toFixed(6)}:end=${(e - k).toFixed(6)},asetpts=N/SR/TB[r${i}]`; });
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...ranges.flatMap(([, e], i) => [...(from[i] ? ["-ss", String(from[i])] : []), "-t", String(e - from[i]), ...soundInp(a.abs)]),
+        "-filter_complex", [...each, ranges.map((_, i) => `[r${i}]`).join("") + `concat=n=${ranges.length}:v=0:a=1`].join(";"), "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
         { binary: true, maxBuffer: 1 << 26, signal: gone.signal });
       if (r.status !== 0) throw new EditError(`cannot read the sound: ${r.stderr.trim().split("\n").pop()}`, "decode_failed");
       res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
@@ -287,7 +291,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
     if (req.method === "GET" && path === "/api/sounds/audio") { // one of the person's catalogued sounds to hear, by id: no path is taken from the request
       const f = await api.sounds.byId(url.searchParams.get("id") ?? ""), gone = new AbortController();
       res.once("close", () => gone.abort());
-      const r = await run("ffmpeg", ["-v", "error", "-nostdin", "-t", "60", ...inp(f.path), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"], { binary: true, maxBuffer: 1 << 26, signal: gone.signal });
+      const r = await run("ffmpeg", ["-v", "error", "-nostdin", "-t", "60", ...inp(f.path), "-map", "0:a:0", "-vn", "-af", ON_CLOCK, "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"], { binary: true, maxBuffer: 1 << 26, signal: gone.signal });
       if (r.status !== 0) throw new EditError(`cannot read the sound: ${r.stderr.trim().split("\n").pop()}`, "decode_failed");
       res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
       return res.end(r.stdout);

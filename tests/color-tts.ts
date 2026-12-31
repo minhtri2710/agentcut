@@ -533,8 +533,12 @@ if (after("-f")) fs.copyFileSync(after("-f"), ${at("whisper.wav")});`);
     ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:d=6", "-itsoffset", "2", "-f", "lavfi", "-i", "sine=frequency=500:duration=4", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", late);
     writeFileSync(join(tmp, "whisper.json"), JSON.stringify({ result: { language: "en" }, transcription: [tok(" word", 200, 500)] }));
     const heard = await AN.transcribe(late, "en", join(tmp, "fake.bin")), ranged = await AN.transcribe(late, "en", join(tmp, "fake.bin"), [1, 5]);
+    const stream = join(tmp, "late-said.ts");
+    ff("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=30:d=6", "-itsoffset", "2", "-f", "lavfi", "-i", "sine=frequency=500:duration=4", "-pix_fmt", "yuv420p", stream);
+    const carried = await AN.transcribe(stream, "en", join(tmp, "fake.bin")), part = await AN.transcribe(stream, "en", join(tmp, "fake.bin"), [1, 5]);
     writeFileSync(join(tmp, "whisper.json"), json);
     const at = (r: any) => [r.words[0]?.start, r.words[0]?.end, r.skipped_leading];
+    check("  and in a transport stream", [[carried, 1.9], [part, 0.9]].every(([r, lead]: any) => Math.abs(r.words[0]?.start - 2.1) < 0.03 && Math.abs((r.skipped_leading ?? 0) - lead) < 0.03), [at(carried), at(part)]);
     check("transcribe: in a file whose sound starts 2 s in, word times are the file's, over the whole file and over a range", JSON.stringify([at(heard), at(ranged)]) === JSON.stringify([[2.1, 2.4, 1.9], [2.1, 2.4, 0.9]]), [at(heard), at(ranged)]);
   }
 

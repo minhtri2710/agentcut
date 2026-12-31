@@ -6,7 +6,7 @@ import { splitSentences } from "./captions.ts";
 import { ENV, HIT_OVER_FLOOR_DB, RISE_WINDOWS, transients } from "./sound.ts";
 import { readWords } from "./catalog.ts";
 import { matchColor, type MatchSide } from "./colormatch.ts";
-import { inp, VIDEO_MAP } from "./ffinput.ts";
+import { inp, ON_CLOCK, soundInp, VIDEO_MAP } from "./ffinput.ts";
 import { fileStamp } from "./file-stamp.ts";
 import { flashScreen, frameSplitter } from "./flash.ts";
 import { needFfmpeg, probe, seekArgs } from "./media.ts";
@@ -27,8 +27,7 @@ const AUDIBLE_PEAK = 10 ** (-50 / 20);
 export async function hits(path: string, from: number, to: number, filters: string[], signal?: AbortSignal) {
   (await needFfmpeg());
   const sr = 48000, ms = sr / 1000, win = sr * ENV;
-  // first_pts=0: as the mix reads it (audio.ts), a sound that starts late in its file keeps that lead as silence
-  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-af", ["aresample=first_pts=0", `atrim=start=${from}:end=${to}`, "asetpts=PTS-STARTPTS", ...filters, `aresample=${sr}`].join(","), "-ac", "2", "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...soundInp(path), "-vn", "-af", [ON_CLOCK, `atrim=start=${from}:end=${to}`, "asetpts=PTS-STARTPTS", ...filters, `aresample=${sr}`].join(","), "-ac", "2", "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
   if (r.status !== 0) throw new EditError(`cannot decode audio from ${path}: ${r.stderr.slice(0, 300)}`, "decode_failed");
   const x = new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.length >> 2), frames = x.length >> 1;
   const peak = new Float32Array(Math.ceil(frames / ms)), env: number[] = [];
@@ -61,7 +60,7 @@ export async function hits(path: string, from: number, to: number, filters: stri
 
 async function decodeMono(path: string, sr: number, signal?: AbortSignal): Promise<Float32Array> {
   (await needFfmpeg());
-  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-ac", "1", "-ar", String(sr), "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...soundInp(path), "-vn", "-af", ON_CLOCK, "-ac", "1", "-ar", String(sr), "-f", "f32le", "-"], { signal, maxBuffer: 1 << 30, binary: true });
   if (r.status !== 0) throw new EditError(`cannot decode audio from ${path}: ${r.stderr.slice(0, 300)}`, "decode_failed");
   const b = r.stdout;
   return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength - (b.byteLength % 4)));
@@ -273,9 +272,8 @@ export async function silence(path: string, noiseDb = -35, minSilence = 0.4, sig
   const info = (await probe(path));
   if (!info.has_audio && info.kind !== "audio") throw new EditError("file has no audio", "no_audio");
   const dur = Number(info.duration ?? 0);
-  // The sound on the file's clock, as the mix plays it: time the file has no sound for is silence, before it starts or in a hole of its timestamps
-  // (first_pts=0, as audio.ts) and after it ends (apad, only with a length to pad to: without one it never ends)
-  const log = await silencedetect(path, noiseDb, minSilence, signal, "aresample=first_pts=0", ...(dur > 0 ? [`apad=whole_dur=${dur}`] : []));
+  // on the file's clock, and silence too after the sound ends (apad, only with a length to pad to: without one it never ends)
+  const log = await silencedetect(path, noiseDb, minSilence, signal, ON_CLOCK, ...(dur > 0 ? [`apad=whole_dur=${dur}`] : []));
   const st = [...log.matchAll(/silence_start: (-?[\d.]+)/g)].map((m) => +m[1]);
   const en = [...log.matchAll(/silence_end: ([\d.]+)/g)].map((m) => +m[1]);
   const sil = st.map((s, i) => [+Math.max(0, s).toFixed(3), +(en[i] ?? dur).toFixed(3)]);
@@ -289,7 +287,7 @@ export async function silence(path: string, noiseDb = -35, minSilence = 0.4, sig
 /** ffmpeg's log of silencedetect over a file's sound, after `before` */
 async function silencedetect(path: string, noiseDb: number, minSilence: number, signal: AbortSignal | undefined, ...before: string[]) {
   const af = [...before, `silencedetect=noise=${noiseDb}dB:d=${minSilence}`].join(",");
-  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", af, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...soundInp(path), "-vn", "-af", af, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new EditError(`silence analysis failed: ${r.stderr.slice(-600)}`, "decode_failed", "check that the file contains decodable audio");
   return r.stderr;
 }
@@ -679,8 +677,8 @@ export async function transcribe(path: string, language?: string, model?: string
     const own = join(tmp, "own.wav"); // the samples alone, for the noise floor: the silence padded into raw is not the room's
     const ss = seekArgs(from, info.kind === "video" ? info : undefined, info.fps);
     const out = (file: string, ...af: string[]) => [...ss.output, ...(to !== undefined ? ["-t", String(to - from)] : []), ...af, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", file];
-    // first_pts=0: a sound that starts late, or has a hole, keeps that time as silence, so a time in the wav is a time of the file
-    const cut = await run("ffmpeg", ["-v", "error", "-y", ...ss.input, ...inp(path), ...out(raw, "-af", "aresample=first_pts=0"), ...out(own)], { signal });
+    // on the file's clock, so a time in the wav is a time of the file
+    const cut = await run("ffmpeg", ["-v", "error", "-y", ...ss.input, ...soundInp(path), ...out(raw, "-af", ON_CLOCK), ...out(own)], { signal });
     if (cut.status !== 0) throw new EditError(`cannot extract audio from ${path}: ${cut.stderr.trim().slice(0, 300)}`, "decode_failed");
     const { speech, duration: heard } = await silence(raw, speechGate(own), undefined, signal);
     const pieces = speech.map(([a, b]) => [Math.max(0, +(a - LEAD_PAD).toFixed(3)), Math.min(heard, +(b + LEAD_PAD).toFixed(3))]);

@@ -5,7 +5,7 @@ import type { Writable } from "node:stream";
 import { parseKfs, speedIntegral, speedSampler } from "./anim.ts";
 import * as FX from "./audiofx.ts";
 import { ease } from "./ease.ts";
-import { inp } from "./ffinput.ts";
+import { inp, ON_CLOCK, soundInp, soundSeek } from "./ffinput.ts";
 import { JOIN_FADE, joinAfter, type Places } from "./joins.ts";
 import { writeFileWhenFree } from "./safe-write.ts";
 import { fileStamp } from "./file-stamp.ts";
@@ -41,7 +41,7 @@ const FLOOR_SILENCE_DB = -90, FLOOR_RUN = 3, FLOOR_BAND_DB = 1, FLOOR_SPAN_DB = 
  *   is under 10% of the clip, where the lead-in counts as dither: the floor then sits on speech and can clip soft endings, but it is
  *   never higher than before. */
 export async function noiseFloor(path: string, start: number, len: number, signal?: AbortSignal): Promise<number | null> {
-  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...inp(path), "-vn", "-af",
+  const r = await run("ffmpeg", ["-v", "error", "-nostdin", ...soundInp(path), "-vn", "-af",
     `atrim=start=${start}:duration=${len},aresample=48000,aformat=channel_layouts=mono,asetnsamples=n=2400:p=0,` +
     "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
     "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
@@ -392,15 +392,15 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
   // first; the decoder's accurate seek drops the samples before it (checked sample for sample against the whole mix, tests/audio.ts)
   type Feed = { path: string; loop: boolean; seek: number; free: number; read: number; from: string[] };
   const feeds: Feed[] = [], feedOf: Feed[] = new Array(srcs.length), byKey = new Map<string, Feed[]>();
-  const feedInput = (f: Feed) => [...(f.loop ? ["-stream_loop", "-1"] : []), ...(f.seek ? ["-ss", String(f.seek)] : []), ...inp(f.path)];
+  const feedInput = (f: Feed) => [...(f.loop ? ["-stream_loop", "-1"] : []), ...(f.seek ? ["-ss", String(f.seek)] : []), ...soundInp(f.path)];
   let argvChars = args.join(" ").length;
   srcs.map((_, i) => i).sort((a, b) => parseTime(srcs[a].clip.start ?? 0) - parseTime(srcs[b].clip.start ?? 0) || a - b).forEach((i) => {
     const c = srcs[i].clip, cin = parseTime(c.in ?? 0), start = parseTime(c.start ?? 0), end = start + parseTime(c.duration), period = c.loop ? soundPeriod(tl, c) : null;
     // the source seconds the clip reads, on the feed's own clock: a clip looped by its period reads the period from the file's start
     const [r0, r1] = period !== null ? [0, period] : [cin, cin + (c.keyframes?.speed && !c.reverse ? speedIntegral(c.keyframes.speed, end - start) : c._span ?? (end - start) * (Number(c.speed ?? 1) || 1))];
-    const loop = !!c.loop && period === null, seekable = !!bounded && !c.loop && !c.reverse && !c.keyframes?.speed && cin >= 4, key = JSON.stringify([srcs[i].path, loop, seekable]);
+    const loop = !!c.loop && period === null, seekable = !!bounded && !c.loop && !c.reverse && !c.keyframes?.speed && soundSeek(cin) > 0, key = JSON.stringify([srcs[i].path, loop, seekable]);
     const mine = byKey.get(key) ?? byKey.set(key, []).get(key)!, after = mine.filter((x) => x.free <= start + 1e-9 && x.read <= r0 + 1e-9);
-    const fresh: Feed = { path: srcs[i].path, loop, seek: seekable ? Math.floor(cin - 2) : 0, free: 0, read: 0, from: [] }, cost = 1 + feedInput(fresh).join(" ").length;
+    const fresh: Feed = { path: srcs[i].path, loop, seek: seekable ? soundSeek(cin) : 0, free: 0, read: 0, from: [] }, cost = 1 + feedInput(fresh).join(" ").length;
     let f = after.length ? after.reduce((a, b) => (b.read > a.read ? b : a)) : mine.length && argvChars + cost > MIX_ARGV_BUDGET ? mine.reduce((a, b) => (b.free < a.free ? b : a)) : undefined;
     if (!f) {
       mine.push((f = fresh));
@@ -409,7 +409,7 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
     }
     f.free = Math.max(f.free, end);
     f.read = Math.max(f.read, r1);
-    if (seekable) f.seek = Math.min(f.seek, Math.floor(cin - 2));
+    if (seekable) f.seek = Math.min(f.seek, soundSeek(cin));
     feedOf[i] = f;
   });
   const buildClip = async (s: typeof srcs[number], i: number): Promise<{ lines: string[]; onBus: boolean; track: Track }> => {
@@ -424,8 +424,8 @@ export async function buildAudio(tl: Timeline, out: string | { sink: Writable; s
     // one period cut or padded to N samples, then looped in source time (before atempo); a clip that never wraps skips it. Memory follows the period, not the clip (10 min is ~130 MB)
     const per = period === null ? 0 : Math.round(period * sr);
     const wrap = per > 0 && cin + span > period! + 1e-6 ? [`aresample=${sr}`, `atrim=end_sample=${per}`, `apad=whole_len=${per}`, `aloop=loop=-1:size=${per}`, "asetpts=PTS-STARTPTS"] : [];
-    // first_pts=0: a sound that starts after 0 s in its file keeps that lead-in as silence (atrim + the rebase below would play it early); the separated stems are made the same way
-    const base = ["aresample=first_pts=0", ...wrap, `atrim=start=${cin}:duration=${span}`, "asetpts=PTS-STARTPTS", ...(c.reverse ? ["areverse"] : [])];
+    // ON_CLOCK: atrim + the rebase below would play a sound that starts after 0 s in its file early; the separated stems are made the same way
+    const base = [ON_CLOCK, ...wrap, `atrim=start=${cin}:duration=${span}`, "asetpts=PTS-STARTPTS", ...(c.reverse ? ["areverse"] : [])];
     // atempo gives back less than it was asked when it slows down, so a fade out at a join would miss the last sound: it is flushed with silence (never with
     // more of the file, which would be heard) and cut to the clip's exact length. Only a piece at a join: every other sound stays as it was
     const flush = !runs && speed !== 1 && ((c._xf ?? []) as Fade[]).some((x) => x.join && x.dir === "out");

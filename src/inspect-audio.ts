@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import * as AN from "./analyze.ts";
 import { audioSources, buildAudio } from "./audio.ts";
-import { inp } from "./ffinput.ts";
-import { needFfmpeg } from "./media.ts";
+import { inp, ON_CLOCK, soundInp } from "./ffinput.ts";
+import { needFfmpeg, probe } from "./media.ts";
 import { run } from "./proc.ts";
 import { own } from "./own.ts";
 import { osTemp, removeTemp } from "./safe-write.ts";
@@ -119,8 +119,10 @@ function monoFindings(lanes: Lane[], mix: Win, source: boolean): Dict[] {
 
 async function toWav(src: string, out: string, sr: number, signal?: AbortSignal) {
   (await needFfmpeg());
+  // on the file's clock and as long as the file, as the mix plays it (a length to pad to, or apad never ends)
+  const dur = Number((await probe(src)).duration ?? 0), af = [ON_CLOCK, ...(dur > 0 ? [`apad=whole_dur=${dur}`] : [])].join(",");
   // keep the channel layout: upmixing mono to stereo pans it down 3 dB and would hide clipping
-  const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...inp(src), "-vn", "-ar", String(sr), "-c:a", "pcm_s16le", out], { signal });
+  const r = await run("ffmpeg", ["-v", "error", "-y", "-nostdin", ...soundInp(src), "-vn", "-af", af, "-ar", String(sr), "-c:a", "pcm_s16le", out], { signal });
   if (r.status !== 0) throw new EditError(`cannot decode audio from ${src}: ${r.stderr.slice(-300)}`, "decode_failed", "is it a media file with an audio stream?");
 }
 
