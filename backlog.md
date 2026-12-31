@@ -49,6 +49,8 @@ Worth fixing some day.
   Done when: real recordings show how often either happens, and those that matter are fixed.
 - [ ] passage-page - the web page plays a passage's source sound only (no picture, at most 30 s a press), and picks not yet added are lost when the page is reloaded.
   Done when: a person says which of these gets in the way, and it is fixed.
+- [ ] shorts-dialog-removed - the "Make shorts" dialog keeps its suggested stretches when their video is removed: the source list then names another video above them (by the code; Create refuses the missing asset).
+  Done when: stretches are shown only under the video they were suggested for.
 
 ## Not explained
 

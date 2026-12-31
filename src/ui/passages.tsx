@@ -7,6 +7,7 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Selector } from "@astryxdesign/core/Selector";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { useEffect } from "react";
 import { api } from "./api.ts";
 import type { Note } from "../notes.ts";
 import { t } from "./i18n.ts";
@@ -28,7 +29,7 @@ const PAGE_SIZE = 50;
 const HEAR_MAX = 30;
 
 const view = {
-  open: false, asset: "", query: "", asked: "", data: null as Read | null, from: 1, back: [] as number[], busy: false, seq: 0,
+  open: false, asset: "", of: "", query: "", asked: "", data: null as Read | null, from: 1, back: [] as number[], busy: false, seq: 0,
   error: null as ApiError | null, picks: [] as Pick[], saved: {} as Record<string, { picks: Pick[]; transcript: string }>, transcript: "", revision: 0,
   playing: "" as string, suggested: null as { start: number; end: number }[] | null, suggesting: false, indexJob: null as string | null, skipped: "",
   adding: false, added: null as Added | null, lost: false, live: "", nextKey: 1,
@@ -36,6 +37,8 @@ const view = {
 
 const media = () => (st.S ? Object.entries(st.S.timeline.assets).filter(([, a]) => a.kind === "video" || a.kind === "audio").map(([id, a]) => ({ value: id, label: (a.path ?? "").split(/[\\/]/).pop() || id })) : []);
 const chosen = () => { const m = media(); return m.some((x) => x.value === view.asset) ? view.asset : (m[0]?.value ?? ""); };
+/** a recording and the file it is: another once the asset is pointed elsewhere; "" for none */
+const fileOf = (asset: string) => (asset ? asset + "\0" + (st.S?.timeline.assets[asset]?.path ?? "") : "");
 const clock = (s: number) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ":" + String(m).padStart(2, "0") : String(m)) + ":" + (s % 60).toFixed(1).padStart(4, "0"); };
 const startOf = (p: Pick) => p.sentences[0].start, endOf = (p: Pick) => p.sentences.at(-1)!.end;
 const seconds = (p: Pick) => endOf(p) - startOf(p);
@@ -71,19 +74,19 @@ function read(from: number, again = false) {
 }
 /** read what the project holds now, from the start of the page shown */
 function readAgain() { view.added = null; view.suggested = null; read(view.from, true); }
+/** show this recording ("" for none) in place of the one shown, whose picks are kept for when it is shown again */
 function show(asset: string) {
   stop();
   if (view.asset) view.saved[view.asset] = { picks: view.picks, transcript: view.transcript };
   const kept = view.saved[asset];
-  Object.assign(view, { asset, query: "", asked: "", data: null, back: [], picks: kept?.picks ?? [], transcript: kept?.transcript ?? "", suggested: null, added: null, lost: false, skipped: "" });
-  read(1);
+  Object.assign(view, { asset, of: fileOf(asset), query: "", asked: "", data: null, back: [], picks: kept?.picks ?? [], transcript: kept?.transcript ?? "", suggested: null, added: null, lost: false, skipped: "", error: null, busy: false });
+  view.seq++; // a read still out is of the recording shown before
+  if (asset) read(1); else changed();
 }
+/** the dialog's effect reads a recording it has not shown; one it has is read again on each opening */
 export function openPassages() {
   view.open = true;
-  const asset = chosen();
-  if (!asset) view.data = null;
-  else if (asset !== view.asset) show(asset);
-  else read(view.from);
+  if (view.of && view.of === fileOf(chosen())) read(view.from);
   changed();
 }
 const close = () => { view.open = false; stop(); changed(); };
@@ -108,10 +111,12 @@ onJobOf((j) => {
 /** mark the passages inside the stretches suggest_shorts ranks: a mark only, nothing is picked */
 function suggest() {
   view.suggesting = true; changed();
+  const of = view.of;
   api("/api/shorts/suggest", { asset: view.asset, limit: 50 }).then((r) => {
+    if (of !== view.of) return;
     view.suggested = r.candidates as { start: number; end: number }[];
     view.live = view.suggested.length ? t("psgSuggestedN", view.suggested.length) : t("psgSuggestedNone");
-  }, (e: ApiError) => { view.error = e; }).finally(() => { view.suggesting = false; changed(); });
+  }, (e: ApiError) => { if (of === view.of) view.error = e; }).finally(() => { view.suggesting = false; changed(); });
 }
 
 const pickOf = (n: number) => view.picks.findIndex((p) => n >= p.sentences[0].n && n <= p.sentences.at(-1)!.n);
@@ -196,6 +201,10 @@ export function PassagesDialog() {
   const stale = code === "stale_transcript", moved = !view.adding && !!d && !!st.S && st.S.revision > view.revision; // our own add is heard of before it answers
   const again = stale || code === "conflict" || moved;
   const indexing = view.indexJob === null ? null : task(view.indexJob);
+  // What the open dialog shows is of the recording it names, whenever that comes to be: the project's state may arrive after the click, and a recording
+  // may be imported, removed or pointed at another file meanwhile. A pending add clears the picks shown when it answers, so it is waited for.
+  const named = fileOf(chosen());
+  useEffect(() => { if (view.open && !view.adding && named !== view.of) show(chosen()); }, [view.open, view.adding, named]);
   return (
     <Dialog id="passages" isOpen={view.open} onOpenChange={(o) => { if (!o) close(); }} purpose="form" width={960} maxHeight="90vh">
       <DialogHeader title={t("psgDialog")} onOpenChange={(o) => { if (!o) close(); }} />
