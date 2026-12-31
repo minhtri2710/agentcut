@@ -5,7 +5,7 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
 For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI):
-`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/smooth slow motion/prepare/cache) · `shorts` (one long video -> many short projects) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
+`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/smooth slow motion/prepare/cache) · `shorts` (one long video -> many short projects) · `passages` (edit by what is said) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 Need a few ops or one clip type? Don't read the whole reference: `ops_reference names=[...]` or `search="cut silence"`, `timeline_schema type="video"` (CLI: `agentcut ops NAME...` / `--search "..."`, `agentcut schema video`).
 
@@ -25,6 +25,9 @@ Need a few ops or one clip type? Don't read the whole reference: `ops_reference 
 ## Fastest path: templates
 {"op":"apply_template","name":"promo","media":["/abs/a.mp4","/abs/b.jpg","/abs/c.mp4"],"hook":"Ra mắt sản phẩm","points":["Nhẹ hơn 30%","Pin 2 ngày"],"cta":"Mua ngay","music":"/abs/song.mp3"}
 Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.templates`). Directions restyle a cut you already have: `{"op":"apply_direction","name":"tender|playful|cinematic"}` (look, motion, shot lengths from the best-measured window of the moment catalog, transitions, title/caption type, music gain and ducking, cuts on the music's beats; ids stay; one undo step; `capabilities.directions`). Expand into normal clips; on a non-empty timeline they append a new section after main. `capabilities.engines` lists usable transcription, TTS and vision engines.
+
+## One long recording -> one edit
+`index_moments words=true` -> `read_speech` (numbered sentences, searchable) -> `apply_ops [{op: add_passages, asset, transcript, picks: [{first, last?, title?, reason?}]}]`: your picks, in play order, one undo step (guide passages).
 
 ## One long video -> many shorts
 `index_moments words=true` -> `suggest_shorts` (ranked by measures, not meaning: read the text) -> `make_shorts picks=[{start,end,title?}] output=DIR`: each pick is its OWN project; nothing is rendered (guide shorts).
