@@ -167,6 +167,28 @@ console.log("footage, the same frame in preview and render");
   }
 }
 
+console.log("footage finer than its shape shows");
+{
+  const fine = join(tmp, "fine.mp4"), grid = join(tmp, "grid.mp4");
+  ff("-loop", "1", "-i", busy, "-t", "2", "-r", "30", "-vf", "scale=3200:2400:flags=neighbor:out_color_matrix=bt709", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv444p", "-colorspace", "bt709", fine); // tagged: untagged HD is read as bt709
+  ff("-loop", "1", "-i", lines, "-t", "2", "-r", "30", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv444p", grid);
+  const whole = rgbOf(fine);
+  for (const [name, quad] of [["mild", MILD], ["160 px wide", SMALL]] as const) {
+    const rgb = await frame(await mk({ src: fine, corners: quad }));
+    const off = diff(rgb, reference(whole, 3200, 2400, quad), (x, y) => inside(quad, x, y, -3));
+    check(`${name}: a 3200 px wide video matches the reference (mean <= 2)`, off.mean <= 2, off);
+  }
+  const msrc = rgbOf(lines), levels: number[] = [], diffs: number[] = [];
+  for (let k = 0; k < 6; k++) {
+    const q = SMALL.map(([x, y]) => [x + k / 4, y + k / 8]), rgb = await frame(await mk({ src: grid, corners: q }));
+    let s = 0, n = 0;
+    for (let y = 360; y < 420; y++) for (let x = 630; x < 730; x++) { s += rgb[(y * W + x) * 3]; n++; }
+    levels.push(s / n);
+    diffs.push(diff(rgb, reference(msrc, 1200, 800, q), (x, y) => inside(q, x, y, 1)).mean);
+  }
+  check("a small mark in footage does not shimmer as it moves by parts of a pixel", Math.max(...levels) - Math.min(...levels) < 3 && Math.max(...diffs) < 3, { levels, diffs });
+}
+
 console.log("size, fit, crop, mask, opacity, off the canvas");
 {
   // on a square shape without size, 800x600 is stretched over it; with the surface's own 1:1 and contain it keeps its shape, with margins
@@ -276,6 +298,62 @@ console.log("edits keep the shape on the same moments");
   const packed = join(tmp, "packed");
   await api.packageProject(copy, { out: packed } );
   check("package keeps the corners and draws them", JSON.stringify((await clipOf(packed, "p")).corners) === JSON.stringify(STRONG) && diff(await frame(packed), await frame(copy)).mean < 0.01);
+}
+
+console.log("text that comes in: a letter stands where it stands in the complete text");
+{
+  const lit = (rgb: Buffer) => { const on: number[] = []; for (let p = 0; p < W * H; p++) if (rgb[p * 3] > 200) on.push(p); return on; };
+  const words = { track: "text", text: "SPRING SALE\nnow on", font_size: 110, color: "#ffffff", corners: STRONG };
+  const cases: [string, Record<string, unknown>, number][] = [
+    ["enter typewriter", { enter: { type: "typewriter", duration: 2 } }, 0.8],
+    ["the typewriter preset, with a border and rounded corners", { preset: "typewriter", color: "#ffffff", enter: { type: "typewriter", duration: 2 }, border: { color: "#800000", width: 8 }, radius: 20 }, 0.8],
+    ["enter words", { enter: { type: "words", duration: 2 } }, 0.8],
+    ["reveal by letter", { reveal: { unit: "grapheme", stagger: 0.1, duration: 0.2, rise: 0 } }, 0.75],
+    ["reveal by word, on a background", { reveal: { unit: "word", stagger: 0.6, duration: 0.2, rise: 0 }, background: { color: "#202020" } }, 0.75],
+  ];
+  for (const [name, extra, early] of cases) {
+    const d = await mk({ ...words, ...extra }), part = lit(await frame(d, early)), all = await frame(d, 3.5), whole = lit(all);
+    const astray = part.filter((p) => all[p * 3] < 180).length;
+    check(`${name}: partly shown`, part.length > 300 && part.length < 0.8 * whole.length, { part: part.length, whole: whole.length });
+    check(`${name}: every lit pixel is lit in the complete text`, astray <= 0.005 * part.length, { astray, part: part.length });
+  }
+}
+
+console.log("a frame is its time alone, whatever was drawn before it");
+{
+  const { Renderer } = await import("../src/render.ts"), { Project } = await import("../src/project.ts"), { resolve } = await import("../src/model.ts");
+  const footage = join(tmp, "moving.mp4");
+  ff("-f", "lavfi", "-i", `testsrc2=size=${SW}x${SH}:rate=30:duration=4`, "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", footage);
+  const shift = (q: Q, dx: number) => q.map(([x, y]) => [x + dx, y]);
+  const d = await mk({ src: footage, keyframes: { corners: [[0, SMALL], [1.5, MILD], [2, MILD]] }, motion_blur: true });
+  await applyLatest(d, [
+    { op: "add_clip", track: "still-shape", src: footage, at: 0, duration: 4, corners: shift(SMALL, -500), border: { color: "#00ff00", width: 6 }, shadow: true },
+    { op: "add_clip", track: "picture", src: busy, at: 0, duration: 4, corners: shift(SMALL, 420), radius: 30 },
+    { op: "add_clip", track: "moving-picture", src: split2, at: 0, duration: 4, keyframes: { corners: [[0, shift(SMALL, -550)], [4, shift(SMALL, -350)]] } },
+    { op: "add_clip", track: "words", type: "text", text: "COMING SOON", font_size: 90, at: 0, duration: 4, enter: { type: "typewriter", duration: 3 }, corners: [[150, 40], [900, 70], [880, 200], [170, 190]] },
+    { op: "add_clip", track: "letters", type: "text", text: "again", font_size: 90, at: 0, duration: 4, reveal: { stagger: 0.4 }, keyframes: { corners: [[0, [[300, 500], [700, 520], [690, 660], [310, 650]]], [3, [[500, 500], [900, 520], [890, 660], [510, 650]]]] } },
+  ]);
+  const pj = new Project(d), load = () => pj.absolutized(resolve(pj.load())), times = [0.2, 0.7, 1.1, 1.6, 1.9, 2.4, 3.2, 3.8], scales = [1, 0.5];
+  const draw = async (r: InstanceType<typeof Renderer>, t: number) => { await r.frame(t); return r.pixels(); };
+  const alone = new Map<string, Buffer>();
+  for (const s of scales) for (const t of times) { const r = new Renderer(load(), s); alone.set(`${s}@${t}`, await draw(r, t)); await r.close(); }
+  const orders = { forwards: times, "forwards, each twice": times.flatMap((t) => [t, t]), backwards: [...times].reverse(), seeking: [3.2, 0.7, 3.8, 1.6, 0.2, 2.4, 1.1, 1.9, 0.7] };
+  for (const [name, order] of Object.entries(orders)) {
+    // one renderer per scale, their frames interleaved
+    const rs = scales.map((s) => new Renderer(load(), s)), off: string[] = [];
+    for (const t of order) for (const [i, s] of scales.entries()) if (!(await draw(rs[i], t)).equals(alone.get(`${s}@${t}`)!)) off.push(`${s}@${t}`);
+    await Promise.all(rs.map((r) => r.close()));
+    check(`${name}: every frame is the frame drawn alone`, off.length === 0, off);
+  }
+  check("the footage and the text do change from frame to frame", times.every((t, i) => !i || !alone.get(`1@${t}`)!.equals(alone.get(`1@${times[i - 1]}`)!)));
+}
+
+console.log("the page's key editor and pinned clips");
+{
+  const { DEFINES } = await import("../src/ui-defines.ts"), { kfMoveBatch } = await import("../src/ui/edits.ts");
+  check("Add key never offers corners: a key there is four points, and the editor holds one number", !DEFINES.FORM.animatable.includes("corners") && DEFINES.FORM.animatable.includes("opacity"), DEFINES.FORM.animatable);
+  const moved = kfMoveBatch({ id: "p", type: "image", start: 0, duration: 4, keyframes: { corners: [{ t: 0, v: MILD }, { t: 2, v: STRONG, ease: "ease_in" }] } } as any, 2, 0.5);
+  check("dragging a corners tick on the timeline moves the key with its four points", JSON.stringify(moved) === JSON.stringify([{ op: "set_keyframes", id: "p", prop: "corners", keyframes: [[0, MILD], [2.5, STRONG, "ease_in"]] }]), moved);
 }
 
 console.log("review, layout and hand-off");
