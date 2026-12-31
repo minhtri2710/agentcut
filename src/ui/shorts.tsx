@@ -20,11 +20,11 @@ import type { ApiError, Dict, Job } from "./types.ts";
 
 interface Row { key: number; on: boolean; title: string; start: number | null; end: number | null; c: Dict }
 /** a sentence the server sent, in the page's language */
-const say = (n: Note) => t(`n_${n.code}`, ...n.args);
+export const say = (n: Note) => t(`n_${n.code}`, ...n.args);
 /** server text that has no code: in the Vietnamese page, named as the server's own words */
-const quoted = (text: string) => t("shServerSaid", text);
+export const quoted = (text: string) => t("shServerSaid", text);
 /** an error of this panel: its code's sentence in Vietnamese; with no code of its own, the server's words named as such */
-function shErr(e: ApiError): string {
+export function shErr(e: ApiError): string {
   if (getLang() === "en" || !e.code) return errText(e);
   return e.note ? `[${e.code}] ${say(e.note)}` : quoted(errText(e));
 }

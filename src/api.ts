@@ -24,6 +24,7 @@ import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
 import * as SHORTS from "./shorts.ts";
+import { readSpeech, type ReadOpts } from "./passages.ts";
 import { listCuts, listWords, roughOptions, transcriptToken, wordClip } from "./ops-words.ts";
 import * as ING from "./ingest.ts";
 import * as BANK from "./soundbank.ts";
@@ -999,6 +1000,9 @@ async function heardClip(project: string | undefined, id: string, what: string, 
   const said = await MOM.wordsFor(p, abs, signal), { speech } = await AN.fillerRuns(abs, signal);
   return { p, tl, abs, said, speech };
 }
+
+/** One asset's speech as numbered passages (passages.ts), from what index_moments saved; op add_passages places picks of them. Changes nothing. */
+export const speech = (project: string | undefined, o: ReadOpts = {}) => readSpeech(openProject(project), o);
 
 /** The moment catalog (moments.ts): index measures the project's media once per file version (a background job: one file at a time, low priority); find searches it. */
 export const moments = {

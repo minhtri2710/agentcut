@@ -21,6 +21,7 @@ import { CUT_SCORE, CUT_SIDE } from "./media.ts";
 import { playsForward } from "./playback.ts";
 import { CATALOG_VERSION, catalogName } from "./preview-names.ts";
 import { type Catalog, catalogFile, clamp01, DUP_BITS, DUP_SHARE, nearShare, type Piece, pictureFaults, readCatalog, readWords, type Samples, sampleQuality, transcriptFile, words2 } from "./catalog.ts";
+import { fold } from "./sentences.ts";
 import { type Audio, type Sound, type SoundEvent, ENV, soundOf, STEP } from "./sound.ts";
 import { spawnChild, stopOnAbort } from "./proc.ts";
 import type { Project } from "./project.ts";
@@ -324,8 +325,7 @@ function soundTags(x: ReturnType<typeof soundIn>) {
   if (x.clipped.length) t.push("clipped");
   return t;
 }
-/** lower case, without accents (Vietnamese đ included), words split on anything that is not a letter or digit */
-export const fold = (s: string) => s.normalize("NFD").replace(/\p{M}+/gu, "").replace(/đ/gi, "d").toLowerCase();
+/** words split on anything that is not a letter or digit, lower case, without accents */
 const words = (s: string) => fold(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 
 /** what the measures say of a piece: its tags, the reasons it is not usable (exclusions), and a quality score 0..1 */

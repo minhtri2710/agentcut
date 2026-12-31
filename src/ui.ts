@@ -385,6 +385,10 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       if (path === "/api/import") return json(res, 200, { ok: true, ...importJob(body) });
       if (path === "/api/package") return json(res, 200, { ok: true, ...packageJob(body) });
       if (path === "/api/moments/index") return json(res, 200, { ok: true, ...momentsJob(body) });
+      if (path === "/api/speech") { // reads only (passages.tsx); picks are placed by /api/ops
+        refuseUnknown(Object.keys(body), ["asset", "query", "from", "limit"], "speech");
+        return json(res, 200, { ok: true, ...api.speech(root, { asset: str(body.asset), query: str(body.query), from: body.from, limit: body.limit }) });
+      }
       if (path === "/api/shorts/suggest") {
         refuseUnknown(Object.keys(body), ["asset", "min", "max", "limit"], "suggest");
         return json(res, 200, { ok: true, ...api.shorts.suggest(root, { asset: str(body.asset), min: body.min, max: body.max, limit: body.limit }) });
