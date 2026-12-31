@@ -38,6 +38,8 @@ Worth fixing some day.
 
 - [ ] zoom-suggestions - suggest_zooms is measured only on synthetic screen recordings (scripts/zoom-recordings.ts). It misses a menu that opens over a playing video, and on footage that is not a screen recording its suggestions are not to be trusted.
   Done when: measured on real screen recordings, and the misses and false zooms that matter are found.
+- [ ] match-short-window - in a window about 600 px high, Apply in the "Pick areas to compare" dialog is cut off and cannot be scrolled to (the dialog hides what is past its height; other dialogs not checked).
+  Done when: every dialog's buttons stay in view in a short window.
 - [ ] zoom-preview - the web dialog previews a zoom as one still of its middle, not the movement.
   Done when: the move can be watched before it is applied.
 - [ ] review-messages-vi - the messages of the review panel's findings are English in the Vietnamese UI.
