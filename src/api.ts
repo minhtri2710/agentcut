@@ -24,7 +24,7 @@ import { attachPrepared, attachStems } from "./ops-vision.ts";
 import * as CACHE from "./cache.ts";
 import * as MOM from "./moments.ts";
 import * as SHORTS from "./shorts.ts";
-import { listWords, transcriptToken, wordClip } from "./ops-words.ts";
+import { listCuts, listWords, roughOptions, transcriptToken, wordClip } from "./ops-words.ts";
 import * as ING from "./ingest.ts";
 import * as BANK from "./soundbank.ts";
 import { makeLimiter, turn } from "./proc.ts";
@@ -974,15 +974,30 @@ export async function importFiles(project: string | undefined, o: { paths: strin
 /** The words of a video/audio clip's file with their place in the transcript and on the timeline, and the takes said again (ops-words.ts): what cut_words takes.
  *  Transcribes and saves the transcript when none is saved; the timeline is not changed. */
 export async function words(project: string | undefined, id: string, signal?: AbortSignal) {
+  const { p, tl, abs, said, speech } = await heardClip(project, id, "words", signal);
+  return { project: p.root, revision: tl.revision, language: said.language, transcript: transcriptToken(p.root, abs, said.words), ...listWords(tl, id, said.words, speech, said.language) };
+}
+
+/** The filler words, long silences and takes said again of a video/audio clip, as one list of cuts (rough-cut.ts): what op rough_cut takes. Transcribes and saves
+ *  the transcript when none is saved; the timeline is not changed. */
+export async function suggestCuts(project: string | undefined, id: string, args: { min_silence?: unknown; keep_silence?: unknown; fillers?: unknown } = {}, signal?: AbortSignal) {
+  const o = roughOptions(args); // refused before anything is transcribed
+  const { p, tl, abs, said, speech } = await heardClip(project, id, "suggest_cuts", signal);
+  return { project: p.root, revision: tl.revision, language: said.language, min_silence: o.minSilence, keep_silence: o.keepSilence,
+    ...listCuts(tl, id, transcriptToken(p.root, abs, said.words), said.words, speech, said.language, o) };
+}
+
+/** The clip a read of its speech is about, with its file's words and measured sound; refused before anything is transcribed. */
+async function heardClip(project: string | undefined, id: string, what: string, signal?: AbortSignal) {
   const p = openProject(project);
   const tl = p.load();
   p.requireValid(tl);
   M.resolve(tl);
-  const { c } = wordClip(tl, id, "words"); // refused before anything is transcribed
+  const { c } = wordClip(tl, id, what);
   const abs = p.abs(tl.assets[c.asset!].path);
   if (c.type === "video" && !(await probeMedia(abs)).has_audio) throw new M.EditError(`'${id}' plays a file with no sound, so it has no words`, "no_audio", "pick a clip whose file has sound, e.g. the one its audio came from");
   const said = await MOM.wordsFor(p, abs, signal), { speech } = await AN.fillerRuns(abs, signal);
-  return { project: p.root, revision: tl.revision, language: said.language, transcript: transcriptToken(p.root, abs, said.words), ...listWords(tl, id, said.words, speech, said.language) };
+  return { p, tl, abs, said, speech };
 }
 
 /** The moment catalog (moments.ts): index measures the project's media once per file version (a background job: one file at a time, low priority); find searches it. */

@@ -15,12 +15,12 @@ import { copyFileToFree, lexists } from "./safe-write.ts";
 import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
 import { speedIntegral } from "./anim.ts";
-import { DEFAULT_FILLERS, fillerKey, planFillerCuts } from "./fillers.ts";
+import { DEFAULT_FILLERS, planFillerCuts } from "./fillers.ts";
 import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
 import { playsForward } from "./playback.ts";
 import { normWord, registerEditOps, scaleKfs, shiftKfs } from "./ops-edit.ts";
 import { piecesAfter, registerRestoreOps, shiftPieces } from "./ops-restore.ts";
-import { registerWordOps } from "./ops-words.ts";
+import { fillerList, registerWordOps } from "./ops-words.ts";
 import { registerCompoundOps } from "./ops-compound.ts";
 import { registerAudioOps } from "./ops-audio.ts";
 import { registerColorOps } from "./ops-color.ts";
@@ -1019,8 +1019,7 @@ op("remove_fillers", "Cut the filler words (um, uh, ờ, ừm) out of a video/au
     const [tr, ci, c] = findClip(tl, a.id);
     if (c.type !== "video" && c.type !== "audio") throw new EditError("remove_fillers needs a video or audio clip", "bad_type");
     const list = a.words ?? undefined, language = a.language ?? undefined;
-    if (list !== undefined && !(Array.isArray(list) && list.length && list.every((w) => typeof w === "string" && fillerKey(w) && !/\s/.test(w.trim()))))
-      throw new EditError("words must be a list of single words", "bad_value", 'e.g. words=["um","like"]; leave it out for the default list');
+    fillerList(list, "words");
     if (language !== undefined && (typeof language !== "string" || !language.trim())) throw new EditError("language must be a language code", "bad_value", "e.g. language=vi, or leave it out to detect it");
     resolve(tl);
     const la = cuttable(tl, c, "remove_fillers");
