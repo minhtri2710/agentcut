@@ -2762,6 +2762,35 @@ console.log("match picture");
   }
 }
 
+// ---------------------------------------------------------------- the zoom dialog's two requests: suggestions and the frame of a batch not yet applied
+console.log("zoom suggestions and the preview of a batch");
+{
+  const P = join(tmp, "zoom"), file = join(media, "zoom.mp4");
+  ff("-f", "lavfi", "-i", "color=c=0x808080:size=640x360:rate=30:duration=6", "-vf", "drawbox=x=432:y=92:w=32:h=32:color=red:t=fill", "-pix_fmt", "yuv420p", file);
+  api.create(P, { preset: "youtube" });
+  await applyLatest(P, [{ op: "add_clip", track: "main", src: file, id: "shot" }]);
+  const srv = await startUi(P, { port: 0 });
+  try {
+    const rev = (await api.info(P)).revision, before = readFileSync(join(P, "project.json"), "utf8");
+    const post = async (path: string, body: unknown) => {
+      const r = await fetch(new URL(path, srv.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      return r.headers.get("content-type") === "image/jpeg" ? { status: r.status, picture: Buffer.from(await r.arrayBuffer()), j: null as any } : { status: r.status, picture: null, j: (await r.json()) as any };
+    };
+    const asked = await post("/api/zoom-suggest", { id: "shot" });
+    check("a still scene: no suggestion, at the project's revision", asked.status === 200 && asked.j.zooms.length === 0 && asked.j.revision === rev, asked.j);
+    const ops = [{ op: "add_zoom", id: "shot", region: ["60%", "20%", "20%", "20%"], start: 1, end: 5 }];
+    const red = (jpg: Buffer) => { const f = join(tmp, "preview.jpg"); writeFileSync(f, jpg); const p = spawnSync("ffmpeg", ["-v", "error", "-i", f, "-vf", "format=rgb24,crop=1:1:iw/2:ih/2", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout; return p[0] > 180 && p[1] < 80; };
+    const shot = await post("/api/ops-frame", { ops, t: 3, revision: rev });
+    check("the preview is the frame the batch would draw: the asked part in the middle", shot.status === 200 && !!shot.picture && red(shot.picture), shot.j);
+    const stale = await post("/api/ops-frame", { ops, t: 3, revision: rev - 1 }), bad = await post("/api/ops-frame", { ops: [{ ...ops[0], end: 1.1 }], t: 1, revision: rev });
+    check("  a stale revision and an op that would be refused are refused the same way", stale.j?.error.code === "conflict" && bad.j?.error.code === "bad_value", [stale.j, bad.j]);
+    check("  none of it saved anything", readFileSync(join(P, "project.json"), "utf8") === before);
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise((ok) => srv.server.close(ok));
+  }
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);
