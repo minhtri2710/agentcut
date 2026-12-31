@@ -34,6 +34,15 @@ export async function passageRows(o: { Q: string; EN: string[]; VI: string[]; sa
   check("a one-word sentence before a pause keeps its word, and the edge with no pause says so", short.map((x) => x.text).join("|") === "That is all.|Really.|Then we stop."
     && one.start.t <= 2.03 && one.end.t >= 2.47 && !one.start.measured && one.end.measured && short[0].end.t <= 2.03, short);
 
+  // two hours with no punctuation and every pause alike: each part is divided near its middle, never a word or two at a time (which also ran out of
+  // stack under Node)
+  const beat = Array.from({ length: 7200 * 16 }, (_, i) => (i % 16 < 12 ? -18 : -80));
+  const long = Array.from({ length: 7200 * 2 }, (_, i) => { const at = Math.floor(i / 2) + (i % 2) * 0.375; return { text: "w" + i, start: at, end: at + 0.375 }; });
+  const t0 = performance.now(), parts = passagesOf({ words: long, env: beat, duration: 7200 }).passages, ms = performance.now() - t0;
+  const lengths = parts.map((x) => x.end.t - x.start.t), words = parts.reduce((n, x) => n + x.to - x.from + 1, 0);
+  check("2 h of unpunctuated words with equal pauses: passages of 5 to 20 s that hold every word once, in " + ms.toFixed(0) + " ms", words === long.length
+    && lengths.every((l) => l >= 5 && l <= 20.01) && ms < 5000, { passages: parts.length, shortest: Math.min(...lengths), longest: Math.max(...lengths), words });
+
   console.log("passages: read_speech");
   const read = (x: Record<string, unknown> = {}) => api.speech(Q, x) as any;
   const code = (f: () => unknown) => { try { f(); return "no error"; } catch (e: any) { return e.code; } };

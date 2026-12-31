@@ -47,14 +47,22 @@ export function savedSpeech(p: Project, id: string, a: Asset, abs: string, witho
   return { cat, audio: cat.audio, saved };
 }
 
-/** A sentence with no punctuation to end it can run for minutes: it is divided at the longest pause between two of its words, and each part again. */
+/** A sentence with no punctuation to end it can run for minutes: it is divided at a pause between two of its words, and each part again. The longest
+ *  pause in its middle half, else the one nearest its middle, so that pauses all alike (levels come in steps of 1/16 s) still halve it. */
 function divide(x: Sentence, words: readonly Word[], p: Pauses, duration: number): Sentence[] {
-  if (x.end.t - x.start.t <= LONG_PASSAGE) return [x];
-  const mid = (i: number) => (words[i].start + words[i].end) / 2;
-  let best: { at: number; a: number; b: number } | null = null;
-  for (let i = x.from, k = 0; i < x.to; i++) {
+  const long = x.end.t - x.start.t;
+  if (long <= LONG_PASSAGE) return [x];
+  const mid = (i: number) => (words[i].start + words[i].end) / 2, centre = (x.start.t + x.end.t) / 2;
+  let l = 0, h = p.runs.length;
+  while (l < h) { const m = (l + h) >> 1; if ((p.runs[m].a + p.runs[m].b) / 2 < mid(x.from)) l = m + 1; else h = m; }
+  let best: { at: number; a: number; b: number; central: boolean; off: number } | null = null;
+  for (let i = x.from, k = l; i < x.to; i++) {
     while (k < p.runs.length && (p.runs[k].a + p.runs[k].b) / 2 < mid(i)) k++;
-    for (; k < p.runs.length && (p.runs[k].a + p.runs[k].b) / 2 < mid(i + 1); k++) if (!best || p.runs[k].b - p.runs[k].a > best.b - best.a) best = { at: i, ...p.runs[k] };
+    for (; k < p.runs.length && (p.runs[k].a + p.runs[k].b) / 2 < mid(i + 1); k++) {
+      const r = p.runs[k], off = Math.abs((r.a + r.b) / 2 - centre), central = off <= long / 4;
+      const longer = best ? r.b - r.a - (best.b - best.a) : 0;
+      if (!best || (central !== best.central ? central : central && Math.abs(longer) > 1e-9 ? longer > 0 : off < best.off)) best = { at: i, a: r.a, b: r.b, central, off };
+    }
   }
   if (!best) return [x];
   return [...divide({ from: x.from, to: best.at, start: x.start, end: { t: endCut(best, duration), measured: true } }, words, p, duration),
