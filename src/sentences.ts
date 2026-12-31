@@ -94,19 +94,34 @@ export interface Sentence { from: number; to: number; start: Cut; end: Cut }
 
 export function sentencesOf(words: readonly Word[], p: Pauses, duration: number): Sentence[] {
   const n = words.length, mid = (i: number) => (words[i].start + words[i].end) / 2, claimed = new Set<number>(), breaks = new Map<number, Pause | null>();
-  /** the unclaimed pause that reaches into [lo, hi] nearest to t (the longer of two as near); runs are in order, so the first is found by bisection */
-  const pauseIn = (lo: number, hi: number, t: number) => {
-    const away = (r: Pause) => Math.max(0, r.a - t, t - r.b);
+  const away = (r: Pause, t: number) => Math.max(0, r.a - t, t - r.b);
+  /** the pauses that reach into [lo, hi]; runs are in order, so the first is found by bisection */
+  const reaching = (lo: number, hi: number) => {
     let l = 0, h = p.runs.length;
     while (l < h) { const m = (l + h) >> 1; if (p.runs[m].b <= lo) l = m + 1; else h = m; }
+    const out: number[] = [];
+    for (let k = l; k < p.runs.length && p.runs[k].a < hi; k++) out.push(k);
+    return out;
+  };
+  /** the unclaimed pause that reaches into [lo, hi] nearest to t (the longer of two as near), and claim it */
+  const pauseIn = (lo: number, hi: number, t: number) => {
     let best = -1;
-    for (let k = l; k < p.runs.length && p.runs[k].a < hi; k++) if (!claimed.has(k) && (best < 0 || (away(p.runs[k]) - away(p.runs[best]) || p.runs[best].b - p.runs[best].a - (p.runs[k].b - p.runs[k].a)) < 0)) best = k;
+    for (const k of reaching(lo, hi)) if (!claimed.has(k) && (best < 0 || (away(p.runs[k], t) - away(p.runs[best], t) || p.runs[best].b - p.runs[best].a - (p.runs[k].b - p.runs[k].a)) < 0)) best = k;
     if (best < 0) return null;
     claimed.add(best);
     return p.runs[best];
   };
   const ends = words.map((w) => SENTENCE_END.test(w.text));
-  for (let i = 0; i + 1 < n; i++) if (ends[i]) breaks.set(i, pauseIn(mid(i) - SLACK, mid(i + 1) + SLACK, (words[i].end + words[i + 1].start) / 2));
+  // each sentence end takes the pause between its words; a pause goes to the break nearest it, so that a one-word sentence with a pause only after it
+  // does not lose that pause to the break before it, which would cut the word off
+  const pairs: { i: number; k: number; away: number; long: number }[] = [];
+  for (let i = 0; i + 1 < n; i++) {
+    if (!ends[i]) continue;
+    breaks.set(i, null);
+    const t = (words[i].end + words[i + 1].start) / 2;
+    for (const k of reaching(mid(i) - SLACK, mid(i + 1) + SLACK)) pairs.push({ i, k, away: away(p.runs[k], t), long: p.runs[k].b - p.runs[k].a });
+  }
+  for (const x of pairs.sort((a, b) => a.away - b.away || b.long - a.long || a.i - b.i)) if (!breaks.get(x.i) && !claimed.has(x.k)) { breaks.set(x.i, p.runs[x.k]); claimed.add(x.k); }
   const need = punctuated(words) ? LONG_PAUSE : SENTENCE_PAUSE;
   for (let k = 0, i = 0; k < p.runs.length; k++) {
     const r = p.runs[k];

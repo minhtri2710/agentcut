@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applyLatest, check, ff, MCP_TS, runCli } from "./harness.ts";
-import { DEV } from "./passage-cases.ts";
+import { passagesOf } from "../src/passages.ts";
+import { DEV, HELD } from "./passage-cases.ts";
 import { score, SEED } from "./passage-score.ts";
 
 const api = await import("./author-api.ts");
@@ -17,6 +18,21 @@ export async function passageRows(o: { Q: string; EN: string[]; VI: string[]; sa
   // rough-score's kind of measure: see passage-score.ts for what counts
   const dev = score(DEV, false, SEED);
   check("the development lines, true word times: no passage loses a word or brings one in", dev.picks === 44 && dev.any === 0, dev);
+  // The held-out lines were first run after the rule was committed (34a65dc), with true word times: 70 picks, one lost a word and one brought it in (the
+  // same word: a one-word sentence whose only pause went to the break before it), none where the line has a pause at that edge. That was fixed (the row
+  // above), so the figures below are no longer of lines the rule had not seen. Stress case (rough): 6 of 70 lose a word at a pause of the line, all said
+  // unmeasured.
+  const held = score(HELD, false, SEED), worst = score(HELD, true, SEED);
+  check("the held-out lines, true word times: no passage loses a word or brings one in", held.picks === 70 && held.any === 0, held);
+  check("  with every word before a pause timed after it, a loss at a pause of the line is always said", worst.lost_at_pause === 6
+    && worst.faults.filter((f) => f.kind === "lost" && f.pause).every((f) => f.flagged), worst);
+
+  // a sentence of one word with no pause before it and one after: the pause is the break after it, not the one before
+  const tone = (at: number) => [[0.5, 2.5], [3.8, 5.3]].some(([a, b]) => at >= a && at < b) ? -18 : -80;
+  const said = [["That", 0.5, 1], ["is", 1, 1.5], ["all.", 1.5, 2], ["Really.", 2, 2.5], ["Then", 3.8, 4.3], ["we", 4.3, 4.8], ["stop.", 4.8, 5.3]].map(([text, start, end]) => ({ text: text as string, start: start as number, end: end as number }));
+  const short = passagesOf({ words: said, env: Array.from({ length: 93 }, (_, i) => tone((i + 0.5) / 16)), duration: 5.8 }).passages, one = short[1];
+  check("a one-word sentence before a pause keeps its word, and the edge with no pause says so", short.map((x) => x.text).join("|") === "That is all.|Really.|Then we stop."
+    && one.start.t <= 2.03 && one.end.t >= 2.47 && !one.start.measured && one.end.measured && short[0].end.t <= 2.03, short);
 
   console.log("passages: read_speech");
   const read = (x: Record<string, unknown> = {}) => api.speech(Q, x) as any;
