@@ -16,10 +16,9 @@ import {
   type Track, type Transition, transitionOf, type VideoFacts, visualPlan,
 } from "./model.ts";
 import { captionPages, captionWords, type CWord, PAGE_POP, pageSpans, splitWords, WORD_POP } from "./captions.ts";
-import { revealIssues } from "./schema.ts";
+import { revealIssues, ZOOM_MAX } from "./schema.ts";
 import { sheetCoverage, sheetFrameIndex } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
-import { ZOOM_MAX } from "./zoom.ts";
 import * as MB from "./motion-blur.ts";
 
 setCanvas(Skia);

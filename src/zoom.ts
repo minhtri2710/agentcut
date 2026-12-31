@@ -3,9 +3,8 @@
 // a point of the picture moves in a straight line while zooming: nothing drifts, and two zooms chain into one move.
 import { type Clip, clipDur, clipStart, EditError, findClip, parseTime, resolve, round6, type Timeline } from "./model.ts";
 import type { OpHelpers } from "./ops.ts";
-import { parseLen } from "./schema.ts";
+import { parseLen, ZOOM_MAX } from "./schema.ts";
 
-export const ZOOM_MAX = 8;
 /** add_zoom's largest magnification: beyond it a screen recording's text is mush */
 const PART_MAX = 4;
 export const RAMP = 0.6;

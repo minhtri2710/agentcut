@@ -323,6 +323,8 @@ export const ORT_ENV = { ORT_DISABLE_TELEMETRY: "1" };
 export const sizeText = (mb: number) => `~${mb} MB`;
 export const matteSize = (model: string) => sizeText(MATTE_MB[model]);
 export const MATTE_SIZES = MATTE_MODELS.map((m) => `${m} ${matteSize(m)}`).join(", ");
+/** keyframes.zoom is 1..ZOOM_MAX */
+export const ZOOM_MAX = 8;
 export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y", "zoom"];
 
 /** The loudest linear gain a clip or track takes. */
