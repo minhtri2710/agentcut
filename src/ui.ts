@@ -342,6 +342,12 @@ export async function startUi(project: string | undefined, o: { port?: number; c
         const r = await compute(() => api.review(root, { loop: body.loop === true, signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...("loop_points" in r && { loop_points: r.loop_points!.map((x) => ({ ...x, ...(x.image && { url: fileUrl(x.image) }) })) }) });
       }
+      if (path === "/api/zoom-suggest") return json(res, 200, { ok: true, ...(await compute(() => api.suggestZooms(root, String(body.id ?? ""), gone.signal))) }); // reads only
+      if (path === "/api/ops-frame") { // the frame a batch would draw, before it is applied (zoom.tsx): nothing is saved
+        const data = await compute(() => api.opsFrame(root, body.ops, Number(body.t), { revision: rev, signal: gone.signal }));
+        res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store" });
+        return void res.end(data);
+      }
       if (path === "/api/layout") { // the inspector's Placement: a suggestion for the selected text, applied by the page as one ops batch at its revision
         const r = await compute(() => api.suggestLayout(root, { ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined, protect: Array.isArray(body.protect) ? body.protect as any : undefined, preview: body.preview === true, out: join(cacheDir, "layout"), signal: gone.signal }));
         return json(res, 200, { ok: true, ...r, ...(r.previews && { previews: r.previews.map((x) => ({ ...x, url: fileUrl(x.image) })) }) });

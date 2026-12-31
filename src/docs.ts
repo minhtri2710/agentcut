@@ -79,6 +79,8 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 
   vision: `
 ## AI vision (optional: needs uv; results cached in .agentcut/cache)
+{"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}   screen recordings: move in on a part, hold, move out; close zooms chain; region = part of the clip's own picture after crop
+Suggestions for a screen recording (suggest_zooms; CLI: suggest-zooms ID) change nothing: give the person the list, apply the add_zoom ops they keep in one batch. Zoom and focus keys made by hand or by auto_reframe are refused, not overwritten (zoom_conflict); to remove zooms, set_keyframes zoom, focus_x and focus_y to null.
 {"op":"auto_reframe","id":"vid1","smooth":0.8}     16:9 shot in 9:16: smoothed keyframes.focus_x/focus_y follow face (YuNet, confidence score) else most salient region; jumps at source shot changes, never pans across one
 {"op":"remove_background","id":"vid2","model":"u2net_human_seg"}   alpha matte (cached, deterministic); off=true removes it; rvm_mobilenetv3 (15 MB, weights GPL-3.0, in capabilities.matte_models) keeps a person's matte temporally steady in video
 {"op":"track_to","id":"txt1","target":"vid1","box":[400,600,200,200],"at":2}   overlay follows object in canvas-px box at timeline time 'at' (no box = follow subject); writes x/y keyframes + attach_to; a box is tracked only within its source shot: elsewhere the follower holds still and result.untracked lists where (split_clip it there, track_to each part)
@@ -135,7 +137,7 @@ Clip fields (video/audio): denoise true|0..1 · eq "voice_clarity"|"low_cut"|"de
 - compositions (add_composition name params; update_composition id params): kinetic_title (text, unit grapheme|word, stagger, color, outline, size), photo_reveal (src*, caption, frame, tilt), lower_third (name*, role, accent): data-only groups of ordinary layers in one compound with ids <id>_<layer>; reveal: {unit, stagger, duration, ease, rise} on a text clip brings its letters or words in one by one
 - text presets: title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic
 - caption presets: tiktok, bold_pop, pill, clean, reveal, neon (styles: karaoke | word | reveal | line)
-- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y; easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out spring_out hold
+- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y zoom (1..8: the part of a fit-cover video/image shown around the focus, inside the clip's box; use add_zoom); easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out spring_out hold
 - custom easing (a custom curve): a cubic Bezier [x1,y1,x2,y2] wherever a name goes (keyframes, enter/exit/transition \`ease\`, reveal \`ease\`), as CSS cubic-bezier: x1,x2 0..1; y1,y2 -1..2 (outside 0..1 overshoots). Refused when it takes opacity, volume, speed, scale, focus or blur past its limit. On exit the curve runs backwards in time. Splits and trims keep the motion exactly.
 `.trim(),
 };
@@ -217,6 +219,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"remove_silence","id":"vid1"}      {"op":"remove_range","id":"vid1","start":2.1,"end":3.4}      {"op":"freeze_frame","id":"vid1","at":3.2,"duration":1.5}
 {"op":"remove_fillers","id":"vid1"}                                                      cut um/uh/ờ/ừm that stand between pauses (guide captions)
 {"op":"cut_words","id":"vid1","transcript":"…","ranges":[[4,7]]}                          cut words by place, e.g. a take said again (read: agentcut words / clip_words)
+{"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}        screen recording: zoom in and back (suggest_zooms proposes; guide vision)
 {"op":"restore_range","id":"vid1"}                                                       put back the stretch cut out right after vid1
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)

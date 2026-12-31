@@ -214,6 +214,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
           <Prop c={c} k="opacity" label={t("pOpacity")} min={0} max={100} step={1} def={100} ro={ro} anim="opacity" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
         </Group>
       )}
+      {(c.type === "video" || c.type === "image") && <Group title="grpZoom"><div><Button id="zoombtn" size="sm" label={t("zmButton")} isDisabled={ro} onClick={() => { st.zoom = c.id; changed(); }} /></div></Group>}
       {visual(c) && (
         <Group title="grpBlend">
           <Choice c={c} k="blend" label={t("pBlend")} list={FORM.enums.blend} ro={ro} />

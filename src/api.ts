@@ -608,6 +608,26 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   return { revision: tl.revision, ...res, loop_points };
 }
 
+/** The frame at t of the project with `ops` applied (JPEG, half size), without saving them: what a batch will look like before it is applied. */
+export async function opsFrame(project: string | undefined, ops: M.Dict[], t: number, o: { revision: number; signal?: AbortSignal }): Promise<Buffer> {
+  const p = openProject(project);
+  const next = (await rounds(p.root, ops, { dryRun: true, revision: o.revision, signal: o.signal })).next;
+  const f = await stateFrame(project, next, t, 0.5, o.signal);
+  if ("error" in f) throw new M.EditError(f.error, "no_preview");
+  return f.data;
+}
+
+/** Where a screen recording clip is worth zooming in (zoom-suggest.ts): reads its source (cached) and changes nothing. Each suggestion carries the
+ *  add_zoom that makes it; applying several in one batch is one undo step. */
+export async function suggestZooms(project: string | undefined, id: string, signal?: AbortSignal) {
+  if (typeof id !== "string" || !id) throw new M.EditError("suggest_zooms needs a clip id", "missing_arg", "pass the id of a video clip (see the project info)");
+  const p = openProject(project);
+  const tl = p.load();
+  p.requireValid(tl);
+  const { suggestZooms: suggest } = await import("./zoom-suggest.ts");
+  return suggest(p, M.resolve(M.clone(tl)), id, signal);
+}
+
 /** Where each text and captions clip can sit (compose.ts): clear of the subject (cached subject analyses only; nothing runs), of the protected regions and
  *  the app UI, readable on the picture, one place per clip. Writes nothing to the timeline: ops is the batch to apply (apply_ops, one undo step) at revision.
  *  preview: a before | after picture (safe-area guides) at the middle of each clip it moves, in previews/ or under out (a folder). */

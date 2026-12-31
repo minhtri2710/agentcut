@@ -323,7 +323,9 @@ export const ORT_ENV = { ORT_DISABLE_TELEMETRY: "1" };
 export const sizeText = (mb: number) => `~${mb} MB`;
 export const matteSize = (model: string) => sizeText(MATTE_MB[model]);
 export const MATTE_SIZES = MATTE_MODELS.map((m) => `${m} ${matteSize(m)}`).join(", ");
-export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y"];
+/** keyframes.zoom is 1..ZOOM_MAX */
+export const ZOOM_MAX = 8;
+export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y", "zoom"];
 
 /** The loudest linear gain a clip or track takes. */
 export const VOLUME_MAX = 4;
@@ -336,7 +338,7 @@ export const CLIP_RANGES: Record<string, readonly [(n: number) => boolean, strin
   weight: [(n) => n >= 100 && n <= 900, "100..900"],
 };
 export const MARGIN = /^-?\d+(?:\.\d+)?(?:%|px)?(?:\s+-?\d+(?:\.\d+)?(?:%|px)?)?$/;
-export const KEYFRAME_RANGES: Record<string, readonly [(n: number) => boolean, string]> = { scale: [(n) => n >= 0, ">= 0"] };
+export const KEYFRAME_RANGES: Record<string, readonly [(n: number) => boolean, string]> = { scale: [(n) => n >= 0, ">= 0"], zoom: [(n) => n >= 1 && n <= 8, "1..8"] };
 export const keyframeRange = (k: string) => KEYFRAME_RANGES[k] ?? CLIP_RANGES[k];
 const ranged = (k: string, doc: string, ...types: string[]): [string[], string] =>
   [types.length ? types : T("number"), `${doc} (${CLIP_RANGES[k][1]}${KEYFRAME_RANGES[k] ? `; keyframe values ${KEYFRAME_RANGES[k][1]}` : ""})`];

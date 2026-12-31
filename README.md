@@ -127,6 +127,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Transition (22) | crossfade, dip đen/trắng, **flash, glitch, zoom blur, spin**, zoom, circle, blur, slide/push/wipe theo 4 hướng |
 | Chữ | **10 mẫu chữ** (title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic), font hệ thống bất kỳ, tự lấy glyph từ font khác khi thiếu dấu tiếng Việt, chữ CJK, emoji, stroke, glow, gradient, nền bo góc |
 | Hiệu ứng vào/ra (19) | fade, pop, bounce, flip, typewriter, hiện từng từ, slide/wipe 4 hướng, zoom in/out, blur, drop, spin |
+| Phóng vào chi tiết | `add_zoom` và `suggest_zooms` cho video quay màn hình, xem bên dưới |
 | Chuyển động (11) | ken_burns, ken_burns_out, zoom_slow, pan 4 hướng, pulse, float, sway, shake |
 | Nhòe chuyển động | tắt mặc định; bật cho cả video (`set_settings motion_blur=true`) hoặc từng clip (`motion_blur`, thắng thiết lập chung), màn trập 180°. Làm nhòe những gì bản dựng di chuyển (keyframe, enter/exit, motion, transition), không nhòe chuyển động có sẵn trong cảnh quay. Hợp cho trượt nhanh, whip, xoay, zoom; không nên dùng cho chuyển động chậm, chữ nhỏ, quay màn hình. Xuất video lâu hơn; FCPXML/OTIO chỉ mang theo khi nướng |
 | Phụ đề | 6 mẫu (tiktok, bold_pop, pill, clean, reveal, neon), 4 kiểu (karaoke, word, reveal, line); nguồn: word timing, SRT/VTT, whisper (bám theo các clip đã cắt); xuất `.srt`/`.vtt` hoặc track phụ đề mềm trong video; không chỉ định vị trí thì `add_captions` tự đặt tránh nút của ứng dụng và khuôn mặt (từ phân tích đã lưu sẵn), kết quả nói rõ đã đổi gì (`place`), còn vướng gì (`unclear`) và chưa kiểm được gì (`unchecked`) |
@@ -150,6 +151,20 @@ Những gì dự định làm và các giới hạn đã biết: [backlog.md](ba
 
 Danh sách đầy đủ, đúng tên field: `agentcut capabilities`, `agentcut schema`, `agentcut ops` (mọi op).
 Chỉ cần một phần: `agentcut ops split_clip trim_clip` (đúng tên op) · `agentcut ops --search "cut silence"` (tìm theo từ tiếng Anh; in đầy đủ các op khớp nhất, các op còn lại chỉ ghi tên) · `agentcut schema video` (một loại clip). Với MCP: `ops_reference` nhận `names` hoặc `search`, `timeline_schema` nhận `type`.
+
+## Phóng vào chi tiết video quay màn hình
+
+Trong video quay màn hình, chỗ đang gõ chữ hay menu vừa mở thường quá nhỏ khi xem trên điện thoại. Op `add_zoom` phóng vào một phần của hình rồi lùi ra, ngay trong khung của clip; các lần phóng gần nhau đi thẳng từ chỗ này sang chỗ kia. AgentCut **chỉ gợi ý**, bạn xem rồi mới áp dụng:
+
+```bash
+agentcut suggest-zooms vid1          # MCP suggest_zooms: liệt kê lúc nào, phần nào, vì sao; không sửa gì
+agentcut apply ops.json --author me --revision 3   # các "op" bạn giữ lại, một bước hoàn tác
+agentcut op add_zoom id=vid1 region='["10%","20%","40%","40%"]' start=3 end=7 --author me --revision 4   # tự làm một lần
+```
+
+Trong web UI: chọn clip, tab Cơ bản → **Phóng vào chi tiết…**: xem từng gợi ý, bỏ, sửa khung và thời gian, xem thử một khung hình, hoặc tự vẽ một khung.
+
+Giới hạn: gợi ý đọc từ thay đổi trong hình (không hiểu nội dung), mới chỉ đo trên video màn hình dựng bằng mã, chưa thử trên bản quay thật; menu mở đè lên video đang chạy có thể bị bỏ sót; với cảnh quay không phải màn hình thì đừng tin gợi ý. Cuộn trang, chuyển trang, video trong cửa sổ, vòng xoay chờ, đồng hồ và con trỏ đi lại được bỏ qua.
 
 ## Cắt theo lời và những lần nói lại
 
@@ -233,6 +248,7 @@ Nên dùng khi nhạc nghe rõ dưới hoặc đè lên một giọng nói quan 
 | Video ngắn | `moments index [--words]` · `shorts suggest [--min S] [--max S]` · `shorts make --picks JSON -o DIR` |
 | Vision | `prepare [--status] [--allow-download]` · `subject F` · `cache [info\|prune]` |
 | Xuất | `render [-o out.mp4…] [--draft] [--codec …] [--subtitles] [--start S --end S]` · `captions -o subs.srt` · `export -o edit.fcpxml\|edit.otio [--bake [--dry-run]]` |
+| Phóng to màn hình | `suggest-zooms ID` |
 | Phân tích | `probe F` · `beats F [--full] [--markers]` · `scenes F` · `silence F` · `loudness F` · `transcribe F [--language vi]` |
 | Giọng / font | `tts "text" -o out.wav [--voice Linh]` · `voices [--lang vi]` · `fonts [query]` |
 | Người dùng | `ui [DIR] [--port 4810]` |

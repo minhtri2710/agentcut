@@ -58,6 +58,8 @@ Analyze:     probe F · beats F [--markers] [--full] (--full: every beat, else t
              cached in the project when one is found, so auto_reframe on a clip covering the same range at the same fps reuses it)
 Words:       words ID  (a video/audio clip's words with their place in the transcript and on the timeline, and takes said again with which would stay; transcribes
              when nothing is saved. Cut with op cut_words, no timeline seconds: op cut_words id=ID transcript=HASH ranges='[[4,7]]')
+Zooms:       suggest-zooms ID  (where a screen recording clip is worth zooming in: typing, a menu or dialog opening; changes nothing. Apply the ones
+             you want as their add_zoom ops in one batch: apply ops.json)
 Moments:     moments index [--ids a,b] [--words] [--subjects]  (measure the project's media once per file version: shots, sharpness, motion, light, sound, duplicates;
              --words transcribes, --subjects finds faces) · moments find ["words"] [--tags face,static] [--asset ID] [--limit 20] [--include-excluded]
              (searches labels from annotate_moment, transcript words, file names and the measured tags; there is no visual concept model)
@@ -327,6 +329,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       case "history": res = api.history(P); break;
       case "words": res = await api.words(P, need(pos[0], "ID", "words ID"), signal); break;
+      case "suggest-zooms": res = await api.suggestZooms(P, need(pos[0], "ID", "suggest-zooms ID"), signal); break;
       case "probe": res = (await api.probe(need(pos[0], "FILE", "probe FILE", { file: true }))); break;
       case "import": {
         const paths = [need(pos[0], "PATH", "import PATH... (files or folders)", { file: true }), ...pos.slice(1)];

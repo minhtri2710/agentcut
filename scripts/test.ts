@@ -11,7 +11,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** every suite, in run order. platforms: the only OSes it runs on by default (absent: every OS) */
 const SUITES: { name: string; platforms?: NodeJS.Platform[] }[] = [
   { name: "ffmpeg-version" }, { name: "smoke" }, { name: "ingest" }, { name: "portable" }, { name: "mcp" }, { name: "edit-ops" }, { name: "compound" }, { name: "codecs" }, { name: "flash" }, { name: "frames" }, { name: "retained" }, { name: "smooth" }, { name: "export" }, { name: "export-bake" },
-  { name: "ui" }, { name: "chat" }, { name: "audio" }, { name: "color-tts" }, { name: "verify" }, { name: "writes" }, { name: "waits" }, { name: "vision" }, { name: "review" }, { name: "jobs" }, { name: "storage" }, { name: "moments" }, { name: "editorial" }, { name: "loop" }, { name: "motion" }, { name: "easing" }, { name: "direction" }, { name: "sound" }, { name: "sounds" }, { name: "compose" },
+  { name: "ui" }, { name: "chat" }, { name: "audio" }, { name: "color-tts" }, { name: "verify" }, { name: "writes" }, { name: "waits" }, { name: "vision" }, { name: "review" }, { name: "jobs" }, { name: "storage" }, { name: "moments" }, { name: "editorial" }, { name: "loop" }, { name: "motion" }, { name: "zoom" }, { name: "easing" }, { name: "direction" }, { name: "sound" }, { name: "sounds" }, { name: "compose" },
   { name: "ui-browser", platforms: ["darwin"] }, // real Chrome inside macOS sandbox-exec (tests/chrome.ts); without it the suite fails
   { name: "realmedia", platforms: ["darwin"] }, // macOS `say` with the Vietnamese voice Linh
   { name: "launchers" }, { name: "runner" },

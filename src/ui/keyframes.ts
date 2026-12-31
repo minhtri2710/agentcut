@@ -31,7 +31,7 @@ export function packKf(list: Kf[]): (number | Easing | undefined)[][] | null {
 
 /** the clip's own value of a prop, else the default a key starts from */
 export function kfBase(c: Clip, prop: string, set: { width: number; height: number }): number {
-  const d: Record<string, number> = { x: set.width / 2, y: set.height / 2, scale: 1, scale_x: 1, scale_y: 1, opacity: 1, volume: 1, speed: 1, focus_x: 0.5, focus_y: 0.5 };
+  const d: Record<string, number> = { x: set.width / 2, y: set.height / 2, scale: 1, scale_x: 1, scale_y: 1, opacity: 1, volume: 1, speed: 1, focus_x: 0.5, focus_y: 0.5, zoom: 1 };
   const v = c[prop];
   if ((prop === "x" || prop === "y") && typeof v === "string") { // model.ts parseLen: px ("120", "120px") or percent of the canvas side
     const s = v.trim(), n = parseFloat(s), px = s.endsWith("%") ? (n / 100) * (prop === "x" ? set.width : set.height) : n;

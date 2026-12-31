@@ -14,7 +14,7 @@ import {
   EFFECTS, effectIssues, ENTER_EXIT, KEYFRAME_KEYS, fieldsFor, type FieldTable, FILTER_SPECS, filterParam, FILTERS, filterTable, FITS,
   type Issue, keyframeRange, linkedAudio, MARGIN, MATTE_MODELS, MEDIA_TYPES, MOTIONS, OVERSHOOT, PLAYS, POSITIONS, RAMPS,
   SAMPLE_RATE_MAX, SAMPLE_RATE_MIN, SETTINGS_FIELDS, SHAPES, sourceLen, SPEED_MAX, SPEED_MIN, STEM_SEPARATORS, STEMS, subTimeline, suggest, T,
-  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES, VOLUME_MAX,
+  TEXTY, type Timeline, TRACK_FIELDS, TRANSITIONS, valueIssues, VISUAL_TYPES, VOLUME_MAX, ZOOM_MAX,
 } from "./schema.ts";
 
 /** per clip-reference field: [message for a missing target, its hint, message for the clip itself, its hint] */
@@ -190,7 +190,7 @@ const ROOT: Flow = { gain: 1, captions: true, w0: 0, w1: Infinity };
 const DEAD: Flow = { gain: 0, captions: false, w0: 0, w1: 0 };
 
 /** picture properties with a limit: only a custom curve is held to it (a named one that overshoots them draws as it always has) */
-const CUSTOM_LIMITS: Record<string, readonly [number, number]> = { opacity: [0, 1], scale: [0, Infinity], focus_x: [0, 1], focus_y: [0, 1], blur: [0, Infinity] };
+const CUSTOM_LIMITS: Record<string, readonly [number, number]> = { opacity: [0, 1], scale: [0, Infinity], focus_x: [0, 1], focus_y: [0, 1], blur: [0, Infinity], zoom: [1, ZOOM_MAX] };
 
 /** an easing that passes its keys may not take `what` outside [lo, hi]; `names`: the named curves held to it besides every custom one */
 function overshootIssues(kfs: any[], path: string, issues: Issue[], what: string, lo: number, hi: number, names: readonly string[] = OVERSHOOT) {
@@ -342,6 +342,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         if (!ANIMATABLE.includes(prop)) { const s = suggest(prop, ANIMATABLE); issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `'${prop}' is not animatable`, hint: s ? `did you mean '${s}'?` : `animatable: ${ANIMATABLE.join(", ")}` }); continue; }
         if (prop === "speed" && !RAMPS.has(c.type)) { issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `a ${c.type} clip cannot ramp its speed`, hint: "speed ramps work on video clips" + ("speed" in fieldsFor(c.type) ? "; this clip takes a constant `speed`" : "") }); continue; }
         if (!Array.isArray(kfs) || !kfs.length) { issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: "keyframes must be a non-empty list of [t, value, easing?]" }); continue; }
+        if (prop === "zoom" && !((c.type === "video" || c.type === "image") && (c.fit ?? "cover") === "cover")) { issues.push({ level: "error", path: `${p}.keyframes.zoom`, message: "zoom works on video and image clips with fit 'cover'", hint: `update_clip id=${c.id} set={fit:'cover'}, or set_keyframes id=${c.id} prop=zoom keyframes=null` }); continue; }
         for (const k of kfs as any[]) {
           const kk = Array.isArray(k) ? k : k && typeof k === "object" ? [k.t ?? 0, k.v ?? k.value, k.ease] : null;
           if (!kk || kk.length < 2 || kk.length > 3 || kk[1] === undefined || !Number.isFinite(timeValue(kk[0])) || !Number.isFinite(Number(kk[1]))
@@ -350,6 +351,9 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           else if (prop === "speed") {
             const v = Number(kk[1]);
             if (!(v >= SPEED_MIN && v <= SPEED_MAX)) issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `speed keyframe ${JSON.stringify(kk[1])} must be ${SPEED_MIN}..${SPEED_MAX}` });
+          } else if (prop === "zoom") {
+            const v = Number(kk[1]);
+            if (!(v >= 1 && v <= ZOOM_MAX)) issues.push({ level: "error", path: `${p}.keyframes.zoom`, message: `zoom keyframe ${JSON.stringify(kk[1])} must be 1..${ZOOM_MAX}` });
           } else if (own(CLIP_RANGES, prop) && !(Number.isFinite(Number(kk[1])) && keyframeRange(prop)[0](Number(kk[1]))))
             issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `${prop} keyframe ${JSON.stringify(kk[1])} must be ${keyframeRange(prop)[1]}` });
         }
