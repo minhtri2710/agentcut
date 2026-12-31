@@ -182,6 +182,16 @@ export async function roughRows(tmp: string) {
     try { await api.suggestCuts(S, "talk", { fillers: "um" }); check("fillers must be a list of words", false, "no error"); } catch (e: any) { check("fillers must be a list of words, with a hint", e.code === "bad_value" && !!e.hint, e.message); }
     check("a word named as a filler is proposed as one", (await read(Q, { fillers: ["nhé"] })).not_proposed.some((x: any) => x.kind === "filler" && x.text === "nhé."), await read(Q, { fillers: ["nhé"] }));
 
+    // a picture that runs on after its sound has ended: that stretch is heard as silence, so it is a pause at the end
+    const bare = movie("bare", CLEAN, 3.6), tailed = join(dir, "tailed.mov");
+    ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=6", "-i", bare, "-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p", "-c:a", "copy", tailed);
+    const T = await project(tailed, CLEAN), originalT = await state(T), listT = await read(T), end = listT.cuts.at(-1);
+    check("suggest_cuts offers the end where the sound has stopped before the picture", same(kinds(listT), [[1, "silence", 0]]) && end.end === 6 && end.saves_seconds > 2, listT.cuts);
+    const rt = await cut(T, [1]);
+    check("  cutting it leaves half a kept pause after the last word", about(await played(T), [[0, CLEAN.at(-1)![1] + 0.25]]), await played(T));
+    await restoreAll(T, rt);
+    check("  and the end comes back", (await state(T)) === originalT, { restore: rt.restore, clips: await clips(T) });
+
     const old = (await read(A)).list;
     movie("talk", TALK, 13.5, 500);
     await refused("after the source file was replaced, the old list cuts nothing", A, { op: "rough_cut", id: "talk", list: old, cuts: [1] }, "stale_list");
