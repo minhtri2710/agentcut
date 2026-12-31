@@ -269,29 +269,29 @@ export async function scenes(path: string, threshold = 0.3, signal?: AbortSignal
 }
 
 export async function silence(path: string, noiseDb = -35, minSilence = 0.4, signal?: AbortSignal) {
-  return (await measureSilence(path, noiseDb, minSilence, signal)).found;
-}
-
-/** The silences and speech runs of the sound on the file's clock, as the mix plays it: time the file has no sound for (before it starts, in a hole of its
- *  timestamps, after it ends) is silence. `own`: the level finds a pause in the stream's samples themselves, whatever sound is missing (fillerRuns). */
-async function measureSilence(path: string, noiseDb: number, minSilence: number, signal?: AbortSignal) {
   (await needFfmpeg());
   const info = (await probe(path));
   if (!info.has_audio && info.kind !== "audio") throw new EditError("file has no audio", "no_audio");
-  const dur = Number(info.duration ?? 0), detect = `noise=${noiseDb}dB:d=${minSilence}`;
-  // first_pts=0 as in audio.ts; apad only with a length to pad to (without one it never ends)
-  const af = [`silencedetect@own=${detect}`, "aresample=first_pts=0", ...(dur > 0 ? [`apad=whole_dur=${dur}`] : []), `silencedetect@heard=${detect}`].join(",");
-  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", af, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
-  if (r.status !== 0) throw new EditError(`silence analysis failed: ${r.stderr.slice(-600)}`, "decode_failed", "check that the file contains decodable audio");
-  // a log line starts "[silencedetect@heard @ 0x…]", or with the instance name alone
-  const times = (of: "own" | "heard", edge: "start" | "end") => [...r.stderr.matchAll(new RegExp(`\\[(?:silencedetect@)?${of} @ [^\\]]*\\] silence_${edge}: (-?[\\d.]+)`, "g"))].map((m) => +m[1]);
-  const st = times("heard", "start"), en = times("heard", "end");
+  const dur = Number(info.duration ?? 0);
+  // The sound on the file's clock, as the mix plays it: time the file has no sound for is silence, before it starts or in a hole of its timestamps
+  // (first_pts=0, as audio.ts) and after it ends (apad, only with a length to pad to: without one it never ends)
+  const log = await silencedetect(path, noiseDb, minSilence, signal, "aresample=first_pts=0", ...(dur > 0 ? [`apad=whole_dur=${dur}`] : []));
+  const st = [...log.matchAll(/silence_start: (-?[\d.]+)/g)].map((m) => +m[1]);
+  const en = [...log.matchAll(/silence_end: ([\d.]+)/g)].map((m) => +m[1]);
   const sil = st.map((s, i) => [+Math.max(0, s).toFixed(3), +(en[i] ?? dur).toFixed(3)]);
   const speech: number[][] = [];
   let t = 0;
   for (const [s, e] of sil) { if (s - t > 0.05) speech.push([+t.toFixed(3), s]); t = e; }
   if (dur - t > 0.05) speech.push([+t.toFixed(3), +dur.toFixed(3)]);
-  return { found: { source: path, noise_db: noiseDb, min_silence: minSilence, silences: sil, speech, duration: dur }, own: times("own", "start").length > 0 };
+  return { source: path, noise_db: noiseDb, min_silence: minSilence, silences: sil, speech, duration: dur };
+}
+
+/** ffmpeg's log of silencedetect over a file's sound, after `before` */
+async function silencedetect(path: string, noiseDb: number, minSilence: number, signal: AbortSignal | undefined, ...before: string[]) {
+  const af = [...before, `silencedetect=noise=${noiseDb}dB:d=${minSilence}`].join(",");
+  const r = await run("ffmpeg", ["-v", "info", "-nostdin", ...inp(path), "-vn", "-af", af, "-f", "null", "-"], { signal, maxBuffer: 1 << 28 });
+  if (r.status !== 0) throw new EditError(`silence analysis failed: ${r.stderr.slice(-600)}`, "decode_failed", "check that the file contains decodable audio");
+  return r.stderr;
 }
 
 /** The shortest silence that separates two runs for remove_fillers, and how far under the file's integrated loudness its silence level lies: FILLER_UNDER,
@@ -303,8 +303,10 @@ const FILLER_PAUSE = 0.08, FILLER_UNDER = 31, FILLER_UNDER_NOISY = 22;
  *  and a run is then a fragment of a longer sound. A file too quiet to measure gets a level no pause falls under, so nothing is cut from it. */
 export async function fillerRuns(path: string, signal?: AbortSignal) {
   const loud = Math.round((await loudness(path, signal)).integrated_lufs ?? -70);
-  const deep = await measureSilence(path, loud - FILLER_UNDER, FILLER_PAUSE, signal);
-  return deep.own ? deep.found : silence(path, loud - FILLER_UNDER_NOISY, FILLER_PAUSE, signal);
+  const deep = await silence(path, loud - FILLER_UNDER, FILLER_PAUSE, signal);
+  // the level works when the stream's samples have a pause at it: silence that only stands for missing sound does not say so
+  const works = deep.silences.length > 0 && (await silencedetect(path, loud - FILLER_UNDER, FILLER_PAUSE, signal)).includes("silence_start");
+  return works ? deep : silence(path, loud - FILLER_UNDER_NOISY, FILLER_PAUSE, signal);
 }
 
 /** EBU R128 loudness of a file. A failed spawn leaves the metrics null, so a render that already ended is not failed for it; an abort rejects. */
