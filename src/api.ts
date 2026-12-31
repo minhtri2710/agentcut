@@ -608,6 +608,15 @@ export async function review(project: string | undefined, o: { beats?: number[] 
   return { revision: tl.revision, ...res, loop_points };
 }
 
+/** The frame at t of the project with `ops` applied (JPEG, half size), without saving them: what a batch will look like before it is applied. */
+export async function opsFrame(project: string | undefined, ops: M.Dict[], t: number, o: { revision: number; signal?: AbortSignal }): Promise<Buffer> {
+  const p = openProject(project);
+  const next = (await rounds(p.root, ops, { dryRun: true, revision: o.revision, signal: o.signal })).next;
+  const f = await stateFrame(project, next, t, 0.5, o.signal);
+  if ("error" in f) throw new M.EditError(f.error, "no_preview");
+  return f.data;
+}
+
 /** Where a screen recording clip is worth zooming in (zoom-suggest.ts): reads its source (cached) and changes nothing. Each suggestion carries the
  *  add_zoom that makes it; applying several in one batch is one undo step. */
 export async function suggestZooms(project: string | undefined, id: string, signal?: AbortSignal) {

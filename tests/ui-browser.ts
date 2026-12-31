@@ -15,6 +15,7 @@ import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, undoLatest, until } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
 import { t } from "../src/ui/i18n.ts";
+import { record } from "../scripts/zoom-recordings.ts";
 
 const CHROME = resolveChrome();
 if (!CHROME || !existsSync(CHROME)) {
@@ -1613,6 +1614,157 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
       mui.server.closeAllConnections?.();
       await new Promise((ok) => mui.server.close(ok));
+    }
+  }
+  // zooms (zoom.tsx): suggestions for a screen recording and zooms drawn by hand, on a second page over two projects: a typing recording and a still scene
+  console.log("zoom dialog");
+  {
+    const screen = join(media, "screen-typing.mp4"), scene = join(media, "zoom-squares.mp4");
+    await record(screen, "typing", 3, [1280, 720]);
+    // a grey picture with a red square centred on (0.7, 0.3): nothing happens in it
+    ff("-f", "lavfi", "-i", "color=c=0x808080:size=1280x720:rate=30:duration=8", "-vf", "drawbox=x=864:y=184:w=64:h=64:color=red:t=fill", "-pix_fmt", "yuv420p", scene);
+    const zDir = join(tmp, "zoom"), nDir = join(tmp, "zoom-none");
+    for (const [dir, src] of [[zDir, screen], [nDir, scene]]) { api.create(dir, { preset: "youtube" }); await applyLatest(dir, [{ op: "add_clip", track: "main", src, id: "shot" }]); }
+    const load = (dir: string) => JSON.parse(readFileSync(join(dir, "project.json"), "utf8"));
+    const zooms = (dir: string) => (clipIn(load(dir), "shot").keyframes?.zoom ?? []) as [number, number][];
+    const zui = await startUi(zDir, { port: 0 }), nui = await startUi(nDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (what: string, expr: string, ms = 30_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } console.log(`    (timed out waiting for ${what})`); return false; };
+    const mouse = (type: string, x: number, y: number) => cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 }, sid);
+    const tap = async (key: string, code: string, vk: number, text?: string) => {
+      await cdp("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk, ...(text ? { text } : {}) }, sid);
+      await cdp("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk }, sid);
+    };
+    const enter = () => tap("Enter", "Enter", 13, "\r");
+    const tabOn = async (cond: string) => { for (let i = 0; i < 120; i++) { await tap("Tab", "Tab", 9); if (await on(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; } return false; };
+    const enabled = (id: string) => `(function(){var e=document.getElementById("${id}");return !!e && !e.disabled && e.getAttribute("aria-disabled") !== "true"})()`;
+    const click = (id: string) => on(`document.getElementById("${id}").click()`);
+    const sent = () => on(`window.__sent`) as Promise<any[]>;
+    const type = (id: string, value: string) => on(`(function(){var e=document.getElementById("${id}");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,"${value}");e.dispatchEvent(new Event("input",{bubbles:true}))})()`);
+    const rows = `document.querySelectorAll("#zoomdlg .zmlist li").length`;
+    const shown = `(function(){var i=document.querySelector("#zoomdlg .zmedit img");return !!i && i.complete && i.naturalWidth > 0})()`;
+    const previewed = `(function(){var i=document.querySelector("#zoomdlg .zmpreview img");return !!i && i.complete && i.naturalWidth > 0})()`;
+    const gone = `!document.querySelector("#zoomdlg .eform")`;
+    const go = async (url: string, dir: string) => {
+      await cdp("Page.navigate", { url }, sid);
+      const clip = `[].filter.call(document.querySelectorAll(".clip"), function (n) { return n.dataset.id === "shot"; })[0]`;
+      await onUntil("the timeline", `!!${clip} && document.getElementById("rev").textContent.indexOf("rev ${load(dir).revision} ") === 0`);
+      await on(`window.__sent = []; var real = window.fetch; window.fetch = function (u, o) { if (u === "/api/ops") window.__sent.push(JSON.parse(o.body)); return real.apply(this, arguments); }; true`);
+      const b = await on(`(function(){var r=${clip}.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      for (const kind of ["mousePressed", "mouseReleased"]) await mouse(kind, b.x, b.y);
+      await onUntil("the properties", `!!document.getElementById("itab-basic")`);
+      await click("itab-basic");
+      await onUntil("the button", `!!document.getElementById("zoombtn")`);
+    };
+    const seen = (dir: string) => onUntil("the page at the file's revision", `document.getElementById("rev").textContent.indexOf("rev ${load(dir).revision} ") === 0`);
+    const open = async (dir: string) => { await seen(dir); await click("zoombtn"); return onUntil("the answer", `!!document.querySelector("#zoomdlg .zmlist li, #zmnone")`); };
+    /** pictures of the open dialog at a desktop and a phone width, and whether anything in it is wider than it */
+    const pictures = async (name: string) => {
+      const fits: boolean[] = [];
+      for (const [width, height] of [[1440, 900], [360, 780]]) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sid);
+        await onUntil("the dialog at " + width, `(function(){var i=document.querySelector("#zoomdlg img");return !i || i.complete && i.getBoundingClientRect().right <= innerWidth})()`);
+        fits.push(!!(await on(`[].every.call(document.querySelectorAll("#zoomdlg .eform *"), function (n) { var r = n.getBoundingClientRect(); return !r.width || r.left >= -1 && r.right <= innerWidth + 1; })`)));
+        const { data } = await cdp("Page.captureScreenshot", { format: "png" }, sid);
+        writeFileSync(join(process.env.AGENTCUT_UI_SHOTS ?? tmp, `zoom-${name}-${width}.png`), Buffer.from(data, "base64"));
+      }
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+      return fits.every(Boolean);
+    };
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Page.bringToFront", {}, sid);
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+      await go(zui.url, zDir);
+      const before = readFileSync(join(zDir, "project.json"), "utf8");
+      check("the button opens the suggestions: the typing, with its time, its reason and the clip's picture", await open(zDir) && await on(rows) === 1 && await on(`document.querySelector("#zoomdlg .zmrow").textContent.indexOf(${JSON.stringify(t("zmWhy_typing"))}) >= 0`) && await onUntil("the picture", shown), await on(`(document.getElementById("zoomdlg")||{}).textContent`));
+      check("  asking changed nothing", readFileSync(join(zDir, "project.json"), "utf8") === before && (await sent()).length === 0);
+      check("  at 1440 and 360 px everything stays inside the window", await pictures("en"));
+      await type("zmend", "9.5");
+      await click("zmlook");
+      check("  a corrected end can be looked at before anything is applied", await onUntil("the preview", previewed) && (await sent()).length === 0 && readFileSync(join(zDir, "project.json"), "utf8") === before);
+      await click("zmadd");
+      check("  a zoom added by hand is a second row", await onUntil("two rows", `${rows} === 2`) && await on(`document.querySelectorAll("#zoomdlg .zmrow")[1].textContent.indexOf(${JSON.stringify(t("zmByHand"))}) >= 0`));
+      await on(`document.querySelectorAll("#zoomdlg .zmkeep input")[1].click()`);
+      check("  dropped, one zoom is left to apply", await onUntil("the count", `document.getElementById("zmapply").textContent === ${JSON.stringify(t("zmApply", 1))}`), await on(`document.getElementById("zmapply").textContent`));
+      await click("zmclose");
+      check("closing applies nothing", await onUntil("closed", gone) && (await sent()).length === 0 && readFileSync(join(zDir, "project.json"), "utf8") === before);
+      await open(zDir);
+      await onUntil("apply", enabled("zmapply"));
+      await applyLatest(zDir, [{ op: "add_marker", t: 1, label: "elsewhere" }]);
+      check("a project changed while open: nothing can be applied, and it says so", await onUntil("the notice", `!!document.getElementById("zmstale")`) && !(await on(enabled("zmapply"))) && !(await on(enabled("zmadd"))));
+      await click("zmreload");
+      check("  looking again reads the new state", await onUntil("the rows", `!document.getElementById("zmstale") && ${rows} === 1`) && await onUntil("apply", enabled("zmapply")));
+      await type("zmend", "9.5");
+      const rev = load(zDir).revision;
+      await click("zmapply");
+      await onUntil("applied", gone);
+      const [op] = await sent();
+      check("apply sends one batch with the corrected time at the revision that was read", (await sent()).length === 1 && op.revision === rev && op.ops.length === 1 && op.ops[0].op === "add_zoom" && op.ops[0].id === "shot" && op.ops[0].end === 9.5, op);
+      check("  and the clip is zoomed until then", zooms(zDir).length === 4 && zooms(zDir)[3][0] === 9.5 && zooms(zDir)[1][1] > 1.2, zooms(zDir));
+      await seen(zDir);
+      await click("undo");
+      check("  one undo takes it back", await until(() => zooms(zDir).length === 0, 15_000));
+      await seen(zDir);
+      await on(`document.activeElement.blur()`);
+      check("by keyboard: Tab reaches the button and Enter opens the dialog", await tabOn(`e.id === "zoombtn"`) && (await enter(), await onUntil("the rows", `${rows} === 1`)));
+      check("  Tab reaches the box, and arrows move it", await onUntil("the picture", shown) && await tabOn(`e.classList.contains("mwrap")`)
+        && await (async () => { const at = `document.querySelector("#zoomdlg .mbox").style.left`, was = await on(at); await tap("ArrowLeft", "ArrowLeft", 37); return await on(at) !== was; })());
+      check("  and Tab reaches Apply, which applies with Enter", await tabOn(`e.id === "zmapply"`) && (await enter(), await onUntil("applied", gone), await until(() => zooms(zDir).length === 4, 15_000)), zooms(zDir));
+      await seen(zDir);
+      await open(zDir);
+      check("a clip already zoomed there: nothing more is suggested", await onUntil("none", `!!document.getElementById("zmnone")`));
+      await click("zmclose");
+
+      await go(nui.url, nDir);
+      check("nothing happening: it says so and offers a zoom by hand", await open(nDir) && !!(await on(`!!document.getElementById("zmnone")`)) && !(await on(enabled("zmapply"))) && await on(enabled("zmadd")));
+      await click("zmadd");
+      await onUntil("the picture", shown);
+      await on(`document.querySelector("#zoomdlg .mwrap").scrollIntoView({ block: "center" })`);
+      const r = await on(`(function(){var r=document.querySelector("#zoomdlg .mwrap").getBoundingClientRect();return {l:r.left,t:r.top,w:r.width,h:r.height}})()`);
+      await mouse("mousePressed", r.l + 0.6 * r.w, r.t + 0.2 * r.h);
+      await mouse("mouseMoved", r.l + 0.8 * r.w, r.t + 0.4 * r.h);
+      await mouse("mouseReleased", r.l + 0.8 * r.w, r.t + 0.4 * r.h);
+      await type("zmstart", "1");
+      await type("zmend", "6");
+      await click("zmlook");
+      const red = (fx: number) => on(`(function(){var i=document.querySelector("#zoomdlg .zmpreview img"),c=document.createElement("canvas");c.width=i.naturalWidth;c.height=i.naturalHeight;var g=c.getContext("2d");g.drawImage(i,0,0);var p=g.getImageData(Math.round(${fx}*c.width),Math.round(0.5*c.height),1,1).data;return p[0]>180&&p[1]<80})()`);
+      check("a box drawn by hand: the preview shows that part filling the frame", await onUntil("the preview", previewed) && await red(0.5) && !(await red(0.9)));
+      await click("zmapply");
+      check("  and it is applied as drawn", await onUntil("applied", gone) && await until(() => zooms(nDir).length === 4 && zooms(nDir)[1][1] > 3, 15_000), zooms(nDir));
+
+      await applyLatest(nDir, [{ op: "update_track", id: "main", set: { locked: true } }]);
+      await open(nDir);
+      await click("zmadd");
+      await type("zmstart", "6.5");
+      await type("zmend", "8");
+      const locked = load(nDir).revision;
+      await click("zmapply");
+      check("a locked track is refused in the dialog as for other edits, and nothing is saved", await onUntil("the refusal", `(document.getElementById("zmproblem") || {}).textContent.indexOf("[locked]") >= 0`) && load(nDir).revision === locked, await on(`(document.getElementById("zoomdlg")||{}).textContent`));
+      await click("zmclose");
+      await applyLatest(nDir, [{ op: "update_track", id: "main", set: { locked: false } }]);
+
+      await on(`localStorage.setItem("agentcut.lang", "vi")`);
+      await go(nui.url, nDir);
+      await open(nDir);
+      check("in Vietnamese the dialog speaks Vietnamese", await on(`document.getElementById("zoomdlg").textContent.indexOf("Phóng vào một phần của hình") >= 0 && !!document.getElementById("zmnone") && document.getElementById("zmnone").textContent.indexOf("Không thấy chỗ nào") >= 0`));
+      check("  and its empty answer stays inside the window too", await pictures("none-vi"));
+      await click("zmclose");
+      await applyLatest(zDir, [{ op: "set_keyframes", id: "shot", prop: "zoom", keyframes: null }, { op: "set_keyframes", id: "shot", prop: "focus_x", keyframes: null }, { op: "set_keyframes", id: "shot", prop: "focus_y", keyframes: null }]);
+      await go(zui.url, zDir);
+      await on(`localStorage.setItem("agentcut.lang", "vi")`); // the other server is another origin
+      await go(zui.url, zDir);
+      await open(zDir);
+      await onUntil("the picture", shown);
+      check("  and with a suggestion, its reason and buttons in Vietnamese", await on(`document.getElementById("zoomdlg").textContent.indexOf("đang gõ chữ ở đây") >= 0 && document.getElementById("zmapply").textContent === "Áp dụng (1)"`) && await pictures("vi"));
+      await click("zmclose");
+      await on(`localStorage.removeItem("agentcut.lang")`);
+    } finally {
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      for (const ui of [zui, nui]) { ui.server.closeAllConnections?.(); await new Promise((ok) => ui.server.close(ok)); }
     }
   }
   // a timeline with no duration has no frame: the viewer asks the server for none. A second page, on a project with no clips, counts the /api/frame requests it makes.
