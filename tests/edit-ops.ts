@@ -1270,6 +1270,47 @@ console.log("pieces of an attached clip keep their place and length");
     const all4 = (await api.info(S4, "json")).timeline.tracks.flatMap((tr: any) => tr.clips), pc = all4.filter((c: any) => c.type === "audio");
     check("remove_silence: an audio piece is named after the segment it attaches to, also when the first segment has none", r4.segments.length === 2 && pc.length > 0 && pc.every((c: any) => c.name === `audio of ${c.attach_to}`) && pc.some((c: any) => c.attach_to === r4.segments[1]) && !pc.some((c: any) => c.attach_to === r4.segments[0]), { r4, pc });
   }
+  { // a stretch of a file with no audio is silence, never sound: the sound ends before the picture, starts after it, or has a hole in its timestamps
+    const AN = await import("../src/analyze.ts");
+    /** a picture of `seconds` with a 440 Hz tone over `bursts` (seconds of the sound's own stream), `audio` long, which starts `delay` s into the file */
+    const talk = (name: string, seconds: number, audio: number, bursts: [number, number][], o: { delay?: number; af?: string; noise?: number } = {}) => {
+      const out = join(m, name), tone = `0.3*sin(2*PI*440*t)*(${bursts.map(([a, z]) => `between(t,${a},${z})`).join("+")})${o.noise ? `+${o.noise}*(2*random(0)-1)` : ""}`;
+      ff("-f", "lavfi", "-i", `color=c=blue:size=160x90:rate=30:duration=${seconds}`, "-itsoffset", String(o.delay ?? 0), "-f", "lavfi", "-i", `aevalsrc='${tone}':s=48000:d=${audio}`,
+        ...(o.af ? ["-af", o.af] : []), "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", out);
+      return out;
+    };
+    const about = (got: number[][], want: number[][]) => got.length === want.length && got.every((g, i) => near(g[0], want[i][0], 0.03) && near(g[1], want[i][1], 0.03));
+    const hears = async (name: string, file: string, silences: number[][], speech: number[][]) => {
+      const r = await api.analyze.silence(file);
+      check(name, about(r.silences, silences) && about(r.speech, speech), r);
+    };
+    const short = talk("short-sound.mov", 6, 4, [[0, 1], [2, 4]]);
+    await hears("silence: where the sound ends before the picture, the rest of the file is silence", short, [[1, 2], [4, 6]], [[0, 1], [2, 4]]);
+    await hears("  a silent end of the sound and the picture without sound after it are one silence", talk("quiet-end.mov", 6, 4, [[0, 1], [2, 3]]), [[1, 2], [3, 6]], [[0, 1], [2, 3]]);
+    const late = talk("late-sound.mov", 6, 4, [[0, 1], [2, 4]], { delay: 2 });
+    await hears("silence: a sound that starts after the picture leaves silence before it", late, [[0, 2], [3, 4]], [[2, 3], [4, 6]]);
+    await hears("silence: a hole in the sound's timestamps is silence", talk("holed-sound.mkv", 6, 4, [[0, 4]], { af: "asetpts=PTS+gte(T\\,2)*2/TB" }), [[2, 4]], [[0, 2], [4, 6]]);
+    await hears("silence: a file with sound to its end has none added", talk("full-sound.mov", 6, 6, [[0, 1], [2, 6]]), [[1, 2]], [[0, 1], [2, 6]]);
+    const sound = join(m, "sound-only.wav");
+    ff("-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)*(between(t,0,1)+between(t,2,3))':s=48000:d=4", sound);
+    await hears("silence: an audio-only file is measured as before", sound, [[1, 2], [3, 4]], [[0, 1], [2, 3]]);
+
+    // remove_fillers' level: the missing sound is not the pause that says the deeper level works. Room noise above it leaves the shallower one to find the pauses
+    const noisy = await AN.fillerRuns(talk("noisy-short.mov", 6, 4, [[0.5, 1.5], [2.5, 4]], { noise: 0.008 }));
+    check("fillerRuns: in room noise, a file whose sound ends early keeps its pauses", about(noisy.speech, [[0.5, 1.5], [2.5, 4]]), noisy);
+
+    const R = join(tmp, "proj-no-sound");
+    api.create(R, { preset: "720p" });
+    await applyLatest(R, [{ op: "add_clip", track: "main", src: short, id: "s" }, { op: "add_clip", track: "overlay", src: late, id: "l", at: 0 }]);
+    const [rs, rl] = (await applyLatest(R, [{ op: "remove_silence", id: "s" }, { op: "remove_silence", id: "l" }])).results;
+    const all = (await api.info(R, "json")).timeline.tracks.flatMap((tr: any) => tr.clips), played = (ids: string[]) => ids.map((id) => all.find((c: any) => c.id === id)).map((c: any) => [c.in ?? 0, (c.in ?? 0) + c.duration]);
+    check("remove_silence cuts the end with no sound, as a pause at the end", about(played(rs.segments), [[0, 1.1], [1.9, 4.1]]), played(rs.segments));
+    check("  and the start with no sound", about(played(rl.segments), [[1.9, 3.1], [3.9, 6]]), played(rl.segments));
+    await applyLatest(R, [{ op: "add_clip", track: "overlay", src: short, id: "tail", at: 10, in: 4.5, duration: 1.5 }]);
+    const nothing = await applyLatest(R, [{ op: "remove_silence", id: "tail" }]).then(() => "no error", (e: any) => e.code);
+    check("  a clip that plays only picture without sound has no speech", nothing === "no_speech", nothing);
+  }
+
   const rv = (await (async () => {
     const t = newTimeline(640, 360, 30);
     t.assets.v = { path: "/none.mp4", kind: "video", duration: 20, has_audio: true, ...VF };
