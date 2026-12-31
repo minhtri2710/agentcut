@@ -63,7 +63,7 @@ function useSide(c: Clip | null, revision: number) {
   const [own, setOwn] = useState(fresh);
   const now = own.id === (c?.id ?? "") ? own : fresh();
   if (now !== own) setOwn(now);
-  const local = Math.min(now.local, last), time = +(from + local).toFixed(4);
+  const local = Math.min(now.local, last), time = Math.max(from, +(from + local).toFixed(4)); // rounded, but never to before the clip's start
   const pic = usePicture(c?.id ?? "", time, revision);
   return {
     c, local, last, time, pic, box: now.box, chosen: now.chosen, still: c?.type === "image" || !!c?.freeze,

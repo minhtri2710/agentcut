@@ -1598,6 +1598,17 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       const locked = file().revision;
       await on(`document.getElementById("mapply").click()`);
       check("a locked track is refused as for the other colour controls", await onUntil("the refusal", `(${answer}).indexOf("[locked]") >= 0`, 90_000) && file().revision === locked, await on(answer));
+
+      // a clip that starts between two four-decimal times: its first moment is asked for inside it
+      await on(`document.getElementById("mclose").click()`);
+      await shut();
+      await applyLatest(mDir, [{ op: "update_track", id: "main", set: { locked: false } }, { op: "add_clip", track: "main", type: "gap", duration: 0.033333, index: 0 }]);
+      await seen();
+      await on(`document.getElementById("matchparts").click()`);
+      await onUntil("the slider", `!!document.querySelector('#match .mpane[data-side="change"] [role="slider"]')`);
+      await on(`${pane("change")}.querySelector('[role="slider"]').focus()`);
+      await tap("Home", "Home", 36);
+      check("a clip starting at 2.033333 s shows its first moment", await onUntil("its picture", `${ready} && ${pane("change")}.querySelector(".mmoment>span.mono").textContent === ${JSON.stringify(t("mpAt", "2.03"))}`) && !(await on(`!!document.querySelector("#match .merror")`)), await on(`document.querySelector("#match .mpanes").textContent`));
     } finally {
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
       mui.server.closeAllConnections?.();
