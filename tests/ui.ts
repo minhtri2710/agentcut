@@ -2684,6 +2684,11 @@ console.log("shorts routes");
   const sug = await post("/api/shorts/suggest", { asset: "talk", min: 3, max: 10 });
   check("  suggest lists ranked candidates with their text and reasons", sug.status === 200 && sug.j.candidates.length > 0 && sug.j.candidates.every((c: any) => c.text && c.reasons.length && c.end > c.start), sug.j);
   const c = sug.j.candidates[0];
+  const said = await post("/api/speech", { asset: "talk", from: 2, limit: 2 }), found = await post("/api/speech", { asset: "talk", query: "shade" });
+  check("passages: the page reads numbered sentences a page at a time with the revision and the transcript they belong to, and searches them", said.status === 200 && said.j.revision === JSON.parse(before).revision && /^[0-9a-f]{16}$/.test(said.j.transcript)
+    && said.j.passages_total === 4 && said.j.passages.map((x: any) => x.n + " " + x.text).join("|") === "2 Stems grow in shade.|3 A hormone collects there." && said.j.next === 4 && found.j.found === 1 && found.j.passages[0].n === 2, [said.j, found.j]);
+  const unread = [await post("/api/speech", { asset: "talk", out: "x" }), await post("/api/speech", { asset: "talk", from: 0 }), await post("/api/speech", { asset: "nope" })];
+  check("  an unknown field, a number out of range and an unknown asset are refused, and reading saved nothing", unread.every((r) => r.status >= 400 && r.j.ok === false) && unread[2].j.error.code === "not_found" && readFileSync(join(S, "project.json"), "utf8") === before, unread.map((r) => r.j));
   const refusals = [await post("/api/shorts/make", { asset: "talk", picks: [], captions: "tiktok" }), await post("/api/shorts/make", { asset: "talk", picks: [{ start: c.start, end: c.end }], output: join(tmp, "elsewhere") }),
     await post("/api/shorts/suggest", { asset: "talk", out: "x" })];
   check("  no pick, a path from the page, and an unknown field are refused before a job", refusals.every((r) => r.status >= 400) && !existsSync(join(tmp, "elsewhere")) && !(await jget("/api/jobs", { port: se.port })).j.jobs.some((x: any) => x.kind === "shorts"), refusals.map((r) => r.j));

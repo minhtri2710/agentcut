@@ -110,6 +110,19 @@ body{margin:0;background:var(--panel);color:var(--color-text-primary);font-famil
 #shmade ul{list-style:none;margin:8px 0;padding:0;display:flex;flex-direction:column;gap:8px;font-size:12px;overflow-wrap:anywhere}
 .shwarn{color:var(--color-text-warning);font-size:12px;overflow-wrap:anywhere}.shfailed{color:var(--color-text-error);white-space:pre-wrap}
 .shpath{display:block;user-select:all;overflow-wrap:anywhere;font-size:12px;background:var(--raised);border-radius:6px;padding:6px 8px;margin:2px 0 8px}
+.sronly{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.psgfind>:nth-child(2){flex:2 1 240px;min-width:0}
+.psgcols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px;align-items:start}.psgcols section{display:flex;flex-direction:column;gap:8px;min-width:0}
+#psglist,#psgpicks ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.psgrow{display:flex;gap:8px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:6px 8px}.psgrow.on{border-color:var(--accent)}
+.psgsaid{flex:1;min-width:0;font-size:13px;overflow-wrap:anywhere}.psgsaid .mono{font-size:11px}.psgmark{color:var(--accent)}
+.psgpick fieldset{margin:0;min-width:0;border:1px solid var(--accent);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px}
+.psgwords{margin:0;max-height:72px;overflow:auto;font-size:12px;overflow-wrap:anywhere}
+#passages .shform{scroll-padding-bottom:64px}
+.psgfoot{position:sticky;bottom:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;border-top:1px solid var(--line);background:var(--panel)}
+#psgreview{display:none}
+#selnote{padding:4px 10px;font-size:12px;overflow-wrap:anywhere}
+@media (max-width:720px){.psgcols{grid-template-columns:minmax(0,1fr)}#psgreview{display:inline-flex}.psgrow{flex-wrap:wrap}.psgsaid{order:-1;flex:1 1 100%}}
 @media (max-width:560px){.shbody{flex-direction:column}.shthumb,.shvideo{flex:none;width:100%}}
 #mresults{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .moment{display:flex;gap:8px;align-items:flex-start}

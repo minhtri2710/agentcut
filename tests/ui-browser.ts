@@ -16,6 +16,7 @@ import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, undoLatest
 import { resolve as resolved } from "../src/model.ts";
 import { t } from "../src/ui/i18n.ts";
 import { record } from "../scripts/zoom-recordings.ts";
+import { transcriptFile } from "../src/catalog.ts";
 
 const CHROME = resolveChrome();
 if (!CHROME || !existsSync(CHROME)) {
@@ -4671,6 +4672,161 @@ ${passThrough(realBin("ffprobe"))}`);
       await untilPage("the suite's page again", `!!$("tab-media") && $("rev").textContent.indexOf("rev ") === 0`);
       shUi.server.closeAllConnections?.();
       await new Promise((ok) => shUi.server.close(ok));
+    }
+  }
+  console.log("pick passages");
+  {
+    // Pick passages: from the Moments view, a recording with no transcript is indexed from the dialog; its sentences are read, searched, heard, picked,
+    // ordered and added to this timeline as one undo step. Sentence i is a tone in [0.8+3.8i, 3.8+3.8i] with silence between.
+    const psDir = join(tmp, "passages-src"), talk = join(media, "speech.mp4"), psBin = join(tmp, "passages-bin"), psModel = join(tmp, "passages.bin");
+    const EN = ["Why do plants turn?", "Stems grow in shade.", "A hormone collects there.", "Cells stretch and grow.", "Farmers use this trick.", "Seven days bend it."];
+    const tones = EN.map((_, i) => "between(t," + (0.8 + i * 3.8).toFixed(2) + "," + (3.8 + i * 3.8).toFixed(2) + ")").join("+");
+    ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=23.6", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*300*t)*(" + tones + ")':s=48000:d=23.6", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", talk);
+    const heard = EN.flatMap((s, i) => { const w = s.split(" "), d = 3 / w.length; return w.map((text, k) => ({ text: " " + text, offsets: { from: Math.round((0.8 + i * 3.8 + k * d) * 1000), to: Math.round((0.8 + i * 3.8 + (k + 1) * d) * 1000) } })); });
+    writeFileSync(psModel, "");
+    fakeBin(psBin, "whisper-cli", `${ARGS}if (after("-of")) fs.writeFileSync(after("-of") + ".json", ${JSON.stringify(JSON.stringify({ result: { language: "en" }, transcription: heard }))});`);
+    api.create(psDir, { preset: "youtube" });
+    await applyLatest(psDir, [{ op: "import_media", path: talk, id: "speech" }]);
+    const was = { PATH: process.env.PATH, model: process.env.AGENTCUT_WHISPER_MODEL };
+    process.env.PATH = `${psBin}${delimiter}${was.PATH}`; process.env.AGENTCUT_WHISPER_MODEL = psModel;
+    const psUi = await startUi(psDir, { port: 0 });
+    const onDisk = () => JSON.parse(readFileSync(join(psDir, "project.json"), "utf8"));
+    const main = () => onDisk().tracks.find((x: any) => x.id === "main").clips as any[];
+    const rows = `document.querySelectorAll("#psglist .psgrow")`;
+    const picks = `[].map.call(document.querySelectorAll("#psgpicks .psgpick"), function (n) { return n.dataset.first + "-" + n.dataset.last; }).join()`;
+    const row = (n: number, cls: string) => `#psglist [data-n="${n}"] .${cls}`;
+    const search = async (q: string) => { await js(`__set($("psgquery").tagName === "INPUT" ? $("psgquery") : $("psgquery").querySelector("input"), ${JSON.stringify(q)})`); await click("#psgquery-go"); };
+    try {
+      await viewport(1440);
+      await page("Page.navigate", { url: psUi.url });
+      await untilPage("passages project", `!!$("tab-media")`);
+      await click("#tab-media");
+      await js(`$("mkind").querySelector('[data-value="moments"]').click()`);
+      check("Pick passages: the Moments view offers it", await untilPage("moments", `!!$("mpassages")`));
+      await click("#mpassages");
+      check("  a recording with no transcript says so, with a button that transcribes and indexes it", await untilPage("not indexed", `!!$("psgindex") && $("psgerror").textContent.indexOf("not_indexed") >= 0`), await js(`$("passages").textContent.slice(0, 400)`));
+      await dialogShort("passages");
+      const before = readFileSync(join(psDir, "project.json"), "utf8");
+      await click("#psgindex");
+      await untilPage("indexed", `${rows}.length > 0`, 60_000);
+      // the engine hears the speech spans joined, which a fixed fake cannot time: the words are saved here at the tones' own times
+      const file = transcriptFile(psDir, talk), indexed = JSON.parse(readFileSync(file, "utf8"));
+      const saved = { ...indexed, words: heard.map((w) => ({ text: w.text.trim(), start: w.offsets.from / 1000, end: w.offsets.to / 1000 })) };
+      writeFileSync(file, JSON.stringify(saved));
+      await search("");
+      check("  after it the sentences are listed with their numbers, times and words", await untilPage("sentences", `${rows}.length === 6`, 60_000)
+        && await js(`[].map.call(${rows}, function (n) { return n.querySelector("[id^=psgtext]").textContent; }).join("|")`) === EN.join("|") && await js(`$("psgsum").textContent`) === t("psgSummary", 0, "0.0"), await js(`$("passages").textContent.slice(0, 600)`));
+      check("  nothing is picked and Add to timeline is off", await js(`__off("psgaddall") && document.querySelectorAll("#psgpicks .psgpick").length === 0`));
+      await click("#psgsuggest");
+      check("  suggestions are marks only: none is picked", await untilPage("marks", `document.querySelectorAll("#psglist .psgmark").length > 0`) && await js(picks) === "", await js(`$("passages").textContent.slice(0, 400)`));
+      await search("GROW");
+      check("search keeps the sentences that say it", await untilPage("found", `${rows}.length === 2 && $("psgcount").textContent.indexOf("2 of 6") === 0`), await js(`$("psgcount").textContent`));
+      await search("zebra");
+      check("  nothing found says so", await untilPage("none", `!!$("psgnone") && ${rows}.length === 0`));
+      await search("");
+      await untilPage("all again", `${rows}.length === 6`);
+      await js(`window.__heard = []; var p0 = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { window.__heard.push(this.src); return p0.apply(this, arguments); }`);
+      await click(row(2, "psghear"));
+      check("Play hears that sentence's own stretch of the source, and the button stops it", await untilPage("heard", `window.__heard.length === 1 && window.__heard[0].indexOf("/api/listen/speech?s=") > 0 && document.querySelector(${JSON.stringify(row(2, "psghear"))}).textContent === ${JSON.stringify(t("stop"))}`), await js(`window.__heard`));
+      await click(row(2, "psghear"));
+      // by keyboard: the fourth sentence, then the first, then the second joined to it
+      await js(`document.querySelector(${JSON.stringify(row(3, "psgadd"))}).focus()`);
+      check("Tab moves from one sentence's buttons to the next one's", await tabTo(`e.matches(${JSON.stringify(row(4, "psgadd"))})`, 4));
+      await SPACE();
+      await untilPage("first pick", `${picks} === "4-4"`);
+      check("  the keyboard picks a sentence; focus stays on its button, which now says where it is", await js(`document.activeElement.matches(${JSON.stringify(row(4, "psgadd"))}) && document.activeElement.textContent`) === t("psgIn", 1), await js(`document.activeElement.outerHTML.slice(0, 200)`));
+      await click(row(1, "psgadd"));
+      await untilPage("second pick", `${picks} === "4-4,1-1"`);
+      check("  the sentence after a pick is offered to it", await js(`document.querySelector(${JSON.stringify(row(2, "psgadd"))}).textContent`) === t("psgJoin", 2));
+      await click(row(2, "psgadd"));
+      await untilPage("run", `${picks} === "4-4,1-2"`);
+      await click(row(6, "psgadd"));
+      await untilPage("third pick", `${picks} === "4-4,1-2,6-6"`);
+      const field = (i: number, k: number) => `document.querySelectorAll("#psgpicks .psgpick")[${i}].querySelectorAll("input")[${k}]`;
+      await js(`__set(${field(1, 0)}, "Câu hỏi mở"); __set(${field(1, 1)}, "nêu vấn đề")`);
+      await js(`document.querySelectorAll("#psgpicks .psgup")[1].focus()`);
+      await ENTER();
+      check("Move up reorders by keyboard, keeps the title with its pick and leaves focus on that pick", await untilPage("moved", `${picks} === "1-2,4-4,6-6"`)
+        && await js(`${field(0, 0)}.value`) === "Câu hỏi mở" && await untilPage("focus", `!!document.activeElement.closest(".psgpick") && document.activeElement.closest(".psgpick").dataset.first === "1"`), await js(`[document.activeElement.id, ${picks}]`));
+      await click("#psgpicks .psgpick:nth-child(1) .psgless");
+      await untilPage("shorter", `${picks} === "1-1,4-4,6-6"`);
+      await click(row(2, "psgadd"));
+      await untilPage("joined again", `${picks} === "1-2,4-4,6-6"`);
+      await click("#psgpicks .psgpick:nth-child(3) .psgremove");
+      await untilPage("removed", `${picks} === "1-2,4-4"`);
+      await click(row(6, "psgadd"));
+      await untilPage("added back", `${picks} === "1-2,4-4,6-6"`);
+      const sum = await js(`$("psgsum").textContent`) as string;
+      check("the foot says how many picks and how long they are", sum.startsWith("Picks: 3, ") && Math.abs(Number(sum.split(", ")[1].split(" ")[0]) - 13) < 2, sum);
+      check("  every field has a label, and nothing has been saved", await js(`[].every.call(document.querySelectorAll("#passages input:not([type=hidden])"), function (i) { return (i.labels && i.labels.length > 0) || i.getAttribute("aria-label") || i.getAttribute("aria-labelledby"); })`)
+        && readFileSync(join(psDir, "project.json"), "utf8") === before);
+      for (const l of ["en", "vi"]) for (const [w, h] of [[1440, 900], [360, 800], [1440, 600]]) {
+        await viewport(w, h);
+        await js(`document.querySelector('#lang [data-value="${l}"]').click()`);
+        await untilPage("passages " + l, `$("psgaddall").textContent === ${JSON.stringify(l === "vi" ? "Thêm vào timeline" : "Add to timeline")}`);
+        await js(`$("passages").querySelector(".shform").scrollTop = 0`);
+        check(`  ${l} at ${w}x${h}: nothing is wider than the dialog, and the count and Add to timeline are in view`, await js(`(function(){ var d = document.querySelector("#passages .shform"), r = d.getBoundingClientRect(), a = $("psgaddall").getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && d.scrollWidth <= d.clientWidth && a.bottom <= Math.min(r.bottom, innerHeight) + 1 && a.top >= r.top && [].every.call(d.querySelectorAll("button, input, p, li, fieldset"), function (n) { var b = n.getBoundingClientRect(); return !b.width || (b.left >= r.left - 1 && b.right <= r.right + 1); }); })()`),
+          await js(`(function(){ var d = document.querySelector("#passages .shform"), a = $("psgaddall").getBoundingClientRect(); return [d.scrollWidth, d.clientWidth, a.top, a.bottom, innerHeight]; })()`));
+        await shot(`passages-${l}-${w}x${h}`);
+        if (w === 360) { await click("#psgreview"); await shot(`passages-${l}-360-picks`); }
+      }
+      await viewport(1440, 600); await lang("en");
+      const covered = () => js(`[].filter.call(document.querySelectorAll("#psglist button, #psgpicks button, #psgpicks input"), function (n) { n.scrollIntoView({ block: "nearest" }); var r = n.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !(e && (e === n || n.contains(e) || e.contains(n))); }).map(function (n) { return n.textContent || n.type; })`);
+      check("  in a 600 px window, no control scrolled to lies under the foot", (await covered() as string[]).length === 0, await covered());
+      await viewport(1440);
+      await applyLatest(psDir, [{ op: "add_marker", t: 1 }]);
+      check("an edit made meanwhile: the dialog says so and adding waits", await untilPage("moved project", `!!$("psgagain") && __off("psgaddall")`), await js(`$("passages").textContent.slice(0, 400)`));
+      await click("#psgreread");
+      check("  reading again keeps the picks and lets them be added", await untilPage("read again", `!!$("psgaddall") && !$("psgagain") && !__off("psgaddall")`) && await js(picks) === "1-2,4-4,6-6", await js(picks));
+      const rev = onDisk().revision;
+      await click("#psgaddall");
+      check("Add to timeline places the picks in their order", await untilPage("added", `!!$("psgdone")`) && main().length === 3 && main()[0].in < main()[1].in && main()[1].in < main()[2].in && onDisk().revision === rev + 1, main());
+      check("  with the title and reason on the clip, the list emptied and no warning", main()[0].name === "Câu hỏi mở" && main()[0].note === "nêu vấn đề" && await js(picks) === "" && await js(`!document.querySelector("#psgdone .shwarn") && !$("psgagain")`), main()[0]);
+      await shot("passages-done");
+      await js(`$("passages").querySelector('button[aria-label="Close"], [data-testid*="close" i]')?.click()`);
+      await press("Escape", "Escape", 27);
+      await untilPage("closed", `!$("passages").open`);
+      const first = main()[0].id;
+      await untilPage("clip on the timeline", `!!${node(first)}`);
+      await clickClip(first);
+      check("  the inspector shows the clip's title and reason", await untilPage("note", `!!$("selnote") && $("selnote").textContent.indexOf("Câu hỏi mở") >= 0 && $("selnote").textContent.indexOf("nêu vấn đề") >= 0`), await js(`$("side").textContent.slice(0, 300)`));
+      await shot("passages-inspector");
+      await undoLatest(psDir);
+      check("  one undo takes all of them off", main().length === 0, main());
+      await click("#mpassages");
+      await untilPage("open again", `${rows}.length === 6`);
+      check("  opened again after the undo, with nothing picked, it asks for no second read", await untilPage("fresh", `!$("psgagain") && ${rows}.length === 6`), await js(`$("passages").textContent.slice(0, 300)`));
+      await click(row(3, "psgadd"));
+      await untilPage("one pick", `${picks} === "3-3"`);
+      writeFileSync(file, JSON.stringify({ ...saved, words: saved.words.map((w: any) => ({ ...w, start: w.start + 0.01 })) }));
+      await click("#psgaddall");
+      check("words changed meanwhile: nothing is added and the dialog says so", await untilPage("stale", `!!$("psgagain") && $("psgagain").textContent.indexOf(${JSON.stringify(t("psgStale"))}) >= 0`) && main().length === 0, await js(`$("passages").textContent.slice(0, 400)`));
+      await click("#psgreread");
+      check("  reading again drops the picks made from the old words, and says so", await untilPage("dropped", `!!$("psglost") && ${picks} === "" && !$("psgagain")`), await js(picks));
+      writeFileSync(file, JSON.stringify({ ...saved, words: [] }));
+      await search("");
+      check("a recording where no words were heard says so", await untilPage("no words", `!!$("psgerror") && $("psgerror").textContent.indexOf("no_speech") >= 0`), await js(`$("passages").textContent.slice(0, 400)`));
+      await press("Escape", "Escape", 27);
+      const bare = join(tmp, "passages-none");
+      api.create(bare, { preset: "youtube" });
+      const bareUi = await startUi(bare, { port: 0 });
+      try {
+        await page("Page.navigate", { url: bareUi.url });
+        await untilPage("empty project", `!!$("tab-media")`);
+        await click("#tab-media");
+        await js(`$("mkind").querySelector('[data-value="moments"]').click()`);
+        await untilPage("moments", `!!$("mpassages")`);
+        await click("#mpassages");
+        check("a project with no recording says to import one", await untilPage("no media", `!!$("psgnomedia") && $("psgnomedia").textContent === ${JSON.stringify(t("psgNoMedia"))}`), await js(`$("passages").textContent.slice(0, 300)`));
+        await press("Escape", "Escape", 27);
+      } finally { bareUi.server.closeAllConnections?.(); await new Promise((ok) => bareUi.server.close(ok)); }
+    } finally {
+      process.env.PATH = was.PATH;
+      if (was.model === undefined) delete process.env.AGENTCUT_WHISPER_MODEL; else process.env.AGENTCUT_WHISPER_MODEL = was.model;
+      await page("Page.navigate", { url: ui.url });
+      await untilPage("the suite's page again", `!!$("tab-media") && $("rev").textContent.indexOf("rev ") === 0`);
+      psUi.server.closeAllConnections?.();
+      await new Promise((ok) => psUi.server.close(ok));
     }
   }
   console.log("page, unreadable history entry");
