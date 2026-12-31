@@ -228,7 +228,7 @@ export function warp(picture: Picture, { m, outline }: Placing, out: Float32Arra
     return nx * mx + ny * my + k < 0 ? [-nx, -ny, -k] : [nx, ny, k];
   });
   const [[ax, ay, ak], [bx, by, bk], [cx, cy, ck], [dx, dy, dk]] = edges;
-  const base = picture.level(0);
+  const base = picture.level(0), texels = base.data, row = tw * 4, right0 = tw - 1, low0 = th - 1;
   for (let y = 0; y < rh; y++) {
     const Y = ry + y + 0.5;
     // the part of the row that can be inside: each edge allows one side of where the pixel is half outside it
@@ -254,13 +254,24 @@ export function warp(picture: Picture, { m, outline }: Placing, out: Float32Arra
       const ux = (A - u * G) * iw, vx = (D - v * G) * iw, uy = (B - u * H) * iw, vy = (E - v * H) * iw;
       const across = ux * ux + vx * vx, down = uy * uy + vy * vy;
       let nx = 1, ny = 1, level = base;
-      if (across > ONE || down > ONE) {
-        const p = Math.sqrt(across), q = Math.sqrt(down);
-        nx = across <= ONE ? 1 : Math.min(MOST, Math.ceil(p));
-        ny = down <= ONE ? 1 : Math.min(MOST, Math.ceil(q));
-        const wide = Math.max(p / nx, q / ny);
-        if (wide > 1.5) level = picture.level(Math.floor(Math.log2(wide)));
+      if (across <= ONE && down <= ONE) {
+        // one sample, the common case: what the loops below would do, written out
+        let px = u - 0.5, py = v - 0.5;
+        px = px > 0 ? (px < right0 ? px : right0) : 0; py = py > 0 ? (py < low0 ? py : low0) : 0;
+        const x0 = px | 0, y0 = py | 0, fx = px - x0, fy = py - y0;
+        const p = (y0 * tw + x0) * 4, q = fx > 0 ? p + 4 : p, s = fy > 0 ? p + row : p, t = fx > 0 ? s + 4 : s;
+        const w11 = fx * fy, w10 = fx - w11, w01 = fy - w11, w00 = 1 - fx - w01, share = cover * weight, o = (y * rw + x) * 4;
+        out[o] += (texels[p] * w00 + texels[q] * w10 + texels[s] * w01 + texels[t] * w11) * share;
+        out[o + 1] += (texels[p + 1] * w00 + texels[q + 1] * w10 + texels[s + 1] * w01 + texels[t + 1] * w11) * share;
+        out[o + 2] += (texels[p + 2] * w00 + texels[q + 2] * w10 + texels[s + 2] * w01 + texels[t + 2] * w11) * share;
+        out[o + 3] += (texels[p + 3] * w00 + texels[q + 3] * w10 + texels[s + 3] * w01 + texels[t + 3] * w11) * share;
+        continue;
       }
+      const p = Math.sqrt(across), q = Math.sqrt(down);
+      nx = across <= ONE ? 1 : Math.min(MOST, Math.ceil(p));
+      ny = down <= ONE ? 1 : Math.min(MOST, Math.ceil(q));
+      const wide = Math.max(p / nx, q / ny);
+      if (wide > 1.5) level = picture.level(Math.floor(Math.log2(wide)));
       const data = level.data, w = level.w, lh = level.h, sx = w / tw, sy = lh / th, right = w - 1, low = lh - 1;
       let r = 0, gg = 0, bb = 0, aa = 0;
       for (let j = 0; j < ny; j++) {
