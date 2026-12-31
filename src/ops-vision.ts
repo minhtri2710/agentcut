@@ -5,6 +5,7 @@
 import { eachHashed, NeedsHash } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll, TIE_BIAS } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, STEM_SEPARATORS, type Timeline, type VideoFacts } from "./model.ts";
+import { isPinned } from "./pin.ts";
 import { type Note, note } from "./notes.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
@@ -54,8 +55,8 @@ function plainTarget(c: Clip) {
   // a mirrored or deshaken picture is drawn before the focus crop, so the analysed coordinates (of the unshifted source) would not match it;
   // the other filters (eq, lut, blur, sharpen, grayscale, vignette, denoise, chromakey) change pixel values only
   const flips = (c.filters ?? []).map((f: any) => (typeof f === "string" ? f : f?.type)).filter((t: string) => t === "hflip" || t === "vflip" || t === "stabilize").map((t: string) => "filter " + t);
-  if (c.position || busy.length || kf.length || flips.length || c.motion || c.reverse || c.fit === "none")
-    throw new EditError(`'${c.id}' is moved/animated (${[c.position && "position", ...busy, ...kf.map((k) => "keyframes." + k), ...flips, c.motion && "motion", c.reverse && "reverse", c.fit === "none" && "fit none"].filter(Boolean).join(", ")})`,
+  if (c.position || c.corners || busy.length || kf.length || flips.length || c.motion || c.reverse || c.fit === "none")
+    throw new EditError(`'${c.id}' is moved/animated (${[c.position && "position", c.corners && "corners", ...busy, ...kf.map((k) => "keyframes." + k), ...flips, c.motion && "motion", c.reverse && "reverse", c.fit === "none" && "fit none"].filter(Boolean).join(", ")})`,
       "unsupported", "vision ops map source pixels through a static layout (fit cover/contain/blur, size, x/y, scale, focus); remove the animation, flip or stabilize, run the op, then re-add it");
 }
 
@@ -288,6 +289,7 @@ export function registerVisionOps(h: OpHelpers) {
     (p, tl, a) => {
       resolve(tl);
       const f = get(tl, a.id), t = get(tl, a.target);
+      if (isPinned(f)) throw new EditError(`'${f.id}' is pinned to corners, which track_to does not move (it writes x/y)`, "unsupported", `update_clip id=${f.id} set={corners: null} (and keyframes.corners) to follow an object by position instead`);
       if (f.id === t.id) throw new EditError("a clip can't track itself", "bad_value", "id = the overlay that moves, target = the video it follows");
       h.refuseAttachedMagnetic(f, findClip(tl, f.id)[0], f.attach_to ?? t.id);
       if (t.type !== "video") throw new EditError(`target '${t.id}' is a ${t.type} clip; tracking needs a video`, "bad_type");

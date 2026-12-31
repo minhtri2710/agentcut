@@ -59,7 +59,7 @@ const loadForText = async (tl: M.Timeline) => {
 /** A layer that hides everything under it while it lasts: a full-canvas, fully opaque picture placed plainly (nothing that moves, shrinks, fades or blends it). */
 function hidesBelow(tl: M.Timeline, c: M.Clip) {
   if (c.enabled === false || Number(c.opacity ?? 1) < 1 || (c.blend ?? "normal") !== "normal"
-    || ["size", "x", "y", "position", "scale", "scale_x", "scale_y", "rotation", "motion", "enter", "exit", "mask", "keyframes", "radius", "transition"].some((k) => c[k] != null)) return false;
+    || ["size", "x", "y", "position", "scale", "scale_x", "scale_y", "rotation", "motion", "enter", "exit", "mask", "keyframes", "corners", "radius", "transition"].some((k) => c[k] != null)) return false;
   return M.isOpaqueClip(tl, c);
 }
 const minus = (spans: [number, number][], cuts: [number, number][]) =>

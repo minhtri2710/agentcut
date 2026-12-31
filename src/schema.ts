@@ -4,6 +4,7 @@ import { AUDIO_FX_DOC, PER_CLIP_KEYS } from "./audiofx.ts";
 import { COLOR_SPACES, GRADE_FIELDS, LOOKS, NO_MATRIX } from "./color.ts";
 import { EASE, EASING_SPELLING, easingIssue } from "./ease.ts";
 import { own } from "./own.ts";
+import { isPinned, PINNABLE } from "./pin.ts";
 import { CLIP_PREFIX, CLIP_TYPES, TEXTY, VISUAL_TYPES } from "./clip-types.ts";
 import type { FieldSection } from "./field-sections.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
@@ -325,7 +326,7 @@ export const matteSize = (model: string) => sizeText(MATTE_MB[model]);
 export const MATTE_SIZES = MATTE_MODELS.map((m) => `${m} ${matteSize(m)}`).join(", ");
 /** keyframes.zoom is 1..ZOOM_MAX */
 export const ZOOM_MAX = 8;
-export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y", "zoom"];
+export const ANIMATABLE = ["x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur", "speed", "focus_x", "focus_y", "zoom", "corners"];
 
 /** The loudest linear gain a clip or track takes. */
 export const VOLUME_MAX = 4;
@@ -368,6 +369,7 @@ export const VISUAL_FIELDS: FieldTable = {
   scale: ranged("scale", "uniform scale, 1 = fitted size"),
   scale_x: [T("number"), "extra horizontal scale (negative mirrors)"], scale_y: [T("number"), "extra vertical scale (negative mirrors)"],
   rotation: [T("number"), "degrees clockwise"],
+  corners: [T("array"), "corner pin: [[x, y] top-left, top-right, bottom-right, bottom-left] canvas px or %, where the picture's corners go, drawn in perspective (a logo on a sign or screen); keyframes.corners [[t, four points, easing?]] moves them. Replaces x/y/position/margin/scale/rotation. The whole source after crop goes to the corners; size [w, h] gives the surface's own proportions instead, and fit places the picture in it (contain keeps a logo's shape; not blur). video, image, text, shape"],
   opacity: ranged("opacity", "opacity"),
   blend: [T("string"), BLENDS.join("|")],
   motion_blur: [T("boolean"), "blur what the edit moves (keyframes, enter/exit, motion, transitions) as a camera with a 180 degree shutter would; on or off for this clip whatever the video setting (null: follow settings.motion_blur); movement inside footage is left as recorded"],
@@ -496,6 +498,7 @@ function composeFields(t: string): FieldTable {
   if (t === "text" || t === "captions") Object.assign(f, TEXT_FIELDS);
   if (t === "captions") Object.assign(f, CAPTION_FIELDS);
   if (t === "shape") Object.assign(f, SHAPE_FIELDS);
+  if (!PINNABLE.has(t)) delete f.corners;
   if (t === "color") Object.assign(f, COLOR_FIELDS);
   if (t === "lottie") Object.assign(f, LOTTIE_FIELDS);
   if (t === "compound") Object.assign(f, COMPOUND_FIELDS);
@@ -608,6 +611,7 @@ export const css = (v: unknown, d?: [number, number, number, number]) => { const
 
 /** Whether a clip's own surface is completely opaque (no alpha channel, no chromakey, no background matte, opaque fill/fit). Shared by render.ts and api.ts visibility checks. */
 export function isOpaqueClip(tl: Timeline, c: Clip): boolean {
+  if (isPinned(c)) return false;
   if (c.type === "color") return !c.size && (c.gradient ? (c.gradient.colors || []).every((x: unknown) => parseColor(x)[3] === 255) : parseColor(c.color ?? "black")[3] === 255);
   if (c.type !== "video" && c.type !== "image") return false;
   const keyed = (c.filters || []).some((f: any) => (typeof f === "string" ? f : f?.type) === "chromakey");

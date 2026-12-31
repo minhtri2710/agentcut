@@ -20,6 +20,7 @@ import { revealIssues, ZOOM_MAX } from "./schema.ts";
 import { sheetCoverage, sheetFrameIndex } from "./sheet.ts";
 import { maxWidthPx, renderText, revealCount, TextStyle, widestWord } from "./text.ts";
 import * as MB from "./motion-blur.ts";
+import * as Pin from "./pin.ts";
 
 setCanvas(Skia);
 
@@ -60,6 +61,12 @@ export class Layer {
   q = 1; opaque = false; box: [number, number] = [0, 0];
   /** motion blur is on for this clip: its own setting, else the video's (in a compound, the compound clip's) */
   blurs: boolean; jumps: ReturnType<typeof MB.jumps> = [];
+  /** corner pin: the four points (canvas px) over clip time, and the flat box laid onto them (canvas px; media clips) */
+  pin?: Pin.CornerKey[]; flat?: [number, number]; flatCanvas?: Canvas;
+  /** the last warp of a pinned clip: what it was made from and where it lies (a still on a still shape is warped once) */
+  warped?: { canvas: Canvas; of: Canvas | Buffer; key: string };
+  /** the pixels of a pinned clip's flat picture, read once off a canvas whose content is fixed */
+  pictured?: { of: Canvas; picture: Pin.Picture };
   asset?: Dict; src?: FrameSource; cache = new LRU<Canvas>(32);
   words: CWord[] = []; pages: number[][] = []; spans: [number, number][] = [];
   private lottie?: LottieAnimation; private canvasBuf?: Canvas; private tinyBuf?: Canvas; private style?: TextStyle; private wrap?: [number, number]; private floors = new Map<number, number>();
@@ -93,6 +100,7 @@ export class Layer {
       if (c.keyframes?.speed) this.ramp = c.keyframes.speed;
       this.pan = fit === "cover" && this.type !== "lottie" && !!(c.keyframes?.focus_x || c.keyframes?.focus_y || zk);
     }
+    if (Pin.isPinned(c) && Pin.PINNABLE.has(this.type)) this.pinUp(k);
     if (this.type === "captions") {
       this.words = captionWords(c);
       this.pages = captionPages(this.words, c.max_words);
@@ -101,6 +109,37 @@ export class Layer {
     if (this.type === "compound") this.box = [r.W, r.H];
     if (this.type === "color") this.opaque = isOpaqueClip(r.tl, c);
   }
+
+  /** Read the corners, and set `q`, the pixels of the flat picture per canvas px of its box. A media clip's box is its `size`, else the whole source after
+   *  crop, so all of it goes to the corners; it is kept as fine as the source, so the warp is the one resampling it gets (shrinking it first would filter
+   *  twice, and shimmer). A text or shape is drawn with about as many pixels as the longest side of its shape shows. */
+  private pinUp(k: number) {
+    const c = this.c, r = this.r, list = c.keyframes?.corners ?? [[0, c.corners]];
+    const keys = Pin.cornerKeys(list, r.W0, r.H0);
+    if (typeof keys === "string") throw new EditError(`clip '${c.id}': ${keys}`, "bad_value");
+    this.pin = keys.map(([t, q, e]) => [t, q.map(([x, y]) => [x * k, y * k]) as Pin.Quad, e]);
+    this.opaque = false;
+    const side = (i: number, j: number) => Math.max(...this.pin!.map(([, q]) => Math.hypot(q[j][0] - q[i][0], q[j][1] - q[i][1])));
+    const fill = (w: number, h: number) => Math.max(Math.max(side(0, 1), side(3, 2)) / w, Math.max(side(0, 3), side(1, 2)) / h);
+    if (this.type === "text") return; // set when its words are first measured (textStyle)
+    if (this.type === "shape") {
+      const { width, height } = this.shapeSize();
+      this.q = Math.min(fill(width, height), PIN_PIXELS / Math.max(width, height));
+      return;
+    }
+    const a = this.asset!, crop = c.crop ?? {};
+    const own = [a.width! * (1 - Number(crop.left ?? 0) - Number(crop.right ?? 0)), a.height! * (1 - Number(crop.top ?? 0) - Number(crop.bottom ?? 0))];
+    const [w, h] = c.size ? this.box : [own[0] * k, own[1] * k];
+    this.box = [w, h];
+    this.q = Math.min(Math.max(1, own[0] / w, own[1] / h), PIN_PIXELS / Math.max(w, h));
+    this.flat = [Math.max(2, Math.round(w * this.q)), Math.max(2, Math.round(h * this.q))];
+  }
+
+  /** the shape a pinned clip has at clip-local time tl, canvas px, as placed (before animation) */
+  pinnedAt(tl: number): Pin.Quad { return Pin.quadAt(this.pin!, tl); }
+
+  /** canvas px per project px of a drawn text or shape: the renderer's, and for a pinned one as much finer as its shape shows it */
+  private get k() { return this.r.k * (this.type === "text" || this.type === "shape" ? this.q : 1); }
 
   /** the source second a video's picture comes from at clip-local time tl, as media() reads it: in + the offset; reversed, read back from the segment's end;
    *  frozen, the in-point; looped, wrapped into the source's length */
@@ -175,11 +214,11 @@ export class Layer {
     if (!this.wrap) {
       const c = this.c, { W0, H0 } = this.r, edges = edgesOf(c.position), def = maxWidthPx(c, W0, 1, d);
       let safe = def;
-      if (c.max_width === undefined && c.x === undefined && !edges.some((e) => e === "left" || e === "right"))
+      if (!this.pin && c.max_width === undefined && c.x === undefined && !edges.some((e) => e === "left" || e === "right"))
         safe = safeCentredWidth(W0, H0, this.ring(highlightBg), c.y === undefined && !edges.some((e) => e === "top" || e === "bottom"));
       this.wrap = [def, safe];
     }
-    const [def, safe] = this.wrap, k = this.r.k;
+    const [def, safe] = this.wrap, k = this.k;
     if (safe >= def) return def * k;
     let floor = this.floors.get(key);
     if (floor === undefined) this.floors.set(key, (floor = widestWord(text, this.textStyle())));
@@ -188,7 +227,13 @@ export class Layer {
 
   textStyle(): TextStyle {
     if (!this.style) {
-      this.style = new TextStyle(this.c, this.r.k, Math.min(this.r.W0, this.r.H0));
+      this.style = new TextStyle(this.c, this.k, Math.min(this.r.W0, this.r.H0));
+      if (this.pin) { // measured at the video's own scale, then drawn as large as the shape shows it
+        const text = String(this.c.text ?? ""), flat = renderText(text, this.style, this.wrapWidth(text, 0));
+        const side = (i: number, j: number) => Math.max(...this.pin!.map(([, q]) => Math.hypot(q[j][0] - q[i][0], q[j][1] - q[i][1])));
+        this.q = Math.min(Math.max(side(0, 1) / flat.width, side(0, 3) / flat.height), PIN_PIXELS / Math.max(flat.width, flat.height));
+        this.style = new TextStyle(this.c, this.k, Math.min(this.r.W0, this.r.H0));
+      }
     }
     return this.style;
   }
@@ -376,7 +421,7 @@ export class Layer {
   private revealFrame(tl: number, text: string, st: TextStyle): Frame {
     const bad = revealIssues(this.c.reveal ?? {})[0]; // a hand-edited project.json is not validated on the way in: the lift sizes the canvas, so it is checked before any is made
     if (bad) throw new EditError(`clip '${this.c.id}': ${bad.message}${bad.hint ? " (" + bad.hint + ")" : ""}`, "bad_value");
-    const spec = { ...A.REVEAL_DEFAULTS, ...this.c.reveal } as Required<A.RevealSpec>, k = this.r.k;
+    const spec = { ...A.REVEAL_DEFAULTS, ...this.c.reveal } as Required<A.RevealSpec>, k = this.k;
     const states = A.revealStates(spec, tl, revealCount(text, spec.unit, st.uppercase)).map((u) => ({ a: u.a, dy: u.dy * k }));
     const key = `v${spec.unit}|` + states.map((u) => u.a + ":" + u.dy).join(",");
     const mw = this.wrapWidth(text, 0);
@@ -411,7 +456,7 @@ export class Layer {
   }
 
   private shapeSize() {
-    const c = this.c, r = this.r, k = r.k;
+    const c = this.c, r = this.r, k = this.k;
     const size = c.size ?? [200, 200];
     const w = Math.max(1, Math.round(parseLen(size[0], r.W0) * k)), h = Math.max(1, Math.round(parseLen(size[1], r.H0) * k));
     const sw = c.stroke ? Number(c.stroke.width ?? 0) * k : 0;
@@ -419,7 +464,7 @@ export class Layer {
   }
 
   private drawShape(): Canvas {
-    const c = this.c, k = this.r.k, { w, h, sw, width, height } = this.shapeSize();
+    const c = this.c, k = this.k, { w, h, sw, width, height } = this.shapeSize();
     const cv = createCanvas(width, height);
     const ctx = cv.getContext("2d");
     const shape: Shape = c.shape ?? "rect";
@@ -465,6 +510,8 @@ export class Layer {
   }
 }
 
+/** the longest side a pinned clip's flat picture is drawn at */
+const PIN_PIXELS = 4096;
 const shadowCache = new WeakMap<Canvas, { key: string; canvas: Canvas; pad: number }>();
 let shadowTmp: Canvas | null = null; // the sprite of a layer whose picture changes by itself: drawn at once and never kept, so one canvas serves every such shadow
 /** Blurred, tinted silhouette of `img` (drawn at layer size + 2*pad). Rendered at reduced resolution: blur hides it. Not cacheable: valid until the next call. */
@@ -558,6 +605,7 @@ export class Renderer {
   layers: Layer[] = [];
   canvas: Canvas; ctx: SKRSContext2D; bg: string; transparent: boolean; opaque: boolean;
   private layerCanvases = new Map<Layer, Canvas>();
+  private pinSums?: Float32Array;
   /** seconds of this timeline the shutter is open, and the part of it that is shown (a compound plays part of its nested timeline) */
   shutter: number; plays: [number, number] = [0, Infinity];
   private blurCanvases: Canvas[] = [];
@@ -660,12 +708,13 @@ export class Renderer {
     for (const L of active) {
       signal?.throwIfAborted();
       const state = this.mods(L, t);
-      let fr: Frame | null = null, moving: Moving | null = null;
+      let fr: Frame | null = null, moving: Moving | null = null, shutter: [number, number] | undefined;
       if (state.opacity > A.OPACITY_EPS) {
         const span = L.blurs ? this.span(L, t) : undefined, scale = state.m.scale;
         fr = await L.frame(t - L.start, state.m, signal, span);
         // a caption's pop scales it while its picture is made: every instant of the shutter shows it at that size
-        if (fr && span) moving = this.movement(L, span, fr, state, scale ? state.m.scale / scale : 1);
+        if (L.pin) shutter = span; // a pinned clip blurs its own shape (paintPinned), never as part of a group
+        else if (fr && span) moving = this.movement(L, span, fr, state, scale ? state.m.scale / scale : 1);
       }
       if (moving) {
         if (group.length && !this.movesAs(group[group.length - 1], moving)) drawGroup();
@@ -674,7 +723,7 @@ export class Renderer {
         continue;
       }
       drawGroup();
-      if (fr) this.paint(L, t - L.start, fr, state);
+      if (fr) this.paint(L, t - L.start, fr, state, undefined, shutter);
       if (state.overlay) this.overlay(state.overlay);
     }
     drawGroup();
@@ -776,7 +825,7 @@ export class Renderer {
   }
 
   /** into: draw into the picture of a moving group, at the place the clip holds at one end of the shutter (its blend mode applies when the group is put on the frame) */
-  private paint(L: Layer, tl: number, fr: Frame, { m, P, opacity }: LayerState, into?: { ctx: SKRSContext2D; pose: Pose }) {
+  private paint(L: Layer, tl: number, fr: Frame, { m, P, opacity }: LayerState, into?: { ctx: SKRSContext2D; pose: Pose }, shutter?: [number, number]) {
     const { W, H } = this, c = L.c, ctx = into?.ctx ?? this.ctx;
     const { sx, sy, cx, cy, rot } = into?.pose ?? this.pose(L, tl, fr, m, P);
     const blur = P("blur", 0) * this.k + m.blur;
@@ -789,6 +838,9 @@ export class Renderer {
       ctx.putImageData(new ImageData(new Uint8ClampedArray(fr.buf.buffer, fr.buf.byteOffset, W * H * 4), W, H), 0, 0);
       return;
     }
+    // pinned footage with nothing drawn on its flat picture: warp the decoded pixels themselves
+    if (L.pin && fr.buf && !fx.length && !c.mask && !c.radius && !c.border && L.flat?.[0] === fr.w && L.flat[1] === fr.h)
+      return this.paintPinned(L, tl, fr.buf, m, opacity, blend, blur, shutter);
     let img: Canvas;
     if (fr.canvas) img = fr.canvas;
     else {
@@ -802,6 +854,7 @@ export class Renderer {
     if (fx.length) { const r = applyEffects(img, fx, tl, this.fps, this.k * L.q, slot, mutable); img = r.canvas; opacity *= r.opacity; slot = r.next; }
     if (c.mask) img = applyMask(img, c.mask, this.k * L.q, slot, !fx.length && !!fr.static);
     const stable = !fx.length && (c.mask ? !!fr.static : (!!fr.static || ["text", "captions", "shape", "color"].includes(L.type))); // canvas content fixed -> cacheable (drawn types whose picture does not change by itself)
+    if (L.pin) return this.paintPinned(L, tl, img, m, opacity, blend, blur, shutter, stable);
     this.draw(ctx, img, c, cx, cy, sx, sy, rot, opacity, blend, blur, m.masks, L.q, fr.under, L.opaque && !c.mask, stable);
   }
 
@@ -819,6 +872,64 @@ export class Renderer {
       if (tn && N.start - 1e-9 <= t && t < N.start + tn[1]) A.transitionMods(tn[0], A.transitionProgress(tn[2], t - N.start, tn[1]), new A.Mods(), m, W, H);
     }
     return { m, overlay, P, opacity: P("opacity", 1) * m.opacity };
+  }
+
+  /** a pinned clip's shape at clip-local time tl with its animation: enter/exit, motion and transitions move, turn and resize it about the point of
+   *  the surface that is the picture's centre */
+  private animatedQuad(L: Layer, tl: number, m: A.Mods): Pin.Quad {
+    const q = L.pinnedAt(tl);
+    const sx = m.scale * m.sx, sy = m.scale * m.sy;
+    if (sx === 1 && sy === 1 && !m.rotation && !m.dx && !m.dy) return q;
+    const [cx, cy] = Pin.project(Pin.squareTo(q), 0.5, 0.5)!, a = (m.rotation * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
+    return q.map(([x, y]) => { const u = (x - cx) * sx, v = (y - cy) * sy; return [cx + u * cos - v * sin + m.dx, cy + u * sin + v * cos + m.dy]; }) as Pin.Quad;
+  }
+
+  /** Lay a pinned clip's flat picture (`src`: the drawn canvas, to get its border and rounded corners here; or the decoded pixels of footage that needs
+   *  neither) on its shape, averaged over the shutter when the shape moves under motion blur, then put it on the frame with the clip's shadow, blur, blend,
+   *  opacity and transition masks. `stable`: the canvas is one whose content never changes, so its pixels, and the warp while nothing moves, are kept. */
+  private paintPinned(L: Layer, tl: number, src: Canvas | Buffer, m: A.Mods, opacity: number, blend: string, blur: number, shutter?: [number, number], stable = false) {
+    const c = L.c, k = this.k * L.q, [bw, bh] = L.flat ?? [(src as Canvas).width, (src as Canvas).height];
+    const pad = c.border ? Math.ceil((Number(c.border.width ?? 4) * k) / 2) + 1 : 0;
+    const placed = (quad: Pin.Quad) => (Pin.shapeArea(quad) >= 1 ? Pin.placing(quad, bw, bh, pad) : null);
+    let places = [placed(this.animatedQuad(L, tl, m))];
+    if (shutter && shutter[1] > shutter[0]) {
+      const [a, b] = shutter, at = (t: number) => this.animatedQuad(L, t, this.mods(L, L.start + t).m);
+      const [p, q, r] = [a, (a + b) / 2, b].map(at);
+      const n = MB.instants(Math.max(...[0, 1, 2, 3].map((i) => Math.hypot(q[i][0] - p[i][0], q[i][1] - p[i][1]) + Math.hypot(r[i][0] - q[i][0], r[i][1] - q[i][1]))));
+      if (n > 1) places = Array.from({ length: n }, (_, i) => placed(at(a + ((b - a) * (i + 0.5)) / n)));
+    }
+    const shown = places.filter((p) => !!p), rect = shown.length ? Pin.coverRect(shown, this.W, this.H) : null;
+    if (!rect) return;
+    const [x0, y0, w, h] = rect, key = stable ? JSON.stringify([rect, places.length, shown.map((p) => p.outline)]) : "";
+    let warped = L.warped;
+    if (!key || warped?.key !== key || warped.of !== src) {
+      const picture = this.flatPicture(L, src, bw, bh, pad, stable);
+      const sums = this.pinSums && this.pinSums.length >= w * h * 4 ? this.pinSums.subarray(0, w * h * 4) : (this.pinSums = new Float32Array(w * h * 4));
+      sums.fill(0);
+      for (const p of shown) Pin.warp(picture, p, sums, rect, 1 / places.length);
+      const pixels = new ImageData(w, h);
+      Pin.unpremultiply(sums, pixels.data);
+      const canvas = warped && warped.canvas.width === w && warped.canvas.height === h ? warped.canvas : createCanvas(w, h);
+      canvas.getContext("2d").putImageData(pixels, 0, 0);
+      warped = L.warped = { canvas, of: src, key };
+    }
+    this.draw(this.ctx, warped.canvas, { ...c, radius: 0, border: undefined, mask: undefined }, x0 + w / 2, y0 + h / 2, 1, 1, 0, opacity, blend, blur, m.masks, 1);
+  }
+
+  /** the flat picture that is laid on the shape, as pixels: `src` in its box, with the border and rounded corners drawn around it */
+  private flatPicture(L: Layer, src: Canvas | Buffer, bw: number, bh: number, pad: number, stable: boolean): Pin.Picture {
+    if (Buffer.isBuffer(src)) return new Pin.Picture(src, bw, bh);
+    if (stable && L.pictured?.of === src) return L.pictured.picture;
+    let flat = src;
+    if (pad || L.c.radius || src.width !== bw || src.height !== bh) {
+      flat = L.flatCanvas ??= createCanvas(bw + 2 * pad, bh + 2 * pad);
+      const x = flat.getContext("2d");
+      x.clearRect(0, 0, flat.width, flat.height);
+      this.draw(x, src, { ...L.c, shadow: undefined }, pad + bw / 2, pad + bh / 2, 1, 1, 0, 1, "normal", 0, [], L.q);
+    }
+    const picture = new Pin.Picture(flat.getContext("2d").getImageData(0, 0, flat.width, flat.height).data, flat.width, flat.height);
+    if (stable) L.pictured = { of: src, picture };
+    return picture;
   }
 
   /** where frame() draws layer L's frame: its centre, its scale per axis (negative mirrors; per layer px) and its rotation (degrees) */
@@ -846,6 +957,10 @@ export class Renderer {
     if (opacity <= A.OPACITY_EPS) return null;
     const fr = L.boundsFrame(tl, m);
     if (!fr) return null;
+    if (L.pin) {
+      const q = this.animatedQuad(L, tl, m), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]);
+      return Math.max(...xs) > X0 && Math.min(...xs) < X1 && Math.max(...ys) > Y0 && Math.min(...ys) < Y1 ? true : null;
+    }
     const { sx, sy, cx, cy, rot } = this.pose(L, tl, fr, m, P), a = (rot * Math.PI) / 180;
     const hw = fr.w * Math.abs(sx) / 2, hh = fr.h * Math.abs(sy) / 2;
     if (!(hw > 0 && hh > 0) || !boxMeetsRect(cx, cy, hw, hh, Math.cos(a), Math.sin(a), X0, Y0, X1, Y1)) return null;
@@ -909,6 +1024,10 @@ export class Renderer {
 
   /** Layout box [x, y, w, h] in canvas px of layer L at clip-local time tl (as placed, before animation). */
   async layoutBox(L: Layer, tl: number): Promise<[number, number, number, number] | null> {
+    if (L.pin) { // the box around the pinned shape
+      const q = L.pinnedAt(tl), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]), x = Math.min(...xs), y = Math.min(...ys);
+      return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
+    }
     const fr = await L.frame(tl, new A.Mods());
     if (!fr) return null;
     const [cx, cy, w, h] = this.place(L, tl, fr);

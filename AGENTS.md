@@ -69,6 +69,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"cut_words","id":"vid1","transcript":"…","ranges":[[4,7]]}                          cut words by place, e.g. a take said again (read: agentcut words / clip_words)
 {"op":"rough_cut","id":"vid1","list":"…","cuts":[1,2]}                                   fillers, long silences, retakes picked from one list (read: agentcut suggest-cuts / suggest_cuts)
 {"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}        screen recording: zoom in and back (suggest_zooms proposes; guide vision)
+{"op":"add_clip","track":"overlay","src":"/abs/logo.png","fit":"contain","size":[600,400],"corners":[[820,310],[1240,360],[1225,640],[810,620]]}   on a sign/screen (guide pro-edit)
 {"op":"restore_range","id":"vid1"}                                                       put back the stretch cut out right after vid1
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)

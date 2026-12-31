@@ -13,8 +13,8 @@ import { trackOf } from "./state.ts";
 import type { Clip } from "./types.ts";
 
 
-/** fields the form leaves to the JSON tab: written by ops (group, pending, timed_for, words, tracks), keyframes (their own editor), or only meaningful when adding (preset, src) */
-const SKIP = new Set(["id", "type", "group", "pending", "keyframes", "timed_for", "words", "tracks", "preset", "src"]);
+/** fields the form leaves to the JSON tab: written by ops (group, pending, timed_for, words, tracks), keyframes (their own editor), corners (placed on the picture, not typed), or only meaningful when adding (preset, src) */
+const SKIP = new Set(["id", "type", "group", "pending", "keyframes", "timed_for", "words", "tracks", "preset", "src", "corners"]);
 
 /** the field's value as the input shows it: an object a list cannot show is left to the JSON tab */
 const shown = (v: unknown): string => (v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));

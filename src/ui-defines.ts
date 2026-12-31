@@ -16,7 +16,7 @@ const FORM = {
   types: Object.fromEntries(M.CLIP_TYPES.map((t) => { const has = M.fieldsFor(t), seen = new Set<string>(); return [t, SECTIONS.map(([n, f]) => [n, Object.keys(f).filter((k) => k in has && !seen.has(k) && seen.add(k))]).filter(([, ks]) => ks.length)]; })),
   enums: { position: M.POSITIONS, blend: M.BLENDS, fit: M.FITS, stem: M.STEMS, stem_model: M.STEM_SEPARATORS, align: M.ALIGNS, style: M.CAPTION_STYLES, shape: M.SHAPES, enter: M.ENTER_EXIT, exit: M.ENTER_EXIT,
     transition: M.TRANSITIONS, motion: M.MOTIONS, eq: Object.keys(EQ_PRESETS), compressor: Object.keys(COMPRESSORS), look: Object.keys(LOOKS) },
-  animatable: M.ANIMATABLE,
+  animatable: M.ANIMATABLE.filter((p) => p !== "corners"), // four points a key: the page's one-number keyframe editor cannot hold them
   easings: M.EASINGS,
   onUnlessFalse: M.ON_UNLESS_FALSE,
   ranges: { speed: [M.SPEED_MIN, M.SPEED_MAX], volume: [0, M.VOLUME_MAX] },

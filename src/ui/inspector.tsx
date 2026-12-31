@@ -88,7 +88,7 @@ function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
         <Selector id="kfprop" label={t("keyframes")} isLabelHidden size="sm" isDisabled={ro} value={st.kfProp} options={FORM.animatable} onChange={(v) => { st.kfProp = v!; changed(); }} width="100%" />
         <Button id="kfadd" size="sm" icon={ico(Plus)} label={t("addKey")} isDisabled={ro} onClick={() => addKey(c)} />
       </div>
-      {Object.keys(kf).map((p) => {
+      {Object.keys(kf).filter((p) => p !== "corners").map((p) => {
         const list = pts(kf[p]), key = c.id + "." + p + "=" + JSON.stringify(list); // a new value from the project replaces the row's inputs
         return (
           <div key={p} className="kfprop">

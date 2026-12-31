@@ -7,6 +7,7 @@ import { type Easing, easeRange, EASING_SPELLING, easingIssue } from "./ease.ts"
 import { type ClipRef, clipDur, clipStart, computedDuration, lengthTarget, PAIR, playedCut, refOf, REF_FIELDS, sameCut } from "./layout.ts";
 import { playsFrom } from "./pair.ts";
 import { own } from "./own.ts";
+import { isPinned, pinIssues } from "./pin.ts";
 import { type Dict, EditError, parseTime } from "./parse.ts";
 import { timeValue } from "./time-parse.ts";
 import {
@@ -341,6 +342,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
         const n0 = issues.length;
         if (!ANIMATABLE.includes(prop)) { const s = suggest(prop, ANIMATABLE); issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: `'${prop}' is not animatable`, hint: s ? `did you mean '${s}'?` : `animatable: ${ANIMATABLE.join(", ")}` }); continue; }
         if (prop === "speed" && !RAMPS.has(c.type)) { issues.push({ level: "error", path: `${p}.keyframes.speed`, message: `a ${c.type} clip cannot ramp its speed`, hint: "speed ramps work on video clips" + ("speed" in fieldsFor(c.type) ? "; this clip takes a constant `speed`" : "") }); continue; }
+        if (prop === "corners") continue; // four points a key: checked with the rest of the pin below
         if (!Array.isArray(kfs) || !kfs.length) { issues.push({ level: "error", path: `${p}.keyframes.${prop}`, message: "keyframes must be a non-empty list of [t, value, easing?]" }); continue; }
         if (prop === "zoom" && !((c.type === "video" || c.type === "image") && (c.fit ?? "cover") === "cover")) { issues.push({ level: "error", path: `${p}.keyframes.zoom`, message: "zoom works on video and image clips with fit 'cover'", hint: `update_clip id=${c.id} set={fit:'cover'}, or set_keyframes id=${c.id} prop=zoom keyframes=null` }); continue; }
         for (const k of kfs as any[]) {
@@ -372,6 +374,7 @@ function validateTracks(tl: Timeline, o: ValidateOpts, issues: Issue[], clipIds:
           if (parsed && ra && c.type === "video" && typeof ra.duration === "number" && ra.duration > 0 && !c.loop && !c.freeze) pastEnd(issues, p, c.asset, sourceLen(ra, c.type), parseTime(c.in ?? 0) + speedIntegral(kfs as any[], dur), "the last frame is held", canLoop(assets, c));
         }
       }
+      if (isPinned(c)) for (const i of pinIssues(c, Number(tl.settings.width), Number(tl.settings.height))) issues.push({ level: "error", path: `${p}${i.path}`, message: i.message, hint: i.hint });
       if (o.fontCheck && TEXTY.has(c.type)) {
         const r = o.fontCheck(c.font, fontSample(c)!);
         if (r.error) issues.push({ level: "error", path: `${p}.font`, message: r.error, hint: r.hint });

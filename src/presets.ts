@@ -3,6 +3,7 @@
 import { firstCovering } from "./fonts.ts";
 import { type Dict, EditError, parseLen, suggest } from "./model.ts";
 import { own } from "./own.ts";
+import { isPinned, PLACEMENT } from "./pin.ts";
 import { TRANSITION_SECONDS } from "./pair.ts";
 import { edgesOf, ringPx, safeMargin, safeRight, safeWidth, safeZones } from "./safe-area.ts";
 
@@ -33,7 +34,7 @@ export const CAPTION_PRESETS: Record<string, { doc: string; make: (text: string)
   neon: { doc: "glowing cyan karaoke", make: (t) => ({ font: bold(t), font_size: 76, color: "#ffffff", glow: { color: "#00E5FF", blur: 26 }, style: "karaoke", highlight_color: "#00E5FF", max_words: 3 }) },
 };
 
-export function expandPreset(kind: "text" | "captions", name: string, text: string, given: Dict): Dict {
+export function expandPreset(kind: "text" | "captions", name: string, text: string, given: Dict, pinned = isPinned(given)): Dict {
   const table = kind === "captions" ? CAPTION_PRESETS : TEXT_PRESETS;
   const p = own(table, name);
   if (!p) {
@@ -42,6 +43,7 @@ export function expandPreset(kind: "text" | "captions", name: string, text: stri
   }
   const base = p.make(text);
   if (!base.font) delete base.font;
+  if (pinned) for (const k of Object.keys(PLACEMENT)) delete base[k]; // a pinned clip's corners are its place, not the preset's
   return { ...base, ...given }; // explicit fields win
 }
 

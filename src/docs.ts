@@ -25,6 +25,13 @@ const GUIDE_TOPICS: Record<string, string> = {
 {"op":"expand_compound","id":"cmp1"}                put the clips back (each placed clip/gap gets group {id:"cmp1",name,track}); the compound's volume/muted/enabled go to its clips; effects, opacity and other layer fields (also until_end, pending, a transition off a storyline or with nothing back on it) are refused (layer_properties: clear them first)
 {"op":"make_compound","from":"cmp1"}                regroup: takes every clip/gap stamped group.id "cmp1" (also after split_clip), same id + name, clears the stamps; rebuild inner groups before outer ones (inner_expanded); a rebuilt inner compound rejoins its outer group (group.parent)
   -> magnetic-track clips must be contiguous; the first id picks the track. Nested clips can't be edited by id: expand, edit, regroup (from, not ids; duplicate_clip drops the stamp). Nested audio is mixed (compound volume/muted apply) at compound speed 1. Nested captions are exported as subtitles (export_captions, render subtitles=true) at compound speed 1 only; validate warns on a retimed compound that holds audio or captions.
+- Pin onto a slanted surface (sign, screen, box face): \`corners\` on a video/image/text/shape clip = four canvas points [[x,y] top-left, top-right, bottom-right, bottom-left] (px or %; may lie outside the canvas), drawn in true perspective, the same in frames, sheets, drafts and render. Moving surface: keyframes.corners [[t, four points, easing?]] (set_keyframes prop=corners), t = clip time like every keyframe, so trim/split/speed keep the shape on the same moment and reverse of the pinned clip's own footage does not reverse the keys.
+  - Corners replace placement: x, y, position, margin, scale, scale_x, scale_y, rotation and their keyframes are refused beside them, as is fit blur. To unpin: update_clip set={corners: null} and set_keyframes corners null.
+  - The whole source after crop goes to the corners (a text or shape: its box). For a logo give size [w,h] = the surface's real proportions (e.g. [600,400] for a 3:2 sign) with fit contain, or it is stretched over the face.
+  - mask, radius, border, crop, zoom and focus are applied flat, before the picture is laid down; shadow, blur, blend, opacity, fades and transitions after. enter/exit/motion move, turn and resize the shape about the point where the picture's middle lies. motion blur follows moving corners.
+  - Refused: corners in one spot, mirrored order (go clockwise as seen), a folded or crossed shape, also between two keys.
+  - review and suggest_layout judge the box around the shape; face detection is not mapped onto a pinned picture (reported unchecked). track_to and auto_reframe refuse pinned clips. FCPXML/OTIO cannot carry corners (listed in skipped); bake=true renders them.
+  - The shape is given by hand: nothing follows the surface for you, and nothing hides the overlay behind something passing in front of it.
 `.trim(),
 
   audio: `
@@ -148,7 +155,7 @@ Suggestions for a screen recording (suggest_zooms; CLI: suggest-zooms ID) change
 - compositions (add_composition name params; update_composition id params): kinetic_title (text, unit grapheme|word, stagger, color, outline, size), photo_reveal (src*, caption, frame, tilt), lower_third (name*, role, accent): data-only groups of ordinary layers in one compound with ids <id>_<layer>; reveal: {unit, stagger, duration, ease, rise} on a text clip brings its letters or words in one by one
 - text presets: title_bold, subtitle_box, neon, gradient, lower_third, quote, typewriter, sticker, outline, cinematic
 - caption presets: tiktok, bold_pop, pill, clean, reveal, neon (styles: karaoke | word | reveal | line)
-- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y zoom (1..8: the part of a fit-cover video/image shown around the focus, inside the clip's box; use add_zoom); easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out spring_out hold
+- keyframes: x y scale scale_x scale_y rotation opacity blur volume speed (video only, 0.1..8, speed must be 1/absent, no detached audio) focus_x focus_y zoom (1..8: the part of a fit-cover video/image shown around the focus, inside the clip's box; use add_zoom) corners (four points a key: a pinned shape that moves); easings linear ease_in ease_out ease_in_out back_out bounce_out elastic_out spring_out hold
 - custom easing (a custom curve): a cubic Bezier [x1,y1,x2,y2] wherever a name goes (keyframes, enter/exit/transition \`ease\`, reveal \`ease\`), as CSS cubic-bezier: x1,x2 0..1; y1,y2 -1..2 (outside 0..1 overshoots). Refused when it takes opacity, volume, speed, scale, focus or blur past its limit. On exit the curve runs backwards in time. Splits and trims keep the motion exactly.
 `.trim(),
 };
@@ -235,6 +242,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"cut_words","id":"vid1","transcript":"…","ranges":[[4,7]]}                          cut words by place, e.g. a take said again (read: agentcut words / clip_words)
 {"op":"rough_cut","id":"vid1","list":"…","cuts":[1,2]}                                   fillers, long silences, retakes picked from one list (read: agentcut suggest-cuts / suggest_cuts)
 {"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}        screen recording: zoom in and back (suggest_zooms proposes; guide vision)
+{"op":"add_clip","track":"overlay","src":"/abs/logo.png","fit":"contain","size":[600,400],"corners":[[820,310],[1240,360],[1225,640],[810,620]]}   on a sign/screen (guide pro-edit)
 {"op":"restore_range","id":"vid1"}                                                       put back the stretch cut out right after vid1
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)
