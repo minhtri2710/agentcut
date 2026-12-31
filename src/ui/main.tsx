@@ -19,6 +19,7 @@ import { ExportDialog, openExport } from "./export.tsx";
 import { ShortsDialog } from "./shorts.tsx";
 import { TemplateDialog } from "./templates.tsx";
 import { MotionDialog } from "./motion.tsx";
+import { MatchDialog } from "./match.tsx";
 import { Library } from "./library.tsx";
 import { Sounds } from "./sounds.tsx";
 import { Media } from "./media.tsx";
@@ -160,6 +161,7 @@ function App() {
       <ShortsDialog />
       <TemplateDialog />
       <MotionDialog />
+      <MatchDialog />
       <Commands />
       <KeyHelp />
       <div id="msg" role="status" aria-live="polite" onClick={(e) => { e.currentTarget.className = ""; }} />

@@ -32,6 +32,8 @@ export type ApiError = {
   issues?: { path: string; message: string; hint?: string }[];
   models?: { model: string; approx_mb: number; python_packages?: { download_mb: number; disk_mb: number } }[];
   note?: Note;
+  reason?: "small" | "dark" | "clipped" | "grey" | "matte"; // match_color's refusal, with the clip it is about
+  clip?: string;
 };
 export type Download = { model: string; bytes: number; total_bytes: number };
 export type Job = {

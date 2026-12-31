@@ -10,6 +10,8 @@ import { fontsKnown, listFonts, needsProbe } from "./fonts.ts";
 import { closeFrameCache, frameCacheSize, frameCacheVideoLayers, type FrameResult, preparedFiles, unsmoothed, renderCachedFrame } from "./frame-cache.ts";
 import { holdFile, releaseFile } from "./holds.ts";
 import { LOOKS } from "./color.ts";
+import { read } from "./colormatch.ts";
+import { pictureSide } from "./ops-color.ts";
 import { needFfmpeg, preRoll, probe as probeMedia } from "./media.ts";
 import { own } from "./own.ts";
 import { scopes as frameScopes } from "./scopes.ts";
@@ -399,6 +401,20 @@ export async function frameImage(project: string | undefined, t: number | string
   const { renderFrame } = await renderMod();
   const draw = await ready(p, tl, o.signal);
   return { t: tt, revision: tl.revision, data: (await renderFrame(draw, tt, scaleOf(o.scale, 0.5), o.format ?? "jpeg", !!o.guides, o.signal)).data, ...unsmoothed(draw) };
+}
+
+/** The picture match_color measures of clip id at timeline time t (PNG, longest side 640): what the page's region picker shows. A revision that is not the
+ *  project's now is a conflict: a region is only put on the state the person sees. */
+export async function matchPicture(project: string | undefined, o: { id: string; t: number; revision: number; signal?: AbortSignal }): Promise<Buffer> {
+  o.signal?.throwIfAborted();
+  const p = openProject(project), tl = p.load();
+  p.checkRevision(o.revision, tl.revision);
+  const side = pictureSide(p, tl, o.id, o.t), pic = await read(side, side.source.color, o.signal, 640);
+  await loadCanvas();
+  const { createCanvas, ImageData } = await import("@napi-rs/canvas");
+  const canvas = createCanvas(pic.w, pic.h);
+  canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(pic.px), pic.w, pic.h), 0, 0);
+  return canvas.encode("png");
 }
 
 /** The frame a person points at for the chat (ui.ts): the exact picture of `revision` at t, written to `out` (JPEG; not when `signal` has aborted), and the clips drawn in region

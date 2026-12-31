@@ -18,7 +18,7 @@ function side(p: Project, tl: Timeline, c: Clip, region: unknown, times: unknown
   const a = tl.assets[c.asset];
   if (c.type !== "video" && c.type !== "image") throw new EditError(`match_color needs video or image clips; '${c.id}' is ${c.type}`, "bad_type",
     c.type === "compound" ? `expand_compound id=${c.id}, or match a clip inside it` : "pick a video or image clip");
-  if (c.remove_background) throw new EditError(`'${c.id}' has its background removed: the picture measured would not be the one drawn`, "unsupported", `match before remove_background: update_clip id=${c.id} set={remove_background: null}`);
+  if (c.remove_background) throw new EditError(`'${c.id}' has its background removed: the picture measured would not be the one drawn`, "unsupported", `match before remove_background: update_clip id=${c.id} set={remove_background: null}`, undefined, { reason: "matte", clip: c.id });
   const start = clipStart(c), dur = clipDur(c), speed = Number(c.speed ?? 1) || 1, ramp = c.keyframes?.speed;
   let local = Array.from({ length: SAMPLES }, (_, i) => ((i + 0.5) * dur) / SAMPLES);
   if (times !== undefined) {
@@ -39,6 +39,13 @@ function side(p: Project, tl: Timeline, c: Clip, region: unknown, times: unknown
       codec: a.codec, alpha: a.alpha, facts: a as never, streamGroup: a.stream_group,
     },
   };
+}
+
+/** what match_color with times [time] reads of clip id: its own picture after crop, filters and grade, at that timeline moment. The page shows it to put a region on. */
+export function pictureSide(p: Project, tl: Timeline, id: string, time: number): MatchSide {
+  resolve(tl);
+  const [, , c] = findClip(tl, id);
+  return side(p, tl, c, undefined, [time], "times");
 }
 
 /** the clip's filters as the renderer gets them: a LUT stored relative to the project is read from there */

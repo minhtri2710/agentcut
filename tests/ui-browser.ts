@@ -9,6 +9,8 @@ import { ARGS, fakeBin, fakePath, passThrough, realBin, writeFake } from "./fake
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { toLinear } from "../src/color.ts";
 import { EXEC_DENY, SANDBOX_EXEC, accountHome, bundledUpdaterHelpers, chromeHint, containOrExit, launchChrome, refusedAtOnce, resolveChrome } from "./chrome.ts";
 import { applyLatest, check, failures, ff, makeTmp, removeTmp, sleep, undoLatest, until } from "./harness.ts";
 import { resolve as resolved } from "../src/model.ts";
@@ -1406,6 +1408,196 @@ process.stdout.write(JSON.stringify({ out: job.out, frames: 1 }));
       const said = await onUntil(`/Colour matched|Low confidence/.test(document.getElementById("msg").textContent)`, 60_000);
       const set = JSON.parse(readFileSync(join(mDir, "project.json"), "utf8")).tracks[0].clips[1].color;
       check("picking a clip under Look like clip brightens the dim one and says how far to trust it", said && set?.exposure > 0.1, { set, msg: await on(`document.getElementById("msg").textContent`) });
+    } finally {
+      await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
+      mui.server.closeAllConnections?.();
+      await new Promise((ok) => mui.server.close(ok));
+    }
+  }
+  // Colour tab, "Pick areas to compare": both pictures side by side as match_color measures them, a box on each, one match_color with regions and moments.
+  // Synthetic pictures: the same orange object under dimmer, bluer light on a bright beige ground, against a dark blue ground in the reference
+  console.log("inspector, match colour on picked areas");
+  {
+    const mDir = join(tmp, "areas");
+    api.create(mDir, { preset: "square" });
+    const thing = (x: number, w: number, when = "1") => [["0xe08a48", 120], ["0xc86428", 160], ["0x9c4a1c", 200]].map(([c, y]) => `drawbox=x=${x}:y=${y}:w=${w}:h=40:color=${c}:t=fill:enable='${when}'`).join(",");
+    ff("-f", "lavfi", "-i", "color=c=0x203a70:size=640x360:rate=30:duration=2", "-vf", thing(240, 160) + ",drawbox=x=0:y=0:w=160:h=90:color=black:t=fill", "-pix_fmt", "yuv420p", join(media, "areas-ref.mp4"));
+    // the object stands left for the first source second and right after it
+    ff("-f", "lavfi", "-i", "color=c=0xd8d0b0:size=640x360:rate=30:duration=4", "-vf", `${thing(200, 100, "lt(t,1)")},${thing(440, 100, "gte(t,1)")},colorchannelmixer=rr=0.62:gg=0.68:bb=0.85`, "-pix_fmt", "yuv420p", join(media, "areas-shot.mp4"));
+    await applyLatest(mDir, [
+      { op: "add_clip", track: "main", src: join(media, "areas-ref.mp4"), id: "ref" },
+      { op: "add_clip", track: "main", src: join(media, "areas-shot.mp4"), id: "shot", speed: 2, duration: 2 },
+      { op: "update_clip", id: "shot", set: { crop: { left: 0.25 }, scale: 0.6, rotation: 20 } },
+    ]);
+    const file = () => JSON.parse(readFileSync(join(mDir, "project.json"), "utf8"));
+    const grade = () => clipIn(file(), "shot").color;
+    /** the object's Delta E between the two clips as the renderer reads them (the middle of the box fx, fy of each clip's own picture) */
+    const apart = async () => {
+      const lab = async (id: string, t: number, fx: number) => {
+        const img = await loadImage(await api.matchPicture(mDir, { id, t, revision: file().revision })), cv = createCanvas(img.width, img.height), g = cv.getContext("2d");
+        g.drawImage(img, 0, 0);
+        const px = g.getImageData(Math.round((fx - 0.03) * img.width), Math.round(0.47 * img.height), Math.round(0.06 * img.width), Math.round(0.06 * img.height)).data;
+        const lin = [0, 1, 2].map((c) => { let s = 0; for (let i = c; i < px.length; i += 4) s += toLinear(px[i] / 255); return s / (px.length / 4); });
+        const f = (v: number) => (v > 216 / 24389 ? Math.cbrt(v) : (24389 / 27 * v + 16) / 116);
+        const x = f((0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.95047), y = f(0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]), z = f((0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.08883);
+        return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+      };
+      const a = await lab("shot", 2.7, 0.6875), b = await lab("ref", 0, 0.5);
+      return +Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]).toFixed(1);
+    };
+    const mui = await startUi(mDir, { port: 0 });
+    const { targetId: other } = await cdp("Target.createTarget", { url: "about:blank" });
+    const sid = (await cdp("Target.attachToTarget", { targetId: other, flatten: true })).sessionId;
+    const on = async (expr: string) => (await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, sid)).result?.value;
+    const onUntil = async (what: string, expr: string, ms = 15_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await on(expr).catch(() => false)) return true; await sleep(80); } console.log(`    (timed out waiting for ${what})`); return false; };
+    const mouse = (type: string, x: number, y: number) => cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 }, sid);
+    const tap = async (key: string, code: string, vk: number, mods = 0, text?: string) => {
+      await cdp("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk, modifiers: mods, ...(text ? { text } : {}) }, sid);
+      await cdp("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers: mods }, sid);
+    };
+    const times = async (n: number, key: string, vk: number, mods = 0) => { for (let i = 0; i < n; i++) await tap(key, key, vk, mods); };
+    const enter = () => tap("Enter", "Enter", 13, 0, "\r");
+    const tabOn = async (cond: string) => { for (let i = 0; i < 80; i++) { await tap("Tab", "Tab", 9); if (await on(`(function(){var e=document.activeElement;return !!(${cond})})()`)) return true; } return false; };
+    const pane = (side: "change" | "ref") => `document.querySelector('#match .mpane[data-side="${side}"]')`;
+    const shownAt = (side: "change" | "ref") => on(`${pane(side)}.querySelector(".mmoment>span.mono").textContent`);
+    const ready = `document.querySelectorAll("#match .mwrap:not(.old) img").length === 2 && [].every.call(document.querySelectorAll("#match .mwrap img"), function (i) { return i.complete && i.naturalWidth; })`;
+    /** whether the shown picture of a pane is the orange object at (fx, fy) */
+    const orange = (side: "change" | "ref", fx: number) => on(`(function(){var i=${pane(side)}.querySelector("img"),c=document.createElement("canvas");c.width=i.naturalWidth;c.height=i.naturalHeight;var g=c.getContext("2d");g.drawImage(i,0,0);var p=g.getImageData(Math.round(${fx}*c.width),Math.round(0.5*c.height),1,1).data;return p[0]>p[2]+30})()`);
+    const drag = async (side: "change" | "ref", x0: number, y0: number, x1: number, y1: number) => {
+      await on(`${pane(side)}.querySelector(".mwrap").scrollIntoView({ block: "center" })`);
+      const r = await on(`(function(){var r=${pane(side)}.querySelector(".mwrap").getBoundingClientRect();return {l:r.left,t:r.top,w:r.width,h:r.height}})()`);
+      await mouse("mousePressed", r.l + x0 * r.w, r.t + y0 * r.h);
+      await mouse("mouseMoved", r.l + x1 * r.w, r.t + y1 * r.h);
+      await mouse("mouseReleased", r.l + x1 * r.w, r.t + y1 * r.h);
+    };
+    /** the box as drawn, in fractions of the picture's own box on screen */
+    const boxOf = (side: "change" | "ref") => on(`(function(){var w=${pane(side)}.querySelector(".mwrap").getBoundingClientRect(),b=${pane(side)}.querySelector(".mbox").getBoundingClientRect();return [(b.left-w.left)/w.width,(b.top-w.top)/w.height,b.width/w.width,b.height/w.height]})()`) as Promise<number[]>;
+    const sent = () => on(`window.__sent`) as Promise<any[]>;
+    const region = (r: string[]) => r.map((v) => parseFloat(v) / 100);
+    const near = (a: number[], b: number[]) => a.every((v, i) => Math.abs(v - b[i]) < 0.012);
+    const applyOn = `!!document.getElementById("mapply") && !document.getElementById("mapply").disabled && document.getElementById("mapply").getAttribute("aria-disabled") !== "true"`;
+    const answer = `(document.getElementById("manswer") || {}).textContent || ""`;
+    try {
+      await cdp("Runtime.enable", {}, sid);
+      await cdp("Page.enable", {}, sid);
+      await cdp("Page.bringToFront", {}, sid);
+      await cdp("Page.navigate", { url: mui.url }, sid);
+      const clip = `[].filter.call(document.querySelectorAll(".clip"), function (n) { return n.dataset.id === "shot"; })[0]`;
+      await onUntil("the timeline", `!!${clip}`);
+      await on(`window.__sent = []; var real = window.fetch; window.fetch = function (u, o) { var me = this, args = arguments; if (u !== "/api/ops") return real.apply(me, args); window.__sent.push(JSON.parse(o.body)); return Promise.resolve(window.__hold).then(function () { return real.apply(me, args); }); }; true`);
+      const b = await on(`(function(){var r=${clip}.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await mouse(type, b.x, b.y);
+      await onUntil("the colour tab", `!!document.getElementById("itab-color")`);
+      await on(`document.getElementById("itab-color").click()`);
+      await onUntil("the button", `!!document.getElementById("matchparts")`);
+      const seen = () => onUntil("the page at the file's revision", `document.getElementById("rev").textContent.indexOf("rev ${file().revision} ") === 0`);
+      const open = async () => { await seen(); await on(`document.getElementById("matchparts").click()`); return onUntil("both pictures", ready); };
+      const shut = () => onUntil("closed", `!document.querySelector("#match .mpane")`);
+      check("the button opens the picker with both clips' pictures, the one to change and the reference named", await open()
+        && await on(`${pane("change")}.textContent.indexOf(${JSON.stringify(t("mpChange", "shot"))}) === 0 && ${pane("ref")}.textContent.indexOf(${JSON.stringify(t("mpRef", "ref"))}) === 0`));
+      check("  a clip's picture is its own after the crop, not the canvas's scaled and rotated one", await on(`(function(){var i=${pane("change")}.querySelector("img");return i.naturalWidth+"x"+i.naturalHeight})()`) === "640x480");
+      check("  nothing can be applied before both boxes are chosen", !(await on(applyOn)));
+      // speed 2: the clip's second 1.0 (the middle, the playhead being outside it) is source second 2, where the object stands right
+      check("  the picture shown is the moment's at the clip's speed", await shownAt("change") === t("mpAt", "3.00") && await orange("change", 0.6875) && !(await orange("change", 0.19)), await shownAt("change"));
+      await on(`${pane("change")}.querySelector('[role="slider"]').focus()`);
+      await tap("Home", "Home", 36);
+      await onUntil("the first moment", `${ready} && ${pane("change")}.querySelector(".mmoment>span.mono").textContent === ${JSON.stringify(t("mpAt", "2.00"))}`);
+      check("  and another moment chosen on its slider shows that moment", await orange("change", 0.19) && !(await orange("change", 0.6875)));
+      await times(21, "ArrowRight", 39);
+      await onUntil("0.7 s in", `${ready} && ${pane("change")}.querySelector(".mmoment>span.mono").textContent === ${JSON.stringify(t("mpAt", "2.70"))}`);
+      check("  0.7 s into the clip is source second 1.4: the object is right", await orange("change", 0.6875) && !(await orange("change", 0.19)), await shownAt("change"));
+      await drag("change", 0.62, 0.38, 0.75, 0.62);
+      check("  one box alone does not allow applying", !(await on(applyOn)));
+      await drag("ref", 0.42, 0.38, 0.58, 0.62);
+      const drawn = [await boxOf("change"), await boxOf("ref")];
+      check("  a box dragged on each picture stands where it was dragged", near(drawn[0], [0.62, 0.38, 0.13, 0.24]) && near(drawn[1], [0.42, 0.38, 0.16, 0.24]) && await on(applyOn), drawn);
+      const before = await apart(), rev = file().revision;
+      await on(`window.__hold = new Promise(function (ok) { window.__release = ok; }); document.getElementById("mapply").click()`);
+      await onUntil("the match on its way", `window.__sent.length === 1`);
+      await on(`document.getElementById("mclose").click()`);
+      await tap("Escape", "Escape", 27);
+      await tap("Escape", "Escape", 27);
+      check("while a match is on its way the picker stays open: closing would not stop it", await on(`!!document.querySelector("#match[open] .mpane")`), await on(`(document.querySelector("#match") || {}).outerHTML`));
+      await on(`window.__hold = null; window.__release()`);
+      await onUntil("the answer", `!!document.getElementById("manswer")`, 90_000);
+      const op = (await sent())[0];
+      check("by mouse: one match_color goes out with the regions the boxes show, the shown moments and the revision the pictures were read at", !!op && op.ops.length === 1 && op.revision === rev && op.ops[0].op === "match_color" && op.ops[0].id === "shot" && op.ops[0].to === "ref"
+        && near(region(op.ops[0].region), drawn[0]) && near(region(op.ops[0].to_region), drawn[1]) && op.ops[0].times.join() === "2.7" && op.ops[0].to_times.join() === "0", { op, drawn });
+      const after = await apart();
+      check("  it is applied, and the answer says it was matched on the chosen areas", grade()?.exposure > 0.1 && (await on(answer)).indexOf(t("matchPartsOk")) >= 0, { grade: grade(), answer: await on(answer) });
+      await undoLatest(mDir);
+      check("  one undo takes it back", grade() === undefined, grade());
+      await applyLatest(mDir, [{ op: "match_color", id: "shot", to: "ref" }]);
+      const whole = await apart();
+      await undoLatest(mDir);
+      console.log(`    synthetic pictures, Delta E of the object between the clips: before ${before}, after the whole-picture match ${whole}, after the region match ${after}`);
+      check("  and the object ends close to the reference's, where the whole-picture match takes it further away", after < 6 && whole > before && after < before / 2, { before, whole, after });
+
+      // keyboard alone, from the button on: open, choose both boxes with arrows, apply
+      await on(`document.getElementById("mclose").click()`);
+      await shut();
+      await onUntil("the page at the undone state", `!document.querySelector("#match .mpane")`);
+      await seen();
+      await on(`window.__sent = []; document.activeElement.blur()`);
+      check("by keyboard: Tab reaches the button and Enter opens the picker", await tabOn(`e.id === "matchparts"`) && (await enter(), await onUntil("both pictures", ready)));
+      await tabOn(`e.closest('.mpane[data-side="change"] [role="slider"]')`);
+      await tap("Home", "Home", 36);
+      await onUntil("the first moment", `${ready} && ${pane("change")}.querySelector(".mmoment>span.mono").textContent === ${JSON.stringify(t("mpAt", "2.00"))}`);
+      await on(`document.querySelector('#match .mpane[data-side="change"] [role="slider"]').blur()`);
+      check("  Tab reaches the picture to change", await tabOn(`e.matches('.mpane[data-side="change"] .mwrap')`));
+      await times(3, "ArrowLeft", 37, 8);
+      await times(5, "ArrowLeft", 37);
+      check("  arrows move the box and Shift+arrows resize it", near(await boxOf("change"), [0.1, 0.35, 0.15, 0.3]), await boxOf("change"));
+      check("  and Tab reaches the reference's", await tabOn(`e.matches('.mpane[data-side="ref"] .mwrap')`));
+      await times(2, "ArrowLeft", 37, 8);
+      await tap("ArrowRight", "ArrowRight", 39);
+      const keyed = [await boxOf("change"), await boxOf("ref")];
+      check("  Tab reaches Apply and Enter runs it", await tabOn(`e.id === "mapply"`) && (await enter(), await onUntil("the answer", `!!document.getElementById("manswer")`, 90_000)));
+      const kop = (await sent())[0];
+      check("  the op names the boxes and moments shown", !!kop && near(region(kop.ops[0].region), keyed[0]) && near(region(kop.ops[0].to_region), keyed[1]) && kop.ops[0].times.join() === "2" && grade()?.exposure > 0.1, { kop, keyed, grade: grade() });
+      const matched = JSON.stringify(grade());
+      await onUntil("the changed picture", `${ready} && ${applyOn}`);
+      await on(`document.getElementById("mapply").click()`);
+      check("  applying again from the redrawn picture says nothing changed, in the page's words", await onUntil("the second answer", `(${answer}).indexOf(${JSON.stringify(t("matchPartsNone"))}) >= 0`, 90_000) && JSON.stringify(grade()) === matched, await on(answer));
+      await on(`document.getElementById("mclose").click()`);
+      await shut();
+      await undoLatest(mDir, 2); // the second apply wrote no change, and is an entry of its own like any write
+
+      // cancel changes nothing
+      await on(`window.__sent = []`);
+      await open();
+      await drag("change", 0.62, 0.38, 0.75, 0.62);
+      await drag("ref", 0.42, 0.38, 0.58, 0.62);
+      const kept = file().revision;
+      await tap("Escape", "Escape", 27);
+      check("closing the picker with boxes chosen changes nothing", await shut() && file().revision === kept && (await sent()).length === 0 && grade() === undefined);
+
+      // a clip changed while the picker is open: nothing is applied to a picture the person did not see
+      await open();
+      await drag("change", 0.62, 0.38, 0.75, 0.62);
+      await drag("ref", 0.42, 0.38, 0.58, 0.62);
+      const src = await on(`${pane("change")}.querySelector("img").src`);
+      await applyLatest(mDir, [{ op: "update_clip", id: "shot", set: { color: { saturation: 0.5 } } }]);
+      check("a clip changed while the picker is open: it says so and applying is off", await onUntil("the notice", `!!document.getElementById("mstale")`) && !(await on(applyOn)) && (await sent()).length === 0 && grade().exposure === undefined);
+      const boxes = [await boxOf("change"), await boxOf("ref")];
+      await on(`document.getElementById("mreload").click()`);
+      check("  showing the current pictures redraws them with the boxes kept, and applying is on again", await onUntil("new pictures", `!document.getElementById("mstale") && ${ready} && ${pane("change")}.querySelector("img").src !== ${JSON.stringify(src)}`) && await on(applyOn)
+        && near(await boxOf("change"), boxes[0]) && near(await boxOf("ref"), boxes[1]));
+
+      // a refusal: its reason in the page's words, the boxes kept to be corrected
+      await drag("ref", 0.02, 0.02, 0.22, 0.22);
+      const dark = [await boxOf("change"), await boxOf("ref")], at = file().revision;
+      await on(`document.getElementById("mapply").click()`);
+      check("a box on a black part is refused in plain words", await onUntil("the refusal", `(${answer}).indexOf(${JSON.stringify(t("matchWhy_dark", "ref"))}) >= 0`, 90_000), await on(answer));
+      check("  with the picker open, both boxes where they were and nothing changed", near(await boxOf("change"), dark[0]) && near(await boxOf("ref"), dark[1]) && file().revision === at && await on(applyOn));
+      await applyLatest(mDir, [{ op: "update_track", id: "main", set: { locked: true } }]);
+      await onUntil("the notice", `!!document.getElementById("mstale")`);
+      await on(`document.getElementById("mreload").click()`);
+      await drag("ref", 0.42, 0.38, 0.58, 0.62);
+      await onUntil("apply on", applyOn);
+      const locked = file().revision;
+      await on(`document.getElementById("mapply").click()`);
+      check("a locked track is refused as for the other colour controls", await onUntil("the refusal", `(${answer}).indexOf("[locked]") >= 0`, 90_000) && file().revision === locked, await on(answer));
     } finally {
       await cdp("Target.closeTarget", { targetId: other }).catch(() => {});
       mui.server.closeAllConnections?.();

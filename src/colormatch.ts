@@ -23,8 +23,9 @@ export const MIN_GAIN = 0.5;
 type Lab = [number, number, number];
 interface Picture { px: Buffer; w: number; h: number }
 
-async function read(side: MatchSide, color: Grade | undefined, signal?: AbortSignal): Promise<Picture> {
-  const src = new FrameSource({ ...side.source, color, fit: "contain", box: [SIDE, SIDE], pan: false, focus: undefined });
+/** the side's sampled frames one below the other, read with the longest side at `longest` (the measure: SIDE; the page's region picker: larger) */
+export async function read(side: MatchSide, color: Grade | undefined, signal?: AbortSignal, longest = SIDE): Promise<Picture> {
+  const src = new FrameSource({ ...side.source, color, fit: "contain", box: [longest, longest], pan: false, focus: undefined });
   try {
     const frames: Buffer[] = [];
     for (const u of side.offsets) frames.push(Buffer.from(await src.readAt(u, signal)));
@@ -68,16 +69,20 @@ const meanL = (px: Buffer, at: number[]) => at.reduce((s, i) => s + lab(px[i], p
  *  (dropping each side's clipped ones would compare different parts: a warmer reference clips its brightest reds, and the match came out dark). */
 function usable(p: Picture, side: MatchSide) {
   const all = regionOf(p, side);
-  const refuse = (why: string, hint: string): never => { throw new EditError(`cannot match colour: ${side.region ? "the region of " : ""}'${side.id}' ${why}`, "unmeasurable", hint); };
-  if (all.length < MIN_PIXELS) refuse("is too small to measure", "give a larger region");
+  // reason and clip: the page says the refusal in its own language
+  const refuse = (reason: "small" | "dark" | "clipped" | "grey", message: string, hint: string): never => {
+    throw new EditError(`cannot match colour: ${message}`, "unmeasurable", hint, undefined, { reason, clip: side.id });
+  };
+  const part = `${side.region ? "the region of " : ""}'${side.id}'`;
+  if (all.length < MIN_PIXELS) refuse("small", `${part} is too small to measure`, "give a larger region");
   const bright = all.filter((i) => Math.max(p.px[i], p.px[i + 1], p.px[i + 2]) >= 254).length;
-  if (meanL(p.px, all) < DARK_L) refuse("is too dark to measure a colour", "give other times or a region with light in it");
-  if (bright > CLIPPED_SHARE * all.length) refuse("is mostly clipped (blown out)", "give other times or a region that is not blown out");
+  if (meanL(p.px, all) < DARK_L) refuse("dark", `${part} is too dark to measure a colour`, "give other times or a region with light in it");
+  if (bright > CLIPPED_SHARE * all.length) refuse("clipped", `${part} is mostly clipped (blown out)`, "give other times or a region that is not blown out");
   // black & white is judged on the whole picture: a neutral patch is the best region there is
   const whole = regionOf(p, { ...side, region: undefined }), chroma: number[] = [];
   for (let k = 0; k < whole.length; k += 7) { const i = whole[k], v = lab(p.px[i], p.px[i + 1], p.px[i + 2]); chroma.push(Math.hypot(v[1], v[2])); }
   chroma.sort((a, b) => a - b);
-  if ((chroma[Math.floor(0.95 * chroma.length)] ?? 0) < GREY_CHROMA) throw new EditError(`cannot match colour: '${side.id}' is black and white`, "unmeasurable", "there is no colour to read; set exposure with update_clip set={color:{exposure}}");
+  if ((chroma[Math.floor(0.95 * chroma.length)] ?? 0) < GREY_CHROMA) refuse("grey", `'${side.id}' is black and white`, "there is no colour to read; set exposure with update_clip set={color:{exposure}}");
   return all;
 }
 
