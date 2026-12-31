@@ -86,7 +86,7 @@ export class Layer {
         // decode as many source pixels as the closest zoom can use, at most twice the box: a zoom into a 4K recording stays sharp
         const crop = c.crop ?? {}, cw = this.asset!.width! * (1 - Number(crop.left ?? 0) - Number(crop.right ?? 0)), ch = this.asset!.height! * (1 - Number(crop.top ?? 0) - Number(crop.bottom ?? 0));
         const spare = 1 / Math.max(this.box[0] / cw, this.box[1] / ch);
-        this.q = Math.max(this.q, Math.min(2, spare, ...[Math.max(...pts.map(([, v]) => v))]));
+        this.q = Math.max(this.q, Math.min(2, spare, Math.max(...pts.map(([, v]) => v))));
       }
       const fit = c.fit ?? "cover";
       this.opaque = isOpaqueClip(r.tl, c);

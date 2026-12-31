@@ -4,8 +4,10 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { record } from "../scripts/zoom-recordings.ts";
-import { applyLatest, check, failures, ff, makeTmp, removeTmp, runCli, undoLatest } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, makeTmp, removeTmp, runCli, undoLatest } from "./harness.ts";
 
 const tmp = makeTmp("zoom");
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -167,6 +169,12 @@ console.log("suggestions for a screen recording");
   check("its op applies as given, and a zoomed place is not suggested again", (await api.suggestZooms(d, "v")).zooms.length === 0);
   const cli = runCli(["suggest-zooms", "v", "-p", d], { author: undefined });
   check("CLI says the same", cli.json?.ok === true && cli.json.zooms.length === 0 && cli.json.events >= 1, cli.json);
+  const client = new Client({ name: "agentcut-zoom", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-install", join(import.meta.dirname, "..", "src", "mcp.ts")], env: cliEnv("zoom-test") as Record<string, string> }));
+  const call = async (name: string, args: Record<string, unknown>) => JSON.parse(((await client.callTool({ name, arguments: args })) as any).content[0].text);
+  const m = await call("suggest_zooms", { project: d, id: "v" }), bad = await call("suggest_zooms", { project: d, id: "nope" });
+  check("MCP says the same, and refuses an unknown clip with a hint", m.ok === true && m.zooms.length === 0 && m.revision === cli.json.revision && bad.ok === false && !!bad.error.hint, { m, bad });
+  await client.close();
 }
 {
   const d = await mk("quiet");
