@@ -217,6 +217,157 @@ const shot = async (name: string) => {
   console.log(`    screenshot: ${out}`);
 };
 
+/** the viewer's corner handles and the inspector's Pin panel, on a project of its own; the helper that would run OpenCV is a fake */
+async function pinRows() {
+  const pinDir = join(tmp, "pin-proj"), hold = join(tmp, "pin-hold"), noPkgs = join(tmp, "pin-nopkgs");
+  const logo = join(media, "logo.png");
+  ff("-f", "lavfi", "-i", "color=c=red:s=400x200", "-frames:v", "1", logo);
+  api.create(pinDir, { preset: "youtube" });
+  await applyLatest(pinDir, [{ op: "set_settings", fps: 30 }, { op: "add_clip", track: "main", src: join(media, "a.mp4"), id: "v", duration: 2 },
+    { op: "add_clip", track: "overlay", src: logo, id: "logo", at: 0, duration: 2, size: [480, 270], fit: "contain", position: "top_right" }]);
+  const tlNow = () => JSON.parse(readFileSync(join(pinDir, "project.json"), "utf8")), clip = () => clipIn(tlNow(), "logo"), rev = () => tlNow().revision as number;
+  const fake = fakePath(join(tmp, "fake-surface"));
+  writeFake(fake, `#!/usr/bin/env node
+import { existsSync } from "node:fs";
+if (process.argv.at(-1) === "pass") process.exit(existsSync(${JSON.stringify(noPkgs)}) ? 1 : 0);
+while (existsSync(${JSON.stringify(hold)})) await new Promise((r) => setTimeout(r, 20));
+const job = JSON.parse(process.argv.at(-1)), n = Math.round(job.duration * job.fps);
+// the surface slides right by a thousandth of the frame a sample and is covered from sample 45 on
+const samples = Array.from({ length: n }, (_, i) => i >= 45 ? { why: "hidden" } : { q: job.quad.map(([u, v]) => [u + 0.001 * (i - job.at), v]) });
+process.stdout.write(JSON.stringify({ samples, shot: [null, null] }));
+`);
+  const uvWas = process.env.AGENTCUT_UV;
+  process.env.AGENTCUT_UV = fake;
+  const pinUi = await startUi(pinDir, { port: 0 });
+  const revShown = () => untilPage("pin rev " + rev(), atRev(rev()));
+  const saved = async (r: number) => { const ok = await until(() => rev() === r, 8000); return ok && (await revShown()); };
+  const panel = (sel: string) => untilPage(sel, `!!document.querySelector(${JSON.stringify(sel)}) && !__off_el(document.querySelector(${JSON.stringify(sel)}))`);
+  /** the handles' centres in page px */
+  const handles = () => js(`[].map.call(document.querySelectorAll(".pinh"), function (n) { var r = n.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, label: n.getAttribute("aria-label") }; })`) as Promise<{ x: number; y: number; w: number; h: number; label: string }[]>;
+  /** canvas (1920 px wide) px per page px on the picture */
+  const scale = () => js(`(function(){var r=$("frame").getBoundingClientRect();return 1920/Math.min(r.width,r.height*16/9)})()`) as Promise<number>;
+  const drag = async (i: number, dx: number, dy: number) => {
+    const h = (await handles())[i];
+    await page("Input.dispatchMouseEvent", { type: "mousePressed", x: h.x, y: h.y, button: "left", buttons: 1, clickCount: 1 });
+    for (const s of [0.5, 1]) await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: h.x + dx * s, y: h.y + dy * s, button: "left", buttons: 1 });
+    await page("Input.dispatchMouseEvent", { type: "mouseReleased", x: h.x + dx, y: h.y + dy, button: "left", clickCount: 1 });
+  };
+  const off = (a: number[][], b: number[][]) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1])));
+  try {
+    await page("Page.navigate", { url: pinUi.url });
+    await untilPage("pin project", atRev(rev()));
+    await js(`window.__off_el = function (n) { return n.disabled === true || n.getAttribute("aria-disabled") === "true"; }`);
+    await clickClip("logo");
+    await seekTo(0.5);
+    const r0 = rev(), before = clip(), centre = await api.placedAt(pinDir, "logo", 0.5);
+    check("an unpinned picture has no corner handles", (await panel("#pinon")) && (await handles()).length === 0);
+    await click("#pinon");
+    await saved(r0 + 1);
+    const want = [[centre.x - 240, centre.y - 120], [centre.x + 240, centre.y - 120], [centre.x + 240, centre.y + 120], [centre.x - 240, centre.y + 120]];
+    check("pinning starts from where the clip is drawn: nothing jumps", !!clip().corners && off(clip().corners, want) < 1 && JSON.stringify(clip().size) === "[480,240]", clip());
+    check("  the placement the corners replace goes in the same step, and the page says so", clip().position === undefined && (await untilPage("removed told", `$("msg").textContent.indexOf("position") >= 0`)), await js(`$("msg").textContent`));
+    check("  x, y, scale and rotation are not offered on a pinned clip", await js(`["x", "y", "scale", "rotation"].every(function (k) { return !document.querySelector('[data-prop="' + k + '"]'); }) && !!document.querySelector('[data-prop="opacity"]')`));
+    await undoLatest(pinDir);
+    check("  one undo puts the clip back", JSON.stringify(clip()) === JSON.stringify(before), clip());
+    await applyLatest(pinDir, [{ op: "update_clip", id: "logo", set: { corners: want, size: [480, 240], position: null } }]);
+    await revShown();
+
+    check("four corner handles, each named and at least 24 px", await untilPage("handles", `document.querySelectorAll(".pinh").length === 4`) && (await handles()).every((h) => h.w >= 24 && h.h >= 24 && /corner/.test(h.label)), await handles());
+    let was = clip().corners, r = rev(), k = await scale();
+    await drag(1, -60, 30);
+    await saved(r + 1);
+    const moved = [was[0], [was[1][0] - 60 * k, was[1][1] + 30 * k], was[2], was[3]];
+    check("dragging a handle writes that corner once, on release", rev() === r + 1 && off(clip().corners, moved) < 2, [clip().corners, moved, r, rev()]);
+    await undoLatest(pinDir);
+    await revShown();
+    check("  and one undo takes it back", off(clip().corners, was) < 0.01, clip().corners);
+
+    r = rev();
+    await js(`document.querySelector('.pinh[data-corner="0"]').focus()`);
+    const shift = 8;
+    for (let i = 0; i < 3; i++) await page("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: shift });
+    await page("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: shift });
+    await saved(r + 1);
+    await press("ArrowDown", "ArrowDown", 40);
+    await saved(r + 2);
+    check("arrow keys move the focused corner (Shift: 10 px), one write a key press, and the playhead stays", rev() === r + 2 && off(clip().corners, [[was[0][0] + 30, was[0][1] + 1], was[1], was[2], was[3]]) < 0.01 && Math.abs((await nowT()) - 0.5) < 0.02, [clip().corners[0], was[0], await nowT()]);
+
+    was = clip().corners; r = rev();
+    const h0 = await handles();
+    await drag(0, h0[2].x - h0[0].x + 40, h0[2].y - h0[0].y + 40);
+    check("a shape no picture can have is explained and not saved", (await untilPage("refused", `$("msg").textContent.indexOf(${JSON.stringify(t("pinBad_crossed"))}) >= 0 || $("msg").textContent.indexOf(${JSON.stringify(t("pinBad_mirrored"))}) >= 0`)) && rev() === r, [await js(`$("msg").textContent`), rev(), r]);
+    check("  and the handles go back", await untilPage("handles back", `(function(){var r=document.querySelector('.pinh[data-corner="0"]').getBoundingClientRect();return Math.hypot(r.left+r.width/2-${h0[0].x},r.top+r.height/2-${h0[0].y})<1})()`), await handles());
+
+    await applyLatest(pinDir, [{ op: "update_clip", id: "logo", set: { corners: null } }, { op: "set_keyframes", id: "logo", prop: "corners", keyframes: [[0, was], [1.5, was.map(([x, y]: number[]) => [x - 100, y])]] }]);
+    await revShown();
+    check("a keyed shape: the panel says a change here adds a key", await untilPage("adds", `!!$("pinkeyed") && $("pinkeyed").textContent === ${JSON.stringify(t("pinKeyAdd", "0.50"))}`), await js(`$("pinpanel").textContent`));
+    r = rev();
+    await drag(2, 0, 40);
+    await saved(r + 1);
+    check("  dragging adds that key and keeps the others", clip().keyframes.corners.length === 3 && Math.abs(clip().keyframes.corners[1][0] - 0.5) < 0.02 && rev() === r + 1, clip().keyframes);
+    check("  and now says it changes it", await untilPage("changes", `$("pinkeyed").textContent === ${JSON.stringify(t("pinKeyChange", "0.50"))}`));
+
+    // following: cancel leaves nothing; then the download question; then the keys of the followed surface
+    writeFileSync(hold, "");
+    r = rev();
+    await click("#pinfollow");
+    check("following shows its progress and a Cancel", await untilPage("busy", `!!$("pinbusy") && !!$("pincancel")`), await js(`$("pinpanel").textContent`));
+    await click("#pincancel");
+    check("  Cancel leaves the clip as it was: nothing saved, no pending request", (await untilPage("cancelled", `!$("pinbusy") && !!$("pinfollow")`)) && rev() === r && !clip().pending, [rev(), r, clip()]);
+    rmSync(hold);
+    writeFileSync(noPkgs, "");
+    await click("#pinfollow");
+    check("the first OpenCV download asks first and states its size", await untilPage("consent", `$("consent").open && /opencv.*50 MB/.test($("clist").textContent) && $("cgo").textContent === ${JSON.stringify(t("followConsentGo"))}`), await js(`$("clist") && $("clist").textContent`));
+    await click("#cno");
+    check("  Cancel downloads and saves nothing", (await untilPage("closed", `!$("consent").open`)) && rev() === r && !clip().pending, [rev(), r]);
+    await click("#pinfollow");
+    await untilPage("consent again", `$("consent").open`);
+    await click("#cgo");
+    await saved(r + 1);
+    const keys = clip().keyframes?.corners;
+    check("Follow writes the surface's movement as one change", rev() === r + 1 && clip().attach_to === "v" && !clip().pending && keys?.length >= 2 && Math.abs(keys.at(-1)[1][0][0] - keys[0][1][0][0]) > 20, [rev(), r, clip()]);
+    check("  and shows what was followed and what was not, with why", await untilPage("result", `!!$("pinresult") && $("pinresult").textContent.indexOf("0.00–1.50 s") >= 0 && $("pinresult").textContent.indexOf(${JSON.stringify(t("pinWhy_hidden"))}) >= 0`), await js(`$("pinpanel").textContent`));
+    await undoLatest(pinDir);
+    await revShown();
+    check("  one undo takes the whole follow back", clip().keyframes.corners.length === 3 && !clip().pending && !clip().attach_to, clip());
+
+    r = rev();
+    await click("#pinoff");
+    await saved(r + 1);
+    check("Unpin removes the corners in one step", clip().corners === undefined && !clip().keyframes?.corners && rev() === r + 1 && (await untilPage("no handles", `!document.querySelector(".pinh") && !!$("pinon")`)), clip());
+
+    // a corner off the canvas stays in reach; Vietnamese, wide and narrow
+    await applyLatest(pinDir, [{ op: "update_clip", id: "logo", set: { corners: [[-400, -300], [1500, 250], [1450, 800], [420, 760]] } }]);
+    await revShown();
+    await js(`document.querySelector('#lang [data-value="vi"]').click()`);
+    for (const [w, h] of [[1440, 900], [360, 780]]) {
+      await viewport(w, h);
+      await js(`$("pinpanel").scrollIntoView({block:"nearest"})`);
+      const inside = `(function(){var s=$("stage").getBoundingClientRect(),hs=[].slice.call(document.querySelectorAll(".pinh"));return hs.length===4&&hs.every(function(n){var q=n.getBoundingClientRect();return q.left>=s.left-1&&q.right<=s.right+1&&q.top>=s.top-1&&q.bottom<=s.bottom+1})})()`;
+      check(`at ${w} px every handle is inside the picture's stage, the corner off the canvas too`, await untilPage("handles inside " + w, inside), await handles());
+      // what sticks out of the panel or is clipped in it (the design system's own screen-reader texts are 1 px boxes)
+      const cut = await js(`[].filter.call($("pinpanel").querySelectorAll("*"), function (n) { var s = getComputedStyle(n), q = n.getBoundingClientRect(), r = $("pinpanel").getBoundingClientRect(); if (q.width <= 1 || n.closest(".visually-hidden")) return false; return q.right > r.right + 1 || q.left < r.left - 1 || (s.overflowX !== "visible" && n.scrollWidth > n.clientWidth + 1); }).map(function (n) { return n.tagName + "." + n.className + " " + n.textContent.slice(0, 40); })`) as string[];
+      check(`  no sideways scroll and no cut text in the Pin panel at ${w} px`, !cut.length && (await js(`document.documentElement.scrollWidth <= innerWidth`)), cut);
+      await js(`$("msg").className = ""`); // the message box would cover the picture
+      await shot(`pin-vi-${w}`);
+    }
+    // at 360 px the viewer and the inspector share a row that scrolls sideways: scrolled to the picture, every handle can be pressed
+    await viewport(360, 780);
+    await js(`$("stage").scrollIntoView({ inline: "start", block: "nearest" })`);
+    const pressable = `[].map.call(document.querySelectorAll(".pinh"), function (n) { var q = n.getBoundingClientRect(); return document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2) === n; })`;
+    check("  and scrolled to the picture at 360 px, all four handles take the pointer", await untilPage("pressable", `(function(){var h=${pressable};return h.length===4&&h.every(Boolean)})()`), [await js(pressable), await handles()]);
+    await shot("pin-vi-360-viewer");
+    await viewport(1440);
+    await js(`document.querySelector('#lang [data-value="en"]').click()`);
+  } finally {
+    await page("Page.navigate", { url: ui.url });
+    await untilPage("back on the main project", atRev(load().revision));
+    process.env.AGENTCUT_UV = uvWas;
+    pinUi.server.closeAllConnections?.();
+    await new Promise((ok) => pinUi.server.close(ok));
+  }
+}
+
 try {
   const wsUrl = await new Promise<string>((ok, fail) => {
     let err = "";
@@ -5188,6 +5339,9 @@ ${passThrough(realBin("ffprobe"))}`);
       check("  clearing it there gives the whole sound back", await js(`(function(){ var b = document.querySelector('#stem [data-prop="stem"] button[aria-label^="Clear"]'); if (b) b.click(); return !!b; })()`) && await untilFile((tl) => [heard(tl), clipIn(tl, "talkv")].every((c) => !("stem" in c) && !("stem_model" in c))), JSON.stringify(heard(load())));
     } finally { Object.assign(V.machine, real); }
   }
+  console.log("pin to a surface");
+  await pinRows();
+
   check("no page exceptions", consoleErrors.length === 0, consoleErrors);
   await shot("final");
   console.log("containment");

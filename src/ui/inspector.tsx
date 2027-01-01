@@ -9,6 +9,7 @@ import { Fragment } from "react";
 import type { Bezier } from "../ease.ts";
 import { CurveEditor } from "./curve.tsx";
 import { Boxes, Braces, Clapperboard, FolderOpen, Group, MousePointerClick, Plus, SquareStack, Trash2, Ungroup, X } from "lucide-react";
+import { isPinned, PLACEMENT } from "../pin.ts";
 import { ops } from "./api.ts";
 import { clipPatch, regroupIds } from "./edits.ts";
 import { t } from "./i18n.ts";
@@ -81,11 +82,14 @@ const FIRST_CURVE: Bezier = [0.25, 0.1, 0.25, 1];
 function Keyframes({ c, ro }: { c: Clip | null; ro: boolean }) {
   if (!c || c.type === "gap") return <div id="kfbox" />;
   const kf = c.keyframes || {};
+  // a pinned clip is placed by its corners: the fields they replace take no keys
+  const props = isPinned(c) ? FORM.animatable.filter((p) => !(p in PLACEMENT)) : FORM.animatable;
+  if (!props.includes(st.kfProp)) st.kfProp = "opacity";
   return (
     <div id="kfbox" className="isec">
       <div className="ihead">{t("keyframes")}</div>
       <div className="row">
-        <Selector id="kfprop" label={t("keyframes")} isLabelHidden size="sm" isDisabled={ro} value={st.kfProp} options={FORM.animatable} onChange={(v) => { st.kfProp = v!; changed(); }} width="100%" />
+        <Selector id="kfprop" label={t("keyframes")} isLabelHidden size="sm" isDisabled={ro} value={st.kfProp} options={props} onChange={(v) => { st.kfProp = v!; changed(); }} width="100%" />
         <Button id="kfadd" size="sm" icon={ico(Plus)} label={t("addKey")} isDisabled={ro} onClick={() => addKey(c)} />
       </div>
       {Object.keys(kf).filter((p) => p !== "corners").map((p) => {

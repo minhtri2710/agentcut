@@ -1022,6 +1022,17 @@ export class Renderer {
     return b ? [(b[0] + b[2] / 2) / this.k, (b[1] + b[3] / 2) / this.k] : null;
   }
 
+  /** The shape clip `id` has at clip-local time tl as placed (project px, turned about its centre) and its box before scale: what pinning it starts
+   *  from; null when it is not drawn. */
+  async placedShape(id: string, tl: number): Promise<{ quad: Pin.Quad; box: [number, number] } | null> {
+    const L = this.layers.find((x) => x.c.id === id), b = L && tl < L.dur && (await this.layoutBox(L, tl));
+    if (!L || !b) return null;
+    const kf = L.c.keyframes || {}, P = (p: string, d: number) => (kf[p] ? A.kfValue(kf[p], tl) : Number(L.c[p] ?? d));
+    const [x, y, w, h] = b.map((v) => v / this.k), a = (P("rotation", 0) * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
+    const quad = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => [x + w / 2 + (i * w * cos - j * h * sin) / 2, y + h / 2 + (i * w * sin + j * h * cos) / 2]) as Pin.Quad;
+    return { quad, box: [w / (P("scale", 1) * P("scale_x", 1)), h / (P("scale", 1) * P("scale_y", 1))] };
+  }
+
   /** Layout box [x, y, w, h] in canvas px of layer L at clip-local time tl (as placed, before animation). */
   async layoutBox(L: Layer, tl: number): Promise<[number, number, number, number] | null> {
     if (L.pin) { // the box around the pinned shape

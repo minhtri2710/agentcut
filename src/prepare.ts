@@ -130,6 +130,35 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
   }
 }
 
+/** Follow a surface and save once (the page's Follow): compute what this pin_to needs, then apply it. Nothing is saved before that, so a cancel or a
+ *  refusal leaves no pending request, and one undo takes the whole change back. Nothing followed: nothing is saved. */
+export async function follow(p: Project, request: Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string } = {}) {
+  p.signal = o.signal;
+  for (let tries = 0; ; tries++) {
+    o.signal?.throwIfAborted();
+    const { tl, result, jobs } = await withHashes(() => {
+      const tl = p.load();
+      p.requireValid(tl);
+      const [[, results], jobs] = collectAnalyses(() => applyPendingOps(p, tl, [request]));
+      return { tl, result: results[0], jobs };
+    }, o.signal);
+    if (result.waiting_for) throw new EditError("the video's reframe is not prepared yet", "not_prepared", "run prepare first");
+    if (!result.pending) {
+      if (!result.keyframes && !result.followed.length) return { ...result, revision: tl.revision };
+      const [next, results] = await applyOps(p, tl, [request]);
+      try { return { ...results[0], ...(await p.save(next, `pin_to ${request.id}`, o.author, undefined, o.signal)) }; }
+      catch (e) { if (e instanceof EditError && e.code === "conflict" && tries < 5) continue; throw e; }
+    }
+    if (tries > 5) throw new EditError("the project kept changing while the surface was followed", "conflict", "follow again");
+    V.requireUv(jobs);
+    for (const d of jobs) {
+      const need = await V.packagesNeeded(d, o.signal);
+      if (need.some((n) => !o.allowDownload?.includes(n.model))) throw V.modelNotCached(need);
+      await computeOnce(d, (n) => o.progress?.(Math.min(n, d.frames), d.frames), o.signal, need.length > 0);
+    }
+  }
+}
+
 /** What prepare would do, without computing anything. */
 export async function prepareStatus(p: Project, signal?: AbortSignal) {
   const { ops, jobs } = await withHashes(() => missingFor(p, p.load()), signal);

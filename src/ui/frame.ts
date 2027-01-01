@@ -96,3 +96,9 @@ function fetchFrame(scale: number | null, ctl: AbortController, light = false): 
 
 /** the first frame request has an answer (a picture, or the reason there is none): the thumbnails, which wait for it, may load now */
 function pictureSettled() { if (!st.firstPictureReady) { st.firstPictureReady = true; changed(); } }
+
+/** The picture's drawn box in the stage: #frame is object-fit: contain, so the frame is letterboxed inside the element's box. */
+export function drawnBox(img: HTMLElement, w: number, h: number) {
+  const b = img.getBoundingClientRect(), k = Math.min(b.width / w, b.height / h), dw = w * k, dh = h * k;
+  return { left: b.left + (b.width - dw) / 2, top: b.top + (b.height - dh) / 2, width: dw, height: dh };
+}

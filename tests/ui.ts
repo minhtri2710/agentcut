@@ -2800,6 +2800,31 @@ console.log("zoom suggestions and the preview of a batch");
   }
 }
 
+console.log("pinning from the page");
+{
+  const P = join(tmp, "pin-server");
+  const pm = api.create(P, { preset: "square" });
+  await api.apply(P, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), id: "v", duration: 2 }, { op: "add_clip", track: "overlay", type: "shape", shape: "rect", fill: "red", size: [200, 100], id: "s", at: 0, duration: 2, x: 300, y: 400 }], { revision: pm.revision });
+  const srv = await startUi(P, { port: 0 });
+  try {
+    const post = (path: string, body: unknown) => jget(path, { port: srv.port, method: "POST", body });
+    const before = readFileSync(join(P, "project.json"), "utf8");
+    const at = await post("/api/pin/start", { id: "s", tl: 0.5 });
+    check("pin/start answers the shape the clip has now, and saves nothing", at.status === 200 && JSON.stringify(at.j.corners) === "[[200,350],[400,350],[400,450],[200,450]]" && readFileSync(join(P, "project.json"), "utf8") === before, at.j);
+    const gone = await post("/api/pin/start", { id: "s", tl: 9 }), odd = await post("/api/follow", { id: "s", target: "v", corners: at.j.corners, at: 0, output: "/x" });
+    check("  a time the clip is not drawn at, and a field follow does not take, are refused", gone.j.error?.code === "not_found" && odd.j.error?.code === "bad_arg", [gone.j, odd.j]);
+    check("  follow is a POST the guards cover: another origin is refused", (await jget("/api/follow", { port: srv.port, method: "POST", body: {}, origin: "http://evil.example" })).status === 403);
+    const crossed = await post("/api/follow", { id: "s", target: "v", corners: [at.j.corners[0], at.j.corners[2], at.j.corners[1], at.j.corners[3]], at: 0 });
+    const ended = async () => (await jget("/api/jobs", { port: srv.port })).j.jobs?.find((x: any) => x.id === crossed.j.id);
+    await until(async () => (await ended())?.status !== "running", 30_000);
+    const job = await ended();
+    check("  a crossed shape fails the job with bad_value and saves nothing", job?.status === "failed" && job.error.code === "bad_value" && readFileSync(join(P, "project.json"), "utf8") === before, [crossed.j, job]);
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise((ok) => srv.server.close(ok));
+  }
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

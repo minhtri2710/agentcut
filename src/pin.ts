@@ -41,18 +41,27 @@ const turn = (q: Quad, i: number) => {
 /** the area inside a quad, px² */
 export const shapeArea = (q: Quad) => Math.abs(q.reduce((s, [x, y], i) => s + x * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * y, 0)) / 2;
 
-/** why no flat picture can be seen as this shape, or null. A surface seen from the front is convex, its corners clockwise on screen. */
-export function shapeIssue(q: Quad): string | null {
+export type ShapeFault = "collapsed" | "mirrored" | "crossed";
+const SHAPE_FAULTS: Record<ShapeFault, string> = {
+  collapsed: "the shape is collapsed: a corner lies on (or within 1 px of) the line through its neighbours",
+  mirrored: "the corners run anticlockwise, which would mirror the picture",
+  crossed: "the shape is crossed or folded: two edges cross, or one corner points inwards",
+};
+
+/** what keeps a flat picture from being seen as this shape, or null. A surface seen from the front is convex, its corners clockwise on screen. */
+export function shapeFault(q: Quad): ShapeFault | null {
   const t = [0, 1, 2, 3].map((i) => turn(q, i));
   const thin = [0, 1, 2, 3].some((i) => {
     const a = q[(i + 3) % 4], c = q[(i + 1) % 4], base = Math.hypot(c[0] - a[0], c[1] - a[1]);
     return !(base > THIN && Math.abs(t[i]) / base >= THIN);
   });
-  if (thin) return "the shape is collapsed: a corner lies on (or within 1 px of) the line through its neighbours";
+  if (thin) return "collapsed";
   if (t.every((x) => x > 0)) return null;
-  if (t.every((x) => x < 0)) return "the corners run anticlockwise, which would mirror the picture";
-  return "the shape is crossed or folded: two edges cross, or one corner points inwards";
+  return t.every((x) => x < 0) ? "mirrored" : "crossed";
 }
+
+/** shapeFault in words, or null */
+export const shapeIssue = (q: Quad): string | null => { const f = shapeFault(q); return f && SHAPE_FAULTS[f]; };
 
 export type CornerKey = [number, Quad, Easing | undefined];
 

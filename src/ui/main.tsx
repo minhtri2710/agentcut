@@ -82,16 +82,16 @@ function Consent() {
     if (open || !st.consent) return;
     const e = st.consent, go = consentGo;
     st.consent = null; consentGo = false; changed();
-    if (go) startPrepare((e.models || []).map((m) => m.model)); else show("ok", t("consentDeclined"));
+    if (go) (e.retry ?? startPrepare)((e.models || []).map((m) => m.model)); else show("ok", t(e.retry ? "followDeclined" : "consentDeclined"));
   };
   return (
     <Dialog id="consent" isOpen={!!err} onOpenChange={closed} width={440}>
-      <DialogHeader title={t("consentTitle")} subtitle={t("consentNote")} />
+      <DialogHeader title={t(err?.retry ? "followConsentTitle" : "consentTitle")} subtitle={t("consentNote")} />
       <div className="eform">
       <ul id="clist">{(err?.models || []).map((m) => <li key={m.model}>{m.model + " (" + [m.approx_mb ? "~" + m.approx_mb + " MB" : "", m.python_packages ? t("consentPackages", m.python_packages.download_mb, m.python_packages.disk_mb) : ""].filter(Boolean).join(" + ") + ")"}</li>)}</ul>
       <div className="dactions">
         <Button id="cno" label={t("cancel")} onClick={() => closed(false)} />
-        <Button id="cgo" data-autofocus variant="primary" label={t("consentGo")} onClick={() => { consentGo = true; closed(false); }} />
+        <Button id="cgo" data-autofocus variant="primary" label={t(err?.retry ? "followConsentGo" : "consentGo")} onClick={() => { consentGo = true; closed(false); }} />
       </div>
       </div>
     </Dialog>

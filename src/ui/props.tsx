@@ -12,6 +12,8 @@ import { LOOKS } from "../color.ts";
 import { linkedAudio } from "../schema.ts";
 import { smoothEstimate, smoothPlan } from "../smooth.ts";
 import { VISUAL_TYPES } from "../clip-types.ts";
+import { isPinned, PINNABLE } from "../pin.ts";
+import { PinPanel } from "./pin.tsx";
 import { blendsFrom } from "../pair.ts";
 import { PAIR } from "./view.ts";
 import { api, ops } from "./api.ts";
@@ -204,13 +206,16 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
           <Choice c={c} k="align" label={t("pAlign")} list={FORM.enums.align} ro={ro} />
         </Group>
       )}
-      {(c.type === "text" || c.type === "captions") && <Group title="grpPlace"><Placement c={c} ro={ro} /></Group>}
+      {(c.type === "text" || c.type === "captions") && !isPinned(c) && <Group title="grpPlace"><Placement c={c} ro={ro} /></Group>}
+      {PINNABLE.has(c.type) && <Group title="grpPin"><PinPanel c={c} ro={ro} /></Group>}
       {visual(c) && (
         <Group title="grpTransform">
-          <Prop c={c} k="scale" label={t("pScale")} min={5} max={500} step={1} def={100} ro={ro} anim="scale" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(4)} unit="%" />
-          <Prop c={c} k="x" label="X" min={0} max={W} step={1} def={W / 2} ro={ro} anim="x" />
-          <Prop c={c} k="y" label="Y" min={0} max={H} step={1} def={H / 2} ro={ro} anim="y" />
-          <Prop c={c} k="rotation" label={t("pRotate")} min={-180} max={180} step={1} def={0} ro={ro} anim="rotation" unit="°" />
+          {!isPinned(c) && <>
+            <Prop c={c} k="scale" label={t("pScale")} min={5} max={500} step={1} def={100} ro={ro} anim="scale" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(4)} unit="%" />
+            <Prop c={c} k="x" label="X" min={0} max={W} step={1} def={W / 2} ro={ro} anim="x" />
+            <Prop c={c} k="y" label="Y" min={0} max={H} step={1} def={H / 2} ro={ro} anim="y" />
+            <Prop c={c} k="rotation" label={t("pRotate")} min={-180} max={180} step={1} def={0} ro={ro} anim="rotation" unit="°" />
+          </>}
           <Prop c={c} k="opacity" label={t("pOpacity")} min={0} max={100} step={1} def={100} ro={ro} anim="opacity" read={(v) => v * 100} write={(v) => +(v / 100).toFixed(3)} unit="%" />
         </Group>
       )}
@@ -219,7 +224,7 @@ export function PropTab({ c, tab, ro }: { c: Clip; tab: string; ro: boolean }) {
         <Group title="grpBlend">
           <Choice c={c} k="blend" label={t("pBlend")} list={FORM.enums.blend} ro={ro} />
           {(c.type === "video" || c.type === "image") && <Choice c={c} k="fit" label={t("pFit")} list={FORM.enums.fit} ro={ro} />}
-          <Choice c={c} k="position" label={t("pPosition")} list={FORM.enums.position} ro={ro} />
+          {!isPinned(c) && <Choice c={c} k="position" label={t("pPosition")} list={FORM.enums.position} ro={ro} />}
         </Group>
       )}
       <Group title="grpClip"><Toggle c={c} k="enabled" label={t("pEnabled")} ro={ro} /></Group>

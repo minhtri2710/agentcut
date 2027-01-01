@@ -485,6 +485,32 @@ export async function placedAt(project: string | undefined, id: string, tl: numb
   } finally { await r.close(); }
 }
 
+/** Where pinning clip `id` starts, at clip-local time tl: the shape it has on the frame now (corners, project px), and for a picture or footage drawn in
+ *  another shape than its box the `size` that keeps it as drawn (a pinned clip lays its whole box, else its whole source, on the corners). */
+export async function pinStart(project: string | undefined, id: string, tl: number) {
+  const p = openProject(project), tl0 = p.load(), { Renderer } = await renderMod();
+  p.requireValid(tl0);
+  const r = new Renderer(p.absolutized(tl0), 1);
+  try {
+    const at = await r.placedShape(id, Math.max(0, tl));
+    if (!at) throw new M.EditError(`clip '${id}' is not drawn at ${tl} s of it`, "not_found", "pick a visual clip on a visible track, inside its length");
+    const round = (v: number) => Math.round(v * 100) / 100, corners = at.quad.map((q) => q.map(round));
+    const c = M.findClip(tl0, id)[2], a = c.type === "video" || c.type === "image" ? tl0.assets[c.asset] : undefined;
+    if (!a?.width || !a.height) return { revision: tl0.revision, corners };
+    const s = tl0.settings, crop = c.crop ?? {};
+    const own = c.size ? [M.parseLen(c.size[0], s.width), M.parseLen(c.size[1], s.height)]
+      : [a.width * (1 - Number(crop.left ?? 0) - Number(crop.right ?? 0)), a.height * (1 - Number(crop.top ?? 0) - Number(crop.bottom ?? 0))];
+    const same = Math.abs((own[0] / own[1]) / (at.box[0] / at.box[1]) - 1) < 0.005;
+    return { revision: tl0.revision, corners, ...(!same && { size: at.box.map(round) }) };
+  } finally { await r.close(); }
+}
+
+/** pin_to computed and applied as one saved change (the page's Follow; prepare.ts follow) */
+export function follow(project: string | undefined, request: M.Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string } = {}) {
+  checkAuthor(o.author);
+  return PREP.follow(openProject(project), request, o);
+}
+
 /** Objective exposure/colour check of the composited frame at t: waveform + vectorscope + histogram image and luma/chroma stats. */
 export async function scopes(project: string | undefined, t: number | string, o: { out?: string; scale?: number; signal?: AbortSignal } = {}) {
   const p = openProject(project);

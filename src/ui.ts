@@ -112,6 +112,7 @@ export async function startUi(project: string | undefined, o: { port?: number; c
   let warmed = false; // api.warmPlay ran
   let preparing: JobRecord | null = null; // the running prepare job: a second request joins it
   let importing: JobRecord | null = null; // the running folder import: one at a time
+  let following: JobRecord | null = null; // the running follow of a surface: one at a time
   let indexing: { record: JobRecord; words: boolean; subjects: boolean; assets: string | undefined } | null = null; // the running moment index: a request it covers joins it
   let shorting: JobRecord | null = null; // the running make_shorts: one at a time
   const shortFolders = new Set<string>(); // the short projects this editor made: the only ones it opens
@@ -384,6 +385,11 @@ export async function startUi(project: string | undefined, o: { port?: number; c
         return json(res, 200, { ok: true, ...handoff(body) });
       }
       if (path === "/api/prepare") return json(res, 200, { ok: true, ...prepare(consentOf(body.allow_download)) });
+      if (path === "/api/pin/start") {
+        refuseUnknown(Object.keys(body), ["id", "tl"], "pin");
+        return json(res, 200, { ok: true, ...(await api.pinStart(root, String(body.id), Number(body.tl) || 0)) });
+      }
+      if (path === "/api/follow") return json(res, 200, { ok: true, ...followJob(body) });
       // the Media tab's folder import: the plan (writes nothing), then the import of the files the person kept, as a job
       if (path === "/api/import/plan") return json(res, 200, { ok: true, ...(await api.importPlan(root, { paths: importPaths(body, []), signal: gone.signal })) });
       if (path === "/api/import") return json(res, 200, { ok: true, ...importJob(body) });
@@ -559,6 +565,22 @@ export async function startUi(project: string | undefined, o: { port?: number; c
       onFinally: (j) => { preparing = null; broadcast("job", j); },
     });
     preparing = managed.record;
+    return managed.record;
+  }
+
+  /** pin_to as a job that saves once (api.follow): its answer says what was followed and what was not */
+  function followJob(body: Dict) {
+    refuseUnknown(Object.keys(body), ["id", "target", "corners", "at", "allow_download"], "follow");
+    if (following) throw new EditError("a surface is already being followed", "busy", "wait for it to end, or cancel it in the task center");
+    const allowDownload = consentOf(body.allow_download), request = { op: "pin_to", id: body.id, target: body.target, corners: body.corners, at: body.at };
+    let last = 0;
+    const managed = runner.start({
+      kind: "follow",
+      run: (progress, signal) => api.follow(root, request, { allowDownload, author: UI_AUTHOR, signal, progress }),
+      onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
+      onFinally: (j) => { following = null; broadcast("job", j); },
+    });
+    following = managed.record;
     return managed.record;
   }
 

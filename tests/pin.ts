@@ -356,6 +356,30 @@ console.log("the page's key editor and pinned clips");
   check("dragging a corners tick on the timeline moves the key with its four points", JSON.stringify(moved) === JSON.stringify([{ op: "set_keyframes", id: "p", prop: "corners", keyframes: [[0, MILD], [2.5, STRONG, "ease_in"]] }]), moved);
 }
 
+console.log("pinning where the clip is drawn");
+{
+  // the page's "Pin to a surface" starts from api.pinStart: at full scale the pinned frame is the frame before it
+  const full = async (d: string) => rgbOf((await api.frame(d, 0.5, { scale: 1 }) as any).image);
+  for (const [name, clip] of [
+    ["a turned, scaled picture", { src: dots, size: [320, 240], x: 700, y: 360, rotation: 25, scale: 1.3 }],
+    ["a picture in a box of another shape", { src: busy, size: [480, 200], fit: "contain", position: "top_right" }],
+    ["a cropped cover", { src: busy, size: [300, 300], crop: { left: 0.3 }, x: 500, y: 400 }],
+    ["a shape", { type: "shape", shape: "rect", fill: "red", size: [300, 200], x: 600, y: 400, rotation: 10 }],
+    ["a title", { type: "text", text: "Xin chào\nthế giới", preset: "title_bold", position: "top", margin: "10%" }],
+  ] as const) {
+    const d = await mk(clip), before = await full(d), at: any = await api.pinStart(d, "p", 0.5);
+    const gone = Object.fromEntries(["x", "y", "position", "margin", "scale", "rotation"].filter((k) => (clip as any)[k] !== undefined).map((k) => [k, null]));
+    await applyLatest(d, [{ op: "update_clip", id: "p", set: { corners: at.corners, ...(at.size ? { size: at.size } : {}), ...gone } }]);
+    const after = await full(d);
+    let moved = 0, drawn = 0;
+    for (let i = 0; i < before.length; i += 3) {
+      if (Math.max(before[i], before[i + 1], before[i + 2], after[i], after[i + 1], after[i + 2]) > 30) drawn++;
+      if (Math.max(...[0, 1, 2].map((c) => Math.abs(before[i + c] - after[i + c]))) > 60) moved++;
+    }
+    check(`${name} stays where it was when pinned`, drawn > 1000 && moved / drawn < 0.02, { moved, drawn, at });
+  }
+}
+
 console.log("review, layout and hand-off");
 {
   const d = await mk({ track: "text", text: "edge of the frame", font_size: 80, corners: [[0, 0], [500, 40], [490, 160], [5, 120]] });

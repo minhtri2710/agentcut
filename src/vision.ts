@@ -117,6 +117,14 @@ const downloadText = (n: Download) => `${n.model} (${[n.approx_mb ? `${sizeText(
 export const modelNotCached = (need: Download[]) => new EditError(`a model is not downloaded: ${need.map(downloadText).join(", ")}`, "model_not_cached",
   `nothing was downloaded or run; models are fetched only on request: run with allow_download=true (CLI: prepare --allow-download, subject --allow-download; MCP: allow_download=true on prepare or analyze_subject) to download ${need.map((n) => `${downloadText(n)} to ${n.path}`).join("; ")}, or put the file there`, undefined, { models: need });
 
+/** what pin_to's helper packages weigh, measured on macOS arm64 */
+const CV_PACKAGES = { download_mb: 50, disk_mb: 150 };
+/** What a first run of d's helper would still fetch, as the entry a consent dialog shows; none once uv has the packages. The page asks before that
+ *  download; the CLI and MCP fetch them on the first run, as for every vision op. */
+export async function packagesNeeded(d: Derived, signal?: AbortSignal): Promise<Download[]> {
+  return (await installed(d, signal)) ? [] : [{ model: "opencv", approx_mb: 0, path: "uv's cache", python_packages: CV_PACKAGES }];
+}
+
 /** No bytes for this long ends a download: a 176 MB model may take as long as it needs while data keeps arriving. */
 const DOWNLOAD_IDLE_MS = 60_000;
 /** Fetch `m` into the models dir. The body is streamed to a temp name beside the target while its size is counted and its sha256 taken; only a body

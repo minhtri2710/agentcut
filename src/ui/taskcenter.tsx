@@ -14,7 +14,7 @@ import { st, useChannel } from "./state.ts";
 import { dismiss, runningCount, tasks, type Task } from "./tasks.ts";
 import type { Dict } from "./types.ts";
 
-const KIND: Record<Task["kind"], Key> = { export: "taskExport", prepare: "taskPrepare", play: "taskPlay", import: "taskImport", package: "taskPackage", moments: "taskMoments", shorts: "taskShorts" };
+const KIND: Record<Task["kind"], Key> = { export: "taskExport", prepare: "taskPrepare", play: "taskPlay", import: "taskImport", package: "taskPackage", moments: "taskMoments", shorts: "taskShorts", follow: "taskFollow" };
 
 function outcome(x: Task): string {
   if (x.status === "running") return x.cancelling ? t("taskCancelling") : t("taskRunning", Math.round(x.progress * 100));
