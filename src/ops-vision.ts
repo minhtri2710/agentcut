@@ -9,6 +9,7 @@ import { cornerKeys, isPinned, motionIssue, PINNABLE, PLACEMENT, type Pt, type Q
 import { type Note, note } from "./notes.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
+import { sourceLen } from "./schema.ts";
 import * as V from "./vision.ts";
 import { audioSources } from "./audio.ts";
 import { kfValue } from "./anim.ts";
@@ -358,7 +359,7 @@ export function registerVisionOps(h: OpHelpers) {
       return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: kfs.length, attached_to: f.attach_to, ...extra };
     });
 
-  h.op("pin_to", "Make a logo or picture stay on a flat surface in a video clip (a sign, screen, box face): corners = where the clip's four corners sit on the surface at timeline time 'at'; the surface is followed forwards and backwards through the target's footage (OpenCV optical flow against that frame) over the time both are on screen, and written as keyframes.corners (one static corners when it does not move), each frame within 0.75 px of what was measured; attaches the clip to the target and removes x/y/position/margin/scale/rotation, which corners replace (listed in removed). Honest about failure: followed and not_followed [{start, end, why}] are timeline seconds, why = hidden|out_of_frame|no_detail|shot_change|edge_on|target_off_screen; there the corners hold the nearest followed shape, or glide between two followed stretches, and warnings say so. Nothing is followed -> nothing is written. It does not hide the overlay behind things passing in front of the surface. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare follows the surface.",
+  h.op("pin_to", "Make a logo or picture stay on a flat surface in a video clip (a sign, screen, box face): corners = where the clip's four corners sit on the surface at timeline time 'at'; the surface is followed forwards and backwards through the target's footage (OpenCV optical flow against that frame) over the time both are on screen, and written as keyframes.corners (one static corners when it does not move), each frame within 0.75 px of what was measured; attaches the clip to the target and removes x/y/position/margin/scale/rotation, which corners replace (listed in removed). Honest about failure: followed and not_followed [{start, end, why}] are timeline seconds, why = hidden|out_of_frame|no_detail|shot_change|edge_on|target_off_screen; there the corners hold the nearest followed shape, or glide between two followed stretches, and warnings say so. Nothing is followed -> nothing is written. It does not hide the overlay behind things passing in front of the surface. A looped target is refused once the overlay runs past its first pass. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare follows the surface.",
     { id: "clip to pin (video/image/text/shape)", target: "video clip with the surface", corners: "[[x, y] x4] canvas px or %: the picture's top-left, top-right, bottom-right, bottom-left on the surface at 'at'", at: "timeline seconds the corners are given for (default: the first time both are on screen)" },
     (p, tl, a) => {
       resolve(tl);
@@ -375,6 +376,9 @@ export function registerVisionOps(h: OpHelpers) {
       // the target's output frames both clips are on screen for: n0 <= n < n1, the frames the renderer draws
       const n0 = Math.ceil((s0 - ts0) * rate - 1e-6), n1 = Math.ceil((s1 - ts0) * rate - 1e-6), count = n1 - n0;
       if (count < 1) throw new EditError(`'${f.id}' (${fs0.toFixed(2)}-${fs1.toFixed(2)}s) does not overlap '${t.id}' in time`, "out_of_range", "move the clip over the target first");
+      // past its first pass a looped target shows earlier footage again; the tracker reads the source straight through
+      if (t.loop && !t.freeze && in0 + (n1 - 1) * (speed / rate) >= sourceLen(tl.assets[t.asset!], t.type) - 1e-6)
+        throw new EditError(`'${t.id}' loops while '${f.id}' is on it: a surface cannot be followed across the start-over`, "unsupported", `keep '${f.id}' within the first pass of '${t.id}' (trim it), or split the target into separate clips`);
       const q = quadOf(a.corners, W0, H0), why = typeof q === "string" ? q : shapeIssue(q);
       if (typeof q === "string" || why) throw new EditError(why!, "bad_value", "the picture's top-left, top-right, bottom-right, bottom-left on the surface, as seen in preview_frame at 'at'");
       const at = a.at === undefined ? s0 : parseTime(a.at, "at");

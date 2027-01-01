@@ -27,6 +27,8 @@ Worth fixing some day.
   Done when: real blurred footage shows whether it matters, and the misses that matter are fixed.
 - [ ] pin-speed-4k - a large pinned 4K video costs about 300 ms a frame (Apple M2, 1920x1080 canvas): the source is decoded at full size because a smaller decode lost fine detail.
   Done when: 4K pins draw clearly faster with no loss that can be seen.
+- [ ] track-loop - track_to and auto_reframe read a looped target straight through its source, not as it plays after it starts over (pin_to refuses this).
+  Done when: they follow what is drawn or refuse.
 - [ ] pin-preview-text - at a reduced preview scale a pinned text is about one preview pixel narrower per side than the same text unpinned (its padding rounds to device pixels); full-scale renders match.
   Done when: pinning a text moves nothing at any scale.
 - [ ] zoom-suggestions - suggest_zooms is measured only on synthetic screen recordings (scripts/zoom-recordings.ts). It misses a menu that opens over a playing video, and on footage that is not a screen recording its suggestions are not to be trusted.

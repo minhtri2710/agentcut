@@ -122,6 +122,16 @@ console.log("pin_to: wiring");
   check("a frozen target holds one picture: one shape and no job", !r.pending && jobCount() === n && worst((await clipOf(d, "logo")).corners, square) < 0.76, r);
 }
 {
+  // a looped target whose source is 1.5 s long: past that it starts over
+  const short = join(tmp, "short.mp4");
+  ff("-f", "lavfi", "-i", "color=c=gray:s=1280x720:r=30:d=1.5", "-pix_fmt", "yuv420p", short);
+  const over = await project({ loop: true, duration: 3 }, {}, short), n = jobCount();
+  check("a looped target past its first pass is refused before any job: its footage starts over", await refused(over, [pin()]) === "unsupported" && jobCount() === n && !(await clipOf(over, "logo")).pending, await refused(over, [pin()]));
+  const first = await project({ loop: true, duration: 3 }, { duration: 1 }, short);
+  const r = await follow(first, pin());
+  check("  within the first pass it is followed", r.followed.length === 1 && r.followed[0].end === 1, r);
+}
+{
   const d = await project();
   const crossed = [square[0], square[2], square[1], square[3]];
   check("crossed corners", await refused(d, [pin({ corners: crossed })]) === "bad_value");
