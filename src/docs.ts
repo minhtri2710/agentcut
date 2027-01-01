@@ -32,6 +32,7 @@ const GUIDE_TOPICS: Record<string, string> = {
   - Refused: corners in one spot, mirrored order (go clockwise as seen), a folded or crossed shape, also between two keys.
   - review and suggest_layout judge the box around the shape; face detection is not mapped onto a pinned picture (reported unchecked). track_to and auto_reframe refuse pinned clips (pin_to is the one that moves corners). FCPXML/OTIO cannot carry corners (listed in skipped); bake=true renders them.
   - A moving surface: pin_to id target corners [at] follows it (guide vision). Nothing hides the overlay behind something passing in front of the surface.
+  - In agentcut ui: inspector > Pin to a surface, drag the four corners on the picture (arrow keys move a focused one), then Follow the surface.
 `.trim(),
 
   audio: `

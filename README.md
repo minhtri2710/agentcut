@@ -145,7 +145,7 @@ Agent (`apply_ops` qua MCP, CLI `apply` / `op` / `rm`) không xóa nhầm đư�
 | Điểm nối khi lặp | `review --loop` (MCP `review loop=true`, web UI: **Kiểm tra điểm lặp**, hoặc đặt `set_settings loop_playback=true`): đo cú nhảy hình, khung đen hay mờ ở hai đầu, tiếng click, khoảng lặng, chênh mức tiếng và lệch nhịp ở chỗ khung cuối quay về khung đầu; clip `loop=true` luôn được kiểm tra chỗ nó bắt đầu lại. Không phân biệt được: bỏ mất đúng một khung, lặp một khung trong cảnh chậm hay nhiễu, vật nhỏ nhảy trên nền đứng yên, cắt cảnh cố ý với lỗi. Trình phát có thể tự thêm khoảng ngừng giữa hai lần phát, không đo được |
 | Xuất file | mp4 H.264 / **HEVC**, mov ProRes 422 / **ProRes 4444 có alpha**, webm VP9 (có alpha), mkv, gif, **chỉ audio** (wav/mp3/m4a/aac/flac), **một frame** png/webp (giữ alpha) · render một đoạn (`--start/--end`) · tự động kiểm tra `qa` sau render, gồm cảnh báo hình nháy quá 3 lần/giây (WCAG 2.3.1; chỉ là sàng lọc, không chứng nhận video an toàn) |
 | Chuyển cho người dựng | **FCPXML 1.10** (Final Cut Pro, khớp DTD chính thức) và **OpenTimelineIO** (DaVinci Resolve, Premiere, Avid): cắt, in-point, crossfade, speed, title, connected clip, volume (chỉ FCPXML); phần không chuyển được liệt kê trong `skipped` (không xuất) và `approximated` (xuất dưới dạng khác). Tuỳ chọn **nướng** (`--bake`, tắt mặc định): những phần đó được render thành media ProRes/WAV cạnh tệp dự án để hình và tiếng giống bản render |
-| Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, transcript cắt theo chữ, danh sách gợi ý chỗ cắt (tiếng đệm, chỗ ngừng dài, câu nói lại) để duyệt rồi áp dụng, và bấm vào từ đã cắt cạnh clip để khôi phục, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ, gửi kèm clip đang chọn và đoạn vào/ra làm ngữ cảnh) |
+| Làm việc cùng người | `agentcut ui`: web UI local (dashboard quản lý project, media pool kéo-thả, thư viện look/effect/transition/text/caption/template có preview, timeline có thumbnail/waveform/lock, viewer, inspector dạng form & JSON, keyframe, compound, ghim logo hoặc hình lên mặt phẳng nghiêng bằng cách kéo bốn góc trên khung hình rồi bám theo cảnh quay, transcript cắt theo chữ, danh sách gợi ý chỗ cắt (tiếng đệm, chỗ ngừng dài, câu nói lại) để duyệt rồi áp dụng, và bấm vào từ đã cắt cạnh clip để khôi phục, review/history, export dialog kèm QA, và chat panel điều khiển agent CLI cục bộ, gửi kèm clip đang chọn và đoạn vào/ra làm ngữ cảnh) |
 
 Những gì dự định làm và các giới hạn đã biết: [backlog.md](backlog.md) (tiếng Anh).
 
@@ -214,6 +214,8 @@ agentcut prepare --author me
 ```
 
 Kết quả ghi đoạn nào bám được (`followed`) và đoạn nào không, vì sao (`not_followed`: bị che, ra khỏi khung, thiếu chi tiết, sang cảnh khác, nhìn nghiêng quá). Mặt phẳng cần có chi tiết trên đó (tấm trơn một màu sẽ bị từ chối). Vật đi ngang trước mặt phẳng không che logo. Độ chính xác mới đo trên cảnh dựng tổng hợp, chưa đo trên video quay thật.
+
+Trong `agentcut ui`: chọn clip ảnh, video, chữ hoặc hình, bấm **Ghim lên bề mặt** ở bảng bên phải, kéo bốn góc trên khung hình (hoặc dùng phím mũi tên), chọn video rồi bấm **Bám theo bề mặt**. Mỗi thay đổi là một bước hoàn tác.
 
 `auto_reframe`, `remove_background`, `track_to` và `pin_to` chỉ ghi lại yêu cầu (`pending`) nên chạy ngay. Phần tính toán chạy riêng:
 
