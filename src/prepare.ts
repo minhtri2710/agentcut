@@ -10,9 +10,9 @@ import { collectAnalyses, mattesFor, smoothsFor, stemsFor } from "./ops-vision.t
 import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 
-// pending vision ops in dependency order (track_to and pin_to map what they are given through the target's reframed focus)
-const ORDER = ["auto_reframe", "track_to", "pin_to"];
-const pendingOps = (tl: Timeline) => ORDER.flatMap((op) =>
+// pending vision ops in dependency order, one list a level (track_to and pin_to map what they are given through the target's reframed focus)
+const ORDER = [["auto_reframe"], ["track_to", "pin_to"]];
+const pendingOps = (tl: Timeline) => ORDER.flat().flatMap((op) =>
   [...allClips(tl.tracks)].filter((c: Clip) => c.pending?.[op]).map((c) => ({ ...c.pending[op], op, id: c.id })));
 
 /** Derived assets the timeline still lacks (jobs), every one it uses, cached or not (used), plus the pending ops (re-run here so their validation runs on the current edit). */
