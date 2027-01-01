@@ -1,4 +1,4 @@
-// `prepare`: compute the derived assets the timeline needs (remove_background mattes, separate_audio stems, auto_reframe / track_to analyses)
+// `prepare`: compute the derived assets the timeline needs (remove_background mattes, separate_audio stems, auto_reframe / track_to / pin_to analyses)
 // outside apply_ops, then re-apply the pending vision requests so their keyframes land. Preview/render fail fast with
 // not_prepared until this ran (ops-vision attachPrepared). Results are cached per file hash + params (vision.ts).
 import type { References } from "./cache.ts";
@@ -10,8 +10,8 @@ import { collectAnalyses, mattesFor, smoothsFor, stemsFor } from "./ops-vision.t
 import type { Project } from "./project.ts";
 import * as V from "./vision.ts";
 
-// pending vision ops in dependency order (track_to maps its box through the target's reframed focus)
-const ORDER = ["auto_reframe", "track_to"];
+// pending vision ops in dependency order (track_to and pin_to map what they are given through the target's reframed focus)
+const ORDER = ["auto_reframe", "track_to", "pin_to"];
 const pendingOps = (tl: Timeline) => ORDER.flatMap((op) =>
   [...allClips(tl.tracks)].filter((c: Clip) => c.pending?.[op]).map((c) => ({ ...c.pending[op], op, id: c.id })));
 
@@ -53,6 +53,8 @@ export function referencedFiles(p: Project): References {
     if (c.pending?.auto_reframe && away.has(c.id)) { unknown.add("subject"); delete c.pending.auto_reframe; }
     const track = c.pending?.track_to;
     if (track && away.has(track.target)) { unknown.add(track.box === undefined ? "subject" : "track"); delete c.pending!.track_to; }
+    const pin = c.pending?.pin_to;
+    if (pin && away.has(pin.target)) { unknown.add("surface"); delete c.pending!.pin_to; }
   }
   const files = (ds: V.Derived[]) => new Set(ds.flatMap(V.outputFiles)), gone = [...new Set(missing.values())];
   try {

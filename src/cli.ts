@@ -39,7 +39,7 @@ Check:       review [--beats music|a,b,..] [--min-shot 0.4] [--max-shot 6] [--cp
              layout [--ids t1,t2] [--protect '[{"region":[x,y,w,h],"start":S,"end":S}]'] [--preview] [-o DIR]  (where each text/captions clip can sit: clear of
              the subject in cached subject analyses (nothing runs), protected regions and app UI, readable on the picture; writes nothing: apply its ops)
              audio [--source F] [--spectrogram] [--start S --end S] [-o a.png] · motion [--start S --end S] [--frames 10] [-o m.jpg]
-Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to,
+Prepare:     prepare [--status] [--quiet] [--allow-download]  (compute mattes / vision tracks / stems that remove_background, auto_reframe, track_to, pin_to,
              separate_audio need, and the frames of smooth_slow_motion; preview and render fail with code not_prepared until it ran (a preview draws
              repeated frames for missing smooth_slow_motion), audio-only renders only for missing stems)
              cache [info] · cache prune [--max-mb N] [--older-than 7d] [--area cache|previews|proxies|shared] [--dry-run]  (generated files only: stale, then unreferenced

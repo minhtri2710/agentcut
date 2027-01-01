@@ -30,8 +30,8 @@ const GUIDE_TOPICS: Record<string, string> = {
   - The whole source after crop goes to the corners (a text or shape: its box). For a logo give size [w,h] = the surface's real proportions (e.g. [600,400] for a 3:2 sign) with fit contain, or it is stretched over the face.
   - mask, radius, border, crop, zoom and focus are applied flat, before the picture is laid down; shadow, blur, blend, opacity, fades and transitions after. enter/exit/motion move, turn and resize the shape about the point where the picture's middle lies. motion blur follows moving corners.
   - Refused: corners in one spot, mirrored order (go clockwise as seen), a folded or crossed shape, also between two keys.
-  - review and suggest_layout judge the box around the shape; face detection is not mapped onto a pinned picture (reported unchecked). track_to and auto_reframe refuse pinned clips. FCPXML/OTIO cannot carry corners (listed in skipped); bake=true renders them.
-  - The shape is given by hand: nothing follows the surface for you, and nothing hides the overlay behind something passing in front of it.
+  - review and suggest_layout judge the box around the shape; face detection is not mapped onto a pinned picture (reported unchecked). track_to and auto_reframe refuse pinned clips (pin_to is the one that moves corners). FCPXML/OTIO cannot carry corners (listed in skipped); bake=true renders them.
+  - A moving surface: pin_to id target corners [at] follows it (guide vision). Nothing hides the overlay behind something passing in front of the surface.
 `.trim(),
 
   audio: `
@@ -92,6 +92,8 @@ Suggestions for a screen recording (suggest_zooms; CLI: suggest-zooms ID) change
 {"op":"auto_reframe","id":"vid1","smooth":0.8}     16:9 shot in 9:16: smoothed keyframes.focus_x/focus_y follow face (YuNet, confidence score) else most salient region; jumps at source shot changes, never pans across one
 {"op":"remove_background","id":"vid2","model":"u2net_human_seg"}   alpha matte (cached, deterministic); off=true removes it; rvm_mobilenetv3 (15 MB, weights GPL-3.0, in capabilities.matte_models) keeps a person's matte temporally steady in video
 {"op":"track_to","id":"txt1","target":"vid1","box":[400,600,200,200],"at":2}   overlay follows object in canvas-px box at timeline time 'at' (no box = follow subject); writes x/y keyframes + attach_to; a box is tracked only within its source shot: elsewhere the follower holds still and result.untracked lists where (split_clip it there, track_to each part)
+{"op":"pin_to","id":"logo1","target":"vid1","corners":[[612,300],[1010,322],[995,640],[600,610]],"at":2}   logo stays on a flat surface: corners = TL,TR,BR,BL of the picture on it at 'at'; writes keyframes.corners; result followed / not_followed [{start,end,why}]
+- pin_to follows one shot, forwards and backwards from 'at'. The surface needs detail painted on it (a plain blank panel is refused: no_detail) and at least half of it in the picture; cover, leaving the picture, a cut or an edge-on view are reported, and there the corners hold or glide, so LOOK at those times. Give corners on a sharp frame. On drawn test footage (1920x1080) typical corner error was under 1 px, about 1-3 px under heavy motion blur; real footage is not measured.
 {"op":"smooth_slow_motion","id":"vid1"}            slowed clip: in-between frames (FFmpeg minterpolate, optical flow) instead of repeats; needs no uv or model; off=true removes it
 - Smooth slow motion: prepare makes the frames at the source's size, on one core (5 s of 30 fps source at 0.5x: about 40 s of CPU, 1 GB of memory and 40 MB on disk at 1080x1920; 3 min, 4 GB and 220 MB at 4K; the op result gives an estimate). Until then previews repeat frames and name the clip in smooth_missing; a render fails with not_prepared. A trim, speed or source change needs prepare again. Good for camera moves, text, smoke, water and steady objects; it can smear or double fast limbs, hand gestures and spinning things, so LOOK at motion_strip / preview_frame of the prepared clip before calling it done, and leave it off there. Refused: normal or fast speed, sources with enough frames of their own, freeze, loop, remove_background, transparency, variable frame rate (at prepare). A compound clip's own speed does not reach the clips inside it. HDR sources are converted to BT.709 and 10-bit to 8-bit first. export_timeline carries it only with bake.
 - Targets must have a static layout (no position/rotation/motion/speed ramp/hflip/vflip/stabilize); missing uv -> missing_dependency.
@@ -178,7 +180,7 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
 For detailed topic docs run \`guide(topic=...)\` (MCP) or \`agentcut guide <topic>\` (CLI):
-\`pro-edit\` (J/L-cuts, slip/roll/slide, compounds) · \`audio\` (EQ/compressor/denoise/stems/TTS/beats) · \`captions\` (transcribe/SRT/VTT) · \`color\` (looks/HDR/BT.709/scopes) · \`vision\` (auto_reframe/remove_background/track_to/smooth slow motion/prepare/cache) · \`shorts\` (one long video -> many short projects) · \`passages\` (edit by what is said) · \`ui\` (human co-editing/revision/author/handoff) · \`vocabulary\` (all preset/effect/mask names) · \`all\`.
+\`pro-edit\` (J/L-cuts, slip/roll/slide, compounds) · \`audio\` (EQ/compressor/denoise/stems/TTS/beats) · \`captions\` (transcribe/SRT/VTT) · \`color\` (looks/HDR/BT.709/scopes) · \`vision\` (auto_reframe/remove_background/track_to/pin_to/smooth slow motion/prepare/cache) · \`shorts\` (one long video -> many short projects) · \`passages\` (edit by what is said) · \`ui\` (human co-editing/revision/author/handoff) · \`vocabulary\` (all preset/effect/mask names) · \`all\`.
 
 Need a few ops or one clip type? Don't read the whole reference: \`ops_reference names=[...]\` or \`search="cut silence"\`, \`timeline_schema type="video"\` (CLI: \`agentcut ops NAME...\` / \`--search "..."\`, \`agentcut schema video\`).
 
@@ -241,6 +243,7 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: \`capabilities
 {"op":"remove_fillers","id":"vid1"}                                                      cut um/uh/ờ/ừm that stand between pauses (guide captions)
 {"op":"cut_words","id":"vid1","transcript":"…","ranges":[[4,7]]}                          cut words by place, e.g. a take said again (read: agentcut words / clip_words)
 {"op":"rough_cut","id":"vid1","list":"…","cuts":[1,2]}                                   fillers, long silences, retakes picked from one list (read: agentcut suggest-cuts / suggest_cuts)
+{"op":"pin_to","id":"logo1","target":"vid1","corners":[[612,300],[1010,322],[995,640],[600,610]],"at":2}  logo follows a flat surface (guide vision)
 {"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}        screen recording: zoom in and back (suggest_zooms proposes; guide vision)
 {"op":"add_clip","track":"overlay","src":"/abs/logo.png","fit":"contain","size":[600,400],"corners":[[820,310],[1240,360],[1225,640],[810,620]]}   on a sign/screen (guide pro-edit)
 {"op":"restore_range","id":"vid1"}                                                       put back the stretch cut out right after vid1

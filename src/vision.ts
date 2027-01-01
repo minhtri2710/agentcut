@@ -226,6 +226,7 @@ const json: KindSpec["commit"] = (d, _tmp, r, signal) => writeFileWhenFree(d.fil
 const KINDS = {
   subject: { cmd: "subject", label: "subject analysis", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [FACE_MODEL.name], files: (d) => [d.file], commit: json },
   track: { cmd: "track", label: "track_to", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [], files: (d) => [d.file], commit: json },
+  surface: { cmd: "surface", label: "pin_to", pkgs: CV, firstRun: "opencv (~40 MB)", ext: () => ".json", models: () => [], files: (d) => [d.file], commit: json },
   matte: {
     cmd: "matte", label: "remove_background", pkgs: REMBG, firstRun: "rembg + onnxruntime", ext: (job) => (job.kind === "image" ? ".png" : ".mov"),
     models: (d) => [String(d.job.model)], get env() { return { U2NET_HOME: userCache() }; }, files: (d) => [d.file], out: (tmp) => ({ out: tmp }),
@@ -332,7 +333,7 @@ export function requireUv(ds: Derived[]) {
 export function visionEngine() {
   return {
     available: uvFound(),
-    features: ["analyze_subject (runs uv when called)", ...["auto_reframe", "track_to", "remove_background", "separate_audio"].map((o) => `${o} (records a request; prepare computes it with uv)`)],
+    features: ["analyze_subject (runs uv when called)", ...["auto_reframe", "track_to", "pin_to", "remove_background", "separate_audio"].map((o) => `${o} (records a request; prepare computes it with uv)`)],
     matte_models: "see matte_models",
     face_model: { name: FACE_MODEL.name, approx_mb: approxMb(FACE_MODEL.bytes), cached: modelCached(FACE_MODEL.name) },
     models_note: "no model is downloaded without allow_download",
@@ -546,6 +547,16 @@ export function trackJob(path: string, o: { start: number; duration: number; at:
   const params = { start: o.start, duration: o.duration, at: o.at, shown: o.shown, box: o.box.map((v) => +v.toFixed(5)), fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h, tracker: o.tracker ?? "csrt" };
   return derived("track", path, params, o.root, o.duration * fps);
 }
+
+/** The four corners of a flat surface (fractions of the source frame, given on sample `at`) followed through the samples start + i / fps, which the
+ *  caller puts on the clip's output frames. */
+export function surfaceJob(path: string, o: { start: number; duration: number; at: number; shown: number; quad: number[][]; fps: number; container_start: number; pre: number; video_start: number; srcW: number; srcH: number; root?: string }) {
+  const s = Math.min(1, 1280 / Math.max(o.srcW, o.srcH)), w = even(o.srcW * s), h = even(o.srcH * s);
+  const params = { start: o.start, duration: o.duration, at: o.at, shown: o.shown, quad: o.quad.map((p) => p.map((v) => +v.toFixed(6))), fps: o.fps, container_start: o.container_start, seek: seekOf(o.start, o), w, h };
+  return derived("surface", path, params, o.root, 2 * o.duration * o.fps); // each sample is decoded, then followed
+}
+/** what a surface job found on each sample: the corners (source fractions), or why the surface was not followed there */
+export const readSurface = (d: Derived): { samples: { q?: [number, number][]; why?: "hidden" | "out_of_frame" | "no_detail" }[]; shot: [number | null, number | null] } => JSON.parse(readFileSync(d.file, "utf8"));
 
 /** Alpha version of a video (ProRes 4444 .mov, source audio kept) or image (.png), cached by content hash + model. */
 export function matteJob(path: string, o: { kind: string; fps?: number | null; duration?: number; container_start?: number; srcW: number; srcH: number; group?: number; pixFmt?: string; colorSpace?: string; colorPrimaries?: string; colorTransfer?: string; model?: string; root?: string }) {

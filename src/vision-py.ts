@@ -10,7 +10,7 @@ import { usesLut } from "./color.ts";
 export const HELPER_LUT = "convert.cube";
 
 /** The helper's protocol, shared with vision.ts: its commands (a job's `cmd`), the stderr progress line, and the error texts vision.ts turns into hints. */
-export const HELPER_CMDS = ["subject", "track", "matte", "separate"] as const;
+export const HELPER_CMDS = ["subject", "track", "surface", "matte", "separate"] as const;
 export type HelperCmd = (typeof HELPER_CMDS)[number];
 export const HELPER_PROGRESS = "AGENTCUT_PROGRESS";
 export const HELPER_BAD_SHA = "model file does not match its pinned sha256: ";
@@ -110,7 +110,8 @@ def frames(path, start, dur, fps, w, h, fmt="bgr24", matrix=None, convert=None, 
     if find: args += ["-map", "[cv]", "-f", "null", os.devnull]
     errf = tempfile.TemporaryFile()  # a file, not a pipe: ffmpeg never blocks on a full stderr pipe while we read stdout
     p = _spawn(args, stdout=subprocess.PIPE, stderr=errf)
-    n = w * h * (3 if fmt in ("bgr24", "rgb24") else 4)
+    channels = {"gray": 1, "bgr24": 3, "rgb24": 3}.get(fmt, 4)
+    n = w * h * channels
     import numpy as np
     i = 0
     while True:
@@ -189,6 +190,189 @@ def track(j):
         out.append({"t": round(s + i / fps, 4), "x": round((x + bw2 / 2) / w, 4), "y": round((y + bh2 / 2) / h, 4),
                     "w": round(bw2 / w, 4), "h": round(bh2 / h, 4), "ok": ok})
     return {"samples": out, "shot": [round(s + cuts[n], 6) if 0 <= n < len(cuts) else None for n in (k - 1, k)]}
+
+def surface(j):
+    # Follows a flat surface through a shot, from its four corners on sample j["at"]. Every sample is compared with that reference frame, not with the
+    # one before it, so nothing drifts: the frame is first warped back onto the reference by a coarse guess, then optical flow (checked both ways) and a
+    # robust homography correct the guess, and the result must look like the reference again or the sample is reported as not followed.
+    import cv2, numpy as np
+    w, h, fps, s = j["w"], j["h"], j["fps"], j["start"]
+    cuts, n = [], 0
+    with open("frames.gray", "wb") as out:  # in the run dir: read back in any order without holding the footage in memory
+        for f in frames(j["path"], s, j["duration"], fps, w, h, "gray", container_start=j.get("container_start"), seek=j.get("seek"), cuts=cuts):
+            out.write(f.tobytes()); n += 1
+    if not n: raise SystemExit("no frames decoded in the tracking range")
+    gray = np.memmap("frames.gray", np.uint8, "r", shape=(n, h, w))
+    k = sum(s + c < j["shown"] for c in cuts)
+    first = lambda c: int(c * fps + 0.5 + 1e-9)
+    lo, hi = first(cuts[k - 1]) if k else 0, min(n, first(cuts[k])) if k < len(cuts) else n
+    if lo >= hi: raise SystemExit("the shot on screen at 'at' is shorter than one frame of the project: pick another 'at'")
+    i0 = min(hi - 1, max(lo, j["at"]))
+    size = np.float64([w, h])
+    quad = np.float64(j["quad"]) * size - 0.5  # pixel indices: a fraction counts from the picture's edge, a pixel from its centre
+    frame = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+    move = lambda H, p: cv2.perspectiveTransform(np.float64(p).reshape(-1, 1, 2), H).reshape(-1, 2)
+    def visible(H):  # the share of the surface inside the picture
+        q = np.float32(move(H, quad))
+        area = cv2.contourArea(q)
+        return cv2.intersectConvexConvex(q, frame)[0] / area if area > 1 and cv2.isContourConvex(q) else 0.0
+    def flat(img):  # local contrast: the same surface under another light gives the same picture
+        f = np.float32(img)
+        f -= cv2.GaussianBlur(f, (0, 0), 6)
+        f /= np.sqrt(cv2.GaussianBlur(f * f, (0, 0), 6)) + 6
+        return np.uint8(np.clip(f * 56 + 128, 0, 255))
+
+    margin = 24
+    ox, oy = (max(-margin, int(v) - margin) for v in quad.min(0))
+    rw, rh = min(w + margin, int(quad[:, 0].max()) + margin) - ox, min(h + margin, int(quad[:, 1].max()) + margin) - oy
+    SEEN = 0.5  # with less of the surface in the picture, the corners outside it are guesses
+    failed = lambda why: {"samples": [{"why": why} for _ in range(lo, hi)], "shot": shot}
+    shot = [round(s + cuts[c], 6) if 0 <= c < len(cuts) else None for c in (k - 1, k)]
+    if rw < 32 or rh < 32 or visible(np.eye(3)) < SEEN: return failed("out_of_frame")
+    shift = np.float64([[1, 0, ox], [0, 1, oy], [0, 0, 1]])  # the reference window's pixels -> the reference frame's
+    ones = np.full((h, w), 255, np.uint8)
+    warp = lambda img, H, how: cv2.warpPerspective(img, H @ shift, (rw, rh), flags=how | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    raw = warp(gray[i0], np.eye(3), cv2.INTER_LINEAR)
+    ref = flat(raw)
+    inside = np.zeros((rh, rw), np.uint8)
+    cv2.fillConvexPoly(inside, np.int32(np.round(quad - [ox, oy])), 255)
+    seen0 = warp(ones, np.eye(3), cv2.INTER_NEAREST)
+    core = cv2.erode(inside, np.ones((25, 25), np.uint8)) & seen0  # well inside: an optical flow window there sees nothing of what is around the surface
+    inside = cv2.dilate(inside, np.ones((7, 7), np.uint8)) & seen0  # the surface and its own edge
+    found = cv2.goodFeaturesToTrack(ref, 600, 0.01, 5, mask=inside & cv2.compare(cv2.blur(np.float32(np.abs(cv2.Laplacian(cv2.GaussianBlur(raw, (0, 0), 1), cv2.CV_32F))), (9, 9)), 2.0, cv2.CMP_GT))
+    # blocks of the surface with something to see, by which a frame is judged
+    side = int(max(8, min(24, (cv2.contourArea(np.float32(quad)) ** 0.5) / 8)))
+    smooth = cv2.GaussianBlur(raw, (0, 0), 1)
+    blocks = [(x, y) for y in range(0, rh - side + 1, side) for x in range(0, rw - side + 1, side)
+              if inside[y:y + side, x:x + side].mean() > 200 and smooth[y:y + side, x:x + side].std() > 6]
+    if found is None or len(blocks) < 4: return failed("no_detail")
+    pts = found.reshape(-1, 2)
+    own = core[np.int32(pts[:, 1]), np.int32(pts[:, 0])] > 0
+    reach = lambda p: cv2.contourArea(cv2.convexHull(np.float32(p))) / max(1.0, cv2.contourArea(np.float32(quad)))
+    # the outline alone cannot carry a surface: what is behind it shows there, and moves its own way
+    if own.sum() < 12 or reach(pts[own] + [ox, oy]) < 0.1: return failed("no_detail")
+
+    lk = dict(winSize=(21, 21), maxLevel=3, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+    def flow(a, b, p, guess=None):  # optical flow a -> b, kept where it finds its way back
+        p = np.float32(p).reshape(-1, 1, 2)
+        q, st, _ = cv2.calcOpticalFlowPyrLK(a, b, p, p.copy() if guess is None else np.float32(guess).reshape(-1, 1, 2), flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(b, a, q, p.copy(), flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk)
+        good = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm((back - p).reshape(-1, 2), axis=1) < 0.7)
+        return q.reshape(-1, 2), good
+    mid = quad.mean(0)
+    def smear(img, v):  # motion blur: img averaged along v, the px it moves while the shutter is open
+        length = float(np.linalg.norm(v))
+        if length < 1: return img
+        r = int(length / 2) + 2
+        kernel = np.zeros((2 * r + 1, 2 * r + 1), np.float32)
+        for t in np.linspace(-0.5, 0.5, 8 * int(length + 1)):
+            x, y = r + v[0] * t, r + v[1] * t
+            x0, y0 = int(x), int(y)
+            fx, fy = x - x0, y - y0
+            kernel[y0:y0 + 2, x0:x0 + 2] += [[(1 - fx) * (1 - fy), fx * (1 - fy)], [(1 - fx) * fy, fx * fy]]
+        return cv2.filter2D(img, -1, kernel / kernel.sum())
+    def alike(a, H, cur, v):  # how many blocks of the surface look like the reference when H is undone, and how many can be told
+        seen, now = warp(ones, H, cv2.INTER_NEAREST), flat(smear(warp(cur, H, cv2.INTER_LINEAR), v))
+        same, judged = 0, 0
+        for x, y in blocks:
+            if seen[y:y + side, x:x + side].min() == 0: continue
+            p, q = np.float32(a[y:y + side, x:x + side]), np.float32(now[y:y + side, x:x + side])
+            p -= p.mean(); q -= q.mean()
+            judged += 1
+            same += float((p * q).sum() / (np.sqrt((p * p).sum() * (q * q).sum()) + 1e-6)) > 0.45
+        return same, judged
+    around = cv2.dilate(inside, np.ones((39, 39), np.uint8))
+
+    # how far the surface moves in one sample at the reference: what a shutter smears it by
+    moved = []
+    for j in (i0 - 1, i0 + 1):
+        if not lo <= j < hi: continue
+        q, st, _ = cv2.calcOpticalFlowPyrLK(gray[i0], gray[j], np.float32(pts + [ox, oy]).reshape(-1, 1, 2), None, winSize=(31, 31), maxLevel=4)
+        fit = cv2.findHomography((pts + [ox, oy])[st.ravel() == 1], q.reshape(-1, 2)[st.ravel() == 1], cv2.RANSAC, 3.0)[0] if st.sum() >= 8 else None
+        if fit is not None: moved.append((move(fit, [mid])[0] - mid) * (j - i0))
+    v0 = np.mean(moved, axis=0) if moved else np.zeros(2)
+    OPEN = 0.5  # the share of a frame's time a shutter is usually open
+
+    def match(i, H, j0, H0):
+        """H (reference -> sample i) corrected against the reference, with the reference points it holds for; None when the surface is not there.
+        (j0, H0): the latest sample followed, for the motion at this one."""
+        cur = gray[i]
+        for _ in range(3):
+            if visible(H) < SEEN: return None
+            seen = cv2.erode(warp(ones, H, cv2.INTER_NEAREST), np.ones((9, 9), np.uint8))
+            now = flat(warp(cur, H, cv2.INTER_LINEAR))
+            q, good = flow(ref, now, pts)
+            good &= seen[np.int32(np.clip(pts[:, 1], 0, rh - 1)), np.int32(np.clip(pts[:, 0], 0, rw - 1))] > 0
+            if good.sum() < 12: return None
+            src = pts[good] + [ox, oy]
+            fit, keep = cv2.findHomography(src, move(H, q[good] + [ox, oy]), cv2.RANSAC, 1.5)
+            if fit is None or keep.sum() < 12: return None
+            step = np.abs(move(fit, quad) - move(H, quad)).max()
+            H = fit
+            if step < 0.15: break
+        if visible(H) < SEEN: return None
+        # Blurred by another motion than the reference is, the surface's edges read at the wrong place, by up to half the smear. So a fast sample
+        # is compared with each side smeared by the other's motion, and aligned once more over all its pixels; kept only where that matches as well.
+        v = (move(np.linalg.inv(H) @ H0, [mid])[0] - mid) / (j0 - i) if i != j0 else np.zeros(2)
+        if max(np.linalg.norm(v), np.linalg.norm(v0)) > 6:
+            sharp = smear(raw, v * OPEN)
+            target, theirs = flat(sharp), v0 * OPEN
+            best = alike(target, H, cur, theirs)
+            # pixels the smear mixed with what is outside the picture say nothing about the surface
+            reachpx = int(np.linalg.norm(theirs)) + 5
+            clear = cv2.erode(warp(ones, H, cv2.INTER_NEAREST), np.ones((reachpx, reachpx), np.uint8), borderValue=255)
+            try:
+                _, fix = cv2.findTransformECC(np.float32(sharp), np.float32(smear(warp(cur, H, cv2.INTER_LINEAR), theirs)), np.eye(3, dtype=np.float32), cv2.MOTION_HOMOGRAPHY,
+                                              (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-4), around & clear, 5)
+                dense = H @ shift @ np.float64(fix) @ np.linalg.inv(shift)
+                after = alike(target, dense, cur, theirs)
+                if after[0] >= best[0]: H, best = dense, after
+            except cv2.error:  # no alignment found: the sample is judged as optical flow left it
+                sys.stderr.write("dense alignment found nothing on sample %d\n" % i)
+        else:
+            best = alike(ref, H, cur, np.zeros(2))
+        same, judged = best
+        held = src[keep.ravel() == 1]
+        mine = held[core[np.int32(held[:, 1] - oy), np.int32(held[:, 0] - ox)] > 0]
+        if judged < 4 or same < max(4, 0.35 * judged) or len(mine) < 8 or reach(held) < 0.2 * visible(H) or reach(mine) < 0.08 * visible(H): return None  # what holds must reach across the surface, or the far corners are guesses
+        return H, held
+
+    sift, marks = None, None
+    def search(i, j0, H0):  # the surface again after it was lost: matched by its features anywhere in the picture
+        nonlocal sift, marks
+        if sift is None:
+            sift = cv2.SIFT_create(2000)
+            marks = sift.detectAndCompute(raw, inside)
+        keys, desc = sift.detectAndCompute(gray[i], None)
+        if marks[1] is None or desc is None or len(marks[1]) < 2 or len(desc) < 2: return None
+        pairs = [m for m, n2 in cv2.BFMatcher().knnMatch(marks[1], desc, k=2) if m.distance < 0.75 * n2.distance]
+        if len(pairs) < 10: return None
+        a = np.float64([marks[0][m.queryIdx].pt for m in pairs]) + [ox, oy]
+        H, keep = cv2.findHomography(a, np.float64([keys[m.trainIdx].pt for m in pairs]), cv2.RANSAC, 3.0)
+        return match(i, H, j0, H0) if H is not None and keep.sum() >= 10 else None
+
+    res = [{"why": "hidden"} for _ in range(n)]
+    done = 0
+    for order in (range(i0, hi), range(i0 - 1, lo - 1, -1)):
+        last = (i0, np.eye(3), pts + [ox, oy])  # the latest sample followed, its homography, and the reference points held there
+        speed = np.eye(3)
+        for i in order:
+            j0, H0, held = last
+            p = move(H0, held)
+            q, good = flow(gray[j0], gray[i], p)
+            step = cv2.findHomography(p[good], q[good], cv2.RANSAC, 3.0)[0] if good.sum() >= 8 else None
+            guess = speed @ H0 if step is None else step @ H0
+            hit = match(i, guess, j0, H0) or match(i, H0, j0, H0) or search(i, j0, H0)
+            if hit:
+                H, src = hit
+                res[i] = {"q": np.round((move(H, quad) + 0.5) / size, 6).tolist()}
+                speed = H @ np.linalg.inv(H0) if abs(i - j0) == 1 else np.eye(3)
+                last = (i, H, src)
+            else:
+                res[i] = {"why": "out_of_frame" if visible(guess) < SEEN + 0.1 else "hidden"}
+            done += 1
+            sys.stderr.write("${HELPER_PROGRESS} %d\n" % (n + done)); sys.stderr.flush()
+    return {"samples": res[lo:hi], "shot": shot}
 
 def _rvm(path, w, h):  # Robust Video Matting: the four recurrent states carry over from frame to frame, in reading order
     import numpy as np, onnxruntime as ort

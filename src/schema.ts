@@ -383,7 +383,7 @@ export const VISUAL_FIELDS: FieldTable = {
   border: [T("object"), "{color, width} outline around the layer box"],
   mask: [T("object", "string"), "{shape: " + MASKS.join("|") + ", x, y, width, height (0..1 of layer), feather px, radius px (rect), invert, angle (linear, mirror)}"],
   effects: [T("array"), "list of {type, ...params, start?, duration?}: " + Object.keys(EFFECTS).join(",")],
-  pending: [T("object"), "{op: args} vision requests (auto_reframe, track_to) waiting for prepare; written by those ops, cleared when prepared"],
+  pending: [T("object"), "{op: args} vision requests (auto_reframe, track_to, pin_to) waiting for prepare; written by those ops, cleared when prepared"],
 };
 export const SPEED_MIN = 0.1, SPEED_MAX = 8;
 /** A text box's line alignments. */
