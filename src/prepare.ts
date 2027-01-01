@@ -1,4 +1,4 @@
-// `prepare`: compute the derived assets the timeline needs (remove_background mattes, separate_audio stems, auto_reframe / track_to analyses)
+// `prepare`: compute the derived assets the timeline needs (remove_background mattes, separate_audio stems, auto_reframe / track_to / pin_to analyses)
 // outside apply_ops, then re-apply the pending vision requests so their keyframes land. Preview/render fail fast with
 // not_prepared until this ran (ops-vision attachPrepared). Results are cached per file hash + params (vision.ts).
 import type { References } from "./cache.ts";
@@ -7,12 +7,12 @@ import { type Clip, allClips, type Dict, EditError, type Timeline } from "./mode
 import { withHashes } from "./file-hash.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
 import { collectAnalyses, mattesFor, smoothsFor, stemsFor } from "./ops-vision.ts";
-import type { Project } from "./project.ts";
+import { type Project, requireRevision } from "./project.ts";
 import * as V from "./vision.ts";
 
-// pending vision ops in dependency order (track_to maps its box through the target's reframed focus)
-const ORDER = ["auto_reframe", "track_to"];
-const pendingOps = (tl: Timeline) => ORDER.flatMap((op) =>
+// pending vision ops in dependency order, one list a level (track_to and pin_to map what they are given through the target's reframed focus)
+const ORDER = [["auto_reframe"], ["track_to", "pin_to"]];
+const pendingOps = (tl: Timeline) => ORDER.flat().flatMap((op) =>
   [...allClips(tl.tracks)].filter((c: Clip) => c.pending?.[op]).map((c) => ({ ...c.pending[op], op, id: c.id })));
 
 /** Derived assets the timeline still lacks (jobs), every one it uses, cached or not (used), plus the pending ops (re-run here so their validation runs on the current edit). */
@@ -53,6 +53,8 @@ export function referencedFiles(p: Project): References {
     if (c.pending?.auto_reframe && away.has(c.id)) { unknown.add("subject"); delete c.pending.auto_reframe; }
     const track = c.pending?.track_to;
     if (track && away.has(track.target)) { unknown.add(track.box === undefined ? "subject" : "track"); delete c.pending!.track_to; }
+    const pin = c.pending?.pin_to;
+    if (pin && away.has(pin.target)) { unknown.add("surface"); delete c.pending!.pin_to; }
   }
   const files = (ds: V.Derived[]) => new Set(ds.flatMap(V.outputFiles)), gone = [...new Set(missing.values())];
   try {
@@ -124,6 +126,37 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
       base += d.frames;
       o.progress?.(base, total);
       computed.push({ kind: d.kind, source: d.job.path, file: d.file, cached: r.cached, seconds: +((performance.now() - t0) / 1000).toFixed(2) });
+    }
+  }
+}
+
+/** Follow a surface and save once (the page's Follow): compute what this pin_to needs, then apply it. Nothing is saved before that, so a cancel or a
+ *  refusal leaves no pending request, and one undo takes the whole change back. Nothing followed: nothing is saved. revision: the one the corners were
+ *  given on; a project changed since, also while the surface was followed, is a conflict (what was computed stays cached). */
+export async function follow(p: Project, request: Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string; revision: number | undefined }) {
+  requireRevision(o.revision);
+  p.signal = o.signal;
+  for (let computed = false; ; computed = true) {
+    o.signal?.throwIfAborted();
+    const { tl, result, jobs } = await withHashes(() => {
+      const tl = p.load();
+      p.checkRevision(o.revision!, tl.revision);
+      p.requireValid(tl);
+      const [[, results], jobs] = collectAnalyses(() => applyPendingOps(p, tl, [request]));
+      return { tl, result: results[0], jobs };
+    }, o.signal);
+    if (result.waiting_for) throw new EditError("the video's reframe is not prepared yet", "not_prepared", "run prepare first");
+    if (!result.pending) {
+      if (!result.keyframes && !result.followed.length) return { ...result, revision: tl.revision };
+      const [next, results] = await applyOps(p, tl, [request]);
+      return { ...results[0], ...(await p.save(next, `pin_to ${request.id}`, o.author, undefined, o.signal)) };
+    }
+    if (computed) throw new EditError("the surface was followed but its result is gone from the cache", "conflict", "follow again");
+    V.requireUv(jobs);
+    for (const d of jobs) {
+      const need = await V.packagesNeeded(d, o.signal);
+      if (need.some((n) => !o.allowDownload?.includes(n.model))) throw V.modelNotCached(need);
+      await computeOnce(d, (n) => o.progress?.(Math.min(n, d.frames), d.frames), o.signal, need.length > 0);
     }
   }
 }

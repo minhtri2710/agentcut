@@ -5,13 +5,13 @@
 import { progressed } from "./state.ts";
 import type { ApiError, Dict, Job } from "./types.ts";
 
-export type TaskKind = "export" | "prepare" | "play" | "import" | "package" | "moments" | "shorts";
+export type TaskKind = "export" | "prepare" | "play" | "import" | "package" | "moments" | "shorts" | "follow";
 export type Task = { id: string; kind: TaskKind; owned: boolean; status: string; progress: number; error?: ApiError; result?: Dict; url?: string;
   started: number; cancelling?: boolean; opts?: Dict };
 
 const KEEP = 8; // finished tasks shown, newest first; older ones drop off
 const list = new Map<string, Task>();
-const kindOf = (k?: string): TaskKind | null => (k === "export" || k === "prepare" || k === "play" || k === "import" || k === "package" || k === "moments" || k === "shorts" ? k : null);
+const kindOf = (k?: string): TaskKind | null => (k === "export" || k === "prepare" || k === "play" || k === "import" || k === "package" || k === "moments" || k === "shorts" || k === "follow" ? k : null);
 
 /** the tasks, running first, then the newest */
 export const tasks = (): Task[] => [...list.values()].sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || b.started - a.started);

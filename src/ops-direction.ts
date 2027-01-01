@@ -4,6 +4,7 @@ import * as AN from "./analyze.ts";
 import { beatsOnTimeline, type Clip, clipDur, clipStart, computedDuration, type Dict, EditError, lengthRuled, linkedAudio, musicClips, parseTime, resolve, round6, soleAudio, sourceLen, suggest, TEXTY, type Timeline } from "./model.ts";
 import { DIRECTIONS, SHOT_PATTERN } from "./directions.ts";
 import { own } from "./own.ts";
+import { isPinned } from "./pin.ts";
 import { placed } from "./presets.ts";
 import type { OpHelpers } from "./ops.ts";
 
@@ -134,9 +135,10 @@ export function registerDirectionOps(h: OpHelpers) {
       for (const tr of tl.tracks) if ((tr.kind ?? "video") !== "audio") for (const c of tr.clips) {
         if (!TEXTY.has(c.type) || c.enabled === false) continue;
         const path: string[] = Object.keys(c.keyframes ?? {}).filter((x) => x === "x" || x === "y");
+        // a pinned title keeps its corners: nothing of the preset places it
         const clear = Object.fromEntries(STYLE.filter((k) => k in c && !path.includes(k)).map((k) => [k, null]));
         if (Object.keys(clear).length) await h.call("update_clip", p, tl, { id: c.id, set: clear });
-        const set: Dict = c.type === "captions" ? { preset: d.caption } : { preset: d.text, ...(path.length ? {} : placed(d.text, String(c.text ?? ""), tl.settings.width, tl.settings.height)) };
+        const set: Dict = c.type === "captions" ? { preset: d.caption } : { preset: d.text, ...(path.length || isPinned(c) ? {} : placed(d.text, String(c.text ?? ""), tl.settings.width, tl.settings.height)) };
         await h.call("update_clip", p, tl, { id: c.id, set });
         texts.push(c.id);
       }

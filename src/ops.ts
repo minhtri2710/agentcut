@@ -14,6 +14,7 @@ import type { Project } from "./project.ts";
 import { copyFileToFree, lexists } from "./safe-write.ts";
 import { captionWords, scriptToWords } from "./captions.ts";
 import { own } from "./own.ts";
+import { isPinned } from "./pin.ts";
 import { speedIntegral } from "./anim.ts";
 import { DEFAULT_FILLERS, planFillerCuts } from "./fillers.ts";
 import { blendsFrom, blendStart, playsFrom, TRANSITION_SECONDS, transitionSpan } from "./pair.ts";
@@ -127,6 +128,7 @@ op("relink_asset", "Point an asset at another file (it moved, or was replaced) a
     for (const c of clips) {
       if (mine.has(c.id) && (c.focus || c.keyframes?.focus_x || c.keyframes?.focus_y)) flag(c, "focus may come from the old picture (auto_reframe, add_zoom)");
       if (c.attach_to && mine.has(c.attach_to) && (c.keyframes?.x || c.keyframes?.y)) flag(c, "x/y keyframes may follow the old picture (track_to)");
+      if (c.attach_to && mine.has(c.attach_to) && isPinned(c)) flag(c, "its corners may lie on a surface of the old picture");
     }
     const recheck = [...why].map(([id, r]) => ({ id, reason: r.join("; ") }));
     const { path, ...rest } = info;
@@ -459,7 +461,7 @@ op("update_clip", "Merge fields into a clip: set {field: value}; null deletes. S
     if ("start" in patch && tr.magnetic) throw new EditError("start is computed on magnetic tracks", "magnetic", "use move_clip with index, or use a non-magnetic track");
     if (patch.preset) {
       const { preset, ...rest } = patch;
-      Object.assign(patch, expandPreset(c.type as any, preset, String(c.text ?? ""), rest));
+      Object.assign(patch, expandPreset(c.type as any, preset, String(c.text ?? ""), rest, isPinned({ ...c, ...rest })));
       delete patch.preset;
     }
     if (typeof patch.start === "string") patch.start = parseAt(tl, patch.start);
@@ -677,7 +679,7 @@ op("duplicate_clip", "Copy a clip (optionally to another track/time); a video wi
   return { id: dup.id, track: dest.id, start: dup.start, ...(audio.length ? { audio } : {}) };
 });
 
-op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative to clip start; the easing is a name or a custom curve, a cubic Bezier [x1,y1,x2,y2] (custom easing; x 0..1, y -1..2). prop 'speed' = speed ramp (video only; its sound follows the ramp and changes pitch with it).",
+op("set_keyframes", "Animate a property: [[t, value, easing?], ...], t relative to clip start; the easing is a name or a custom curve, a cubic Bezier [x1,y1,x2,y2] (custom easing; x 0..1, y -1..2). prop 'speed' = speed ramp (video only; its sound follows the ramp and changes pitch with it). prop 'corners' = a pinned shape that moves: the value is [[x,y],[x,y],[x,y],[x,y]] (see the clip's corners field).",
   { id: "clip id", prop: ANIMATABLE.join("|"), keyframes: "list or null" }, (p, tl, a) => {
     const [, , c] = findClip(tl, a.id);
     const k = (c.keyframes ??= {});

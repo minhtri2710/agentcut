@@ -154,7 +154,8 @@ export async function review(tl: Timeline, root: string, o: ReviewOpts = {}) {
           // a centred box flagged only across (title-safe sides, side zones) is too wide: moving it does not help
           const wide = Math.abs(x + w / 2 - W / 2) <= tol && yIn && hits.every(([, , , uw]) => uw < W);
           const fit = Math.floor(safeCentredWidth(W, H, L.ring(c.highlight_bg), hits.length > 0)); // wide: every hit is a side zone; the box adds its ring to the wrap width
-          const hint = wide ? `the box is centred and too wide: set max_width to at most ${fit}px (or shrink font_size); check with preview_frame guides=true`
+          const hint = L.pin ? "it is pinned to corners (the box is the one around them): move the corners inward, or make the text smaller inside the shape; check with preview_frame guides=true"
+            : wide ? `the box is centred and too wide: set max_width to at most ${fit}px (or shrink font_size); check with preview_frame guides=true`
             : "move it toward the centre (position/margin or y: \"40%\"-\"75%\"), shrink font_size/max_width; check with preview_frame guides=true";
           out.push({ type: "text_unsafe", t: r3(L.start + t), id: c.id, message: `${c.id} box [${[x, y, w, h].map(Math.round).join(", ")}] is ${where.join(" and ")}`, hint });
           break;
@@ -231,7 +232,7 @@ async function textOverFaces(tl: Timeline, root: string, r: Renderer, texts: Lay
         if (!hits.length) continue;
         const t0 = hits[0].T, t1 = hits[hits.length - 1].T, most = Math.max(...hits.map((h) => h.share));
         out.push({ type: "text_over_face", t: r3(t0), end: r3(t1), id: L.c.id, message: `${L.c.id} covers up to ${Math.round(most * 100)}% of the face in ${u.id} (${t0.toFixed(2)}-${t1.toFixed(2)}s)`,
-          hint: `move ${L.c.id} off the face (y / position / margin; suggest_layout proposes a place), or shorten it; check with preview_frame at ${t0.toFixed(2)}` });
+          hint: `${L.pin ? `${L.c.id} is pinned to corners (the box is the one around them): move the corners off the face` : `move ${L.c.id} off the face (y / position / margin; suggest_layout proposes a place)`}, or shorten it; check with preview_frame at ${t0.toFixed(2)}` });
       }
     }
   }

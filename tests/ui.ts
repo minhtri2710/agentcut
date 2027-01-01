@@ -2800,6 +2800,66 @@ console.log("zoom suggestions and the preview of a batch");
   }
 }
 
+console.log("pinning from the page");
+{
+  const P = join(tmp, "pin-server");
+  const pm = api.create(P, { preset: "square" });
+  await api.apply(P, [{ op: "add_clip", track: "main", src: join(media, "a.mp4"), id: "v", duration: 2 }, { op: "add_clip", track: "overlay", type: "shape", shape: "rect", fill: "red", size: [200, 100], id: "s", at: 0, duration: 2, x: 300, y: 400 }], { revision: pm.revision });
+  const srv = await startUi(P, { port: 0 });
+  try {
+    const post = (path: string, body: unknown) => jget(path, { port: srv.port, method: "POST", body });
+    const before = readFileSync(join(P, "project.json"), "utf8");
+    const at = await post("/api/pin/start", { id: "s", tl: 0.5 });
+    check("pin/start answers the shape the clip has now, and saves nothing", at.status === 200 && JSON.stringify(at.j.corners) === "[[200,350],[400,350],[400,450],[200,450]]" && readFileSync(join(P, "project.json"), "utf8") === before, at.j);
+    const gone = await post("/api/pin/start", { id: "s", tl: 9 }), odd = await post("/api/follow", { id: "s", target: "v", corners: at.j.corners, at: 0, output: "/x" });
+    check("  a time the clip is not drawn at, and a field follow does not take, are refused", gone.j.error?.code === "not_found" && odd.j.error?.code === "bad_arg", [gone.j, odd.j]);
+    check("  follow is a POST the guards cover: another origin is refused", (await jget("/api/follow", { port: srv.port, method: "POST", body: {}, origin: "http://evil.example" })).status === 403);
+    const crossed = await post("/api/follow", { id: "s", target: "v", corners: [at.j.corners[0], at.j.corners[2], at.j.corners[1], at.j.corners[3]], at: 0, revision: (await api.info(P)).revision });
+    const ended = async () => (await jget("/api/jobs", { port: srv.port })).j.jobs?.find((x: any) => x.id === crossed.j.id);
+    await until(async () => (await ended())?.status !== "running", 30_000);
+    const job = await ended();
+    check("  a crossed shape fails the job with bad_value and saves nothing", job?.status === "failed" && job.error.code === "bad_value" && readFileSync(join(P, "project.json"), "utf8") === before, [crossed.j, job]);
+    // Follow is a write at the page's revision: what changes under it in the two clips it reads is a conflict, never overwritten
+    const hold = join(tmp, "follow-hold"), fake = fakePath(join(tmp, "fake-follow"));
+    writeFake(fake, `#!/usr/bin/env node
+import { existsSync } from "node:fs";
+if (process.argv.at(-1) === "pass") process.exit(0);
+while (existsSync(${JSON.stringify(hold)})) await new Promise((r) => setTimeout(r, 20));
+const job = JSON.parse(process.argv.at(-1)), n = Math.round(job.duration * job.fps);
+process.stdout.write(JSON.stringify({ samples: Array.from({ length: n }, (_, i) => ({ q: job.quad.map(([u, v]) => [u + 0.001 * (i - job.at), v]) })), shot: [null, null] }));
+`);
+    const uvWas = process.env.AGENTCUT_UV;
+    process.env.AGENTCUT_UV = fake;
+    try {
+      const now = async () => (await api.info(P)).revision as number;
+      const done = async (id: string) => { const get = async () => (await jget("/api/jobs", { port: srv.port })).j.jobs.find((x: any) => x.id === id); await until(async () => (await get())?.status !== "running", 30_000); return get(); };
+      const clip = () => JSON.parse(readFileSync(join(P, "project.json"), "utf8")).tracks.flatMap((t: any) => t.clips).find((c: any) => c.id === "s");
+      const ask = async (revision: number, dx: number) => (await post("/api/follow", { id: "s", target: "v", corners: at.j.corners.map(([x, y]: number[]) => [x + dx, y]), at: 0, revision })).j;
+      const none = await post("/api/follow", { id: "s", target: "v", corners: at.j.corners, at: 0 });
+      check("  follow without a revision is refused", none.j.error?.code === "missing_revision", none.j);
+      const old = await now();
+      await api.apply(P, [{ op: "add_marker", t: 1 }], { revision: old });
+      const stale = await done((await ask(old, 0)).id);
+      check("  a stale revision is a conflict", stale?.status === "failed" && stale.error.code === "conflict" && !clip().keyframes, stale);
+      writeFileSync(hold, "");
+      const moved = await ask(await now(), 1);
+      await api.apply(P, [{ op: "update_clip", id: "v", set: { x: 500 } }], { revision: await now() });
+      rmSync(hold);
+      const lost = await done(moved.id);
+      check("  the video moved while it was followed: a conflict, nothing written", lost?.status === "failed" && lost.error.code === "conflict" && !clip().keyframes, lost);
+      writeFileSync(hold, "");
+      const kept = await ask(await now(), 2);
+      await api.apply(P, [{ op: "add_marker", t: 1.5 }], { revision: await now() });
+      rmSync(hold);
+      const ok = await done(kept.id);
+      check("  an edit elsewhere meanwhile is a conflict too; following again at the new revision lands", ok?.status === "failed" && ok.error.code === "conflict" && (await done((await ask(await now(), 2)).id))?.status === "done" && !!clip().keyframes?.corners, ok);
+    } finally { process.env.AGENTCUT_UV = uvWas; }
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise((ok) => srv.server.close(ok));
+  }
+}
+
 if (!process.argv.includes("--keep")) await removeTmp(tmp);
 console.log(failures() ? `\n${failures()} FAILED` : "\nall ui checks passed");
 process.exit(failures() ? 1 : 0);

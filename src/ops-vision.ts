@@ -1,13 +1,15 @@
 // AI vision ops: auto_reframe (subject-following focus keyframes), remove_background (cached alpha matte),
-// track_to (an overlay/text follows a tracked box or the subject), and separate_audio (cached voice/music stems). The heavy lifting runs in vision.ts (uv + Python), and
+// track_to (an overlay/text follows a tracked box or the subject), pin_to (a pinned overlay follows a flat surface), and separate_audio (cached voice/music stems). The heavy lifting runs in vision.ts (uv + Python), and
 // never inside apply_ops: an op whose analysis is not cached records its request in clip.pending (remove_background and
 // separate_audio just set their field), and `prepare` (prepare.ts) computes the missing assets and re-runs the pending ops.
 import { eachHashed, NeedsHash } from "./file-hash.ts";
 import { coverOffset, fitBox, preRoll, TIE_BIAS } from "./media.ts";
 import { allClips, type Clip, clipDur, clipStart, type Dict, EditError, findClip, hasSound, linkedAudio, MATTE_MODELS, MATTE_SIZES, missingFacts, parseLen, parseTime, resolve, round6, STEM_SEPARATORS, type Timeline, type VideoFacts } from "./model.ts";
+import { cornerKeys, isPinned, motionIssue, PINNABLE, PLACEMENT, type Pt, type Quad, quadOf, shapeIssue } from "./pin.ts";
 import { type Note, note } from "./notes.ts";
 import type { OpHelpers } from "./ops.ts";
 import type { Project } from "./project.ts";
+import { sourceLen } from "./schema.ts";
 import * as V from "./vision.ts";
 import { audioSources } from "./audio.ts";
 import { kfValue } from "./anim.ts";
@@ -54,8 +56,8 @@ function plainTarget(c: Clip) {
   // a mirrored or deshaken picture is drawn before the focus crop, so the analysed coordinates (of the unshifted source) would not match it;
   // the other filters (eq, lut, blur, sharpen, grayscale, vignette, denoise, chromakey) change pixel values only
   const flips = (c.filters ?? []).map((f: any) => (typeof f === "string" ? f : f?.type)).filter((t: string) => t === "hflip" || t === "vflip" || t === "stabilize").map((t: string) => "filter " + t);
-  if (c.position || busy.length || kf.length || flips.length || c.motion || c.reverse || c.fit === "none")
-    throw new EditError(`'${c.id}' is moved/animated (${[c.position && "position", ...busy, ...kf.map((k) => "keyframes." + k), ...flips, c.motion && "motion", c.reverse && "reverse", c.fit === "none" && "fit none"].filter(Boolean).join(", ")})`,
+  if (c.position || c.corners || busy.length || kf.length || flips.length || c.motion || c.reverse || c.fit === "none")
+    throw new EditError(`'${c.id}' is moved/animated (${[c.position && "position", c.corners && "corners", ...busy, ...kf.map((k) => "keyframes." + k), ...flips, c.motion && "motion", c.reverse && "reverse", c.fit === "none" && "fit none"].filter(Boolean).join(", ")})`,
       "unsupported", "vision ops map source pixels through a static layout (fit cover/contain/blur, size, x/y, scale, focus); remove the animation, flip or stabilize, run the op, then re-add it");
 }
 
@@ -288,6 +290,7 @@ export function registerVisionOps(h: OpHelpers) {
     (p, tl, a) => {
       resolve(tl);
       const f = get(tl, a.id), t = get(tl, a.target);
+      if (isPinned(f)) throw new EditError(`'${f.id}' is pinned to corners, which track_to does not move (it writes x/y)`, "unsupported", `update_clip id=${f.id} set={corners: null} (and keyframes.corners) to follow an object by position instead`);
       if (f.id === t.id) throw new EditError("a clip can't track itself", "bad_value", "id = the overlay that moves, target = the video it follows");
       h.refuseAttachedMagnetic(f, findClip(tl, f.id)[0], f.attach_to ?? t.id);
       if (t.type !== "video") throw new EditError(`target '${t.id}' is a ${t.type} clip; tracking needs a video`, "bad_type");
@@ -355,6 +358,108 @@ export function registerVisionOps(h: OpHelpers) {
       if (!f.attach_to) { f.attach_to = t.id; f.offset = round6(fs0 - ts0); delete f.start; }
       return { id: f.id, target: t.id, samples: pts.length, lost, keyframes: kfs.length, attached_to: f.attach_to, ...extra };
     });
+
+  h.op("pin_to", "Make a logo or picture stay on a flat surface in a video clip (a sign, screen, box face): corners = where the clip's four corners sit on the surface at timeline time 'at'; the surface is followed forwards and backwards through the target's footage (OpenCV optical flow against that frame) over the time both are on screen, and written as keyframes.corners (one static corners when it does not move), each frame within 0.75 px of what was measured; attaches the clip to the target and removes x/y/position/margin/scale/rotation, which corners replace (listed in removed). Honest about failure: followed and not_followed [{start, end, why}] are timeline seconds, why = hidden|out_of_frame|no_detail|shot_change|edge_on|target_off_screen; there the corners hold the nearest followed shape, or glide between two followed stretches, and warnings say so. Nothing is followed -> nothing is written. It does not hide the overlay behind things passing in front of the surface. A looped target is refused once the overlay runs past its first pass. Needs uv (downloads opencv on first use). Cached; when not cached yet the request is recorded (pending=true) and prepare follows the surface.",
+    { id: "clip to pin (video/image/text/shape)", target: "video clip with the surface", corners: "[[x, y] x4] canvas px or %: the picture's top-left, top-right, bottom-right, bottom-left on the surface at 'at'", at: "timeline seconds the corners are given for (default: the first time both are on screen)" },
+    (p, tl, a) => {
+      resolve(tl);
+      const f = get(tl, a.id), t = get(tl, a.target);
+      if (f.id === t.id) throw new EditError("a clip can't be pinned to itself", "bad_value", "id = the overlay to pin, target = the video with the surface");
+      if (!PINNABLE.has(f.type)) throw new EditError(`a ${f.type} clip cannot be pinned to corners`, "bad_type", `pin a ${[...PINNABLE].join(", ")} clip`);
+      if (f.fit === "blur" || f.motion) throw new EditError(`'${f.id}' has ${f.motion ? "motion, which would move it off the surface" : "fit 'blur', which a pinned clip cannot use"}`, "unsupported", `update_clip id=${f.id} set=${f.motion ? "{motion: null}" : "{fit: 'contain'}"}, then pin_to`);
+      h.refuseAttachedMagnetic(f, findClip(tl, f.id)[0], f.attach_to ?? t.id);
+      if (t.type !== "video") throw new EditError(`target '${t.id}' is a ${t.type} clip; following a surface needs a video`, "bad_type");
+      plainTarget(t);
+      const L = layout(tl, t), { in0, speed } = srcRange(t), rate = Number(tl.settings.fps), W0 = tl.settings.width, H0 = tl.settings.height;
+      const ts0 = clipStart(t), fs0 = clipStart(f), fs1 = fs0 + clipDur(f);
+      const s0 = Math.max(fs0, ts0), s1 = Math.min(fs1, ts0 + clipDur(t));
+      // the target's output frames both clips are on screen for: n0 <= n < n1, the frames the renderer draws
+      const n0 = Math.ceil((s0 - ts0) * rate - 1e-6), n1 = Math.ceil((s1 - ts0) * rate - 1e-6), count = n1 - n0;
+      if (count < 1) throw new EditError(`'${f.id}' (${fs0.toFixed(2)}-${fs1.toFixed(2)}s) does not overlap '${t.id}' in time`, "out_of_range", "move the clip over the target first");
+      // past its first pass a looped target shows earlier footage again; the tracker reads the source straight through
+      if (t.loop && !t.freeze && in0 + (n1 - 1) * (speed / rate) >= sourceLen(tl.assets[t.asset!], t.type) - 1e-6)
+        throw new EditError(`'${t.id}' loops while '${f.id}' is on it: a surface cannot be followed across the start-over`, "unsupported", `keep '${f.id}' within the first pass of '${t.id}' (trim it), or split the target into separate clips`);
+      const q = quadOf(a.corners, W0, H0), why = typeof q === "string" ? q : shapeIssue(q);
+      if (typeof q === "string" || why) throw new EditError(why!, "bad_value", "the picture's top-left, top-right, bottom-right, bottom-left on the surface, as seen in preview_frame at 'at'");
+      const at = a.at === undefined ? s0 : parseTime(a.at, "at");
+      if (at < s0 - 1e-6 || at >= s1 - 1e-6) throw new EditError(`'at' ${at}s is outside the time both clips are on screen, ${s0.toFixed(2)}-${s1.toFixed(2)}s`, "out_of_range", "'at' must be a time where both clips are on screen");
+      const nAt = Math.min(n1 - 1, Math.max(n0, Math.floor((at - ts0) * rate + 1e-6)));
+      const quad = q.map(([x, y]) => canvasToSrc(tl, t, L, nAt / rate, x, y));
+      const req = { ...pick(a, ["corners", "at"]), target: t.id };
+      // the corners map to source pixels through the target's focus: a pending reframe of the target must land first
+      if (t.pending?.auto_reframe) { ready(f, "pin_to", req, null); return pendingResult(f.id, { waiting_for: `auto_reframe ${t.id}` }); }
+      let seen: { q?: Pt[]; why?: Why }[];
+      if (t.freeze) { clearPending(f, "pin_to"); seen = Array.from({ length: count }, () => ({ q: quad })); } // one picture for all of the clip
+      else {
+        const step = speed / rate;
+        const d = V.surfaceJob(absPath(p, L.a.path), { start: in0 + n0 * step, duration: count * step, at: nAt - n0, shown: in0 + (nAt + 0.5 - TIE_BIAS) * step, quad, fps: rate / speed, container_start: L.a.container_start, pre: preOf(L.a), video_start: L.a.video_start, srcW: L.a.width, srcH: L.a.height, root: root(p) });
+        if (!ready(f, "pin_to", req, d)) return pendingResult(f.id);
+        const res = V.readSurface(d), [from, to] = res.shot;
+        // the samples are those of the shot on screen at 'at'; the frames before and after them show other shots
+        const lead = from === null ? 0 : Math.max(0, V.shotFrame(from, { in0, speed, rate }) - n0);
+        seen = Array.from({ length: count }, (_, i) => res.samples[i - lead] ?? { why: "shot_change" as const });
+      }
+      const frames = seen.map((s, i) => {
+        const n = n0 + i, corners = s.q?.map(([u, v]) => srcToCanvas(tl, t, L, n / rate, u, v)) as Quad | undefined;
+        const bad = corners && (shapeIssue(corners) !== null || typeof quadOf(corners, W0, H0) === "string");
+        return { T: ts0 + n / rate, q: bad ? undefined : corners, why: bad ? "edge_on" as const : s.why };
+      });
+      const ms = (x: number) => Math.round(x * 1000) / 1000;
+      const followed: { start: number; end: number }[] = [], lost: { start: number; end: number; why: Why }[] = [];
+      const runs: { t: number; q: Quad }[][] = [];
+      if (s0 > fs0 + 1e-6) lost.push({ start: ms(fs0), end: ms(s0), why: "target_off_screen" });
+      frames.forEach((x, i) => {
+        const end = i + 1 < frames.length ? frames[i + 1].T : s1, last = x.q ? followed.at(-1) : lost.at(-1);
+        const joins = i > 0 && !!frames[i - 1].q === !!x.q && (x.q || (last as { why?: Why }).why === x.why);
+        if (x.q) { if (joins) runs.at(-1)!.push({ t: x.T - fs0, q: x.q }); else runs.push([{ t: x.T - fs0, q: x.q }]); }
+        if (joins) last!.end = ms(end);
+        else if (x.q) followed.push({ start: ms(x.T), end: ms(end) });
+        else lost.push({ start: ms(x.T), end: ms(end), why: x.why! });
+      });
+      if (fs1 > s1 + 1e-6) lost.push({ start: ms(s1), end: ms(fs1), why: "target_off_screen" });
+      const report = lost.map((x) => `${x.start}-${x.end} s (${NOT_FOLLOWED[x.why]})`).join(", ");
+      const out = { id: f.id, target: t.id, followed, not_followed: lost };
+      if (!runs.length) return { ...out, keyframes: 0, warnings: [`the surface was not followed: ${report}. Nothing was changed on '${f.id}'`] };
+      const removed = Object.entries(PLACEMENT).flatMap(([k, same]) => {
+        const had = [...(f[k] != null && f[k] !== same ? [k] : []), ...(f.keyframes?.[k] != null ? [`keyframes.${k}`] : [])];
+        delete f[k]; delete f.keyframes?.[k];
+        return had;
+      });
+      // a surface that never moves by more than the tolerance gets one shape: measuring noise must not make the picture shiver
+      const all = runs.flat(), mean = [0, 1, 2, 3].map((c) => [0, 1].map((ax) => all.reduce((n, x) => n + x.q[c][ax], 0) / all.length)) as Quad;
+      const still = shapeIssue(mean) === null && all.every((x) => x.q.every((pt, c) => pt.every((v, ax) => Math.abs(v - mean[c][ax]) <= PIN_TOL - 0.01)));
+      const keys = still ? [] : cornerTrack(runs, W0, H0);
+      const kf = (f.keyframes ??= {});
+      delete kf.corners; delete f.corners;
+      if (still) f.corners = mean.map((pt) => pt.map((v) => Math.round(v * 100) / 100)); else kf.corners = keys;
+      if (!Object.keys(kf).length) delete f.keyframes;
+      if (!f.attach_to) { f.attach_to = t.id; f.offset = round6(fs0 - ts0); delete f.start; }
+      return { ...out, keyframes: keys.length, attached_to: f.attach_to, ...(removed.length && { removed }), ...(lost.length && { warnings: [`not followed ${report}: '${f.id}' holds the nearest followed shape there, or glides between two followed stretches; look at those times (preview_frame), and split_clip it there to hide or re-pin that part`] }) };
+    });
+}
+
+/** how far a thinned corner may lie from the one measured on its frame, canvas px in x and in y */
+const PIN_TOL = 0.75;
+const NOT_FOLLOWED = {
+  hidden: "the surface is covered or no longer looks as it did", out_of_frame: "the surface has left the picture", no_detail: "the surface has too little detail to follow",
+  shot_change: "the target shows another shot", edge_on: "the surface is seen too nearly edge-on", target_off_screen: "the target is not on screen",
+} as const;
+type Why = keyof typeof NOT_FOLLOWED;
+
+/** The keys of corners measured frame by frame, as [t, quad, easing?]. Each unbroken run of frames is thinned on its own, every frame staying within
+ *  PIN_TOL of what was measured; between two runs the corners glide, or hold where gliding would fold the shape. */
+export function cornerTrack(runs: { t: number; q: Quad }[][], W: number, H: number): [number, Quad, "hold"?][] {
+  const keys: [number, Quad, "hold"?][] = runs.flatMap((run) => {
+    const series = [0, 1, 2, 3].flatMap((i) => [0, 1].map((a) => run.map((f) => f.q[i][a])));
+    return V.simplify(run.map((f) => f.t), series, PIN_TOL - 0.01).map((i) => [round6(run[i].t), run[i].q.map((p) => p.map((v) => Math.round(v * 100) / 100)) as Quad] as [number, Quad, "hold"?]);
+  });
+  for (;;) {
+    const parsed = cornerKeys(keys, W, H);
+    if (typeof parsed === "string") throw new EditError(parsed, "vision_failed");
+    const way = motionIssue(parsed);
+    if (!way) return keys;
+    keys.find((k) => k[0] === round6(way.to))![2] = "hold";
+  }
 }
 
 /** Matte job for a clip with remove_background (path: the asset's absolute path). */

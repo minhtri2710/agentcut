@@ -2,15 +2,10 @@
 
 Open items only; closed ones live in Git history. "Decided against" is the one exception: it stays so that those ideas are not proposed again. Paths under logs/, ci/, probes/ and *.md evidence files are in the project bot's files dir, not in the repo.
 
-Features are in the order to take them; the owner may change it. The old PRs named here (#163, #164, #165, #168) are source material, not for merging as they are: they stay open until their replacement is merged, and the owner is asked before each is closed.
+Features are in the order to take them; the owner may change it. The old PRs named here (#164, #165) are source material, not for merging as they are: they stay open until their replacement is merged, and the owner is asked before each is closed.
 
 ## Features
 
-- [ ] logo-pin - a logo or picture on a slanted plane in footage
-  For: replacing or adding a sign, screen or box face that stays in place as the camera moves.
-  Today: an overlay can be placed, scaled and rotated with keyframes, and track_to makes it follow an object's position. Nothing draws it in perspective.
-  Missing: four-corner placement, tracking of the plane, and drawing it the same in preview, render and export.
-  Done when: a picture pinned to a plane in moving footage stays on it, checked on frames.
 - [ ] publish-kit - a folder ready to upload, and chapters (old PR #165)
   For: handing over everything a video site asks for.
   Today: render writes the video or a still picture, export_captions writes .srt / .vtt, and a timeline holds markers. There is no publish folder and no chapter output.
@@ -26,6 +21,16 @@ Features are in the order to take them; the owner may change it. The old PRs nam
 
 Worth fixing some day.
 
+- [ ] pin-occlusion - nothing hides a pinned overlay behind something passing in front of its surface.
+  Done when: a hand or a person in front of a pinned sign covers the overlay.
+- [ ] pin-blur - pin_to on strong motion blur: on the footage not used for tuning, corner error p95 5.5 px at 1920x1080 and 54 of 72 frames followed (the rest reported not followed).
+  Done when: real blurred footage shows whether it matters, and the misses that matter are fixed.
+- [ ] pin-speed-4k - a large pinned 4K video costs about 300 ms a frame (Apple M2, 1920x1080 canvas): the source is decoded at full size because a smaller decode lost fine detail.
+  Done when: 4K pins draw clearly faster with no loss that can be seen.
+- [ ] track-loop - track_to and auto_reframe read a looped target straight through its source, not as it plays after it starts over (pin_to refuses this).
+  Done when: they follow what is drawn or refuse.
+- [ ] pin-preview-text - at a reduced preview scale a pinned text is about one preview pixel narrower per side than the same text unpinned (its padding rounds to device pixels); full-scale renders match.
+  Done when: pinning a text moves nothing at any scale.
 - [ ] zoom-suggestions - suggest_zooms is measured only on synthetic screen recordings (scripts/zoom-recordings.ts). It misses a menu that opens over a playing video, and on footage that is not a screen recording its suggestions are not to be trusted.
   Done when: measured on real screen recordings, and the misses and false zooms that matter are found.
 - [ ] zoom-preview - the web dialog previews a zoom as one still of its middle, not the movement.
@@ -66,6 +71,7 @@ Each was built or measured on synthetic material only, or could not be tried by 
 
 - [ ] real-slow-motion - smooth slow motion with a person moving, shot at 120 / 240 fps.
 - [ ] real-voice-separation - voice separation on 30-60 s of someone talking over music.
+- [ ] real-pin - pin_to on real camera footage; its accuracy is measured on drawn footage only, and the speed of following 4K footage is not measured.
 - [ ] real-rough-cut - the rough cut and its default pause lengths (1 s, shortened to 0.5 s) on real talking videos; measured so far on hand-written labelled lines and system voices.
   Done when: real recordings have been listened to after cutting, and the defaults are kept or changed for a stated reason.
 - [ ] real-passages - passage picking on real people talking: where the edges fall, what the engine mishears, and whether the page is usable for choosing from a long talk; measured so far on written labelled lines and system voices.

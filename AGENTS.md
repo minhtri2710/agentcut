@@ -5,7 +5,7 @@ project.json (the timeline). Edit it with atomic **ops**, LOOK at it with **prev
 **render**. Every CLI command prints exactly one JSON object; nothing is interactive.
 
 For detailed topic docs run `guide(topic=...)` (MCP) or `agentcut guide <topic>` (CLI):
-`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/smooth slow motion/prepare/cache) · `shorts` (one long video -> many short projects) · `passages` (edit by what is said) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
+`pro-edit` (J/L-cuts, slip/roll/slide, compounds) · `audio` (EQ/compressor/denoise/stems/TTS/beats) · `captions` (transcribe/SRT/VTT) · `color` (looks/HDR/BT.709/scopes) · `vision` (auto_reframe/remove_background/track_to/pin_to/smooth slow motion/prepare/cache) · `shorts` (one long video -> many short projects) · `passages` (edit by what is said) · `ui` (human co-editing/revision/author/handoff) · `vocabulary` (all preset/effect/mask names) · `all`.
 
 Need a few ops or one clip type? Don't read the whole reference: `ops_reference names=[...]` or `search="cut silence"`, `timeline_schema type="video"` (CLI: `agentcut ops NAME...` / `--search "..."`, `agentcut schema video`).
 
@@ -68,7 +68,9 @@ Templates: slideshow, promo, beat_montage, quote, listicle (args: `capabilities.
 {"op":"remove_fillers","id":"vid1"}                                                      cut um/uh/ờ/ừm that stand between pauses (guide captions)
 {"op":"cut_words","id":"vid1","transcript":"…","ranges":[[4,7]]}                          cut words by place, e.g. a take said again (read: agentcut words / clip_words)
 {"op":"rough_cut","id":"vid1","list":"…","cuts":[1,2]}                                   fillers, long silences, retakes picked from one list (read: agentcut suggest-cuts / suggest_cuts)
+{"op":"pin_to","id":"logo1","target":"vid1","corners":[[612,300],[1010,322],[995,640],[600,610]],"at":2}  logo follows a flat surface (guide vision)
 {"op":"add_zoom","id":"vid1","region":["10%","20%","40%","40%"],"start":3,"end":7}        screen recording: zoom in and back (suggest_zooms proposes; guide vision)
+{"op":"add_clip","track":"overlay","src":"/abs/logo.png","fit":"contain","size":[600,400],"corners":[[820,310],[1240,360],[1225,640],[810,620]]}   on a sign/screen (guide pro-edit)
 {"op":"restore_range","id":"vid1"}                                                       put back the stretch cut out right after vid1
 {"op":"update_clip","id":"vid1","set":{"color":{"look":"teal_orange","exposure":0.3,"temperature":-0.2}}}
 {"op":"match_color","id":"vid2","to":"vid1"}                                            exposure/temperature/tint of vid2 toward vid1 (guide color)

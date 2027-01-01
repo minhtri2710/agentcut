@@ -71,7 +71,7 @@ interface Plan {
 
 const LAYOUT = ["x", "y", "position", "size", "scale", "scale_x", "scale_y", "rotation", "crop", "focus", "margin"];
 const DROPPED: Record<string, string> = {
-  effects: "effects", filters: "filters", color: "colour grade", keyframes: "keyframes", mask: "mask", motion: "motion", enter: "enter animation",
+  effects: "effects", filters: "filters", color: "colour grade", keyframes: "keyframes", corners: "corner pin", mask: "mask", motion: "motion", enter: "enter animation",
   exit: "exit animation", border: "border", shadow: "shadow", radius: "rounded corners", reverse: "reverse", freeze: "freeze",
   loop: "loop", remove_background: "background removal", gradient: "gradient", glow: "glow", background: "text background",
   motion_blur: "motion blur", smooth_slow_motion: "smooth slow motion", stem: "voice/music separation", stem_model: "voice/music separation", denoise: "denoise", eq: "audio eq", compressor: "compressor", pan: "pan", pitch: "pitch", normalize: "normalize",

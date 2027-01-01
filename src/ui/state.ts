@@ -46,7 +46,7 @@ export const st = {
   motion: null as { name: string; id?: string } | null, // the motion composition whose dialog is open: to add it, or (id) to edit that clip's params
   sheeting: false,
   out: null as Out | null,
-  consent: null as ApiError | null, // the model download the dialog asks about
+  consent: null as (ApiError & { retry?: (models: string[]) => void }) | null, // the download the dialog asks about; retry: what the yes runs (else Prepare)
   drag: null as { id: string; mode: DragMode; dx: number } | null, // a clip being dragged, dx in px
   kfDrag: null as { id: string; kt: number; dx: number } | null, // a keyframe tick being dragged
   tab: "media", // the left panel's tab

@@ -265,6 +265,7 @@ export async function suggestLayout(tl: Timeline, root: string, o: Opts = {}) {
       clips.push(row);
       const anim = Object.keys(c.keyframes ?? {}).filter((x) => x === "x" || x === "y");
       if (anim.length) { row.status = "skipped"; row.reason = `its place is keyframed (${anim.join(", ")}): it follows a path (track_to) and is left as it is`; continue; }
+      if (L.pin) { row.status = "skipped"; row.reason = "it is pinned to corners, which are its place: it is left as it is"; continue; }
       if (!cur) { row.status = "skipped"; row.reason = "it draws nothing to measure"; continue; }
       const { below, samples, unchecked, kinds, scores } = await subjectsUnder(tl, root, L, pics, o.signal);
       const leg = legibility(c);

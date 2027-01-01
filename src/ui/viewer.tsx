@@ -3,8 +3,9 @@ import { clock } from "./view.ts";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Maximize, Pause, Play, Sparkles, StepBack, StepForward } from "lucide-react";
 import { t } from "./i18n.ts";
+import { PinHandles } from "./pin.tsx";
 import { startPrepare, stopPlay, togglePlay, videoFailed, videoShown, videoStarved } from "./jobs.ts";
-import { requestFrame, settledFrame } from "./frame.ts";
+import { drawnBox, requestFrame, settledFrame } from "./frame.ts";
 import { ico } from "./kit.tsx";
 import { useEffect, useRef, useState } from "react";
 import { $, changed, moved, st, total, useChannel } from "./state.ts";
@@ -14,11 +15,6 @@ import { LayoutControls } from "./workspace.tsx";
 /** the playhead to x and its picture (light while dragging); picture false: the playhead only (a press that may still become a click or a drag) */
 export function seek(x: number, dragging = false, picture = true) { stopPlay(); st.t = Math.max(0, Math.min(total(), x)); moved(); if (picture) requestFrame(dragging); }
 
-/** The picture's drawn box in the stage: #frame is object-fit: contain, so the frame is letterboxed inside the element's box. */
-function drawnBox(img: HTMLElement, w: number, h: number) {
-  const b = img.getBoundingClientRect(), k = Math.min(b.width / w, b.height / h), dw = w * k, dh = h * k;
-  return { left: b.left + (b.width - dw) / 2, top: b.top + (b.height - dh) / 2, width: dw, height: dh };
-}
 /** a region in 0..1 of the frame from two points in page px, clamped to the picture; a box under 1% of a side is the whole picture's point (a click): 2% around it */
 export function regionOf(box: { left: number; top: number; width: number; height: number }, x0: number, y0: number, x1: number, y1: number): [number, number, number, number] {
   const u = (x: number) => Math.min(1, Math.max(0, (x - box.left) / box.width)), v = (y: number) => Math.min(1, Math.max(0, (y - box.top) / box.height));
@@ -122,6 +118,7 @@ export function Viewer() {
         <div className="mut" id="vstat"></div>
         {st.chat.pointing && !!st.S && <Pointer />}
         <Pointed />
+        <PinHandles />
       </div>
       <div id="vbar">
         <TimeCode fps={fps} />
