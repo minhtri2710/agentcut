@@ -570,13 +570,14 @@ export async function startUi(project: string | undefined, o: { port?: number; c
 
   /** pin_to as a job that saves once (api.follow): its answer says what was followed and what was not */
   function followJob(body: Dict) {
-    refuseUnknown(Object.keys(body), ["id", "target", "corners", "at", "allow_download"], "follow");
+    refuseUnknown(Object.keys(body), ["id", "target", "corners", "at", "revision", "allow_download"], "follow");
+    requireRevision(body.revision);
     if (following) throw new EditError("a surface is already being followed", "busy", "wait for it to end, or cancel it in the task center");
     const allowDownload = consentOf(body.allow_download), request = { op: "pin_to", id: body.id, target: body.target, corners: body.corners, at: body.at };
     let last = 0;
     const managed = runner.start({
       kind: "follow",
-      run: (progress, signal) => api.follow(root, request, { allowDownload, author: UI_AUTHOR, signal, progress }),
+      run: (progress, signal) => api.follow(root, request, { revision: body.revision, allowDownload, author: UI_AUTHOR, signal, progress }),
       onProgress: (j) => { const now = Date.now(); if (now - last > 200) { last = now; broadcast("job", j); } },
       onFinally: (j) => { following = null; broadcast("job", j); },
     });

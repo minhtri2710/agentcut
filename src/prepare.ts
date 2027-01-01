@@ -7,7 +7,7 @@ import { type Clip, allClips, type Dict, EditError, type Timeline } from "./mode
 import { withHashes } from "./file-hash.ts";
 import { applyOps, applyPendingOps } from "./ops.ts";
 import { collectAnalyses, mattesFor, smoothsFor, stemsFor } from "./ops-vision.ts";
-import type { Project } from "./project.ts";
+import { type Project, requireRevision } from "./project.ts";
 import * as V from "./vision.ts";
 
 // pending vision ops in dependency order, one list a level (track_to and pin_to map what they are given through the target's reframed focus)
@@ -131,13 +131,16 @@ export async function prepare(p: Project, o: { progress?: (done: number, total: 
 }
 
 /** Follow a surface and save once (the page's Follow): compute what this pin_to needs, then apply it. Nothing is saved before that, so a cancel or a
- *  refusal leaves no pending request, and one undo takes the whole change back. Nothing followed: nothing is saved. */
-export async function follow(p: Project, request: Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string } = {}) {
+ *  refusal leaves no pending request, and one undo takes the whole change back. Nothing followed: nothing is saved. revision: the one the corners were
+ *  given on; a project changed since, also while the surface was followed, is a conflict (what was computed stays cached). */
+export async function follow(p: Project, request: Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string; revision: number | undefined }) {
+  requireRevision(o.revision);
   p.signal = o.signal;
-  for (let tries = 0; ; tries++) {
+  for (let computed = false; ; computed = true) {
     o.signal?.throwIfAborted();
     const { tl, result, jobs } = await withHashes(() => {
       const tl = p.load();
+      p.checkRevision(o.revision!, tl.revision);
       p.requireValid(tl);
       const [[, results], jobs] = collectAnalyses(() => applyPendingOps(p, tl, [request]));
       return { tl, result: results[0], jobs };
@@ -146,10 +149,9 @@ export async function follow(p: Project, request: Dict, o: { progress?: (done: n
     if (!result.pending) {
       if (!result.keyframes && !result.followed.length) return { ...result, revision: tl.revision };
       const [next, results] = await applyOps(p, tl, [request]);
-      try { return { ...results[0], ...(await p.save(next, `pin_to ${request.id}`, o.author, undefined, o.signal)) }; }
-      catch (e) { if (e instanceof EditError && e.code === "conflict" && tries < 5) continue; throw e; }
+      return { ...results[0], ...(await p.save(next, `pin_to ${request.id}`, o.author, undefined, o.signal)) };
     }
-    if (tries > 5) throw new EditError("the project kept changing while the surface was followed", "conflict", "follow again");
+    if (computed) throw new EditError("the surface was followed but its result is gone from the cache", "conflict", "follow again");
     V.requireUv(jobs);
     for (const d of jobs) {
       const need = await V.packagesNeeded(d, o.signal);

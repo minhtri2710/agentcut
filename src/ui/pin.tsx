@@ -133,7 +133,7 @@ function unpin(c: Clip) {
   ops([...(keyed(c) ? [{ op: "set_keyframes", id: c.id, prop: "corners", keyframes: null }] : []), ...(Object.keys(set).length ? [{ op: "update_clip", id: c.id, set }] : [])], "unpin " + c.id);
 }
 
-type Ask = { id: string; target: string; corners: Quad; at: number };
+type Ask = { id: string; target: string; corners: Quad; at: number; revision: number };
 let following: { job: string; id: string; pct: number } | null = null, starting = false;
 const chosen: Record<string, string> = {};
 /** what the last follow of a clip found; shape: the corners it left, as long as they are still those */
@@ -206,8 +206,8 @@ function Follow({ c, ro, lt, on }: { c: Clip; ro: boolean; lt: number; on: boole
       <div className="prop"><label>{t("pinTarget")}</label>
         <div className="pval one"><Selector id="pintarget" label={t("pinTarget")} isLabelHidden size="sm" isDisabled={ro} value={target.id} options={list.map((x) => ({ value: x.id, label: name(x) }))} onChange={(v) => { chosen[c.id] = v!; changed(); }} width="100%" /></div><span />
       </div>
-      <div className="row"><Button id="pinfollow" size="sm" variant="primary" icon={ico(Route)} label={t("pinFollow")} isDisabled={ro || !quad || !now(target) || !!following || starting}
-        onClick={() => follow({ id: c.id, target: target.id, corners: round(quad!), at: st.t })} /></div>
+      <div className="row"><Button id="pinfollow" size="sm" variant="primary" icon={ico(Route)} label={t("pinFollow")} isDisabled={ro || !quad || !now(target) || !!following || starting || (draft?.id === c.id && draft.saved === undefined)}
+        onClick={() => follow({ id: c.id, target: target.id, corners: round(quad!), at: st.t, revision: Math.max(S().revision, (draft?.id === c.id && draft.saved) || 0) })} /></div>
       <div className="mut">{t(on && now(target) ? "pinFollowHint" : "pinNeedsBoth")}</div>
     </>
   );

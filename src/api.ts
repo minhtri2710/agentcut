@@ -506,7 +506,7 @@ export async function pinStart(project: string | undefined, id: string, tl: numb
 }
 
 /** pin_to computed and applied as one saved change (the page's Follow; prepare.ts follow) */
-export function follow(project: string | undefined, request: M.Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string } = {}) {
+export function follow(project: string | undefined, request: M.Dict, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; allowDownload?: readonly string[]; author?: string; revision: number | undefined }) {
   checkAuthor(o.author);
   return PREP.follow(openProject(project), request, o);
 }
