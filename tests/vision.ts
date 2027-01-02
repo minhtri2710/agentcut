@@ -9,7 +9,7 @@ import { ARGS, fakeBin, fakePath, writeFake } from "./fake-bin.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync as lstat, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync as symlink, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve as resolvePath } from "node:path";
-import { applyLatest, check, CLI_TS, cliEnv, clipOf, failures, ff, isAlive, makeTmp, probeValue, removeTmp, settled, sleep, undoLatest } from "./harness.ts";
+import { applyLatest, check, CLI_TS, cliEnv, clipOf, failures, ff, isAlive, makeTmp, probeValue, pythonRuns, removeTmp, settled, sleep, undoLatest } from "./harness.ts";
 
 const tmp = makeTmp("vision");
 process.env.AGENTCUT_HOME = join(tmp, "home");
@@ -732,9 +732,7 @@ console.log("separate_audio model=roformer");
   } finally { globalThis.fetch = realFetch; Object.assign(PIN, pinned); }
 
   // the real helper text under system python3 with stand-ins for torch and bs_roformer: the chunking, the sums and the lengths are its own
-  const py = spawnSync("python3", ["-B", "-c", "pass"]);
-  if (py.status !== 0) check("python3 available for the voice helper rows (skipped: not found)", true);
-  else {
+  if (pythonRuns("voice helper rows")) {
     const { ROFORMER_PY } = await import("../src/roformer-py.ts");
     const stubs = join(tmp, "voice-stubs"), run = join(tmp, "voice-run");
     mkdirSync(stubs); mkdirSync(run);
@@ -1241,9 +1239,7 @@ globalThis.fetch = (async () => new Response(new ReadableStream({ async start(c)
     // the helper itself: it points the HTTP clients at an unreachable proxy before importing rembg, whatever the job holds.
     // The real helper text runs under system python3 against stub numpy / PIL / rembg modules; the stub rembg records the proxy
     // variables it sees when it is imported, so nothing here reaches a network.
-    const py = spawnSync("python3", ["-B", "-c", "pass"]);
-    if (py.status !== 0) check("python3 available for the helper guard check (skipped: not found)", true);
-    else {
+    if (pythonRuns("helper guard check")) {
       const stubs = join(tmp, "stubs"), run = join(tmp, "stub-run");
       mkdirSync(join(stubs, "PIL"), { recursive: true }); mkdirSync(run);
       writeFileSync(join(stubs, "numpy.py"), "");
