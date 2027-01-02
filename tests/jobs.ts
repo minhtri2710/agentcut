@@ -8,7 +8,7 @@ import { freemem, hostname, loadavg, totalmem } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, MCP_TS, probeValue, pythonRuns, removeTmp, runCli, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
+import { applyLatest, check, cliEnv, failures, ff, isAlive, makeTmp, MCP_TS, probeValue, removeTmp, runCli, sleep, SRC_CLI, undoLatest, until } from "./harness.ts";
 import { descendants } from "../scripts/proc-table.ts";
 
 const tmp = makeTmp("jobs");
@@ -1448,7 +1448,9 @@ else {
 // and the stop must stay unarmed when stdin is not a pipe
 console.log("vision helper script (python3)");
 {
-  if (pythonRuns("vision helper script")) {
+  const py = spawnSync("python3", ["--version"], { encoding: "utf8" });
+  check("python3 runs for the vision helper script", py.status === 0, { status: py.status, error: py.error?.message, stderr: py.stderr?.slice(-500) });
+  if (py.status === 0) {
     const { VISION_PY } = await import("../src/vision-py.ts");
     // overrun evidence: the helper scripts start with a marker and arm faulthandler, so a python that hangs dumps every thread's stack to stderr
     // (AGENTCUT_TEST_DUMP_S seconds, default 8); a run still alive at probeMs gets its process, threads, children and the host's CPU and memory
