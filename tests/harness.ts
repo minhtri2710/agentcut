@@ -60,6 +60,12 @@ export function check(name: string, cond: unknown, info?: unknown) {
   else { count++; console.log(`  ✗ ${name}`, info !== undefined ? JSON.stringify(info) : ""); }
 }
 
+export function pythonRuns(rows: string): boolean {
+  const py = spawnSync("python3", ["-B", "-c", "pass"], { encoding: "utf8" });
+  check(`python3 runs for ${rows}`, py.status === 0, { status: py.status, error: py.error?.message, stderr: py.stderr?.slice(-500) });
+  return py.status === 0;
+}
+
 /** runs ffmpeg to make a fixture; throws with its stderr when it fails */
 export function ff(...args: string[]) {
   const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-nostdin", ...args], { encoding: "utf8" });

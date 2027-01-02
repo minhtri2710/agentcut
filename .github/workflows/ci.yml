@@ -36,9 +36,9 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
 
-      - name: Install FFmpeg (Linux)
+      - name: Install FFmpeg and xmllint (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libxml2-utils
 
       # A pinned build checked by its sha256, not the Chocolatey feed, which answered 503 and failed jobs before any test ran
       - name: Cache FFmpeg (Windows)

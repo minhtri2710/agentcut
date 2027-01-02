@@ -1449,8 +1449,8 @@ else {
 console.log("vision helper script (python3)");
 {
   const py = spawnSync("python3", ["--version"], { encoding: "utf8" });
-  if (py.error) console.log("  - skipped: no python3 on PATH");
-  else {
+  check("python3 runs for the vision helper script", py.status === 0, { status: py.status, error: py.error?.message, stderr: py.stderr?.slice(-500) });
+  if (py.status === 0) {
     const { VISION_PY } = await import("../src/vision-py.ts");
     // overrun evidence: the helper scripts start with a marker and arm faulthandler, so a python that hangs dumps every thread's stack to stderr
     // (AGENTCUT_TEST_DUMP_S seconds, default 8); a run still alive at probeMs gets its process, threads, children and the host's CPU and memory
